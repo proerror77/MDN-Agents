@@ -573,16 +573,16 @@ pub(crate) use types::worker::{
     WorkerReadinessReport,
 };
 pub(crate) use types::workflow::{
-    AgentInboxEntry, AgentInboxSnapshot, ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse,
-    CreateTaskGrant, CreateWorkflowDefinition, CreateWorkflowRun, CreateWorkflowStepRun,
-    RunDueWorkflowSteps, RunWorkflowStepRun, RunWorkflowStepRunResponse, SessionRuntimeRefs,
-    TaskBoardItem, TaskBoardSnapshot, TaskGrant, UpdateWorkflowDefinition, UpdateWorkflowStepRun,
-    WorkflowDefinition, WorkflowGraphConditionEvaluation, WorkflowGraphConsoleEdge,
-    WorkflowGraphConsoleNode, WorkflowGraphFanInReadiness, WorkflowGraphNumericComparator,
-    WorkflowGraphReadyStep, WorkflowGraphRetryPolicy, WorkflowGraphTimeComparator, WorkflowRun,
-    WorkflowRunGraphConsole, WorkflowScheduledStepActivationRun,
-    WorkflowScheduledStepActivationSweep, WorkflowStepRun, WorkflowTransition,
-    WorkflowTransitionFilter, WorkflowTransitionQuery,
+    AgentInboxEntry, AgentInboxSnapshot, CancelWorkflowRun, ClaimWorkflowStepRun,
+    ClaimWorkflowStepRunResponse, CreateTaskGrant, CreateWorkflowDefinition, CreateWorkflowRun,
+    CreateWorkflowStepRun, RunDueWorkflowSteps, RunWorkflowStepRun, RunWorkflowStepRunResponse,
+    SessionRuntimeRefs, TaskBoardItem, TaskBoardSnapshot, TaskGrant, UpdateWorkflowDefinition,
+    UpdateWorkflowStepRun, WorkflowDefinition, WorkflowGraphConditionEvaluation,
+    WorkflowGraphConsoleEdge, WorkflowGraphConsoleNode, WorkflowGraphFanInReadiness,
+    WorkflowGraphNumericComparator, WorkflowGraphReadyStep, WorkflowGraphRetryPolicy,
+    WorkflowGraphTimeComparator, WorkflowRun, WorkflowRunGraphConsole,
+    WorkflowScheduledStepActivationRun, WorkflowScheduledStepActivationSweep, WorkflowStepRun,
+    WorkflowTransition, WorkflowTransitionFilter, WorkflowTransitionQuery,
 };
 pub(crate) use types::workflow_pack::{
     InstallWorkflowPack, ValidateWorkflowPack, WorkflowPackActionProjection,
