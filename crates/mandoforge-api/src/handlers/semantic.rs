@@ -10,30 +10,25 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState, BuildSemanticOntologyRequest, CreateMemoryWritebackCandidates,
-    CreateSemanticIngestionBatch, CreateSemanticLink, CreateSemanticObject, CreateSemanticSource,
-    CreateSemanticSynthesisRun, ExpandSemanticLinksRequest, ExpandSemanticLinksResponse,
-    ExpandSemanticOntologyRequest, FetchSemanticObjectRequest, FetchSemanticObjectResponse,
-    MemoryWritebackCandidate, Permission, ResolveSemanticConflictRequest,
-    ReviewMemoryWritebackCandidate, ReviewOntologyProposalRequest, RunSemanticDreamingRequest,
+    AppError, AppState, CreateMemoryWritebackCandidates, CreateSemanticIngestionBatch,
+    CreateSemanticLink, CreateSemanticObject, CreateSemanticSource, CreateSemanticSynthesisRun,
+    ExpandSemanticLinksRequest, ExpandSemanticLinksResponse, FetchSemanticObjectRequest,
+    FetchSemanticObjectResponse, MemoryWritebackCandidate, Permission,
+    ResolveSemanticConflictRequest, ReviewMemoryWritebackCandidate, RunSemanticDreamingRequest,
     SemanticGovernanceRunRequest, SemanticGovernanceRunResult, SemanticGraphSnapshot,
     SemanticIngestionBatchResult, SemanticLink, SemanticObject, SemanticProductQuery,
     SemanticRetrievalBackendRegistry, SemanticSearchResponse, SemanticSearchResult, SemanticSource,
     SemanticSynthesisRunResult, UpdateSemanticLink, UpdateSemanticObject, UpdateSemanticSource,
     authorize_collection_request, authorize_request, build_semantic_graph_snapshot,
-    domain_ontology_object_type_suggestions, domain_ontology_relation_type_suggestions,
     expand_semantic_links_for_context, fetch_semantic_object_for_context,
     generate_memory_writeback_candidates, materialize_semantic_ingestion_batch,
     materialize_semantic_synthesis_run, memory_governance_object_partition_key,
-    memory_governance_scope_value, new_audit_log, normalize_ontology_builder_source_refs,
-    normalize_ontology_builder_token, normalize_ontology_review_decision, normalize_optional_text,
-    normalize_semantic_conflict_strategy, ontology_builder_candidate_types,
-    ontology_builder_evidence_objects, principal_from_request,
+    memory_governance_scope_value, new_audit_log, normalize_optional_text,
+    normalize_semantic_conflict_strategy, principal_from_request,
     record_memory_writeback_candidate_review, record_semantic_link_audit,
     record_semantic_object_audit, record_semantic_source_audit, semantic_object_matched_fields,
-    semantic_object_matches_product_query, semantic_ontology_builder_prompt_packet,
-    semantic_retrieval_backend_registry_from_env, validate_handoff_token,
-    validate_semantic_ingestion_batch, validate_semantic_link_against_ontology,
+    semantic_object_matches_product_query, semantic_retrieval_backend_registry_from_env,
+    validate_semantic_ingestion_batch, validate_semantic_link_relation_type,
     visible_semantic_links_for_principal, visible_semantic_objects_for_principal,
     visible_semantic_sources_for_principal, visible_session_ids_for_principal,
 };
@@ -119,18 +114,6 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/semantic-ingestion/batches",
             post(create_semantic_ingestion_batch),
-        )
-        .route(
-            "/api/semantic-ontology/expand",
-            post(expand_semantic_ontology),
-        )
-        .route(
-            "/api/semantic-ontology/builder",
-            post(build_semantic_ontology),
-        )
-        .route(
-            "/api/semantic-ontology/proposals/{id}/review",
-            post(review_semantic_ontology_proposal),
         )
         .route(
             "/api/semantic-links",
@@ -524,21 +507,6 @@ async fn get_semantic_workbench(
             })
         })
         .collect::<Vec<_>>();
-    let ontology_expansion_suggestions = domain_pilots
-        .iter()
-        .map(|pilot| {
-            let domain_scope = pilot
-                .get("domain_scope")
-                .and_then(Value::as_str)
-                .unwrap_or("general");
-            json!({
-                "domain_scope": domain_scope,
-                "object_types": domain_ontology_object_type_suggestions(domain_scope),
-                "relation_types": domain_ontology_relation_type_suggestions(domain_scope),
-                "reason": "observed semantic partition needs explicit domain ontology before production rollout",
-            })
-        })
-        .collect::<Vec<_>>();
     Ok(Json(json!({
         "status": "ready",
         "generated_at": Utc::now(),
@@ -550,7 +518,6 @@ async fn get_semantic_workbench(
         "domain_pilots": domain_pilots,
         "conflict_queue": graph.conflicts,
         "aging_candidates": aging_candidates,
-        "ontology_expansion_suggestions": ontology_expansion_suggestions,
         "graph": graph,
     })))
 }
@@ -1069,344 +1036,6 @@ async fn create_semantic_ingestion_batch(
     Ok(Json(result))
 }
 
-async fn expand_semantic_ontology(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<ExpandSemanticOntologyRequest>,
-) -> Result<Json<Value>, AppError> {
-    authorize_request(
-        &state,
-        &headers,
-        Permission::AgentsWrite,
-        "semantic_ontology",
-        None,
-    )
-    .await?;
-    let domain_scope = validate_handoff_token("domain_scope", &input.domain_scope)?;
-    let object_types = input
-        .object_types
-        .iter()
-        .map(|value| validate_handoff_token("object_type", value))
-        .collect::<Result<Vec<_>, _>>()?;
-    let relation_types = input
-        .relation_types
-        .iter()
-        .map(|value| validate_handoff_token("relation_type", value))
-        .collect::<Result<Vec<_>, _>>()?;
-    let object = state
-        .create_semantic_object(CreateSemanticObject {
-            source_id: None,
-            object_type: "ontology_expansion".to_string(),
-            object_key: format!("ontology:{domain_scope}:proposal:{}", Uuid::new_v4()),
-            title: format!("Ontology expansion proposal for {domain_scope}"),
-            summary: input
-                .reason
-                .clone()
-                .unwrap_or_else(|| format!("Proposed ontology expansion for {domain_scope}.")),
-            content: json!({
-                "domain_scope": domain_scope,
-                "object_types": object_types,
-                "relation_types": relation_types,
-                "reason": input.reason,
-                "status": "proposed",
-            }),
-            semantic_scopes: json!({
-                "domain_scope": domain_scope,
-                "workflow_scope": "ontology-expansion",
-                "memory_scope": "ontology",
-                "share_policy": "review_required",
-            }),
-            source_uri: Some(format!(
-                "mandoforge://semantic-ontology/{domain_scope}/proposals"
-            )),
-            provenance: json!({
-                "source": "semantic_ontology.expand",
-                "proposed_at": Utc::now(),
-            }),
-            trust_level: "source_attested".to_string(),
-            freshness: "current".to_string(),
-            status: "active".to_string(),
-        })
-        .await?;
-    let principal = principal_from_request(&state, &headers).await?;
-    state
-        .append_audit_log(new_audit_log(
-            None,
-            "user",
-            None,
-            "semantic_ontology.expansion_proposed",
-            "semantic_object",
-            Some(object.id),
-            json!({
-                "subject": principal.subject_id,
-                "domain_scope": domain_scope,
-                "semantic_object_id": object.id,
-            }),
-        ))
-        .await?;
-    Ok(Json(json!({
-        "status": "proposed",
-        "object": object,
-    })))
-}
-
-async fn build_semantic_ontology(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<BuildSemanticOntologyRequest>,
-) -> Result<Json<Value>, AppError> {
-    authorize_request(
-        &state,
-        &headers,
-        Permission::AgentsWrite,
-        "semantic_ontology",
-        None,
-    )
-    .await?;
-    let domain_scope =
-        normalize_ontology_builder_token("domain_scope", input.domain_scope.as_str())?;
-    let workflow_scope = input
-        .workflow_scope
-        .as_deref()
-        .map(|value| normalize_ontology_builder_token("workflow_scope", value))
-        .transpose()?;
-    let memory_scope = input
-        .memory_scope
-        .as_deref()
-        .map(|value| normalize_ontology_builder_token("memory_scope", value))
-        .transpose()?;
-    let objective = input
-        .objective
-        .and_then(normalize_optional_text)
-        .unwrap_or_else(|| format!("Build a governed ontology first draft for {domain_scope}."));
-    let source_text = input.source_text.and_then(normalize_optional_text);
-    let source_refs = normalize_ontology_builder_source_refs(input.source_refs)?;
-    let object_types = ontology_builder_candidate_types(
-        &domain_scope,
-        source_text.as_deref(),
-        input.agent_draft.as_ref(),
-        "object_types",
-        input.max_object_types.unwrap_or(12),
-    )?;
-    let relation_types = ontology_builder_candidate_types(
-        &domain_scope,
-        source_text.as_deref(),
-        input.agent_draft.as_ref(),
-        "relation_types",
-        input.max_relation_types.unwrap_or(12),
-    )?;
-    if object_types.is_empty() && relation_types.is_empty() {
-        return Err(AppError::bad_request(
-            "ontology builder requires at least one candidate object_type or relation_type",
-        ));
-    }
-    let evidence_objects = ontology_builder_evidence_objects(&state, &input.evidence_object_ids)
-        .await?
-        .into_iter()
-        .map(|object| {
-            json!({
-                "semantic_object_id": object.id,
-                "object_type": object.object_type,
-                "object_key": object.object_key,
-                "title": object.title,
-                "trust_level": object.trust_level,
-                "freshness": object.freshness,
-            })
-        })
-        .collect::<Vec<_>>();
-    let builder = json!({
-        "mode": "ai_first_draft",
-        "authority": "proposal_only",
-        "draft_source": if input.agent_draft.is_some() { "agent_draft" } else { "deterministic_scaffold" },
-        "requires_review": true,
-        "object_candidate_count": object_types.len(),
-        "relation_candidate_count": relation_types.len(),
-    });
-    let prompt_packet = semantic_ontology_builder_prompt_packet(
-        &domain_scope,
-        workflow_scope.as_deref(),
-        memory_scope.as_deref(),
-        &objective,
-        source_text.as_deref(),
-        &source_refs,
-    );
-    let content = json!({
-        "domain_scope": domain_scope,
-        "workflow_scope": workflow_scope,
-        "memory_scope": memory_scope,
-        "object_types": object_types,
-        "relation_types": relation_types,
-        "objective": objective,
-        "source_text": source_text,
-        "source_refs": source_refs,
-        "evidence_object_ids": input.evidence_object_ids,
-        "evidence_objects": evidence_objects,
-        "agent_draft": input.agent_draft,
-        "builder": builder.clone(),
-        "prompt_packet": prompt_packet,
-        "review_gates": [
-            "human_review_required",
-            "scope_isolation_check",
-            "relation_policy_review",
-            "source_provenance_check"
-        ],
-        "status": "proposed",
-        "preview_only": input.preview_only,
-    });
-    if input.preview_only {
-        return Ok(Json(json!({
-            "status": "preview",
-            "builder": builder,
-            "proposal": content,
-            "object": Value::Null,
-        })));
-    }
-    let domain_scope = content
-        .get("domain_scope")
-        .and_then(Value::as_str)
-        .unwrap_or("general")
-        .to_string();
-    let workflow_scope = content
-        .get("workflow_scope")
-        .and_then(Value::as_str)
-        .unwrap_or("ontology-builder")
-        .to_string();
-    let memory_scope = content
-        .get("memory_scope")
-        .and_then(Value::as_str)
-        .unwrap_or("ontology")
-        .to_string();
-    let object = state
-        .create_semantic_object(CreateSemanticObject {
-            source_id: None,
-            object_type: "ontology_expansion".to_string(),
-            object_key: format!("ontology:{domain_scope}:builder:{}", Uuid::new_v4()),
-            title: format!("AI ontology first draft for {domain_scope}"),
-            summary: format!(
-                "AI-assisted ontology proposal for {domain_scope}/{workflow_scope}/{memory_scope}; review required before promotion."
-            ),
-            content: content.clone(),
-            semantic_scopes: json!({
-                "domain_scope": domain_scope,
-                "workflow_scope": workflow_scope,
-                "memory_scope": memory_scope,
-                "share_policy": "review_required",
-            }),
-            source_uri: Some(format!("mandoforge://semantic-ontology/{domain_scope}/builder")),
-            provenance: json!({
-                "source": "semantic_ontology.builder",
-                "proposed_at": Utc::now(),
-                "authority": "proposal_only",
-            }),
-            trust_level: "source_attested".to_string(),
-            freshness: "current".to_string(),
-            status: "active".to_string(),
-        })
-        .await?;
-    let principal = principal_from_request(&state, &headers).await?;
-    state
-        .append_audit_log(new_audit_log(
-            None,
-            "user",
-            None,
-            "semantic_ontology.builder_proposed",
-            "semantic_object",
-            Some(object.id),
-            json!({
-                "subject": principal.subject_id,
-                "domain_scope": domain_scope,
-                "workflow_scope": workflow_scope,
-                "memory_scope": memory_scope,
-                "semantic_object_id": object.id,
-                "builder": builder.clone(),
-            }),
-        ))
-        .await?;
-    Ok(Json(json!({
-        "status": "proposed",
-        "builder": builder,
-        "object": object,
-    })))
-}
-
-async fn review_semantic_ontology_proposal(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-    headers: HeaderMap,
-    Json(input): Json<ReviewOntologyProposalRequest>,
-) -> Result<Json<Value>, AppError> {
-    authorize_request(
-        &state,
-        &headers,
-        Permission::AgentsWrite,
-        "semantic_ontology",
-        Some(id),
-    )
-    .await?;
-    let proposal = state.get_semantic_object(id).await?;
-    if proposal.object_type != "ontology_expansion" {
-        return Err(AppError::bad_request(
-            "semantic ontology proposal review requires an ontology_expansion object",
-        ));
-    }
-    let decision = normalize_ontology_review_decision(&input.decision)?;
-    let status = match decision.as_str() {
-        "approve" => "approved",
-        "reject" => "rejected",
-        "request_changes" => "changes_requested",
-        _ => "reviewed",
-    };
-    let principal = principal_from_request(&state, &headers).await?;
-    let mut content = proposal.content.as_object().cloned().unwrap_or_default();
-    content.insert("status".to_string(), json!(status));
-    content.insert(
-        "review".to_string(),
-        json!({
-            "decision": decision.clone(),
-            "reason": input.reason.clone(),
-            "reviewer": principal.subject_id.clone(),
-            "reviewed_at": Utc::now(),
-        }),
-    );
-    let object = state
-        .update_semantic_object(
-            proposal.id,
-            UpdateSemanticObject {
-                title: None,
-                summary: None,
-                content: Some(Value::Object(content)),
-                semantic_scopes: None,
-                source_uri: None,
-                provenance: None,
-                trust_level: None,
-                freshness: None,
-                status: None,
-            },
-        )
-        .await?;
-    state
-        .append_audit_log(new_audit_log(
-            None,
-            "user",
-            None,
-            "semantic_ontology.proposal_reviewed",
-            "semantic_object",
-            Some(object.id),
-            json!({
-                "subject": principal.subject_id,
-                "status": status,
-                "decision": decision.clone(),
-                "reason": input.reason,
-                "semantic_object_id": object.id,
-            }),
-        ))
-        .await?;
-    Ok(Json(json!({
-        "status": status,
-        "object": object,
-    })))
-}
-
 async fn list_semantic_links(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1432,7 +1061,7 @@ async fn create_semantic_link(
         None,
     )
     .await?;
-    validate_semantic_link_against_ontology(&input)?;
+    validate_semantic_link_relation_type(&input.relation_type)?;
     let link = state.create_semantic_link(input).await?;
     record_semantic_link_audit(&state, &headers, &link, "semantic_link.created").await?;
     Ok(Json(link))

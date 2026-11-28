@@ -42,8 +42,7 @@ use crate::{
     workflow_graph_step_keys_visible_to_agents,
     workflow_graph_step_requires_isolated_handoff_context,
     workflow_handoff_rules_has_retired_materialization, workflow_input_digest,
-    workflow_run_execution_denial, workflow_run_owns_session,
-    workflow_run_runtime_envelope_with_pinned_ontology_release,
+    workflow_run_execution_denial, workflow_run_owns_session, workflow_run_runtime_envelope,
     workflow_run_status_allows_execution, workflow_step_execution_owner,
     workflow_step_is_adapter_owned_compensation, workflow_step_run_is_handoff_approval_blocked,
     workflow_step_status_terminal, workflow_step_worker_message,
@@ -709,16 +708,14 @@ async fn create_workflow_run(
     let runtime_event_cursor = input.runtime_event_cursor.and_then(normalize_optional_text);
     let delegation_status =
         (execution_strategy == "delegated_runtime").then_some("submitted".to_string());
-    let runtime_envelope = workflow_run_runtime_envelope_with_pinned_ontology_release(
-        &state,
+    let runtime_envelope = workflow_run_runtime_envelope(
         &definition,
         &execution_strategy,
         runtime_adapter.as_deref(),
         runtime_mode.as_deref(),
         external_run_ref.as_deref(),
         &input.runtime_envelope,
-    )
-    .await?;
+    );
     let session_input = CreateSession {
         agent_id: definition.default_agent_id,
         environment_id,

@@ -476,10 +476,6 @@ pub(crate) fn tenant_isolation_tracked_tables() -> Vec<&'static str> {
         "semantic_links",
         "context_packets",
         "memory_writeback_candidates",
-        "ontology_releases",
-        "ontology_release_workflow_triggers",
-        "ontology_onboarding_runs",
-        "ontology_sdk_applications",
         "workflow_schedules",
     ]
 }

@@ -76,12 +76,6 @@ impl AppError {
         self.execution_retry_safe = false;
         self
     }
-
-    pub(crate) fn with_retry_safe_execution(mut self) -> Self {
-        self.execution_outcome_known = false;
-        self.execution_retry_safe = true;
-        self
-    }
 }
 
 impl IntoResponse for AppError {

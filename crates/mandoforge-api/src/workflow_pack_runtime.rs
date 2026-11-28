@@ -628,14 +628,10 @@ pub(crate) fn workflow_pack_runtime_tools_for_scope(scope: &str) -> Vec<String> 
             .into_iter()
             .map(str::to_string)
             .collect(),
-        "schema.read" => [
-            "ontology_type.lookup",
-            "semantic_object.fetch",
-            "semantic_object.search",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        "schema.read" => ["semantic_object.fetch", "semantic_object.search"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         "artifact.write" => vec!["artifact.create".to_string()],
         runtime_tool => vec![runtime_tool.to_string()],
     }
@@ -861,21 +857,6 @@ pub(crate) fn workflow_pack_load_action_type_file(
     Ok(value)
 }
 
-pub(crate) fn workflow_pack_load_yaml_value(
-    package_dir: &FsPath,
-    relative_path: &str,
-    label: &str,
-) -> Result<Value, AppError> {
-    let content = std::fs::read_to_string(package_dir.join(relative_path))
-        .with_context(|| format!("read workflow pack {label} {}", relative_path))?;
-    serde_yaml::from_str::<Value>(&content).map_err(|error| {
-        AppError::bad_request(format!(
-            "workflow pack {label} {} is invalid YAML: {error}",
-            relative_path
-        ))
-    })
-}
-
 pub(crate) fn workflow_pack_value_string(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -883,29 +864,6 @@ pub(crate) fn workflow_pack_value_string(value: &Value, key: &str) -> Option<Str
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
-}
-
-pub(crate) fn workflow_pack_value_array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
-
-pub(crate) fn workflow_pack_value_string_array(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 pub(crate) fn workflow_pack_workflow_step_graph(
@@ -1798,7 +1756,7 @@ pub(crate) fn workflow_pack_materialized_bindings(
             "action",
             &action.id,
             Some(&action.path),
-            "ontology_action_type",
+            "action_contract",
             status,
             json!({
                 "action_type": action_type,
@@ -2076,7 +2034,7 @@ pub(crate) fn workflow_pack_runtime_objects_from_bindings(
                 binding,
                 "action_type",
                 &format!("action:{}:contract", binding.binding_key),
-                "ontology_action_type",
+                "action_contract",
                 status,
                 json!({
                     "binding_id": binding.id,
@@ -2224,19 +2182,6 @@ pub(crate) async fn project_workflow_pack_semantic_layer(
         object_count += 1;
     }
 
-    let ontology_projection = workflow_pack_project_ontology_seed(
-        state,
-        &source,
-        &pack_object,
-        installation,
-        &manifest,
-        &package_dir,
-        &pack_scopes,
-    )
-    .await?;
-    object_count += ontology_projection.object_count;
-    link_count += ontology_projection.link_count;
-
     let action_projection = workflow_pack_project_action_types(
         state,
         &source,
@@ -2246,7 +2191,6 @@ pub(crate) async fn project_workflow_pack_semantic_layer(
         &package_dir,
         &pack_scopes,
         &component_objects,
-        &ontology_projection.object_type_objects,
     )
     .await?;
     object_count += action_projection.object_count;
@@ -2343,8 +2287,6 @@ pub(crate) async fn project_workflow_pack_semantic_layer(
                 "source_id": source.id,
                 "object_count": object_count,
                 "link_count": link_count,
-                "ontology_object_type_count": ontology_projection.object_type_objects.len(),
-                "ontology_relation_type_count": ontology_projection.relation_type_count,
                 "action_type_count": action_projection.action_type_count,
             }),
         ))
@@ -2353,164 +2295,8 @@ pub(crate) async fn project_workflow_pack_semantic_layer(
         "source_id": source.id,
         "object_count": object_count,
         "link_count": link_count,
-        "ontology_object_type_count": ontology_projection.object_type_objects.len(),
-        "ontology_relation_type_count": ontology_projection.relation_type_count,
         "action_type_count": action_projection.action_type_count,
     }))
-}
-
-pub(crate) async fn workflow_pack_project_ontology_seed(
-    state: &AppState,
-    source: &SemanticSource,
-    pack_object: &SemanticObject,
-    installation: &WorkflowPackInstallation,
-    manifest: &workflow_pack::WorkflowPackManifest,
-    package_dir: &FsPath,
-    pack_scopes: &Value,
-) -> Result<WorkflowPackOntologyProjection, AppError> {
-    let Some(profile) = manifest
-        .profiles
-        .iter()
-        .find(|profile| profile.id == "ontology-seed")
-    else {
-        return Ok(WorkflowPackOntologyProjection {
-            object_count: 0,
-            link_count: 0,
-            relation_type_count: 0,
-            object_type_objects: BTreeMap::new(),
-        });
-    };
-    let seed = workflow_pack_load_yaml_value(package_dir, &profile.path, "ontology seed")?;
-    let ontology = seed.get("ontology").unwrap_or(&seed);
-    let mut object_count = 0usize;
-    let mut link_count = 0usize;
-    let mut object_type_objects = BTreeMap::new();
-    for object_type in workflow_pack_value_array(ontology, "object_types") {
-        let Some(id) = workflow_pack_value_string(object_type, "id") else {
-            continue;
-        };
-        let summary = workflow_pack_value_string(object_type, "summary")
-            .unwrap_or_else(|| format!("Ontology object type {id}."));
-        let object = workflow_pack_get_or_create_semantic_object(
-            state,
-            CreateSemanticObject {
-                source_id: Some(source.id),
-                object_type: "ontology_object_type".to_string(),
-                object_key: format!(
-                    "workflow_pack:{}:ontology-object-type:{}",
-                    installation.id, id
-                ),
-                title: id.clone(),
-                summary,
-                content: json!({
-                    "installation_id": installation.id,
-                    "pack_id": manifest.id,
-                    "ontology_object_type_id": id,
-                    "source": object_type.get("source").cloned(),
-                    "definition": object_type,
-                }),
-                semantic_scopes: pack_scopes.clone(),
-                source_uri: Some(format!(
-                    "mandoforge://workflow-packs/{}/{}#object_types/{}",
-                    installation.id, profile.path, id
-                )),
-                provenance: json!({"source": "ontology_seed", "path": profile.path}),
-                trust_level: "source_attested".to_string(),
-                freshness: "current".to_string(),
-                status: "active".to_string(),
-            },
-        )
-        .await?;
-        link_count += workflow_pack_create_semantic_link_if_absent(
-            state,
-            pack_object,
-            "declares_ontology_object_type",
-            &object,
-            json!({"source": "ontology_seed", "object_type_id": id}),
-        )
-        .await?;
-        object_type_objects.insert(id, object);
-        object_count += 1;
-    }
-
-    let mut relation_type_count = 0usize;
-    for relation_type in workflow_pack_value_array(ontology, "relation_types") {
-        let Some(id) = workflow_pack_value_string(relation_type, "id") else {
-            continue;
-        };
-        let object = workflow_pack_get_or_create_semantic_object(
-            state,
-            CreateSemanticObject {
-                source_id: Some(source.id),
-                object_type: "ontology_relation_type".to_string(),
-                object_key: format!(
-                    "workflow_pack:{}:ontology-relation-type:{}",
-                    installation.id, id
-                ),
-                title: id.clone(),
-                summary: format!("Ontology relation type {id}."),
-                content: json!({
-                    "installation_id": installation.id,
-                    "pack_id": manifest.id,
-                    "ontology_relation_type_id": id,
-                    "from": relation_type.get("from").cloned(),
-                    "to": relation_type.get("to").cloned(),
-                    "definition": relation_type,
-                }),
-                semantic_scopes: pack_scopes.clone(),
-                source_uri: Some(format!(
-                    "mandoforge://workflow-packs/{}/{}#relation_types/{}",
-                    installation.id, profile.path, id
-                )),
-                provenance: json!({"source": "ontology_seed", "path": profile.path}),
-                trust_level: "source_attested".to_string(),
-                freshness: "current".to_string(),
-                status: "active".to_string(),
-            },
-        )
-        .await?;
-        link_count += workflow_pack_create_semantic_link_if_absent(
-            state,
-            pack_object,
-            "declares_ontology_relation_type",
-            &object,
-            json!({"source": "ontology_seed", "relation_type_id": id}),
-        )
-        .await?;
-        for from_id in workflow_pack_value_string_array(relation_type.get("from")) {
-            if let Some(from_object) = object_type_objects.get(&from_id) {
-                link_count += workflow_pack_create_semantic_link_if_absent(
-                    state,
-                    &object,
-                    "relation_from_object_type",
-                    from_object,
-                    json!({"source": "ontology_seed", "relation_type_id": id}),
-                )
-                .await?;
-            }
-        }
-        for to_id in workflow_pack_value_string_array(relation_type.get("to")) {
-            if let Some(to_object) = object_type_objects.get(&to_id) {
-                link_count += workflow_pack_create_semantic_link_if_absent(
-                    state,
-                    &object,
-                    "relation_to_object_type",
-                    to_object,
-                    json!({"source": "ontology_seed", "relation_type_id": id}),
-                )
-                .await?;
-            }
-        }
-        relation_type_count += 1;
-        object_count += 1;
-    }
-
-    Ok(WorkflowPackOntologyProjection {
-        object_count,
-        link_count,
-        relation_type_count,
-        object_type_objects,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2523,7 +2309,6 @@ pub(crate) async fn workflow_pack_project_action_types(
     package_dir: &FsPath,
     pack_scopes: &Value,
     component_objects: &BTreeMap<String, SemanticObject>,
-    ontology_object_types: &BTreeMap<String, SemanticObject>,
 ) -> Result<WorkflowPackActionProjection, AppError> {
     let mut object_count = 0usize;
     let mut link_count = 0usize;
@@ -2534,7 +2319,7 @@ pub(crate) async fn workflow_pack_project_action_types(
             state,
             CreateSemanticObject {
                 source_id: Some(source.id),
-                object_type: "ontology_action_type".to_string(),
+                object_type: "action".to_string(),
                 object_key: format!(
                     "workflow_pack:{}:action-type:{}",
                     installation.id, action.id
@@ -2583,18 +2368,6 @@ pub(crate) async fn workflow_pack_project_action_types(
                 component,
                 "materializes_action_type",
                 &action_object,
-                json!({"source": "workflow_pack_action_type", "action_id": action.id}),
-            )
-            .await?;
-        }
-        if let Some(object_type_id) = workflow_pack_value_string(&action_type, "object_type")
-            && let Some(object_type) = ontology_object_types.get(&object_type_id)
-        {
-            link_count += workflow_pack_create_semantic_link_if_absent(
-                state,
-                &action_object,
-                "acts_on_object_type",
-                object_type,
                 json!({"source": "workflow_pack_action_type", "action_id": action.id}),
             )
             .await?;

@@ -17,7 +17,7 @@ use crate::store_workflows::TASK_GRANT_COLUMNS;
 use crate::{
     AppError, AppState, Approval, ApprovalCommitToken, AuditLog, SessionEvent, ToolCall,
     approval_commit_binding_for_args, deterministic_record_id, new_audit_log,
-    ontology_action_name_from_args, task_grant_requires_approval_commit_token,
+    task_grant_requires_approval_commit_token,
 };
 
 fn validate_modified_tool_args(
@@ -28,13 +28,6 @@ fn validate_modified_tool_args(
     if tool_call.status != "waiting_approval" {
         return Err(AppError::bad_request(
             "only waiting approval tool calls can be modified",
-        ));
-    }
-    if tool_call.tool_name == "ontology.action.execute"
-        && ontology_action_name_from_args(&tool_call.args)? != ontology_action_name_from_args(args)?
-    {
-        return Err(AppError::forbidden(
-            "ontology action identity cannot be changed after approval is requested",
         ));
     }
     if commit_binding_required {

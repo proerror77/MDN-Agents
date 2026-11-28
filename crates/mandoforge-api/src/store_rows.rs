@@ -7,37 +7,14 @@ use crate::{
     AgentTeammate, AgentVersion, AppError, Approval, ApprovalCommitToken, ApprovalEscalationRule,
     ApprovalGroup, ApprovalNotificationChannelPolicy, Artifact, AuditLog, ContextPacket,
     CostAlertRoute, Environment, EvalCase, EvalDataset, EvalRun, ManagerAgentPlan, McpServerRecord,
-    Membership, MemoryWritebackCandidate, OntologyOnboardingRunRecord, OntologyRelease,
-    OntologySdkApplication, OntologySdkSubsetManifest, Organization, PolicyRevision, Project,
-    ProviderAccess, ProviderRecord, SecretRecord, SemanticLink, SemanticObject, SemanticSource,
-    Session, SessionEvent, SessionLoopJob, SessionLoopJobStatus, SessionStatus, SessionThread,
-    Squad, SquadMember, TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup, WorkItem,
+    Membership, MemoryWritebackCandidate, Organization, PolicyRevision, Project, ProviderAccess,
+    ProviderRecord, SecretRecord, SemanticLink, SemanticObject, SemanticSource, Session,
+    SessionEvent, SessionLoopJob, SessionLoopJobStatus, SessionStatus, SessionThread, Squad,
+    SquadMember, TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup, WorkItem,
     WorkItemActivityEntry, WorkItemAssignment, WorkItemReview, WorkflowDefinition,
     WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
     WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun, WorkflowTransition,
 };
-
-pub(crate) fn ontology_sdk_application_from_row(
-    row: PgRow,
-) -> Result<OntologySdkApplication, AppError> {
-    let subset_manifest: Value = row.try_get("subset_manifest")?;
-    Ok(OntologySdkApplication {
-        id: row.try_get("id")?,
-        tenant_id: row.try_get("tenant_id")?,
-        subject: row.try_get("subject")?,
-        ontology_release_id: row.try_get("ontology_release_id")?,
-        release_version: row.try_get("release_version")?,
-        domain_scope: row.try_get("domain_scope")?,
-        catalog_digest: row.try_get("catalog_digest")?,
-        subset_manifest: serde_json::from_value::<OntologySdkSubsetManifest>(subset_manifest)
-            .map_err(|error| {
-                AppError::bad_request(format!("invalid ontology SDK subset manifest: {error}"))
-            })?,
-        subset_digest: row.try_get("subset_digest")?,
-        status: row.try_get("status")?,
-        created_at: row.try_get("created_at")?,
-    })
-}
 
 fn json_array_from_row<T: serde::de::DeserializeOwned>(
     value: Value,
@@ -272,64 +249,6 @@ pub(crate) fn semantic_link_from_row(row: PgRow) -> Result<SemanticLink, AppErro
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         archived_at: row.try_get("archived_at")?,
-    })
-}
-
-pub(crate) fn ontology_release_from_row(row: PgRow) -> Result<OntologyRelease, AppError> {
-    Ok(OntologyRelease {
-        id: row.try_get("id")?,
-        version: row.try_get("version")?,
-        domain_scope: row.try_get("domain_scope")?,
-        source_run_id: row.try_get("source_run_id")?,
-        parent_release_id: row.try_get("parent_release_id")?,
-        rollback_target_release_id: row.try_get("rollback_target_release_id")?,
-        status: row.try_get("status")?,
-        release_class: row.try_get("release_class")?,
-        object_count: row.try_get("object_count")?,
-        relation_count: row.try_get("relation_count")?,
-        action_count: row.try_get("action_count")?,
-        migration_policy: row.try_get("migration_policy")?,
-        gate_result: row.try_get("gate_result")?,
-        materialized_object_ids: row.try_get("materialized_object_ids")?,
-        materialized_link_ids: row.try_get("materialized_link_ids")?,
-        evidence_refs: row.try_get("evidence_refs")?,
-        promoted_by: row.try_get("promoted_by")?,
-        promoted_at: row.try_get("promoted_at")?,
-        rolled_back_by: row.try_get("rolled_back_by")?,
-        rolled_back_at: row.try_get("rolled_back_at")?,
-        archived_at: row.try_get("archived_at")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
-    })
-}
-
-pub(crate) fn ontology_onboarding_run_record_from_row(
-    row: PgRow,
-) -> Result<OntologyOnboardingRunRecord, AppError> {
-    let source_dataset_manifest = row
-        .try_get::<Option<Value>, _>("source_dataset_manifest")?
-        .map(serde_json::from_value)
-        .transpose()?;
-    let source_profiles = row
-        .try_get::<Option<Value>, _>("source_profiles")?
-        .map(serde_json::from_value)
-        .transpose()?;
-    Ok(OntologyOnboardingRunRecord {
-        id: row.try_get("id")?,
-        industry: row.try_get("industry")?,
-        source_mode: row.try_get("source_mode")?,
-        domain_scope: row.try_get("domain_scope")?,
-        source_dataset_manifest,
-        source_profiles,
-        status: row.try_get("status")?,
-        dataset_count: row.try_get("dataset_count")?,
-        profile_count: row.try_get("profile_count")?,
-        proposal_count: row.try_get("proposal_count")?,
-        approved_count: row.try_get("approved_count")?,
-        materialized_count: row.try_get("materialized_count")?,
-        actor_subject: row.try_get("actor_subject")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
     })
 }
 

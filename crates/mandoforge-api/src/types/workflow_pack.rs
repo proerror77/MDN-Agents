@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::SemanticObject;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkflowPackInstallation {
     pub(crate) id: Uuid,
@@ -393,13 +391,6 @@ pub(crate) struct WorkflowPackWorkflowFile {
     pub(crate) semantic_scopes: Value,
     #[serde(default = "crate::empty_json_object")]
     pub(crate) semantic_synthesis_schedule: Value,
-}
-
-pub(crate) struct WorkflowPackOntologyProjection {
-    pub(crate) object_count: usize,
-    pub(crate) link_count: usize,
-    pub(crate) relation_type_count: usize,
-    pub(crate) object_type_objects: BTreeMap<String, SemanticObject>,
 }
 
 pub(crate) struct WorkflowPackActionProjection {

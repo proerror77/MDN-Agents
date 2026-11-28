@@ -706,46 +706,6 @@ fn build_stage2_evidence_requirements(_open_gaps: &[String]) -> Vec<Stage2Eviden
                 "dead-letter/manual replay and external side-effect idempotency drills are validated",
             ],
         },
-        Stage2EvidenceRequirementSpec {
-            id: "ontology-engine-production",
-            title: "Ontology Engine production evidence",
-            category: "enterprise_optional",
-            required_for_stage2_production: false,
-            production_target: "Customer-grade ontology engine evidence proving versioned registries, migrations, relation constraints, conflict and trust gates, Builder approvals, and context packet enforcement",
-            evidence_scripts: vec!["./scripts/ontology-engine-production-gate.sh"],
-            evidence_job_manifests: vec![
-                "deploy/stage2-evidence/ontology-engine-production-job.example.yaml",
-            ],
-            readiness_endpoints: vec!["/api/ontology/engine-readiness"],
-            validation_endpoints: vec!["./scripts/ontology-engine-production-gate.sh"],
-            required_flags: vec![],
-            required_artifacts: vec!["ontology-engine-production/summary.json"],
-            required_evidence: vec![
-                "core and domain ontology registries are versioned and queryable",
-                "migration, rollback, relation constraint, conflict, and trust-downgrade gates are production tested",
-                "Builder approvals and context packets produce durable audit, source refs, ontology version, relation expansion, and trust/freshness evidence",
-            ],
-        },
-        Stage2EvidenceRequirementSpec {
-            id: "ontology-release-workflow-trigger",
-            title: "Ontology release workflow trigger evidence",
-            category: "enterprise_optional",
-            required_for_stage2_production: false,
-            production_target: "Customer-grade ontology release promotion proving downstream WorkflowRun trigger, audit log, scheduler drain, and readiness reflection",
-            evidence_scripts: vec!["./scripts/ontology-release-workflow-trigger-gate.sh"],
-            evidence_job_manifests: vec![
-                "deploy/stage2-evidence/ontology-release-workflow-trigger-job.example.yaml",
-            ],
-            readiness_endpoints: vec!["/api/ontology/engine-readiness"],
-            validation_endpoints: vec!["./scripts/ontology-release-workflow-trigger-gate.sh"],
-            required_flags: vec![],
-            required_artifacts: vec!["ontology-release-workflow-trigger/summary.json"],
-            required_evidence: vec![
-                "promoted ontology release reports downstream workflow trigger state",
-                "workflow run is queued with ontology release input payload and action catalog",
-                "audit log, scheduler drain, and ontology engine readiness reflect the promotion",
-            ],
-        },
     ];
 
     // All open gaps are reported at the top-level `open_gaps` field.

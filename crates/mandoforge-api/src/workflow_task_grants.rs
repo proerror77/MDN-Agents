@@ -19,19 +19,11 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
     } else {
         grantee_agent.agent_role.clone()
     };
-    let mut approval_policy = workflow_definition_root_task_grant_scope(
+    let approval_policy = workflow_definition_root_task_grant_scope(
         definition,
         "approval_policy",
         default_task_grant_approval_policy,
     );
-    if let Some(ontology_release) = run.runtime_envelope.get("ontology_release")
-        && let Some(policy) = approval_policy.as_object_mut()
-    {
-        policy.insert(
-            "ontology_release_snapshot".to_string(),
-            ontology_release.clone(),
-        );
-    }
     let grant = TaskGrant {
         id: Uuid::new_v4(),
         workflow_run_id: run.id,

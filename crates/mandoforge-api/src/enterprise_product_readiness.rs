@@ -40,7 +40,6 @@ pub(crate) fn build_enterprise_product_completion_readiness() -> EnterpriseProdu
         vec![
             "close Remote Computer multi-node distributed state evidence".to_string(),
             "promote live connectors from generic approval-gated calls to platform-specific production semantics".to_string(),
-            "promote Context OS primitives into a versioned Ontology Engine release workflow".to_string(),
             "add enterprise identity, audit export, data-retention, and operations evidence".to_string(),
         ]
     } else {
@@ -263,40 +262,6 @@ fn build_enterprise_product_completion_lanes(
             ],
         },
         EnterpriseLaneSpec {
-            id: "ontology-engine",
-            title: "Versioned Ontology Engine",
-            status: "blocked",
-            current_evidence_class: "repo_controlled",
-            current_boundary: "Context OS primitives and Ontology Builder proposal flow exist; ontology-ready is not a full ontology engine",
-            production_target: "Versioned core and domain ontology registry with migrations, relation constraints, conflict handling, approvals, and runtime enforcement",
-            readiness_endpoints: vec![
-                "/api/ontology/engine-readiness",
-                "/api/ontology/registry",
-                "/api/semantic-graph",
-                "/api/semantic-workbench",
-            ],
-            evidence_scripts: vec![
-                "./scripts/ontology-engine-readiness-gate.sh",
-                "./scripts/ontology-engine-production-gate.sh",
-                "./scripts/ontology-release-workflow-trigger-gate.sh",
-                "./scripts/verify-ecommerce-tmall-context-os.sh",
-            ],
-            required_evidence: vec![
-                "core and domain ontology versions can be promoted, rolled back, and migrated",
-                "promoted ontology releases trigger matching workflow runs with durable audit evidence",
-                "relation constraints are enforced before policy decisions rely on semantic links",
-                "approved ontology changes create durable audit and context-packet evidence",
-            ],
-            blockers: vec![
-                "ontology release workflow trigger gate exists, but customer-grade trigger evidence has not yet been archived as ready",
-                "ontology engine production gate exists, but customer-grade migration, relation-constraint, conflict, trust, and context-packet evidence has not yet been archived as ready",
-            ],
-            next_actions: vec![
-                "run ./scripts/ontology-engine-production-gate.sh with production ontology engine evidence",
-                "run ./scripts/ontology-release-workflow-trigger-gate.sh against a production target and archive the trigger evidence",
-            ],
-        },
-        EnterpriseLaneSpec {
             id: "workflowpack-enterprise-lifecycle",
             title: "WorkflowPack enterprise lifecycle",
             status: "pilot_ready",
@@ -383,7 +348,7 @@ fn build_enterprise_product_completion_lanes(
             ],
             required_evidence: vec![
                 "alerts exist for failed jobs, stale leases, delivery failures, connector degradation, provider degradation, budget breach, and queue backlog",
-                "deployment, migration, pack, ontology, and connector versions are visible",
+                "deployment, migration, pack, and connector versions are visible",
                 "incident timeline and manual repair actions are audited",
                 "observability ops production evidence proves SLOs, runbooks, alert delivery, audit correlation, manual repair, and immutable incident evidence archives",
             ],
@@ -416,7 +381,7 @@ fn build_enterprise_product_completion_lanes(
             required_evidence: vec![
                 "Admin Console covers tenants, teams, agents, runtime profiles, providers, policies, approvals, connectors, budgets, and release state",
                 "Operator Console covers blocked work, approvals, replay, artifacts, jobs, and manual repair",
-                "Builder Console covers Workflow Packs, Ontology Builder, connector mapping, eval gates, and release gates",
+                "Builder Console covers Workflow Packs, connector mapping, eval gates, and release gates",
                 "Ops Console covers health, workers, queues, costs, alerts, deployments, and incident evidence",
                 "product-surfaces/summary.json proves live API readback, authorization boundaries, no fake completion state, and immutable evidence archives for Admin, Operator, Builder, and Ops consoles",
             ],
@@ -551,19 +516,6 @@ fn enterprise_lane_has_customer_grade_evidence(
             "live-connector-production",
             "live-connector-production-semantics-gate",
         ),
-        "ontology-engine" => {
-            checklist_evidence_summary_ready(
-                root,
-                checklist,
-                "ontology-engine",
-                "ontology-engine-production-gate",
-            ) && checklist_evidence_summary_ready(
-                root,
-                checklist,
-                "ontology-release-workflow-trigger",
-                "ontology-release-workflow-trigger-gate",
-            )
-        }
         "workflowpack-enterprise-lifecycle" => checklist_evidence_summary_ready(
             root,
             checklist,
@@ -620,7 +572,6 @@ fn enterprise_product_completion_checklist(root: &Path) -> Option<Value> {
         "runtime-production",
         "remote-computer-multinode",
         "live-connector-production",
-        "ontology-engine",
         "workflowpack-enterprise-lifecycle",
         "enterprise-security-admin",
         "observability-ops",
@@ -648,11 +599,6 @@ fn enterprise_product_completion_checklist(root: &Path) -> Option<Value> {
         (
             "live-connector-production",
             "live-connector-production-semantics-gate",
-        ),
-        ("ontology-engine", "ontology-engine-production-gate"),
-        (
-            "ontology-release-workflow-trigger",
-            "ontology-release-workflow-trigger-gate",
         ),
         (
             "workflowpack-enterprise-lifecycle",
@@ -940,26 +886,6 @@ fn gate_summary_has_required_shape(value: &Value, expected_source: &str) -> bool
                     .get("connector_count")
                     .and_then(Value::as_u64)
                     .is_some_and(|count| count > 0)
-        }
-        "ontology-engine-production-gate" => {
-            json_string_present(value, "ontology_engine_evidence_file")
-        }
-        "ontology-release-workflow-trigger-gate" => {
-            json_string_present(value, "domain_scope")
-                && json_string_present(value, "workflow_definition_id")
-                && json_string_present(value, "workflow_run_id")
-                && json_string_present(value, "ontology_release_id")
-                && json_string_present(value, "support_owner")
-                && value.pointer("/target/environment").and_then(Value::as_str)
-                    == Some("production")
-                && value
-                    .pointer("/evidence_archive/immutable")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                && value
-                    .pointer("/checks/workflow_run_queued")
-                    .and_then(Value::as_bool)
-                    == Some(true)
         }
         "workflowpack-enterprise-lifecycle-gate" => {
             json_string_present(value, "workflowpack_enterprise_lifecycle_evidence_file")
