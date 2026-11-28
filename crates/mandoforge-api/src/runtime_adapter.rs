@@ -130,17 +130,19 @@ impl RuntimeCapabilityContract {
             missing.push("pre_action_interception");
         }
         if let Some(required_mode) = self.min_interception_mode {
-            let satisfies = match (required_mode, capabilities.pre_action_interception) {
-                (PreActionInterceptionMode::None, _) => true,
-                (
-                    PreActionInterceptionMode::McpBridge,
-                    PreActionInterceptionMode::McpBridge | PreActionInterceptionMode::NativeHook,
-                ) => true,
-                (PreActionInterceptionMode::NativeHook, PreActionInterceptionMode::NativeHook) => {
-                    true
-                }
-                _ => false,
-            };
+            let satisfies = matches!(
+                (required_mode, capabilities.pre_action_interception),
+                (PreActionInterceptionMode::None, _)
+                    | (
+                        PreActionInterceptionMode::McpBridge,
+                        PreActionInterceptionMode::McpBridge
+                            | PreActionInterceptionMode::NativeHook
+                    )
+                    | (
+                        PreActionInterceptionMode::NativeHook,
+                        PreActionInterceptionMode::NativeHook
+                    )
+            );
             if !satisfies {
                 missing.push("min_interception_mode");
             }
