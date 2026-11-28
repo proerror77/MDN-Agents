@@ -209,12 +209,12 @@ use eval_judge::{EvalJudgeClient, EvalJudgeConfig, HttpEvalJudgeClient};
 use eval_judge::{EvalJudgeRequest, EvalJudgeResponse, ReservedEvalJudgeClient};
 pub(crate) use eval_runtime::*;
 use execution::{
-    AgentCliRequest, ExecutionWorker, ExecutionWorkerOutcome, InlineExecutionWorker,
-    QueueBackedExecutionWorker, claim_execution_job, run_agent_cli, run_claimed_execution_job,
-    truncate_output,
+    AgentCliExecutionOptions, AgentCliRequest, AgentCliStreamingOutcome, ExecutionWorker,
+    ExecutionWorkerOutcome, InlineExecutionWorker, QueueBackedExecutionWorker, claim_execution_job,
+    run_agent_cli_streaming, run_claimed_execution_job, truncate_output,
 };
 #[cfg(test)]
-use execution::{codex_jsonl_event_type, parse_codex_jsonl, run_execution_job};
+use execution::{codex_jsonl_event_type, parse_codex_jsonl, run_agent_cli, run_execution_job};
 #[cfg(test)]
 use execution_queue::ExecutionJobRequest;
 use execution_queue::{ExecutionJobStatus, ExecutionQueue};

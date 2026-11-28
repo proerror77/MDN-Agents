@@ -669,6 +669,26 @@ async fn cancel_workflow_run(
         state
             .close_active_task_grants_for_workflow_run(updated.id, "cancelled")
             .await?;
+        let mut remote_interrupt_state: Option<String> = None;
+        if !has_running_step
+            && updated.execution_strategy == "delegated_runtime"
+            && updated.runtime_adapter.as_deref() == Some("codex_app_server")
+            && let Some(external_ref) = updated.external_run_ref.as_deref()
+            && let Some(config) = state.codex_app_server_config.as_ref()
+        {
+            let turn_id = external_ref
+                .split_once(':')
+                .map(|(_, turn_id)| turn_id)
+                .unwrap_or(external_ref);
+            remote_interrupt_state = match state
+                .codex_app_server_client
+                .interrupt_turn(config, turn_id)
+                .await
+            {
+                Ok(response) => Some(response.status.unwrap_or_else(|| "interrupted".to_string())),
+                Err(error) => Some(format!("interrupt_error:{}", error.message)),
+            };
+        }
         if !has_running_step {
             let _ = set_managed_session_status(
                 &state,
@@ -697,6 +717,7 @@ async fn cancel_workflow_run(
                     "reason": reason,
                     "requested_by": principal.subject_id,
                     "has_running_step": has_running_step,
+                    "remote_interrupt_state": remote_interrupt_state,
                 }),
             )
             .await?;
@@ -715,6 +736,7 @@ async fn cancel_workflow_run(
                     "reason": reason,
                     "requested_by": principal.subject_id,
                     "has_running_step": has_running_step,
+                    "remote_interrupt_state": remote_interrupt_state,
                 }),
             ))
             .await?;

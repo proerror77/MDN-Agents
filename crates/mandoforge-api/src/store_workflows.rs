@@ -690,16 +690,19 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                let has_running_step = store
-                    .workflow_step_runs
-                    .values()
-                    .any(|step| step.workflow_run_id == id && step.status == "running");
+                let has_active_running_step = store.workflow_step_runs.values().any(|step| {
+                    step.workflow_run_id == id
+                        && step.status == "running"
+                        && step
+                            .lease_expires_at
+                            .is_some_and(|expires_at| expires_at > now)
+                });
                 let run = store
                     .workflow_runs
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 if run.status == "cancelled" {
-                    return Ok((run.clone(), false, has_running_step));
+                    return Ok((run.clone(), false, has_active_running_step));
                 }
                 if matches!(run.status.as_str(), "completed" | "failed") {
                     return Err(AppError::bad_request(
@@ -709,7 +712,7 @@ impl AppState {
                 run.status = "cancelled".to_string();
                 run.completed_at = Some(now);
                 if run.execution_strategy == "delegated_runtime" {
-                    run.delegation_status = Some(if has_running_step {
+                    run.delegation_status = Some(if has_active_running_step {
                         "cancel_requested".to_string()
                     } else {
                         "cancelled".to_string()
@@ -719,14 +722,19 @@ impl AppState {
                 let updated_run = run.clone();
                 for step in store.workflow_step_runs.values_mut() {
                     if step.workflow_run_id == id
-                        && matches!(step.status.as_str(), "queued" | "scheduled")
+                        && (matches!(step.status.as_str(), "queued" | "scheduled")
+                            || (step.status == "running"
+                                && step
+                                    .lease_expires_at
+                                    .is_none_or(|expires_at| expires_at <= now)))
                     {
                         step.status = "cancelled".to_string();
+                        step.lease_expires_at = None;
                         step.completed_at = Some(now);
                         step.updated_at = now;
                     }
                 }
-                Ok((updated_run, true, has_running_step))
+                Ok((updated_run, true, has_active_running_step))
             }
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
@@ -744,20 +752,25 @@ impl AppState {
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 let current = workflow_run_from_row(row)?;
-                let has_running_step: bool = sqlx::query_scalar(
+                let has_active_running_step: bool = sqlx::query_scalar(
                     "SELECT EXISTS (
                         SELECT 1
                         FROM workflow_step_runs
-                        WHERE tenant_id = $1 AND workflow_run_id = $2 AND status = 'running'
+                        WHERE tenant_id = $1
+                          AND workflow_run_id = $2
+                          AND status = 'running'
+                          AND lease_expires_at IS NOT NULL
+                          AND lease_expires_at > $3
                     )",
                 )
                 .bind(tenant_id)
                 .bind(id)
+                .bind(now)
                 .fetch_one(&mut *tx)
                 .await?;
                 if current.status == "cancelled" {
                     tx.commit().await?;
-                    return Ok((current, false, has_running_step));
+                    return Ok((current, false, has_active_running_step));
                 }
                 if matches!(current.status.as_str(), "completed" | "failed") {
                     return Err(AppError::bad_request(
@@ -765,7 +778,7 @@ impl AppState {
                     ));
                 }
                 let next_delegation_status = if current.execution_strategy == "delegated_runtime" {
-                    Some(if has_running_step {
+                    Some(if has_active_running_step {
                         "cancel_requested".to_string()
                     } else {
                         "cancelled".to_string()
@@ -791,8 +804,11 @@ impl AppState {
                     .await?;
                 sqlx::query(
                     "UPDATE workflow_step_runs
-                     SET status = 'cancelled', completed_at = $3, updated_at = $3
-                     WHERE tenant_id = $1 AND workflow_run_id = $2 AND status IN ('queued', 'scheduled')",
+                     SET status = 'cancelled', lease_expires_at = NULL, completed_at = $3, updated_at = $3
+                     WHERE tenant_id = $1
+                       AND workflow_run_id = $2
+                       AND (status IN ('queued', 'scheduled')
+                         OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= $3)))",
                 )
                 .bind(tenant_id)
                 .bind(id)
@@ -801,7 +817,7 @@ impl AppState {
                 .await?;
                 let updated_run = workflow_run_from_row(updated_row)?;
                 tx.commit().await?;
-                Ok((updated_run, true, has_running_step))
+                Ok((updated_run, true, has_active_running_step))
             }
         }
     }

@@ -1,13 +1,445 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::{Json, http::HeaderMap};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::*;
 
 pub(crate) const WORKFLOW_STEP_CLAIM_OWNER_VERSION: i16 = 1;
+
+fn delegated_cancel_poll_interval() -> Duration {
+    std::env::var("MANDOFORGE_DELEGATED_CANCEL_POLL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(25, 5_000)))
+        .unwrap_or_else(|| Duration::from_millis(200))
+}
+
+struct WorkflowDelegationEventSink {
+    state: AppState,
+    workflow_run_id: Uuid,
+    workflow_step_run_id: Uuid,
+    worker_id: String,
+    attempt_id: Uuid,
+}
+
+#[async_trait]
+impl RuntimeEventSink for WorkflowDelegationEventSink {
+    async fn record_progress(&self, update: RuntimeAdapterStreamUpdate) -> Result<(), AppError> {
+        self.state
+            .update_workflow_run_delegation_state(
+                self.workflow_run_id,
+                None,
+                update.external_run_ref.clone(),
+                Some(update.cursor.clone()),
+            )
+            .await?;
+        let _ = self
+            .state
+            .update_workflow_step_delegation_state(
+                self.workflow_step_run_id,
+                &self.worker_id,
+                Some(self.attempt_id),
+                update.external_run_ref,
+                Some(update.cursor),
+                None,
+            )
+            .await;
+        Ok(())
+    }
+}
+
+struct CodexAppServerRuntimeAdapter;
+
+#[async_trait]
+impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
+    fn name(&self) -> &'static str {
+        "codex_app_server"
+    }
+
+    fn capabilities(&self) -> RuntimeCapabilitySet {
+        RuntimeAdapterRegistry::descriptor("codex_app_server")
+            .expect("codex_app_server registered")
+            .capabilities
+    }
+
+    async fn start(
+        &self,
+        state: &AppState,
+        ctx: &AdapterExecutionContext,
+        req: AdapterStartRequest,
+        sink: &dyn RuntimeEventSink,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<AdapterTurnOutcome, AppError> {
+        if *cancel_rx.borrow() {
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: None,
+                cursor: None,
+                reason: "delegated runtime cancelled before start".to_string(),
+            });
+        }
+        let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        let config = codex_app_server_config(state)?;
+        let metadata = json!({
+            "source": "mandoforge_delegated_runtime",
+            "workflow_run_id": ctx.workflow_run_id,
+            "workflow_step_run_id": ctx.workflow_step_run_id,
+            "attempt_id": ctx.attempt_id,
+            "runtime_mode": ctx.runtime_mode,
+            "worker_id": ctx.worker_id,
+            "runtime_envelope": run.runtime_envelope
+        });
+        let thread_request = CodexThreadRequest {
+            metadata: metadata.clone(),
+        };
+        let thread = state
+            .codex_app_server_client
+            .create_thread(config, thread_request.clone())
+            .await?;
+        state
+            .record_codex_app_server_run(
+                "delegated_runtime.thread.create",
+                Some(thread.thread_id.clone()),
+                None,
+                None,
+                serde_json::to_value(&thread_request)?,
+                serde_json::to_value(&thread)?,
+            )
+            .await?;
+
+        let turn_request = CodexTurnRequest {
+            message: req.prompt,
+            metadata,
+        };
+        let turn = state
+            .codex_app_server_client
+            .create_turn(config, &thread.thread_id, turn_request.clone())
+            .await?;
+        state
+            .record_codex_app_server_run(
+                "delegated_runtime.turn.create",
+                Some(thread.thread_id.clone()),
+                Some(turn.turn_id.clone()),
+                None,
+                serde_json::to_value(&turn_request)?,
+                serde_json::to_value(&turn)?,
+            )
+            .await?;
+
+        let external_run_ref = format!("{}:{}", thread.thread_id, turn.turn_id);
+        sink.record_progress(RuntimeAdapterStreamUpdate {
+            external_run_ref: Some(external_run_ref.clone()),
+            cursor: "turn.created".to_string(),
+        })
+        .await?;
+
+        if ctx
+            .event_ingestion_policy
+            .records_normalized_turn_metadata()
+        {
+            state
+                .append_event(
+                    "runtime_adapter",
+                    Some(ctx.workflow_step_run_id),
+                    ctx.session_id,
+                    "runtime.turn.started",
+                    json!({
+                        "profile": "codex-app-server",
+                        "runtime_type": "codex_app_server",
+                        "source": "delegated_runtime",
+                        "thread_id": thread.thread_id,
+                        "turn_id": turn.turn_id,
+                        "external_run_ref": external_run_ref,
+                        "status": turn.status,
+                    }),
+                )
+                .await?;
+        }
+
+        if *cancel_rx.borrow() {
+            let _ = self
+                .cancel(
+                    state,
+                    ctx,
+                    Some(external_run_ref.as_str()),
+                    "workflow run cancelled",
+                )
+                .await;
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some("turn.cancelled".to_string()),
+                reason: "delegated Codex App Server turn cancelled".to_string(),
+            });
+        }
+
+        let polled = state
+            .codex_app_server_client
+            .get_turn_status(config, &turn.turn_id)
+            .await?;
+        state
+            .record_codex_app_server_run(
+                "delegated_runtime.turn.poll",
+                Some(thread.thread_id.clone()),
+                Some(polled.turn_id.clone()),
+                None,
+                json!({"turn_id": turn.turn_id}),
+                serde_json::to_value(&polled)?,
+            )
+            .await?;
+
+        let status = polled.status.as_deref().unwrap_or("unknown");
+        let cursor = format!("turn.poll:{status}");
+        sink.record_progress(RuntimeAdapterStreamUpdate {
+            external_run_ref: Some(external_run_ref.clone()),
+            cursor: cursor.clone(),
+        })
+        .await?;
+
+        if ctx.event_ingestion_policy.records_raw_events() {
+            state
+                .append_event(
+                    "runtime_adapter",
+                    Some(ctx.workflow_step_run_id),
+                    ctx.session_id,
+                    "runtime_adapter.event",
+                    json!({
+                        "profile": "codex-app-server",
+                        "runtime_type": "codex_app_server",
+                        "log_mode": RuntimeAdapterLogMode::Stdout.as_str(),
+                        "adapter_event_type": "turn.poll",
+                        "event_index": 0,
+                        "event": {
+                            "thread_id": thread.thread_id,
+                            "turn_id": polled.turn_id,
+                            "status": status,
+                        }
+                    }),
+                )
+                .await?;
+        }
+        if ctx
+            .event_ingestion_policy
+            .records_normalized_turn_metadata()
+        {
+            state
+                .append_event(
+                    "runtime_adapter",
+                    Some(ctx.workflow_step_run_id),
+                    ctx.session_id,
+                    "runtime.item",
+                    json!({
+                        "profile": "codex-app-server",
+                        "runtime_type": "codex_app_server",
+                        "source": "delegated_runtime",
+                        "thread_id": thread.thread_id,
+                        "turn_id": polled.turn_id,
+                        "status": status,
+                    }),
+                )
+                .await?;
+            if !delegated_runtime_status_is_nonterminal(status) {
+                state
+                    .append_event(
+                        "runtime_adapter",
+                        Some(ctx.workflow_step_run_id),
+                        ctx.session_id,
+                        "runtime.turn.completed",
+                        json!({
+                            "profile": "codex-app-server",
+                            "runtime_type": "codex_app_server",
+                            "source": "delegated_runtime",
+                            "thread_id": thread.thread_id,
+                            "turn_id": polled.turn_id,
+                            "status": status,
+                        }),
+                    )
+                    .await?;
+            }
+        }
+
+        let output_payload = json!({
+            "status": status,
+            "runtime_adapter": "codex_app_server",
+            "runtime_mode": ctx.runtime_mode,
+            "external_run_ref": external_run_ref,
+            "runtime_event_cursor": cursor,
+            "thread": thread,
+            "turn": turn,
+            "poll": polled
+        });
+
+        if matches!(status, "cancelled" | "canceled" | "interrupted") {
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                reason: format!("Codex App Server delegated runtime returned {status}"),
+            });
+        }
+        if matches!(status, "failed" | "error") {
+            return Ok(AdapterTurnOutcome::Failed {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                reason: format!("Codex App Server delegated runtime returned {status}"),
+                output_payload: Some(output_payload),
+            });
+        }
+        if delegated_runtime_status_is_nonterminal(status) {
+            return Ok(AdapterTurnOutcome::Running {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                output_payload,
+            });
+        }
+        if delegated_runtime_status_is_terminal_success(status) {
+            return Ok(AdapterTurnOutcome::Completed {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                output_payload,
+            });
+        }
+        Ok(AdapterTurnOutcome::OutcomeUnknown {
+            external_run_ref: Some(external_run_ref),
+            cursor: Some(cursor),
+            reason: format!("Codex App Server delegated runtime returned unknown status {status}"),
+            output_payload: Some(output_payload),
+        })
+    }
+
+    async fn cancel(
+        &self,
+        state: &AppState,
+        _ctx: &AdapterExecutionContext,
+        external_run_ref: Option<&str>,
+        _reason: &str,
+    ) -> Result<AdapterCancelOutcome, AppError> {
+        let Some(external_ref) = external_run_ref else {
+            return Ok(AdapterCancelOutcome {
+                acknowledged: false,
+                remote_state: "no_external_run_ref".to_string(),
+            });
+        };
+        let turn_id = external_ref
+            .split_once(':')
+            .map(|(_, turn_id)| turn_id)
+            .unwrap_or(external_ref);
+        let config = codex_app_server_config(state)?;
+        let interrupted = state
+            .codex_app_server_client
+            .interrupt_turn(config, turn_id)
+            .await?;
+        let remote_state = interrupted
+            .status
+            .unwrap_or_else(|| "interrupted".to_string());
+        Ok(AdapterCancelOutcome {
+            acknowledged: true,
+            remote_state,
+        })
+    }
+}
+
+struct CliRuntimeAdapter {
+    descriptor: &'static RuntimeAdapterDescriptor,
+}
+
+#[async_trait]
+impl RuntimeAdapter for CliRuntimeAdapter {
+    fn name(&self) -> &'static str {
+        self.descriptor.name
+    }
+
+    fn capabilities(&self) -> RuntimeCapabilitySet {
+        self.descriptor.capabilities
+    }
+
+    async fn start(
+        &self,
+        state: &AppState,
+        ctx: &AdapterExecutionContext,
+        req: AdapterStartRequest,
+        sink: &dyn RuntimeEventSink,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<AdapterTurnOutcome, AppError> {
+        let outcome = run_agent_cli_streaming(
+            state,
+            ctx.session_id,
+            AgentCliRequest {
+                profile: req.profile,
+                task: req.prompt,
+                args: req.extra_args,
+                timeout_seconds: req.timeout_seconds,
+            },
+            AgentCliExecutionOptions {
+                ingestion_policy: ctx.event_ingestion_policy,
+                event_sink: Some(sink),
+                cancel_rx: Some(cancel_rx),
+                ..AgentCliExecutionOptions::default()
+            },
+        )
+        .await;
+        match outcome {
+            Ok(AgentCliStreamingOutcome::Completed {
+                result,
+                external_run_ref,
+                cursor,
+            }) => Ok(AdapterTurnOutcome::Completed {
+                external_run_ref: external_run_ref.clone(),
+                cursor: cursor.clone(),
+                output_payload: json!({
+                    "status": "completed",
+                    "runtime_adapter": self.descriptor.name,
+                    "runtime_mode": ctx.runtime_mode,
+                    "external_run_ref": external_run_ref,
+                    "runtime_event_cursor": cursor,
+                    "agent_cli": result
+                }),
+            }),
+            Ok(AgentCliStreamingOutcome::Cancelled {
+                external_run_ref,
+                cursor,
+                reason,
+            }) => Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref,
+                cursor,
+                reason,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn cancel(
+        &self,
+        _state: &AppState,
+        _ctx: &AdapterExecutionContext,
+        _external_run_ref: Option<&str>,
+        _reason: &str,
+    ) -> Result<AdapterCancelOutcome, AppError> {
+        Ok(AdapterCancelOutcome {
+            acknowledged: true,
+            remote_state: "process_group_terminated".to_string(),
+        })
+    }
+}
+
+fn resolve_delegated_runtime_adapter(adapter: &str) -> Result<Box<dyn RuntimeAdapter>, AppError> {
+    match adapter {
+        "codex_app_server" => Ok(Box::new(CodexAppServerRuntimeAdapter)),
+        name => match RuntimeAdapterRegistry::descriptor(name) {
+            Some(descriptor)
+                if descriptor.workflow_delegation_allowed && descriptor.cli_executable =>
+            {
+                Ok(Box::new(CliRuntimeAdapter { descriptor }))
+            }
+            _ => Err(AppError::bad_request(format!(
+                "delegated runtime adapter {adapter} requires an external worker adapter"
+            ))),
+        },
+    }
+}
 
 pub(crate) fn workflow_step_execution_owner(
     principal: &Principal,
@@ -275,26 +707,160 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         )
         .await?;
 
-    let adapter = run.runtime_adapter.as_deref().unwrap_or("unconfigured");
-    let execution = async {
-        match adapter {
-            "codex_app_server" => {
-                run_codex_app_server_delegated_runtime(state, &run, &claim.step, &worker_id).await
+    let adapter_name = run.runtime_adapter.as_deref().unwrap_or("unconfigured");
+    let contract_value = run
+        .runtime_envelope
+        .get("runtime_capability_contract")
+        .cloned()
+        .unwrap_or_else(empty_json_object);
+    let capability_contract = RuntimeCapabilityContract::from_value(&contract_value)?;
+    let event_ingestion_policy = EventIngestionPolicy::from_runtime_envelope(&run.runtime_envelope);
+    let attempt_id = Uuid::new_v4();
+
+    let mut claim_step = claim.step;
+    claim_step.active_attempt_id = Some(attempt_id);
+    if let Ok(updated_step) = state
+        .update_workflow_step_delegation_state(
+            claim_step.id,
+            &worker_id,
+            Some(attempt_id),
+            run.external_run_ref.clone(),
+            run.runtime_event_cursor.clone(),
+            None,
+        )
+        .await
+    {
+        claim_step = updated_step;
+    }
+    state
+        .update_workflow_run_delegation_state(
+            run.id,
+            Some(DelegationStatus::Running.as_str().to_string()),
+            None,
+            None,
+        )
+        .await?;
+
+    let adapter_impl = match resolve_delegated_runtime_adapter(adapter_name) {
+        Ok(adapter_impl) => {
+            if let Err(error) = capability_contract
+                .validate_against(adapter_impl.name(), &adapter_impl.capabilities())
+            {
+                state
+                    .update_workflow_run_delegation_state(
+                        run.id,
+                        Some(DelegationStatus::Failed.as_str().to_string()),
+                        None,
+                        None,
+                    )
+                    .await?;
+                return complete_delegated_runtime_requires_action(
+                    state,
+                    &run,
+                    &claim_step,
+                    claim.task_grant,
+                    claim.context_packet,
+                    running_job,
+                    &worker_id,
+                    session_id,
+                    adapter_name,
+                    error.message,
+                    None,
+                )
+                .await;
             }
-            "codex_cli" | "claude_code" => {
-                run_agent_cli_delegated_runtime(state, &run, &claim.step, session_id, adapter).await
-            }
-            _ => Err(AppError::bad_request(format!(
-                "delegated runtime adapter {adapter} requires an external worker adapter"
-            ))),
+            adapter_impl
+        }
+        Err(error) => {
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(DelegationStatus::Failed.as_str().to_string()),
+                    None,
+                    None,
+                )
+                .await?;
+            return complete_delegated_runtime_requires_action(
+                state,
+                &run,
+                &claim_step,
+                claim.task_grant,
+                claim.context_packet,
+                running_job,
+                &worker_id,
+                session_id,
+                adapter_name,
+                error.message,
+                None,
+            )
+            .await;
         }
     };
+
+    let exec_ctx = AdapterExecutionContext {
+        workflow_run_id: run.id,
+        workflow_step_run_id: claim_step.id,
+        session_id,
+        attempt_id,
+        worker_id: worker_id.clone(),
+        runtime_mode: run.runtime_mode.clone(),
+        capability_contract: capability_contract.clone(),
+        event_ingestion_policy,
+    };
+    let sink = WorkflowDelegationEventSink {
+        state: state.clone(),
+        workflow_run_id: run.id,
+        workflow_step_run_id: claim_step.id,
+        worker_id: worker_id.clone(),
+        attempt_id,
+    };
+    let prompt = match delegated_runtime_turn_message(state, &run, &claim_step).await {
+        Ok(prompt) => prompt,
+        Err(error) => {
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(DelegationStatus::Failed.as_str().to_string()),
+                    None,
+                    None,
+                )
+                .await?;
+            return complete_delegated_runtime_requires_action(
+                state,
+                &run,
+                &claim_step,
+                claim.task_grant,
+                claim.context_packet,
+                running_job,
+                &worker_id,
+                session_id,
+                adapter_name,
+                error.message,
+                None,
+            )
+            .await;
+        }
+    };
+    let start_request = AdapterStartRequest {
+        profile: adapter_name.to_string(),
+        prompt,
+        extra_args: Vec::new(),
+        timeout_seconds: capability_contract.timeout_seconds,
+    };
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let execution = adapter_impl.start(state, &exec_ctx, start_request, &sink, cancel_rx);
     tokio::pin!(execution);
     let renew_interval =
         lease_renewal_interval(lease_seconds).min(lease_renewal_interval(WORKER_JOB_LEASE_SECONDS));
     let mut renewals =
         tokio::time::interval_at(tokio::time::Instant::now() + renew_interval, renew_interval);
     renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let cancel_interval = delegated_cancel_poll_interval();
+    let mut cancellation_checks = tokio::time::interval_at(
+        tokio::time::Instant::now() + cancel_interval,
+        cancel_interval,
+    );
+    cancellation_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut session_loop_lease_deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(WORKER_JOB_LEASE_SECONDS as u64);
     let mut workflow_step_lease_deadline =
@@ -320,7 +886,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                     lease_seconds,
                     state
                         .renew_workflow_step_run_lease(
-                            claim.step.id,
+                            claim_step.id,
                             &worker_id,
                             lease_seconds,
                         )
@@ -328,88 +894,157 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                     "delegated workflow-step run",
                 )?;
             }
+            _ = cancellation_checks.tick(), if !*cancel_tx.borrow() => {
+                if let Ok(current_run) = state.get_workflow_run(run.id).await
+                    && (current_run.status == "cancelled"
+                        || matches!(
+                            current_run.delegation_status.as_deref(),
+                            Some("cancel_requested" | "cancelled")
+                        ))
+                {
+                    let _ = cancel_tx.send(true);
+                }
+            }
         }
     };
 
     match execution {
-        Ok(output_payload) => {
+        Ok(AdapterTurnOutcome::Running {
+            external_run_ref,
+            cursor,
+            output_payload,
+        }) => {
             let delegated_status = delegated_runtime_output_status(&output_payload);
-            if delegated_runtime_status_is_nonterminal(&delegated_status) {
-                let completed_job = state
-                    .complete_session_loop_job(running_job.id, &worker_id)
-                    .await?;
-                let session = set_managed_session_status(
-                    state,
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(DelegationStatus::Running.as_str().to_string()),
+                    external_run_ref.clone(),
+                    cursor.clone(),
+                )
+                .await?;
+            let completed_job = state
+                .complete_session_loop_job(running_job.id, &worker_id)
+                .await?;
+            let session = set_managed_session_status(
+                state,
+                session_id,
+                SessionStatus::Running,
+                "delegated runtime is still running",
+            )
+            .await?;
+            let previous_status = claim_step.status.clone();
+            let now = Utc::now();
+            let mut pending_step = claim_step.clone();
+            pending_step.status = "running".to_string();
+            pending_step.external_run_ref = external_run_ref.or(pending_step.external_run_ref);
+            pending_step.runtime_event_cursor = cursor.or(pending_step.runtime_event_cursor);
+            pending_step.active_attempt_id = Some(attempt_id);
+            pending_step.output_payload = json!({
+                "delegated_runtime": output_payload,
+                "worker_id": worker_id,
+                "session_loop_job_id": completed_job.id,
+                "context_packet_id": pending_step.context_packet_id,
+                "poll_status": delegated_status.clone()
+            });
+            pending_step.lease_expires_at = Some(now);
+            pending_step.updated_at = now;
+            let pending_step = state
+                .update_claimed_workflow_step_run(pending_step, &worker_id)
+                .await?;
+            record_workflow_step_run_updated(state, &run, &pending_step, &previous_status).await?;
+            record_workflow_step_worker_completed(
+                state,
+                &run,
+                &pending_step,
+                &worker_id,
+                &completed_job,
+            )
+            .await?;
+            state
+                .append_event(
+                    "worker",
+                    Some(pending_step.id),
                     session_id,
-                    SessionStatus::Running,
-                    "delegated runtime is still running",
+                    "workflow.delegated_runtime.poll_pending",
+                    json!({
+                        "workflow_run_id": run.id,
+                        "workflow_step_run_id": pending_step.id,
+                        "worker_id": worker_id,
+                        "runtime_adapter": adapter_name,
+                        "status": delegated_status.clone(),
+                        "external_run_ref": pending_step.external_run_ref,
+                        "runtime_event_cursor": pending_step.runtime_event_cursor,
+                        "output": pending_step.output_payload
+                    }),
                 )
                 .await?;
-                let previous_status = claim.step.status.clone();
-                let now = Utc::now();
-                let mut pending_step = claim.step.clone();
-                pending_step.status = "running".to_string();
-                pending_step.output_payload = json!({
-                    "delegated_runtime": output_payload,
-                    "worker_id": worker_id,
-                    "session_loop_job_id": completed_job.id,
-                    "context_packet_id": pending_step.context_packet_id,
-                    "poll_status": delegated_status.clone()
-                });
-                pending_step.lease_expires_at = Some(now);
-                pending_step.updated_at = now;
-                let pending_step = state
-                    .update_claimed_workflow_step_run(pending_step, &worker_id)
-                    .await?;
-                record_workflow_step_run_updated(state, &run, &pending_step, &previous_status)
-                    .await?;
-                record_workflow_step_worker_completed(
+            Ok(Json(RunWorkflowStepRunResponse {
+                step: pending_step,
+                task_grant: claim.task_grant,
+                context_packet: claim.context_packet,
+                session,
+                session_loop_job: completed_job,
+            }))
+        }
+        Ok(AdapterTurnOutcome::Cancelled {
+            external_run_ref,
+            cursor,
+            reason,
+        }) => {
+            let cancel_outcome = if *cancel_tx.borrow() {
+                adapter_impl
+                    .cancel(state, &exec_ctx, external_run_ref.as_deref(), &reason)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            complete_delegated_runtime_cancelled(
+                state,
+                &run,
+                &claim_step,
+                claim.task_grant,
+                claim.context_packet,
+                running_job,
+                &worker_id,
+                session_id,
+                adapter_name,
+                attempt_id,
+                external_run_ref,
+                cursor,
+                reason,
+                cancel_outcome,
+            )
+            .await
+        }
+        Ok(AdapterTurnOutcome::Completed {
+            external_run_ref,
+            cursor,
+            output_payload,
+        }) => {
+            if let Ok(latest_run) = state.get_workflow_run(run.id).await
+                && (latest_run.status == "cancelled"
+                    || matches!(
+                        latest_run.delegation_status.as_deref(),
+                        Some("cancel_requested" | "cancelled")
+                    ))
+            {
+                return complete_delegated_runtime_cancelled(
                     state,
                     &run,
-                    &pending_step,
-                    &worker_id,
-                    &completed_job,
-                )
-                .await?;
-                state
-                    .append_event(
-                        "worker",
-                        Some(pending_step.id),
-                        session_id,
-                        "workflow.delegated_runtime.poll_pending",
-                        json!({
-                            "workflow_run_id": run.id,
-                            "workflow_step_run_id": pending_step.id,
-                            "worker_id": worker_id,
-                            "runtime_adapter": adapter,
-                            "status": delegated_status.clone(),
-                            "output": pending_step.output_payload
-                        }),
-                    )
-                    .await?;
-                return Ok(Json(RunWorkflowStepRunResponse {
-                    step: pending_step,
-                    task_grant: claim.task_grant,
-                    context_packet: claim.context_packet,
-                    session,
-                    session_loop_job: completed_job,
-                }));
-            }
-            if !delegated_runtime_status_is_terminal_success(&delegated_status) {
-                return complete_delegated_runtime_requires_action(
-                    state,
-                    &run,
-                    &claim.step,
+                    &claim_step,
                     claim.task_grant,
                     claim.context_packet,
                     running_job,
                     &worker_id,
                     session_id,
-                    adapter,
-                    format!(
-                        "delegated runtime returned non-success terminal status {delegated_status}"
-                    ),
-                    Some(output_payload),
+                    adapter_name,
+                    attempt_id,
+                    external_run_ref,
+                    cursor,
+                    "workflow run cancelled before delegated step settlement".to_string(),
+                    None,
                 )
                 .await;
             }
@@ -437,11 +1072,27 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 "delegated runtime completed",
             )
             .await?;
-            let previous_status = claim.step.status.clone();
+            let next_delegation_status = if keeps_session_open {
+                DelegationStatus::Running
+            } else {
+                DelegationStatus::Completed
+            };
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(next_delegation_status.as_str().to_string()),
+                    external_run_ref.clone(),
+                    cursor.clone(),
+                )
+                .await?;
+            let previous_status = claim_step.status.clone();
             let now = Utc::now();
-            let mut completed_step = claim.step.clone();
+            let mut completed_step = claim_step.clone();
             completed_step.status = "completed".to_string();
             completed_step.artifact_ids = vec![artifact.id];
+            completed_step.external_run_ref = external_run_ref.or(completed_step.external_run_ref);
+            completed_step.runtime_event_cursor = cursor.or(completed_step.runtime_event_cursor);
+            completed_step.active_attempt_id = Some(attempt_id);
             completed_step.output_payload = json!({
                 "delegated_runtime": output_payload,
                 "artifact_ids": completed_step.artifact_ids,
@@ -474,7 +1125,9 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                         "workflow_run_id": run.id,
                         "workflow_step_run_id": completed_step.id,
                         "worker_id": worker_id,
-                        "runtime_adapter": adapter,
+                        "runtime_adapter": adapter_name,
+                        "external_run_ref": completed_step.external_run_ref,
+                        "runtime_event_cursor": completed_step.runtime_event_cursor,
                         "artifact_id": artifact.id,
                         "output": completed_step.output_payload
                     }),
@@ -490,23 +1143,203 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 session_loop_job: completed_job,
             }))
         }
-        Err(error) => {
+        Ok(AdapterTurnOutcome::Failed {
+            external_run_ref,
+            cursor,
+            reason,
+            output_payload,
+        }) => {
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(DelegationStatus::Failed.as_str().to_string()),
+                    external_run_ref,
+                    cursor,
+                )
+                .await?;
             complete_delegated_runtime_requires_action(
                 state,
                 &run,
-                &claim.step,
+                &claim_step,
                 claim.task_grant,
                 claim.context_packet,
                 running_job,
                 &worker_id,
                 session_id,
-                adapter,
+                adapter_name,
+                reason,
+                output_payload,
+            )
+            .await
+        }
+        Ok(AdapterTurnOutcome::OutcomeUnknown {
+            external_run_ref,
+            cursor,
+            reason,
+            output_payload,
+        }) => {
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(DelegationStatus::OutcomeUnknown.as_str().to_string()),
+                    external_run_ref,
+                    cursor,
+                )
+                .await?;
+            complete_delegated_runtime_requires_action(
+                state,
+                &run,
+                &claim_step,
+                claim.task_grant,
+                claim.context_packet,
+                running_job,
+                &worker_id,
+                session_id,
+                adapter_name,
+                reason,
+                output_payload,
+            )
+            .await
+        }
+        Err(error) => {
+            let next_status = if error.execution_outcome_known {
+                DelegationStatus::Failed
+            } else {
+                DelegationStatus::OutcomeUnknown
+            };
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(next_status.as_str().to_string()),
+                    None,
+                    None,
+                )
+                .await?;
+            complete_delegated_runtime_requires_action(
+                state,
+                &run,
+                &claim_step,
+                claim.task_grant,
+                claim.context_packet,
+                running_job,
+                &worker_id,
+                session_id,
+                adapter_name,
                 error.message,
                 None,
             )
             .await
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_delegated_runtime_cancelled(
+    state: &AppState,
+    run: &WorkflowRun,
+    step: &WorkflowStepRun,
+    task_grant: TaskGrant,
+    context_packet: ContextPacket,
+    running_job: SessionLoopJob,
+    worker_id: &str,
+    session_id: Uuid,
+    adapter: &str,
+    attempt_id: Uuid,
+    external_run_ref: Option<String>,
+    cursor: Option<String>,
+    reason: String,
+    cancel_outcome: Option<AdapterCancelOutcome>,
+) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
+    state
+        .update_workflow_run_delegation_state(
+            run.id,
+            Some(DelegationStatus::Cancelled.as_str().to_string()),
+            external_run_ref.clone(),
+            cursor.clone(),
+        )
+        .await?;
+    let completed_job = state
+        .complete_session_loop_job(running_job.id, worker_id)
+        .await?;
+    let session = set_managed_session_status(
+        state,
+        session_id,
+        SessionStatus::Terminated,
+        "delegated runtime cancelled",
+    )
+    .await?;
+    let previous_status = step.status.clone();
+    let now = Utc::now();
+    let mut cancelled_step = step.clone();
+    cancelled_step.status = "cancelled".to_string();
+    cancelled_step.external_run_ref = external_run_ref.or(cancelled_step.external_run_ref);
+    cancelled_step.runtime_event_cursor = cursor.or(cancelled_step.runtime_event_cursor);
+    cancelled_step.active_attempt_id = Some(attempt_id);
+    cancelled_step.output_payload = json!({
+        "delegated_runtime": {
+            "status": "cancelled",
+            "reason": reason,
+            "runtime_adapter": adapter,
+            "runtime_mode": run.runtime_mode,
+            "external_run_ref": cancelled_step.external_run_ref,
+            "runtime_event_cursor": cancelled_step.runtime_event_cursor,
+            "cancel_acknowledged": cancel_outcome.as_ref().map(|item| item.acknowledged),
+            "remote_cancel_state": cancel_outcome.as_ref().map(|item| item.remote_state.as_str()),
+        },
+        "worker_id": worker_id,
+        "session_loop_job_id": completed_job.id,
+        "context_packet_id": cancelled_step.context_packet_id
+    });
+    cancelled_step.lease_expires_at = None;
+    cancelled_step.completed_at = Some(now);
+    cancelled_step.updated_at = now;
+    let cancelled_step = state
+        .update_claimed_workflow_step_run(cancelled_step, worker_id)
+        .await?;
+    record_workflow_step_run_updated(state, run, &cancelled_step, &previous_status).await?;
+    record_workflow_step_worker_completed(state, run, &cancelled_step, worker_id, &completed_job)
+        .await?;
+    state
+        .append_event(
+            "worker",
+            Some(cancelled_step.id),
+            session_id,
+            "workflow.delegated_runtime.cancelled",
+            json!({
+                "workflow_run_id": run.id,
+                "workflow_step_run_id": cancelled_step.id,
+                "worker_id": worker_id,
+                "runtime_adapter": adapter,
+                "external_run_ref": cancelled_step.external_run_ref,
+                "runtime_event_cursor": cancelled_step.runtime_event_cursor,
+                "reason": reason,
+            }),
+        )
+        .await?;
+    state
+        .append_audit_log(new_audit_log(
+            Some(session_id),
+            "worker",
+            Some(cancelled_step.id),
+            "workflow.delegated_runtime.cancelled",
+            "workflow_step_run",
+            Some(cancelled_step.id),
+            json!({
+                "workflow_run_id": run.id,
+                "runtime_adapter": adapter,
+                "external_run_ref": cancelled_step.external_run_ref,
+                "runtime_event_cursor": cancelled_step.runtime_event_cursor,
+                "reason": reason,
+            }),
+        ))
+        .await?;
+    Ok(Json(RunWorkflowStepRunResponse {
+        step: cancelled_step,
+        task_grant,
+        context_packet,
+        session,
+        session_loop_job: completed_job,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -598,115 +1431,6 @@ pub(crate) fn delegated_runtime_status_is_nonterminal(status: &str) -> bool {
 
 pub(crate) fn delegated_runtime_status_is_terminal_success(status: &str) -> bool {
     matches!(status, "completed" | "complete" | "succeeded" | "success")
-}
-
-pub(crate) async fn run_codex_app_server_delegated_runtime(
-    state: &AppState,
-    run: &WorkflowRun,
-    step: &WorkflowStepRun,
-    worker_id: &str,
-) -> Result<Value, AppError> {
-    let message = delegated_runtime_turn_message(state, run, step).await?;
-    let config = codex_app_server_config(state)?;
-    let metadata = json!({
-        "source": "mandoforge_delegated_runtime",
-        "workflow_run_id": run.id,
-        "workflow_step_run_id": step.id,
-        "runtime_mode": run.runtime_mode,
-        "worker_id": worker_id,
-        "runtime_envelope": run.runtime_envelope
-    });
-    let thread_request = CodexThreadRequest {
-        metadata: metadata.clone(),
-    };
-    let thread = state
-        .codex_app_server_client
-        .create_thread(config, thread_request.clone())
-        .await?;
-    state
-        .record_codex_app_server_run(
-            "delegated_runtime.thread.create",
-            Some(thread.thread_id.clone()),
-            None,
-            None,
-            serde_json::to_value(&thread_request)?,
-            serde_json::to_value(&thread)?,
-        )
-        .await?;
-
-    let turn_request = CodexTurnRequest { message, metadata };
-    let turn = state
-        .codex_app_server_client
-        .create_turn(config, &thread.thread_id, turn_request.clone())
-        .await?;
-    state
-        .record_codex_app_server_run(
-            "delegated_runtime.turn.create",
-            Some(thread.thread_id.clone()),
-            Some(turn.turn_id.clone()),
-            None,
-            serde_json::to_value(&turn_request)?,
-            serde_json::to_value(&turn)?,
-        )
-        .await?;
-    let polled = state
-        .codex_app_server_client
-        .get_turn_status(config, &turn.turn_id)
-        .await?;
-    state
-        .record_codex_app_server_run(
-            "delegated_runtime.turn.poll",
-            Some(thread.thread_id.clone()),
-            Some(polled.turn_id.clone()),
-            None,
-            json!({"turn_id": turn.turn_id}),
-            serde_json::to_value(&polled)?,
-        )
-        .await?;
-    let status = polled.status.as_deref().unwrap_or("unknown");
-    if matches!(status, "failed" | "canceled" | "error") {
-        return Err(AppError::bad_request(format!(
-            "Codex App Server delegated runtime returned {status}"
-        )));
-    }
-    Ok(json!({
-        "status": status,
-        "runtime_adapter": "codex_app_server",
-        "runtime_mode": run.runtime_mode,
-        "thread": thread,
-        "turn": turn,
-        "poll": polled
-    }))
-}
-
-pub(crate) async fn run_agent_cli_delegated_runtime(
-    state: &AppState,
-    run: &WorkflowRun,
-    step: &WorkflowStepRun,
-    session_id: Uuid,
-    adapter: &str,
-) -> Result<Value, AppError> {
-    let result = run_agent_cli(
-        state,
-        session_id,
-        AgentCliRequest {
-            profile: adapter.to_string(),
-            task: delegated_runtime_turn_message(state, run, step).await?,
-            args: Vec::new(),
-            timeout_seconds: run
-                .runtime_envelope
-                .get("runtime_capability_contract")
-                .and_then(|contract| contract.get("timeout_seconds"))
-                .and_then(Value::as_u64),
-        },
-    )
-    .await?;
-    Ok(json!({
-        "status": "completed",
-        "runtime_adapter": adapter,
-        "runtime_mode": run.runtime_mode,
-        "agent_cli": result
-    }))
 }
 
 pub(crate) async fn delegated_runtime_turn_message(

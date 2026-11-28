@@ -2247,6 +2247,8 @@ mod remote_computer_execution_tests;
 mod remote_computer_lease_tests;
 #[path = "main_tests/remote_computer_lifecycle_tests.rs"]
 mod remote_computer_lifecycle_tests;
+#[path = "main_tests/runtime_adapter_contract_tests.rs"]
+mod runtime_adapter_contract_tests;
 #[path = "main_tests/scheduler_deployment_tests.rs"]
 mod scheduler_deployment_tests;
 #[path = "main_tests/scheduler_due_run_tests.rs"]
