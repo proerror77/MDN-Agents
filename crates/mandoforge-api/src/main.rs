@@ -101,6 +101,7 @@ mod remote_computer_sidecars;
 mod remote_computer_state_sync;
 mod remote_computer_supervision_runtime;
 mod request_auth;
+mod runtime_adapter;
 mod runtime_config;
 mod runtime_support;
 mod sandbox_runtime_protocol;
@@ -306,6 +307,7 @@ pub(crate) use remote_computer_state_sync::{
 };
 pub(crate) use remote_computer_supervision_runtime::*;
 pub(crate) use request_auth::*;
+pub(crate) use runtime_adapter::*;
 #[cfg(test)]
 pub(crate) use runtime_config::{
     ExecutionQueueBackendSelection, allow_in_memory_store_from_lookup,

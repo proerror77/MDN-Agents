@@ -104,14 +104,9 @@ pub(crate) fn normalize_workflow_execution_strategy(value: &str) -> Result<Strin
 }
 
 pub(crate) fn normalize_runtime_adapter(value: &str) -> Result<String, AppError> {
-    let normalized = value.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "codex_app_server" | "codex_cli" | "claude_code" | "gemini" | "opencode" | "aider"
-        | "hosted" => Ok(normalized),
-        _ => Err(AppError::bad_request(
-            "runtime_adapter must be codex_app_server, codex_cli, claude_code, gemini, opencode, aider, or hosted",
-        )),
-    }
+    Ok(RuntimeAdapterRegistry::workflow_adapter_descriptor(value)?
+        .name
+        .to_string())
 }
 
 pub(crate) fn normalize_optional_runtime_adapter(
@@ -143,13 +138,13 @@ pub(crate) fn normalize_optional_runtime_mode(
 }
 
 pub(crate) fn normalize_event_ingestion_policy(value: &str) -> Result<String, AppError> {
-    let normalized = value.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "normalized" | "raw_only" | "disabled" => Ok(normalized),
-        _ => Err(AppError::bad_request(
-            "event_ingestion_policy must be normalized, raw_only, or disabled",
-        )),
+    let policy = EventIngestionPolicy::parse(value)?;
+    Ok(match policy {
+        EventIngestionPolicy::Normalized => "normalized",
+        EventIngestionPolicy::RawOnly => "raw_only",
+        EventIngestionPolicy::Disabled => "disabled",
     }
+    .to_string())
 }
 
 pub(crate) fn validate_workflow_execution_binding(
@@ -157,15 +152,15 @@ pub(crate) fn validate_workflow_execution_binding(
     runtime_adapter: Option<&str>,
     runtime_capability_contract: &Value,
 ) -> Result<(), AppError> {
-    if !runtime_capability_contract.is_object() {
-        return Err(AppError::bad_request(
-            "runtime_capability_contract must be a JSON object",
-        ));
-    }
+    let contract = RuntimeCapabilityContract::from_value(runtime_capability_contract)?;
     if execution_strategy == "delegated_runtime" && runtime_adapter.is_none() {
         return Err(AppError::bad_request(
             "delegated_runtime workflow requires runtime_adapter",
         ));
+    }
+    if let Some(adapter) = runtime_adapter {
+        let descriptor = RuntimeAdapterRegistry::workflow_adapter_descriptor(adapter)?;
+        contract.validate_against(descriptor.name, &descriptor.capabilities)?;
     }
     Ok(())
 }
