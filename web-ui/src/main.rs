@@ -1,7 +1,6 @@
 mod api;
 mod components;
 mod desktop_bridge;
-mod graph_island;
 mod notifications;
 mod state;
 mod views;
@@ -34,17 +33,8 @@ fn App() -> Html {
     });
     let task_agent_id = use_state(String::new);
     let task_environment_id = use_state(String::new);
-    let semantic_source = use_state(|| {
-        "合同审核会用到合同、当事方、条款、义务、风险、司法辖区、模板和审批要求等业务概念。"
-            .to_string()
-    });
     let context_packet_id = use_state(String::new);
     let rendered_context = use_state(|| None::<RenderedExecutionContext>);
-    let onboarding_run = use_state(|| None::<OntologyOnboardingRun>);
-    let onboarding_tool_specs = use_state(Vec::<OntologyOnboardingToolSpec>::new);
-    let onboarding_review_graph = use_state(|| None::<OntologyReviewGraph>);
-    let onboarding_calibration = use_state(|| None::<ConfidenceCalibrationResponse>);
-    let ontology_release_version = use_state(String::new);
     let critical_notifications_muted = use_state(initial_critical_notifications_muted);
     let current_view = *active_view;
     let poll_agent_detail = matches!(current_view, View::Wizard | View::Agents);
@@ -56,8 +46,8 @@ fn App() -> Html {
     let poll_runs_detail = matches!(current_view, View::Board | View::Workflows);
     let poll_capabilities = matches!(current_view, View::Overview | View::Packs);
     let poll_capability_detail = matches!(current_view, View::Packs);
-    let poll_ontology_summary = matches!(current_view, View::Overview | View::Semantic);
-    let poll_ontology_detail = matches!(current_view, View::Semantic);
+    let poll_semantic_summary = matches!(current_view, View::Overview | View::Semantic);
+    let poll_semantic_detail = matches!(current_view, View::Semantic);
     let poll_system_ops_detail = matches!(current_view, View::Deploy);
 
     let data = ConsoleData {
@@ -143,17 +133,17 @@ fn App() -> Html {
         memory_governance: use_polling::<Value>(
             "/api/memory-governance/summary",
             5_000,
-            poll_ontology_detail,
+            poll_semantic_detail,
         ),
         memory_writebacks: use_polling::<Value>(
             "/api/memory-governance/writebacks?limit=50&status=pending",
             5_000,
-            poll_ontology_detail,
+            poll_semantic_detail,
         ),
         memory_writeback_candidates: use_polling::<Value>(
             "/api/memory-writeback-candidates",
             5_000,
-            poll_ontology_detail,
+            poll_semantic_detail,
         ),
         scheduler_summary: use_polling::<Value>("/api/scheduler/summary", 4_000, poll_runs_detail),
         deployment_version: use_polling::<DeploymentVersion>(
@@ -174,48 +164,33 @@ fn App() -> Html {
         semantic_objects: use_polling::<Vec<SemanticObject>>(
             "/api/semantic-objects",
             5_000,
-            poll_ontology_summary,
+            poll_semantic_summary,
         ),
         semantic_links: use_polling::<Vec<Value>>(
             "/api/semantic-links",
             5_000,
-            poll_ontology_detail,
+            poll_semantic_detail,
         ),
-        semantic_search: use_polling::<Value>("/api/semantic-search", 5_000, poll_ontology_detail),
+        semantic_search: use_polling::<Value>("/api/semantic-search", 5_000, poll_semantic_detail),
         semantic_graph: use_polling::<SemanticGraphSnapshot>(
             "/api/semantic-graph",
             5_000,
-            poll_ontology_summary,
+            poll_semantic_summary,
         ),
         semantic_workbench: use_polling_dynamic::<Value>(
             semantic_workbench_path_from_storage(),
             5_000,
-            poll_ontology_detail,
+            poll_semantic_detail,
         ),
         semantic_reflection_queue: use_polling::<SemanticReflectionQueue>(
             "/api/semantic-reflection/queue",
             5_000,
-            poll_ontology_summary,
-        ),
-        ontology_registry: use_polling::<OntologyRegistry>(
-            "/api/ontology/registry",
-            6_000,
-            poll_ontology_detail,
-        ),
-        ontology_engine_readiness: use_polling::<Value>(
-            "/api/ontology/engine-readiness",
-            6_000,
-            true,
-        ),
-        ontology_releases: use_polling::<Vec<OntologyRelease>>(
-            "/api/ontology/releases",
-            6_000,
-            poll_ontology_detail,
+            poll_semantic_summary,
         ),
         semantic_retrieval_backends: use_polling::<Value>(
             "/api/semantic-retrieval/backends",
             6_000,
-            poll_ontology_detail,
+            poll_semantic_detail,
         ),
     };
 
@@ -233,489 +208,6 @@ fn App() -> Html {
         .iter()
         .filter(|approval| approval.status == "pending" || approval.status == "requires_action")
         .count();
-
-    let build_ontology = {
-        let semantic_source = semantic_source.clone();
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |_| {
-            let source_text = (*semantic_source).clone();
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("正在生成本体提案预览...".to_string());
-                let body =
-                    ontology_builder_body(&source_text, &ontology_builder_config_from_storage());
-                match api_post::<Value, _>("/api/semantic-ontology/builder", &body).await {
-                    Ok(payload) => {
-                        mutation_status.set(format!("本体预览已生成：{}", compact_json(&payload)))
-                    }
-                    Err(error) => mutation_status.set(format!("本体构建失败：{error}")),
-                }
-            });
-        })
-    };
-
-    let start_ontology_onboarding = {
-        let onboarding_run = onboarding_run.clone();
-        let onboarding_tool_specs = onboarding_tool_specs.clone();
-        let onboarding_review_graph = onboarding_review_graph.clone();
-        let onboarding_calibration = onboarding_calibration.clone();
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |_| {
-            if get_admin_token().trim().is_empty() {
-                mutation_status.set(missing_ontology_admin_token_message("本体入职启动失败"));
-                return;
-            }
-            let onboarding_run = onboarding_run.clone();
-            let onboarding_tool_specs = onboarding_tool_specs.clone();
-            let onboarding_review_graph = onboarding_review_graph.clone();
-            let onboarding_calibration = onboarding_calibration.clone();
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("正在启动企业本体入职示例...".to_string());
-                match api_post::<OntologyOnboardingRun, _>(
-                    "/api/ontology/onboarding/demo-runs",
-                    &json!({}),
-                )
-                .await
-                {
-                    Ok(run) => {
-                        let graph_path =
-                            format!("/api/ontology/onboarding/runs/{}/review-graph", run.id);
-                        match api_get::<OntologyReviewGraph>(&graph_path).await {
-                            Ok(graph) => onboarding_review_graph.set(Some(graph)),
-                            Err(_) => onboarding_review_graph.set(None),
-                        }
-                        let calibration_path =
-                            format!("/api/ontology/intelligence/runs/{}/calibration", run.id);
-                        match api_get::<ConfidenceCalibrationResponse>(&calibration_path).await {
-                            Ok(calibration) => onboarding_calibration.set(Some(calibration)),
-                            Err(_) => onboarding_calibration.set(None),
-                        }
-                        mutation_status.set(format!(
-                            "本体入职运行已就绪：{} 个提案，来自 {} 个数据集。",
-                            run.proposal_count, run.dataset_count
-                        ));
-                        onboarding_tool_specs.set(Vec::new());
-                        onboarding_run.set(Some(run));
-                    }
-                    Err(error) => {
-                        mutation_status
-                            .set(ontology_write_error_message("本体入职启动失败", &error));
-                    }
-                }
-            });
-        })
-    };
-
-    let approve_ontology_proposal = {
-        let onboarding_run = onboarding_run.clone();
-        let onboarding_review_graph = onboarding_review_graph.clone();
-        let onboarding_calibration = onboarding_calibration.clone();
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |proposal_id: String| {
-            let Some(current_run) = (*onboarding_run).clone() else {
-                mutation_status.set("Approve failed: no onboarding run is active.".to_string());
-                return;
-            };
-            let onboarding_run = onboarding_run.clone();
-            let onboarding_review_graph = onboarding_review_graph.clone();
-            let onboarding_calibration = onboarding_calibration.clone();
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("正在批准本体提案...".to_string());
-                let path = format!("/api/ontology/onboarding/proposals/{proposal_id}/review");
-                let body = json!({
-                    "decision": "approve",
-                    "reason": "operator approved from semantic console",
-                });
-                match api_post::<OntologyOnboardingProposal, _>(&path, &body).await {
-                    Ok(_) => {
-                        let run_path = format!("/api/ontology/onboarding/runs/{}", current_run.id);
-                        match api_get::<OntologyOnboardingRun>(&run_path).await {
-                            Ok(run) => {
-                                let graph_path = format!(
-                                    "/api/ontology/onboarding/runs/{}/review-graph",
-                                    run.id
-                                );
-                                if let Ok(graph) = api_get::<OntologyReviewGraph>(&graph_path).await
-                                {
-                                    onboarding_review_graph.set(Some(graph));
-                                }
-                                let calibration_path = format!(
-                                    "/api/ontology/intelligence/runs/{}/calibration",
-                                    run.id
-                                );
-                                if let Ok(calibration) =
-                                    api_get::<ConfidenceCalibrationResponse>(&calibration_path)
-                                        .await
-                                {
-                                    onboarding_calibration.set(Some(calibration));
-                                }
-                                mutation_status.set(format!(
-                                    "Proposal approved: {}/{} approved.",
-                                    run.approved_count, run.proposal_count
-                                ));
-                                onboarding_run.set(Some(run));
-                            }
-                            Err(error) => mutation_status
-                                .set(format!("Proposal approved; refresh failed: {error}")),
-                        }
-                    }
-                    Err(error) => mutation_status.set(ontology_write_error_message(
-                        "Proposal approve failed",
-                        &error,
-                    )),
-                }
-            });
-        })
-    };
-
-    let reject_ontology_proposal = {
-        let onboarding_run = onboarding_run.clone();
-        let onboarding_review_graph = onboarding_review_graph.clone();
-        let onboarding_calibration = onboarding_calibration.clone();
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |proposal_id: String| {
-            let Some(current_run) = (*onboarding_run).clone() else {
-                mutation_status.set("Reject failed: no onboarding run is active.".to_string());
-                return;
-            };
-            let onboarding_run = onboarding_run.clone();
-            let onboarding_review_graph = onboarding_review_graph.clone();
-            let onboarding_calibration = onboarding_calibration.clone();
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("正在拒绝本体提案...".to_string());
-                let path = format!("/api/ontology/onboarding/proposals/{proposal_id}/review");
-                let body = json!({
-                    "decision": "reject",
-                    "reason": "operator rejected from semantic console",
-                });
-                match api_post::<OntologyOnboardingProposal, _>(&path, &body).await {
-                    Ok(_) => {
-                        let run_path = format!("/api/ontology/onboarding/runs/{}", current_run.id);
-                        match api_get::<OntologyOnboardingRun>(&run_path).await {
-                            Ok(run) => {
-                                let graph_path = format!(
-                                    "/api/ontology/onboarding/runs/{}/review-graph",
-                                    run.id
-                                );
-                                if let Ok(graph) = api_get::<OntologyReviewGraph>(&graph_path).await
-                                {
-                                    onboarding_review_graph.set(Some(graph));
-                                }
-                                let calibration_path = format!(
-                                    "/api/ontology/intelligence/runs/{}/calibration",
-                                    run.id
-                                );
-                                if let Ok(calibration) =
-                                    api_get::<ConfidenceCalibrationResponse>(&calibration_path)
-                                        .await
-                                {
-                                    onboarding_calibration.set(Some(calibration));
-                                }
-                                mutation_status.set("Proposal rejected.".to_string());
-                                onboarding_run.set(Some(run));
-                            }
-                            Err(error) => mutation_status
-                                .set(format!("Proposal rejected; refresh failed: {error}")),
-                        }
-                    }
-                    Err(error) => mutation_status.set(ontology_write_error_message(
-                        "Proposal reject failed",
-                        &error,
-                    )),
-                }
-            });
-        })
-    };
-
-    let approve_ontology_proposals = {
-        let onboarding_run = onboarding_run.clone();
-        let onboarding_review_graph = onboarding_review_graph.clone();
-        let onboarding_calibration = onboarding_calibration.clone();
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |proposal_ids: Vec<String>| {
-            let Some(current_run) = (*onboarding_run).clone() else {
-                mutation_status
-                    .set("Batch approve failed: no onboarding run is active.".to_string());
-                return;
-            };
-            if proposal_ids.is_empty() {
-                mutation_status.set("没有可批量批准的本体提案。".to_string());
-                return;
-            }
-            let onboarding_run = onboarding_run.clone();
-            let onboarding_review_graph = onboarding_review_graph.clone();
-            let onboarding_calibration = onboarding_calibration.clone();
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                let total = proposal_ids.len();
-                mutation_status.set(format!("正在批量批准 {total} 个本体提案..."));
-                let body = json!({
-                    "decision": "approve",
-                    "reason": "operator batch-approved from semantic console",
-                });
-                let mut approved = 0usize;
-                let mut first_error = None::<String>;
-                for proposal_id in proposal_ids {
-                    let path = format!("/api/ontology/onboarding/proposals/{proposal_id}/review");
-                    match api_post::<OntologyOnboardingProposal, _>(&path, &body).await {
-                        Ok(_) => approved += 1,
-                        Err(error) => {
-                            if first_error.is_none() {
-                                first_error = Some(error);
-                            }
-                        }
-                    }
-                }
-                if approved == 0 {
-                    if let Some(error) = first_error {
-                        mutation_status
-                            .set(ontology_write_error_message("Batch approve failed", &error));
-                        return;
-                    }
-                }
-                let run_path = format!("/api/ontology/onboarding/runs/{}", current_run.id);
-                match api_get::<OntologyOnboardingRun>(&run_path).await {
-                    Ok(run) => {
-                        let graph_path =
-                            format!("/api/ontology/onboarding/runs/{}/review-graph", run.id);
-                        if let Ok(graph) = api_get::<OntologyReviewGraph>(&graph_path).await {
-                            onboarding_review_graph.set(Some(graph));
-                        }
-                        let calibration_path =
-                            format!("/api/ontology/intelligence/runs/{}/calibration", run.id);
-                        if let Ok(calibration) =
-                            api_get::<ConfidenceCalibrationResponse>(&calibration_path).await
-                        {
-                            onboarding_calibration.set(Some(calibration));
-                        }
-                        if let Some(error) = first_error {
-                            let failed = total.saturating_sub(approved);
-                            mutation_status.set(format!(
-                                "Batch partially approved {approved}/{total} proposals; {failed} failed. First error: {}",
-                                ontology_write_error_message("Batch approve failed", &error)
-                            ));
-                        } else {
-                            mutation_status.set(format!(
-                                "Batch approved {approved}/{total} proposals: {}/{} approved.",
-                                run.approved_count, run.proposal_count
-                            ));
-                        }
-                        onboarding_run.set(Some(run));
-                    }
-                    Err(error) => mutation_status.set(format!(
-                        "Batch approved {approved}/{total}; refresh failed: {error}"
-                    )),
-                }
-            });
-        })
-    };
-
-    let materialize_ontology_onboarding = {
-        let onboarding_run = onboarding_run.clone();
-        let onboarding_tool_specs = onboarding_tool_specs.clone();
-        let onboarding_review_graph = onboarding_review_graph.clone();
-        let onboarding_calibration = onboarding_calibration.clone();
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |_| {
-            let Some(current_run) = (*onboarding_run).clone() else {
-                mutation_status.set("Materialize failed: no onboarding run is active.".to_string());
-                return;
-            };
-            let onboarding_run = onboarding_run.clone();
-            let onboarding_tool_specs = onboarding_tool_specs.clone();
-            let onboarding_review_graph = onboarding_review_graph.clone();
-            let onboarding_calibration = onboarding_calibration.clone();
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("正在发布已批准的本体提案...".to_string());
-                let path = format!(
-                    "/api/ontology/onboarding/runs/{}/materialize",
-                    current_run.id
-                );
-                match api_post::<Value, _>(&path, &json!({})).await {
-                    Ok(_) => {
-                        let run_path = format!("/api/ontology/onboarding/runs/{}", current_run.id);
-                        if let Ok(run) = api_get::<OntologyOnboardingRun>(&run_path).await {
-                            onboarding_run.set(Some(run));
-                        }
-                        let graph_path = format!(
-                            "/api/ontology/onboarding/runs/{}/review-graph",
-                            current_run.id
-                        );
-                        if let Ok(graph) = api_get::<OntologyReviewGraph>(&graph_path).await {
-                            onboarding_review_graph.set(Some(graph));
-                        }
-                        let calibration_path = format!(
-                            "/api/ontology/intelligence/runs/{}/calibration",
-                            current_run.id
-                        );
-                        if let Ok(calibration) =
-                            api_get::<ConfidenceCalibrationResponse>(&calibration_path).await
-                        {
-                            onboarding_calibration.set(Some(calibration));
-                        }
-                        let specs_path = format!(
-                            "/api/ontology/onboarding/runs/{}/tool-specs",
-                            current_run.id
-                        );
-                        match api_get::<OntologyOnboardingToolSpecResponse>(&specs_path).await {
-                            Ok(response) => {
-                                mutation_status.set(format!(
-                                    "Ontology materialized: {} agent tools compiled.",
-                                    response.tool_specs.len()
-                                ));
-                                onboarding_tool_specs.set(response.tool_specs);
-                            }
-                            Err(error) => mutation_status.set(format!(
-                                "Ontology materialized; tool refresh failed: {error}"
-                            )),
-                        }
-                    }
-                    Err(error) => mutation_status.set(ontology_write_error_message(
-                        "Ontology materialize failed",
-                        &error,
-                    )),
-                }
-            });
-        })
-    };
-
-    let create_ontology_release_candidate = {
-        let onboarding_run = onboarding_run.clone();
-        let ontology_release_version = ontology_release_version.clone();
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |_| {
-            let Some(current_run) = (*onboarding_run).clone() else {
-                mutation_status
-                    .set("Release candidate failed: no onboarding run is active.".to_string());
-                return;
-            };
-            if current_run.materialized_count == 0 {
-                mutation_status.set(
-                    "Release candidate failed: materialize approved ontology proposals first."
-                        .to_string(),
-                );
-                return;
-            }
-            let version = (*ontology_release_version).trim().to_string();
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("Creating ontology release candidate...".to_string());
-                let path = format!(
-                    "/api/ontology/onboarding/runs/{}/release-candidate",
-                    current_run.id
-                );
-                let body = if version.is_empty() {
-                    json!({})
-                } else {
-                    json!({"version": version})
-                };
-                match api_post::<OntologyRelease, _>(&path, &body).await {
-                    Ok(release) => mutation_status.set(format!(
-                        "Release candidate created: {} ({})",
-                        release.version,
-                        short_id(&release.id)
-                    )),
-                    Err(error) => mutation_status.set(ontology_write_error_message(
-                        "Release candidate failed",
-                        &error,
-                    )),
-                }
-            });
-        })
-    };
-
-    let gate_ontology_release = {
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |release_id: String| {
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("Running ontology release gate...".to_string());
-                let path = format!("/api/ontology/releases/{release_id}/gate");
-                match api_post::<OntologyRelease, _>(&path, &json!({})).await {
-                    Ok(release) => {
-                        let gate_status = release
-                            .gate_result
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        mutation_status
-                            .set(format!("Release gate {gate_status}: {}", release.version));
-                    }
-                    Err(error) => mutation_status
-                        .set(ontology_write_error_message("Release gate failed", &error)),
-                }
-            });
-        })
-    };
-
-    let promote_ontology_release = {
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |release_id: String| {
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("Promoting ontology release...".to_string());
-                let path = format!("/api/ontology/releases/{release_id}/promote");
-                match api_post::<OntologyRelease, _>(&path, &json!({})).await {
-                    Ok(release) => mutation_status.set(format!(
-                        "Release promoted: {} is active for {}.",
-                        release.version, release.domain_scope
-                    )),
-                    Err(error) => mutation_status.set(ontology_write_error_message(
-                        "Release promote failed",
-                        &error,
-                    )),
-                }
-            });
-        })
-    };
-
-    let rollback_ontology_release = {
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |release_id: String| {
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("Rolling back ontology release...".to_string());
-                let path = format!("/api/ontology/releases/{release_id}/rollback");
-                match api_post::<OntologyRelease, _>(&path, &json!({})).await {
-                    Ok(release) => mutation_status.set(format!(
-                        "Rollback restored active release: {} ({})",
-                        release.version,
-                        short_id(&release.id)
-                    )),
-                    Err(error) => mutation_status.set(ontology_write_error_message(
-                        "Release rollback failed",
-                        &error,
-                    )),
-                }
-            });
-        })
-    };
-
-    let archive_ontology_release = {
-        let mutation_status = mutation_status.clone();
-        Callback::from(move |release_id: String| {
-            let mutation_status = mutation_status.clone();
-            spawn_local(async move {
-                mutation_status.set("Archiving ontology release...".to_string());
-                let path = format!("/api/ontology/releases/{release_id}/archive");
-                match api_post::<OntologyRelease, _>(&path, &json!({})).await {
-                    Ok(release) => mutation_status.set(format!(
-                        "Release archived: {} ({})",
-                        release.version,
-                        short_id(&release.id)
-                    )),
-                    Err(error) => mutation_status.set(ontology_write_error_message(
-                        "Release archive failed",
-                        &error,
-                    )),
-                }
-            });
-        })
-    };
 
     let render_context = {
         let sessions = data.sessions.data.clone();
@@ -1093,29 +585,10 @@ fn App() -> Html {
                             <SemanticView
                                 data={data.clone()}
                                 lang={*ui_lang}
-                                source_text={(*semantic_source).clone()}
                                 context_packet_id={(*context_packet_id).clone()}
                                 rendered_context={(*rendered_context).clone()}
-                                onboarding_run={(*onboarding_run).clone()}
-                                onboarding_tool_specs={(*onboarding_tool_specs).clone()}
-                                onboarding_review_graph={(*onboarding_review_graph).clone()}
-                                onboarding_calibration={(*onboarding_calibration).clone()}
-                                ontology_release_version={(*ontology_release_version).clone()}
-                                on_source={state_textarea(semantic_source.clone())}
-                                on_build={build_ontology.clone()}
                                 on_context_packet_id={state_input(context_packet_id.clone())}
                                 on_render_context={render_context.clone()}
-                                on_start_onboarding={start_ontology_onboarding.clone()}
-                                on_approve_onboarding_proposal={approve_ontology_proposal.clone()}
-                                on_approve_onboarding_proposals={approve_ontology_proposals.clone()}
-                                on_reject_onboarding_proposal={reject_ontology_proposal.clone()}
-                                on_materialize_onboarding={materialize_ontology_onboarding.clone()}
-                                on_release_version={state_input(ontology_release_version.clone())}
-                                on_create_release_candidate={create_ontology_release_candidate.clone()}
-                                on_gate_release={gate_ontology_release.clone()}
-                                on_promote_release={promote_ontology_release.clone()}
-                                on_rollback_release={rollback_ontology_release.clone()}
-                                on_archive_release={archive_ontology_release.clone()}
                             />
                         },
                         View::Packs => html! { <PacksView data={data.clone()} lang={*ui_lang} /> },
@@ -1160,7 +633,7 @@ fn view_nav_hint(view: View, lang: UiLang) -> &'static str {
         View::Overview => lang.text("health and attention", "健康与注意项"),
         View::Agents => lang.text("fleet and approvals", "队列与审批"),
         View::Workflows => lang.text("runs, plans, board", "运行、计划、任务板"),
-        View::Semantic => lang.text("objects to tools", "对象到工具"),
+        View::Semantic => lang.text("context and memory", "上下文与记忆"),
         View::Packs => lang.text("packs and connectors", "包与连接器"),
         View::Deploy => lang.text("evidence gates", "证据闸门"),
         _ => "",
@@ -1229,46 +702,18 @@ fn storage_value_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn ontology_write_error_message(action: &str, error: &str) -> String {
-    if error.contains("403") && error.contains("demo-operator") {
-        if get_admin_token().trim().is_empty() {
-            return missing_ontology_admin_token_message(action);
-        }
-        return format!(
-            "{action}: 当前 mandoforge.adminToken 没有通过 API 授权。请确认它与 API 启动参数 MANDOFORGE_DEV_ADMIN_TOKEN 完全一致。"
-        );
-    }
-    format!("{action}: {error}")
-}
-
-fn missing_ontology_admin_token_message(action: &str) -> String {
-    format!(
-        "{action}: 当前浏览器没有 mandoforge.adminToken。请到 Settings 填入与 API 启动参数 MANDOFORGE_DEV_ADMIN_TOKEN 相同的 token。"
-    )
-}
-
-fn ontology_builder_config_from_storage() -> OntologyBuilderConfig {
-    OntologyBuilderConfig {
-        domain_scope: storage_value_or(ONTOLOGY_DOMAIN_SCOPE_KEY, DEFAULT_ONTOLOGY_DOMAIN_SCOPE),
-        workflow_scope: storage_value_or(
-            ONTOLOGY_WORKFLOW_SCOPE_KEY,
-            DEFAULT_ONTOLOGY_WORKFLOW_SCOPE,
-        ),
-        memory_scope: storage_value_or(ONTOLOGY_MEMORY_SCOPE_KEY, DEFAULT_ONTOLOGY_MEMORY_SCOPE),
-        objective: storage_value_or(ONTOLOGY_OBJECTIVE_KEY, DEFAULT_ONTOLOGY_OBJECTIVE),
-    }
-}
-
 fn deployment_target_from_storage() -> String {
     storage_value_or(DEPLOYMENT_TARGET_KEY, DEFAULT_DEPLOYMENT_TARGET)
 }
 
 fn semantic_workbench_path_from_storage() -> String {
-    let config = ontology_builder_config_from_storage();
+    let domain_scope = storage_value_or(SEMANTIC_DOMAIN_SCOPE_KEY, DEFAULT_SEMANTIC_DOMAIN_SCOPE);
+    let workflow_scope =
+        storage_value_or(SEMANTIC_WORKFLOW_SCOPE_KEY, DEFAULT_SEMANTIC_WORKFLOW_SCOPE);
     format!(
         "/api/semantic-workbench?domain_scope={}&workflow_scope={}",
-        url_component(&config.domain_scope),
-        url_component(&config.workflow_scope)
+        url_component(&domain_scope),
+        url_component(&workflow_scope)
     )
 }
 
@@ -1372,7 +817,6 @@ fn count_loading(data: &ConsoleData) -> usize {
         data.native_connector_production_readiness.status,
         data.provider_runtime.status,
         data.usage_finance_operations.status,
-        data.ontology_engine_readiness.status,
     ]
     .into_iter()
     .filter(|status| *status == LoadStatus::Loading)
@@ -1392,7 +836,6 @@ fn count_errors(data: &ConsoleData) -> usize {
         data.native_connector_production_readiness.status,
         data.provider_runtime.status,
         data.usage_finance_operations.status,
-        data.ontology_engine_readiness.status,
     ]
     .into_iter()
     .filter(|status| *status == LoadStatus::Error)

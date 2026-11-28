@@ -62,24 +62,7 @@ const LIVE_CHECKS = [
   ["GET", "/api/semantic-graph"],
   ["GET", "/api/semantic-workbench?domain_scope=legal"],
   ["GET", "/api/semantic-reflection/queue"],
-  ["GET", "/api/ontology/registry"],
-  ["GET", "/api/ontology/engine-readiness"],
   ["GET", "/api/semantic-retrieval/backends"],
-  [
-    "POST",
-    "/api/semantic-ontology/builder",
-    {
-      domain_scope: "legal",
-      workflow_scope: "contract-review",
-      memory_scope: "legal-policy",
-      objective: "Build a first-draft ontology proposal for legal contract review.",
-      source_text: "Contract review uses Contract, Clause, Obligation, Risk, and Approval Requirement concepts.",
-      source_refs: ["gate://semantic-ontology-builder"],
-      max_object_types: 8,
-      max_relation_types: 8,
-      preview_only: true,
-    },
-  ],
 ];
 
 function read(path) {
@@ -204,12 +187,6 @@ async function assertLiveEndpoints(baseUrl) {
     if (!response.ok) {
       failures.push({ method, path, status: response.status, body: text.slice(0, 400) });
       continue;
-    }
-    if (path === "/api/semantic-ontology/builder") {
-      const payload = JSON.parse(text);
-      if (payload?.status !== "preview" || payload?.builder?.authority !== "proposal_only") {
-        failures.push({ method, path, status: response.status, body: `unexpected builder response ${text.slice(0, 200)}` });
-      }
     }
   }
 

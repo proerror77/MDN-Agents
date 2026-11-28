@@ -1,8 +1,7 @@
 use crate::api::{
-    DEFAULT_DEPLOYMENT_TARGET, DEFAULT_ONTOLOGY_DOMAIN_SCOPE, DEFAULT_ONTOLOGY_MEMORY_SCOPE,
-    DEFAULT_ONTOLOGY_OBJECTIVE, DEFAULT_ONTOLOGY_WORKFLOW_SCOPE, DEPLOYMENT_TARGET_KEY,
-    ONTOLOGY_DOMAIN_SCOPE_KEY, ONTOLOGY_MEMORY_SCOPE_KEY, ONTOLOGY_OBJECTIVE_KEY,
-    ONTOLOGY_WORKFLOW_SCOPE_KEY, get_admin_token, set_admin_token,
+    DEFAULT_DEPLOYMENT_TARGET, DEFAULT_SEMANTIC_DOMAIN_SCOPE, DEFAULT_SEMANTIC_WORKFLOW_SCOPE,
+    DEPLOYMENT_TARGET_KEY, SEMANTIC_DOMAIN_SCOPE_KEY, SEMANTIC_WORKFLOW_SCOPE_KEY, get_admin_token,
+    set_admin_token,
 };
 use crate::components::{KeyMetrics, Panel};
 use crate::desktop_bridge::{
@@ -32,17 +31,12 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
         .unwrap_or(false);
     let token_input = use_state(get_admin_token);
     let token_action_status = use_state(String::new);
-    let ontology_domain_scope = use_state(|| {
-        stored_console_default(ONTOLOGY_DOMAIN_SCOPE_KEY, DEFAULT_ONTOLOGY_DOMAIN_SCOPE)
+    let semantic_domain_scope = use_state(|| {
+        stored_console_default(SEMANTIC_DOMAIN_SCOPE_KEY, DEFAULT_SEMANTIC_DOMAIN_SCOPE)
     });
-    let ontology_workflow_scope = use_state(|| {
-        stored_console_default(ONTOLOGY_WORKFLOW_SCOPE_KEY, DEFAULT_ONTOLOGY_WORKFLOW_SCOPE)
+    let semantic_workflow_scope = use_state(|| {
+        stored_console_default(SEMANTIC_WORKFLOW_SCOPE_KEY, DEFAULT_SEMANTIC_WORKFLOW_SCOPE)
     });
-    let ontology_memory_scope = use_state(|| {
-        stored_console_default(ONTOLOGY_MEMORY_SCOPE_KEY, DEFAULT_ONTOLOGY_MEMORY_SCOPE)
-    });
-    let ontology_objective =
-        use_state(|| stored_console_default(ONTOLOGY_OBJECTIVE_KEY, DEFAULT_ONTOLOGY_OBJECTIVE));
     let deployment_target =
         use_state(|| stored_console_default(DEPLOYMENT_TARGET_KEY, DEFAULT_DEPLOYMENT_TARGET));
     let defaults_action_status = use_state(String::new);
@@ -138,18 +132,14 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
     };
 
     let save_console_defaults = {
-        let ontology_domain_scope = ontology_domain_scope.clone();
-        let ontology_workflow_scope = ontology_workflow_scope.clone();
-        let ontology_memory_scope = ontology_memory_scope.clone();
-        let ontology_objective = ontology_objective.clone();
+        let semantic_domain_scope = semantic_domain_scope.clone();
+        let semantic_workflow_scope = semantic_workflow_scope.clone();
         let deployment_target = deployment_target.clone();
         let defaults_action_status = defaults_action_status.clone();
         let lang = props.lang;
         Callback::from(move |_| {
-            storage_set(ONTOLOGY_DOMAIN_SCOPE_KEY, ontology_domain_scope.trim());
-            storage_set(ONTOLOGY_WORKFLOW_SCOPE_KEY, ontology_workflow_scope.trim());
-            storage_set(ONTOLOGY_MEMORY_SCOPE_KEY, ontology_memory_scope.trim());
-            storage_set(ONTOLOGY_OBJECTIVE_KEY, ontology_objective.trim());
+            storage_set(SEMANTIC_DOMAIN_SCOPE_KEY, semantic_domain_scope.trim());
+            storage_set(SEMANTIC_WORKFLOW_SCOPE_KEY, semantic_workflow_scope.trim());
             storage_set(DEPLOYMENT_TARGET_KEY, deployment_target.trim());
             defaults_action_status.set(
                 lang.text(
@@ -170,8 +160,8 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                             <span>{ props.lang.text("Critical operator notifications", "严重操作员通知") }</span>
                             <strong>{ if props.critical_muted { props.lang.text("Muted in this browser", "此浏览器已静音") } else { props.lang.text("Enabled in this browser", "此浏览器已启用") } }</strong>
                             <p>{ props.lang.text(
-                                "Applies to failed execution jobs, stalled session-loop jobs, connector blockers, ontology blockers, and enterprise readiness regressions.",
-                                "适用于执行任务失败、session-loop 卡住、连接器阻塞、本体阻塞和企业就绪状态回退。"
+                                "Applies to failed execution jobs, stalled session-loop jobs, connector blockers, and enterprise readiness regressions.",
+                                "适用于执行任务失败、session-loop 卡住、连接器阻塞和企业就绪状态回退。"
                             ) }</p>
                         </div>
                         <button onclick={props.on_toggle_critical.clone()}>
@@ -190,8 +180,8 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                 <div class="settings-stack">
                     <div class="settings-row">
                         <div>
-                            <span>{ props.lang.text("Ontology Builder defaults", "Ontology Builder 默认值") }</span>
-                            <strong>{ props.lang.text("Used by preview proposal and deployment verify actions", "用于提案预览与部署验证动作") }</strong>
+                            <span>{ props.lang.text("Semantic workbench & deployment defaults", "语义工作台与部署默认值") }</span>
+                            <strong>{ props.lang.text("Used by semantic workbench filters and deployment verify actions", "用于语义工作台过滤与部署验证动作") }</strong>
                             <p>{ props.lang.text(
                                 "These values replace the old hard-coded demo scopes. They are browser-local until the backend exposes tenant configuration.",
                                 "这些值取代旧的硬编码 demo scope。在后端提供租户配置前，它们保存在当前浏览器。"
@@ -202,31 +192,21 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                         <label>
                             <span>{ props.lang.text("Domain scope", "领域 scope") }</span>
                             <input
-                                id="mandoforge-ontology-domain-scope"
-                                name="mandoforge-ontology-domain-scope"
-                                value={(*ontology_domain_scope).clone()}
-                                placeholder={DEFAULT_ONTOLOGY_DOMAIN_SCOPE}
-                                oninput={settings_input(ontology_domain_scope.clone())}
+                                id="mandoforge-semantic-domain-scope"
+                                name="mandoforge-semantic-domain-scope"
+                                value={(*semantic_domain_scope).clone()}
+                                placeholder={DEFAULT_SEMANTIC_DOMAIN_SCOPE}
+                                oninput={settings_input(semantic_domain_scope.clone())}
                             />
                         </label>
                         <label>
                             <span>{ props.lang.text("Workflow scope", "流程 scope") }</span>
                             <input
-                                id="mandoforge-ontology-workflow-scope"
-                                name="mandoforge-ontology-workflow-scope"
-                                value={(*ontology_workflow_scope).clone()}
-                                placeholder={DEFAULT_ONTOLOGY_WORKFLOW_SCOPE}
-                                oninput={settings_input(ontology_workflow_scope.clone())}
-                            />
-                        </label>
-                        <label>
-                            <span>{ props.lang.text("Memory scope", "记忆 scope") }</span>
-                            <input
-                                id="mandoforge-ontology-memory-scope"
-                                name="mandoforge-ontology-memory-scope"
-                                value={(*ontology_memory_scope).clone()}
-                                placeholder={DEFAULT_ONTOLOGY_MEMORY_SCOPE}
-                                oninput={settings_input(ontology_memory_scope.clone())}
+                                id="mandoforge-semantic-workflow-scope"
+                                name="mandoforge-semantic-workflow-scope"
+                                value={(*semantic_workflow_scope).clone()}
+                                placeholder={DEFAULT_SEMANTIC_WORKFLOW_SCOPE}
+                                oninput={settings_input(semantic_workflow_scope.clone())}
                             />
                         </label>
                         <label>
@@ -237,16 +217,6 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                                 value={(*deployment_target).clone()}
                                 placeholder={DEFAULT_DEPLOYMENT_TARGET}
                                 oninput={settings_input(deployment_target.clone())}
-                            />
-                        </label>
-                        <label class="settings-wide-field">
-                            <span>{ props.lang.text("Ontology objective", "本体目标") }</span>
-                            <input
-                                id="mandoforge-ontology-objective"
-                                name="mandoforge-ontology-objective"
-                                value={(*ontology_objective).clone()}
-                                placeholder={DEFAULT_ONTOLOGY_OBJECTIVE}
-                                oninput={settings_input(ontology_objective.clone())}
                             />
                         </label>
                     </div>

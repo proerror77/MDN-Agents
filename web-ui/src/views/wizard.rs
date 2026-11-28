@@ -106,8 +106,16 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
         .unwrap_or_else(|| "Install or select a WorkflowPack before starting a pilot.".to_string());
     let connector_status = json_status(&data.native_connector_production_readiness.data);
     let connector_tone = json_gate_tone(&data.native_connector_production_readiness.data);
-    let ontology_status = json_status(&data.ontology_engine_readiness.data);
-    let ontology_tone = json_gate_tone(&data.ontology_engine_readiness.data);
+    let semantic_status = format!(
+        "{} objects / {} links",
+        data.semantic_objects.data.len(),
+        data.semantic_graph.data.edge_count
+    );
+    let semantic_tone = if data.semantic_graph.data.conflicts.is_empty() {
+        "good"
+    } else {
+        "warn"
+    };
     let enterprise = &data.enterprise_product_readiness.data;
     let evidence_summary = format!(
         "{} ready / {} pilot / {} blocked lanes, evidence target {}",
@@ -239,10 +247,10 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                 />
                 <WizardStep
                     number="6"
-                    title="Ontology readiness"
-                    status={ontology_status}
-                    detail={format!("{} ontology object types / {} semantic objects", data.ontology_registry.data.object_types.len(), data.semantic_objects.data.len())}
-                    tone={ontology_tone}
+                    title="Semantic context"
+                    status={semantic_status}
+                    detail={format!("{} conflicts / {} reflection items; external domain ontologies attach through governed MCP/Tools.", data.semantic_graph.data.conflicts.len(), data.semantic_reflection_queue.data.queue.len())}
+                    tone={semantic_tone}
                 />
                 <WizardStep
                     number="7"
@@ -309,7 +317,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                         <div class="overview-gate-actions">
                             <OverviewButton label="Open packs" target={View::Packs} on_view={props.on_view.clone()} />
                             <OverviewButton label="Connector gates" target={View::Deploy} on_view={props.on_view.clone()} />
-                            <OverviewButton label="Ontology gates" target={View::Semantic} on_view={props.on_view.clone()} />
+                            <OverviewButton label="Semantic workbench" target={View::Semantic} on_view={props.on_view.clone()} />
                             <OverviewButton label="Task console" target={View::Agents} on_view={props.on_view.clone()} />
                         </div>
                     </div>

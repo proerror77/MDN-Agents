@@ -4,16 +4,11 @@ use serde_json::{Value, json};
 
 const ADMIN_TOKEN_KEY: &str = "mandoforge.adminToken";
 
-pub const DEFAULT_ONTOLOGY_DOMAIN_SCOPE: &str = "commerce";
-pub const DEFAULT_ONTOLOGY_WORKFLOW_SCOPE: &str = "fast-onboarding";
-pub const DEFAULT_ONTOLOGY_MEMORY_SCOPE: &str = "enterprise-ontology";
-pub const DEFAULT_ONTOLOGY_OBJECTIVE: &str =
-    "Preview an agent-ready ontology proposal from enterprise source context.";
+pub const DEFAULT_SEMANTIC_DOMAIN_SCOPE: &str = "commerce";
+pub const DEFAULT_SEMANTIC_WORKFLOW_SCOPE: &str = "operations";
 pub const DEFAULT_DEPLOYMENT_TARGET: &str = "production";
-pub const ONTOLOGY_DOMAIN_SCOPE_KEY: &str = "mandoforge.ontology.domainScope";
-pub const ONTOLOGY_WORKFLOW_SCOPE_KEY: &str = "mandoforge.ontology.workflowScope";
-pub const ONTOLOGY_MEMORY_SCOPE_KEY: &str = "mandoforge.ontology.memoryScope";
-pub const ONTOLOGY_OBJECTIVE_KEY: &str = "mandoforge.ontology.objective";
+pub const SEMANTIC_DOMAIN_SCOPE_KEY: &str = "mandoforge.semantic.domainScope";
+pub const SEMANTIC_WORKFLOW_SCOPE_KEY: &str = "mandoforge.semantic.workflowScope";
 pub const DEPLOYMENT_TARGET_KEY: &str = "mandoforge.deployment.target";
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -400,240 +395,6 @@ pub struct SemanticGraphSnapshot {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct OntologyRegistry {
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub object_types: Vec<Value>,
-    #[serde(default)]
-    pub relation_types: Vec<Value>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct OntologyOnboardingRun {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub source_mode: String,
-    #[serde(default)]
-    pub dataset_count: usize,
-    #[serde(default)]
-    pub profile_count: usize,
-    #[serde(default)]
-    pub proposal_count: usize,
-    #[serde(default)]
-    pub approved_count: usize,
-    #[serde(default)]
-    pub materialized_count: usize,
-    #[serde(default)]
-    pub proposals: Vec<OntologyOnboardingProposal>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct OntologyOnboardingProposal {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub proposal_type: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub source_mapping: String,
-    #[serde(default)]
-    pub confidence: f64,
-    #[serde(default)]
-    pub recommendation: String,
-    #[serde(default)]
-    pub review_status: String,
-    #[serde(default)]
-    pub evidence: Value,
-    #[serde(default)]
-    pub content: Value,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct OntologyOnboardingToolSpec {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub target_object: String,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default)]
-    pub approval_required: bool,
-    #[serde(default)]
-    pub transaction_profile: String,
-    #[serde(default)]
-    pub execution_mode: String,
-    #[serde(default)]
-    pub read_write_risk: String,
-    #[serde(default)]
-    pub source_refs: Value,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct OntologyOnboardingToolSpecResponse {
-    #[serde(default)]
-    pub run_id: String,
-    #[serde(default)]
-    pub tool_specs: Vec<OntologyOnboardingToolSpec>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct OntologyRelease {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub domain_scope: String,
-    #[serde(default)]
-    pub source_run_id: Option<String>,
-    #[serde(default)]
-    pub parent_release_id: Option<String>,
-    #[serde(default)]
-    pub rollback_target_release_id: Option<String>,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub release_class: String,
-    #[serde(default)]
-    pub object_count: i32,
-    #[serde(default)]
-    pub relation_count: i32,
-    #[serde(default)]
-    pub action_count: i32,
-    #[serde(default)]
-    pub migration_policy: Value,
-    #[serde(default)]
-    pub gate_result: Value,
-    #[serde(default)]
-    pub promoted_by: Option<String>,
-    #[serde(default)]
-    pub promoted_at: Option<String>,
-    #[serde(default)]
-    pub rolled_back_by: Option<String>,
-    #[serde(default)]
-    pub rolled_back_at: Option<String>,
-    #[serde(default)]
-    pub archived_at: Option<String>,
-    #[serde(default)]
-    pub created_at: String,
-    #[serde(default)]
-    pub updated_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct OntologyReviewGraph {
-    #[serde(default)]
-    pub run_id: String,
-    #[serde(default)]
-    pub nodes: Vec<OntologyReviewGraphNode>,
-    #[serde(default)]
-    pub edges: Vec<OntologyReviewGraphEdge>,
-    #[serde(default)]
-    pub truncated: bool,
-    #[serde(default)]
-    pub omitted_node_count: usize,
-    #[serde(default)]
-    pub omitted_edge_count: usize,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct OntologyReviewGraphNode {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub node_type: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub confidence: f64,
-    #[serde(default)]
-    pub risk: String,
-    #[serde(default)]
-    pub evidence: Value,
-    #[serde(default)]
-    pub source_proposal_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct OntologyReviewGraphEdge {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub from: String,
-    #[serde(default)]
-    pub to: String,
-    #[serde(default)]
-    pub edge_type: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub confidence: f64,
-    #[serde(default)]
-    pub risk: String,
-    #[serde(default)]
-    pub evidence: Value,
-    #[serde(default)]
-    pub source_proposal_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct ConfidenceCalibrationResponse {
-    #[serde(default)]
-    pub run_id: String,
-    #[serde(default)]
-    pub record_count: usize,
-    #[serde(default)]
-    pub records: Vec<ConfidenceCalibrationRecord>,
-    #[serde(default)]
-    pub buckets: Vec<ConfidenceCalibrationBucket>,
-    #[serde(default)]
-    pub threshold_policy: Value,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct ConfidenceCalibrationRecord {
-    #[serde(default)]
-    pub proposal_type: String,
-    #[serde(default)]
-    pub proposal_name: String,
-    #[serde(default)]
-    pub model_confidence: f64,
-    #[serde(default)]
-    pub deterministic_validator_score: f64,
-    #[serde(default)]
-    pub retrieval_similarity_score: Option<f64>,
-    #[serde(default)]
-    pub source_quality_score: f64,
-    #[serde(default)]
-    pub reviewer_status: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-pub struct ConfidenceCalibrationBucket {
-    #[serde(default)]
-    pub proposal_type: String,
-    #[serde(default)]
-    pub reviewer_status: String,
-    #[serde(default)]
-    pub count: usize,
-    #[serde(default)]
-    pub average_model_confidence: f64,
-    #[serde(default)]
-    pub average_validator_score: f64,
-    #[serde(default)]
-    pub average_source_quality_score: f64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct SemanticReflectionQueue {
     #[serde(default)]
     pub status: String,
@@ -663,7 +424,7 @@ pub struct RenderedExecutionContext {
     #[serde(default)]
     pub context_packet_version: i64,
     #[serde(default)]
-    pub ontology_scope: Value,
+    pub semantic_scope: Value,
     #[serde(default)]
     pub role: String,
     #[serde(default)]
@@ -895,39 +656,6 @@ where
         .json::<T>()
         .await
         .map_err(|error| format!("json decode failed: {error}"))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OntologyBuilderConfig {
-    pub domain_scope: String,
-    pub workflow_scope: String,
-    pub memory_scope: String,
-    pub objective: String,
-}
-
-impl Default for OntologyBuilderConfig {
-    fn default() -> Self {
-        Self {
-            domain_scope: DEFAULT_ONTOLOGY_DOMAIN_SCOPE.to_string(),
-            workflow_scope: DEFAULT_ONTOLOGY_WORKFLOW_SCOPE.to_string(),
-            memory_scope: DEFAULT_ONTOLOGY_MEMORY_SCOPE.to_string(),
-            objective: DEFAULT_ONTOLOGY_OBJECTIVE.to_string(),
-        }
-    }
-}
-
-pub fn ontology_builder_body(source_text: &str, config: &OntologyBuilderConfig) -> Value {
-    json!({
-        "domain_scope": config.domain_scope,
-        "workflow_scope": config.workflow_scope,
-        "memory_scope": config.memory_scope,
-        "objective": config.objective,
-        "source_text": source_text,
-        "source_refs": ["gate://semantic-ontology-builder"],
-        "max_object_types": 8,
-        "max_relation_types": 8,
-        "preview_only": true
-    })
 }
 
 pub fn render_context_body(
