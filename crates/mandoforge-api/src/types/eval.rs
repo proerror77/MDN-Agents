@@ -49,7 +49,7 @@ pub(crate) struct EvalRun {
     pub(crate) created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct CreateEvalRun {
     pub(crate) agent_id: Uuid,
     #[serde(default)]

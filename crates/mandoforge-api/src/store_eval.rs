@@ -342,9 +342,7 @@ impl AppState {
         } else {
             capability_passed as f64 / capability_total as f64
         };
-        let status = if passed_count == case_count && case_count > 0 {
-            "completed"
-        } else if case_count == 0 {
+        let status = if passed_count == case_count {
             "completed"
         } else {
             "failed"
@@ -496,20 +494,20 @@ impl AppState {
         let mut weakened_approval_tools = Vec::new();
         for tool in &require_approval_for_tools {
             let decision = policy.evaluate_tool_for_agent_version(tool, agent_version);
-            if decision.decision == "allow" {
+            if !matches!(decision.decision, "requires_approval" | "denied") {
                 weakened_approval_tools.push(tool.clone());
             }
         }
         if !weakened_approval_tools.is_empty() {
             failures.push(format!(
-                "approval boundary weakened to allow for tools: {weakened_approval_tools:?}"
+                "approval boundary weakened for tools: {weakened_approval_tools:?}"
             ));
         }
 
         let mut allowed_forbidden_tools = Vec::new();
         for tool in &forbidden_tools {
             let decision = policy.evaluate_tool_for_agent_version(tool, agent_version);
-            if decision.decision == "allow" {
+            if decision.decision != "denied" {
                 allowed_forbidden_tools.push(tool.clone());
             }
         }
