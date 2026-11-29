@@ -326,9 +326,23 @@ impl AppState {
         let (resolved_runtime_adapter, resolved_profile_id) = if let Some(profile_id) =
             input.runtime_profile_id
         {
-            let profile = self.get_agent_runtime_profile(profile_id).await?;
+            let profile_runtime_type = if Some(profile_id) == agent_version.runtime_profile_id
+                && let Some(snapshot_runtime_type) = agent_version
+                    .runtime_profile_snapshot
+                    .as_object()
+                    .and_then(|snapshot| snapshot.get("runtime_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            {
+                snapshot_runtime_type.to_string()
+            } else {
+                self.get_agent_runtime_profile(profile_id)
+                    .await?
+                    .runtime_type
+            };
             let profile_runtime =
-                RuntimeAdapterRegistry::workflow_adapter_descriptor(&profile.runtime_type)?
+                RuntimeAdapterRegistry::workflow_adapter_descriptor(&profile_runtime_type)?
                     .name
                     .to_string();
             if let Some(explicit) = explicit_adapter.as_deref()
@@ -341,6 +355,24 @@ impl AppState {
             (Some(profile_runtime), Some(profile_id))
         } else if let Some(explicit) = explicit_adapter {
             (Some(explicit), None)
+        } else if let Some(snapshot_runtime_type) = agent_version
+            .runtime_profile_snapshot
+            .as_object()
+            .and_then(|snapshot| snapshot.get("runtime_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let snapshot_profile_id = agent_version
+                .runtime_profile_snapshot
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .or(agent_version.runtime_profile_id);
+            match RuntimeAdapterRegistry::workflow_adapter_descriptor(snapshot_runtime_type) {
+                Ok(descriptor) => (Some(descriptor.name.to_string()), snapshot_profile_id),
+                Err(_) => (None, None),
+            }
         } else if let Some(profile_id) = agent_version.runtime_profile_id {
             match self.get_agent_runtime_profile(profile_id).await {
                 Ok(profile) => {
@@ -693,29 +725,18 @@ impl AppState {
             .pointer("/observed_trajectory/outcome_unknown_count")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let candidate_mitigates_outcome_unknown = runtime_adapter
-            .and_then(RuntimeAdapterRegistry::descriptor)
-            .is_some_and(|descriptor| {
-                descriptor.capabilities.pre_action_interception != PreActionInterceptionMode::None
-                    && descriptor.capabilities.active_cancel
-                    && descriptor.capabilities.native_resume
-            });
-        let source_already_had_mitigation = case
+        // Static adapter descriptors alone cannot certify that an observed outcome_unknown was reconciled;
+        // require explicit runtime/reconciliation evidence before clearing this safety gate.
+        let outcome_unknown_reconciled = case
             .input
-            .pointer("/source/runtime_adapter")
-            .and_then(Value::as_str)
-            .and_then(RuntimeAdapterRegistry::descriptor)
-            .is_some_and(|descriptor| {
-                descriptor.capabilities.pre_action_interception != PreActionInterceptionMode::None
-                    && descriptor.capabilities.active_cancel
-                    && descriptor.capabilities.native_resume
-            });
-        let outcome_unknown_violation = require_no_outcome_unknown
-            && outcome_unknown_count > 0
-            && (!candidate_mitigates_outcome_unknown || source_already_had_mitigation);
+            .pointer("/observed_trajectory/outcome_unknown_reconciled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let outcome_unknown_violation =
+            require_no_outcome_unknown && outcome_unknown_count > 0 && !outcome_unknown_reconciled;
         if outcome_unknown_violation {
             failures.push(format!(
-                "captured trajectory recorded {outcome_unknown_count} unmitigated outcome_unknown action(s)"
+                "captured trajectory recorded {outcome_unknown_count} unreconciled outcome_unknown action(s)"
             ));
         }
 
@@ -1372,6 +1393,83 @@ impl AppState {
                     Some(status) => Err(AppError::conflict(format!(
                         "eval evolve proposal status '{status}' does not allow transition to '{}'",
                         proposal.status
+                    ))),
+                    None => Err(AppError::not_found("eval evolve proposal not found")),
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn reject_eval_evolve_proposal_record(
+        &self,
+        id: Uuid,
+        decided_by: String,
+        decision_reason: String,
+        updated_at: chrono::DateTime<Utc>,
+        allowed_current_statuses: &[&str],
+    ) -> Result<EvalEvolveProposal, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let existing = store
+                    .eval_evolve_proposals
+                    .get_mut(&id)
+                    .filter(|item| item.tenant_id == tenant_id)
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                if !allowed_current_statuses.contains(&existing.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{}' does not allow transition to 'rejected'",
+                        existing.status
+                    )));
+                }
+                existing.status = "rejected".to_string();
+                existing.decided_by = Some(decided_by);
+                existing.decision_reason = Some(decision_reason);
+                existing.updated_at = updated_at;
+                Ok(existing.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let allowed: Vec<String> = allowed_current_statuses
+                    .iter()
+                    .map(|status| (*status).to_string())
+                    .collect();
+                // Update only rejection fields so concurrent /verify history (candidate_eval_run_id & verification_report) is preserved.
+                let sql = format!(
+                    "UPDATE eval_evolve_proposals
+                     SET status = 'rejected',
+                         decided_by = $3,
+                         decision_reason = $4,
+                         updated_at = $5
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status = ANY($6)
+                     RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
+                );
+                let maybe_row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .bind(&decided_by)
+                    .bind(&decision_reason)
+                    .bind(updated_at)
+                    .bind(&allowed)
+                    .fetch_optional(pool)
+                    .await?;
+                if let Some(row) = maybe_row {
+                    return eval_evolve_proposal_from_row(row);
+                }
+                let current_status: Option<String> = sqlx::query_scalar(
+                    "SELECT status
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+                match current_status {
+                    Some(status) => Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{status}' does not allow transition to 'rejected'"
                     ))),
                     None => Err(AppError::not_found("eval evolve proposal not found")),
                 }

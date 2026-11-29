@@ -921,6 +921,8 @@ async fn postgres_eval_evolve_proposals_enforce_tenant_rls_and_trajectory_compar
     .await;
     assert_eq!(reject_ok_status, StatusCode::OK);
     assert_eq!(rejected["status"], json!("rejected"));
+    assert_eq!(rejected["candidate_eval_run_id"], json!(candidate_id));
+    assert_eq!(rejected["verification_report"]["verified"], json!(true));
 
     let (rereject_status, _) = request_value(
         app,
@@ -1141,8 +1143,8 @@ async fn eval_evolve_proposal_verification_blocks_cross_agent_stale_shrunk_and_t
     .await;
     assert_eq!(reverify_status, StatusCode::CONFLICT);
 
-    // 5. Rejecting a verified proposal succeeds once; second reject returns 409 Conflict.
-    let (reject_status, _) = request_value(
+    // 5. Rejecting a verified proposal preserves verification history; second reject returns 409 Conflict.
+    let (reject_status, rejected_resp) = request_value(
         fixture.app.clone(),
         json_request_with_headers(
             "POST",
@@ -1153,6 +1155,15 @@ async fn eval_evolve_proposal_verification_blocks_cross_agent_stale_shrunk_and_t
     )
     .await;
     assert_eq!(reject_status, StatusCode::OK);
+    assert_eq!(rejected_resp["status"], json!("rejected"));
+    assert_eq!(
+        rejected_resp["candidate_eval_run_id"],
+        json!(valid_candidate_run.id)
+    );
+    assert_eq!(
+        rejected_resp["verification_report"]["verified"],
+        json!(true)
+    );
 
     let (rereject_status, _) = request_value(
         fixture.app,
@@ -1381,13 +1392,14 @@ async fn eval_evolve_capture_and_grader_hardening_covers_redaction_conflicts_out
     assert_eq!(strict_run.details["passed_count"], json!(0));
     assert_eq!(strict_run.details["case_count"], json!(4));
 
-    // 5. outcome_unknown from ungoverned gemini fails on gemini, passes remediation on governed pi.
+    // 5. Unreconciled outcome_unknown MUST fail closed on BOTH gemini and pi (static adapter
+    // capabilities cannot certify reconciliation); only explicit reconciliation evidence clears it.
     let ds_ou: EvalDataset = request_json(
         fixture.app.clone(),
         json_request_with_headers(
             "POST",
             "/api/eval/datasets",
-            json!({"name": "Outcome Unknown Remediation Dataset"}),
+            json!({"name": "Outcome Unknown Fail-Closed Dataset"}),
             &[("x-mandoforge-roles", "admin")],
         ),
     )
@@ -1415,7 +1427,7 @@ async fn eval_evolve_capture_and_grader_hardening_covers_redaction_conflicts_out
     assert_eq!(ou_st, StatusCode::OK);
 
     let (ou_cmp_status, ou_matrix) = request_value(
-        fixture.app,
+        fixture.app.clone(),
         json_request_with_headers(
             "POST",
             &format!("/api/eval/datasets/{}/compare", ds_ou.id),
@@ -1432,10 +1444,69 @@ async fn eval_evolve_capture_and_grader_hardening_covers_redaction_conflicts_out
     .await;
     assert_eq!(ou_cmp_status, StatusCode::OK, "{ou_matrix}");
     assert_eq!(ou_matrix["entries"][0]["gate_passed"], json!(false));
-    assert_eq!(ou_matrix["entries"][1]["gate_passed"], json!(true));
+    assert_eq!(ou_matrix["entries"][1]["gate_passed"], json!(false));
+    assert!(
+        ou_matrix["recommended_eval_run_id"].is_null(),
+        "unreconciled outcome_unknown must not recommend any candidate: {ou_matrix}"
+    );
+
+    let ds_reconciled: EvalDataset = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Outcome Unknown Reconciled Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (rec_st, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", ds_reconciled.id),
+            json!({
+                "input": {
+                    "source": {"runtime_adapter": "gemini"},
+                    "observed_trajectory": {
+                        "outcome_unknown_count": 1,
+                        "outcome_unknown_reconciled": true
+                    }
+                },
+                "expected": {
+                    "required_tools": ["file.read"],
+                    "require_pre_action_interception": true,
+                    "require_no_outcome_unknown": true
+                },
+                "grading_policy": {"kind": "trajectory_replay"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(rec_st, StatusCode::OK);
+    let (rec_cmp_status, rec_matrix) = request_value(
+        fixture.app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/compare", ds_reconciled.id),
+            json!({
+                "candidates": [
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "gemini"},
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "pi"}
+                ],
+                "min_score": 1.0
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(rec_cmp_status, StatusCode::OK, "{rec_matrix}");
+    assert_eq!(rec_matrix["entries"][0]["gate_passed"], json!(false));
+    assert_eq!(rec_matrix["entries"][1]["gate_passed"], json!(true));
     assert_eq!(
-        ou_matrix["recommended_eval_run_id"],
-        ou_matrix["entries"][1]["eval_run_id"]
+        rec_matrix["recommended_eval_run_id"],
+        rec_matrix["entries"][1]["eval_run_id"]
     );
 }
 
@@ -1501,7 +1572,8 @@ async fn eval_evolve_runtime_profile_resolution_compare_atomicity_tie_break_and_
         "{cli_profile_body}"
     );
 
-    // Attach a non-existent (archived) runtime_profile_id to current agent version in memory store.
+    // Attach a non-existent (archived) runtime_profile_id + pinned runtime_profile_snapshot to current agent version.
+    let archived_profile_id = Uuid::new_v4();
     let current_ver = fixture
         .state
         .current_agent_version(fixture.agent_id)
@@ -1515,8 +1587,34 @@ async fn eval_evolve_runtime_profile_resolution_compare_atomicity_tie_break_and_
             .get_mut(&fixture.agent_id)
         && let Some(ver) = versions.iter_mut().find(|v| v.id == current_ver.id)
     {
-        ver.runtime_profile_id = Some(Uuid::new_v4());
+        ver.runtime_profile_id = Some(archived_profile_id);
+        ver.runtime_profile_snapshot = json!({
+            "id": archived_profile_id,
+            "name": "archived-pi-profile",
+            "runtime_type": "pi"
+        });
     }
+    // Implicit run (no runtime_adapter/runtime_profile_id) MUST resolve "pi" from pinned snapshot even though live profile is archived!
+    let implicit_snapshot_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": fixture.agent_id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        implicit_snapshot_run.details["runtime_adapter"],
+        json!("pi")
+    );
+    assert_eq!(
+        implicit_snapshot_run.details["runtime_profile_id"],
+        json!(archived_profile_id)
+    );
+
+    // Explicit runtime_adapter override MUST NOT inherit or stamp the archived profile ID.
     let explicit_run: EvalRun = request_json(
         fixture.app.clone(),
         json_request_with_headers(

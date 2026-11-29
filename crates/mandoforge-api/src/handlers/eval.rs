@@ -61,22 +61,19 @@ fn extract_trajectory_summary_from_event(event: &crate::SessionEvent) -> Option<
         "runtime.final" => event
             .payload
             .get("final_message")
-            .or_else(|| event.payload.get("summary"))
-            .and_then(Value::as_str),
-        "workflow.delegated_runtime.completed" => event
-            .payload
-            .pointer("/output/delegated_runtime/final_message")
-            .or_else(|| event.payload.pointer("/output/delegated_runtime/summary"))
-            .or_else(|| {
-                event
-                    .payload
-                    .pointer("/output/delegated_runtime/agent_cli/final_message")
-            })
-            .or_else(|| event.payload.pointer("/output/final_message"))
-            .or_else(|| event.payload.pointer("/output/summary"))
-            .or_else(|| event.payload.get("final_message"))
-            .or_else(|| event.payload.get("summary"))
-            .and_then(Value::as_str),
+            .and_then(Value::as_str)
+            .or_else(|| event.payload.get("summary").and_then(Value::as_str)),
+        "workflow.delegated_runtime.completed" => [
+            "/output/delegated_runtime/final_message",
+            "/output/delegated_runtime/summary",
+            "/output/delegated_runtime/agent_cli/final_message",
+            "/output/final_message",
+            "/output/summary",
+            "/final_message",
+            "/summary",
+        ]
+        .into_iter()
+        .find_map(|pointer| event.payload.pointer(pointer).and_then(Value::as_str)),
         _ => None,
     }
 }
@@ -1015,20 +1012,21 @@ async fn reject_eval_evolve_proposal(
     let reason = input
         .and_then(|Json(body)| optional_trimmed(body.reason.as_deref()))
         .unwrap_or_else(|| "rejected by operator".to_string());
-    let mut proposal = state.get_eval_evolve_proposal(id).await?;
+    let proposal = state.get_eval_evolve_proposal(id).await?;
     if proposal.status == "rejected" {
         return Err(AppError::conflict(
             "eval evolve proposal is already rejected",
         ));
     }
     let now = Utc::now();
-    proposal.status = "rejected".to_string();
-    proposal.decided_by = Some(principal.subject_id.clone());
-    proposal.decision_reason = Some(reason.clone());
-    proposal.updated_at = now;
-
     let updated = state
-        .update_eval_evolve_proposal(proposal, &["draft", "verified", "rejected_by_gate"])
+        .reject_eval_evolve_proposal_record(
+            id,
+            principal.subject_id.clone(),
+            reason.clone(),
+            now,
+            &["draft", "verified", "rejected_by_gate"],
+        )
         .await?;
     state
         .append_audit_log(new_audit_log(
