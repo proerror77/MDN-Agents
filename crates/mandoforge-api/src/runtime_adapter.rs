@@ -186,6 +186,18 @@ pub(crate) struct RuntimeAdapterDescriptor {
     pub(crate) capabilities: RuntimeCapabilitySet,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RuntimeAdapterCatalogEntry {
+    pub(crate) name: String,
+    pub(crate) workflow_delegation_allowed: bool,
+    pub(crate) cli_executable: bool,
+    pub(crate) requires_managed_gate: bool,
+    pub(crate) allowed_commands: Vec<String>,
+    pub(crate) log_mode: String,
+    pub(crate) supports_turn_metadata: bool,
+    pub(crate) capabilities: RuntimeCapabilitySet,
+}
+
 const RUNTIME_ADAPTER_REGISTRY: &[RuntimeAdapterDescriptor] = &[
     RuntimeAdapterDescriptor {
         name: "codex_app_server",
@@ -381,6 +393,26 @@ impl RuntimeAdapterRegistry {
         RUNTIME_ADAPTER_REGISTRY
             .iter()
             .map(|descriptor| descriptor.name)
+            .collect()
+    }
+
+    pub(crate) fn catalog() -> Vec<RuntimeAdapterCatalogEntry> {
+        RUNTIME_ADAPTER_REGISTRY
+            .iter()
+            .map(|descriptor| RuntimeAdapterCatalogEntry {
+                name: descriptor.name.to_string(),
+                workflow_delegation_allowed: descriptor.workflow_delegation_allowed,
+                cli_executable: descriptor.cli_executable,
+                requires_managed_gate: descriptor.requires_managed_gate,
+                allowed_commands: descriptor
+                    .allowed_commands
+                    .iter()
+                    .map(|command| (*command).to_string())
+                    .collect(),
+                log_mode: descriptor.log_mode.as_str().to_string(),
+                supports_turn_metadata: descriptor.supports_turn_metadata,
+                capabilities: descriptor.capabilities,
+            })
             .collect()
     }
 

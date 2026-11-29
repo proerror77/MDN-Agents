@@ -11,26 +11,31 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    AgentInboxSnapshot, AppError, AppState, CancelWorkflowRun, ClaimWorkflowStepRun,
-    ClaimWorkflowStepRunResponse, CreateSession, CreateTaskGrant, CreateWorkflowDefinition,
-    CreateWorkflowRun, CreateWorkflowStepRun, Permission, Principal, Role, RunDueWorkflowSteps,
-    RunWorkflowStepRun, RunWorkflowStepRunResponse, SessionStatus, TaskBoardSnapshot, TaskGrant,
-    UpdateWorkflowDefinition, UpdateWorkflowStepRun, WorkflowDefinition, WorkflowRun,
-    WorkflowRunGraphConsole, WorkflowScheduledStepActivationRun, WorkflowStepRun,
-    WorkflowTransition, WorkflowTransitionQuery, activate_due_workflow_steps_for_run,
+    AgentInboxSnapshot, AppError, AppState, AuthorizationRequest, CancelWorkflowRun,
+    ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse, CreateSession, CreateTaskGrant,
+    CreateWorkflowDefinition, CreateWorkflowRun, CreateWorkflowStepRun, EventIngestionPolicy,
+    Permission, Principal, Role, RunDueWorkflowSteps, RunWorkflowStepRun,
+    RunWorkflowStepRunResponse, RuntimeAdapterCatalogEntry, RuntimeAdapterRegistry,
+    SanitizedRuntimeBridgeTokenView, SessionStatus, TaskBoardSnapshot, TaskGrant,
+    UpdateWorkflowDefinition, UpdateWorkflowStepRun, WorkflowDefinition,
+    WorkflowDelegatedActionView, WorkflowDelegationStepView, WorkflowDelegationSummary,
+    WorkflowRun, WorkflowRunDelegationReadback, WorkflowRunGraphConsole,
+    WorkflowScheduledStepActivationRun, WorkflowStepRun, WorkflowTransition,
+    WorkflowTransitionQuery, activate_due_workflow_steps_for_run,
     advance_workflow_graph_after_step_update, append_user_message_event,
     authorize_collection_request, authorize_request, authorize_workflow_step_session,
     build_agent_inbox_snapshot, build_task_board_snapshot, build_workflow_run_graph_console,
     claim_workflow_step_run as claim_workflow_step_run_inner, collect_session_runtime_refs,
-    enforce_worker_environment_binding, enforce_worker_pool_binding, enqueue_session_loop,
-    ensure_child_task_grant_within_parent, ensure_http_execution_process_role,
-    ensure_primary_session_thread, ensure_session_event_exists, ensure_worker_process_role,
-    issue_root_task_grant_for_workflow_run, materialize_workflow_graph_start_steps, new_audit_log,
-    normalize_event_ingestion_policy, normalize_optional_runtime_adapter,
-    normalize_optional_runtime_mode, normalize_optional_text, normalize_task_grant_risk_level,
-    normalize_workflow_execution_strategy, normalize_workflow_release_state,
-    normalize_workflow_run_status, normalize_workflow_trigger_type, principal_from_request,
-    record_task_grant_issued, record_workflow_step_run_created, record_workflow_step_run_updated,
+    enforce_resource_scope, enforce_worker_environment_binding, enforce_worker_pool_binding,
+    enqueue_session_loop, ensure_child_task_grant_within_parent,
+    ensure_http_execution_process_role, ensure_primary_session_thread, ensure_session_event_exists,
+    ensure_worker_process_role, issue_root_task_grant_for_workflow_run,
+    materialize_workflow_graph_start_steps, new_audit_log, normalize_event_ingestion_policy,
+    normalize_optional_runtime_adapter, normalize_optional_runtime_mode, normalize_optional_text,
+    normalize_task_grant_risk_level, normalize_workflow_execution_strategy,
+    normalize_workflow_release_state, normalize_workflow_run_status,
+    normalize_workflow_trigger_type, principal_from_request, record_task_grant_issued,
+    record_workflow_step_run_created, record_workflow_step_run_updated,
     record_workflow_step_worker_started, require_non_empty, run_session_loop_with_lease_renewal,
     run_workflow_compensation_adapter_step, run_workflow_delegated_runtime_step,
     set_managed_session_status, task_grant_session_matches,
@@ -51,6 +56,7 @@ use crate::{
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/runtime-adapters", get(list_runtime_adapters))
         .route(
             "/api/workflow-definitions",
             get(list_workflow_definitions).post(create_workflow_definition),
@@ -64,6 +70,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_workflow_runs).post(create_workflow_run),
         )
         .route("/api/workflow-runs/{id}", get(get_workflow_run))
+        .route(
+            "/api/workflow-runs/{id}/delegation",
+            get(get_workflow_run_delegation),
+        )
         .route("/api/workflow-runs/{id}/cancel", post(cancel_workflow_run))
         .route(
             "/api/workflow-runs/{id}/transitions",
@@ -313,6 +323,7 @@ async fn list_workflow_definitions(
             "id": definition.id, "name": definition.name, "release_state": definition.release_state,
             "default_environment_id": definition.default_environment_id,
             "execution_strategy": definition.execution_strategy,
+            "runtime_adapter": definition.runtime_adapter,
         })).collect()))
 }
 
@@ -625,6 +636,20 @@ async fn list_workflow_runs(
     ))
 }
 
+async fn list_runtime_adapters(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RuntimeAdapterCatalogEntry>>, AppError> {
+    authorize_collection_request(
+        &state,
+        &headers,
+        Permission::SessionsRead,
+        "runtime_adapter",
+    )
+    .await?;
+    Ok(Json(RuntimeAdapterRegistry::catalog()))
+}
+
 async fn get_workflow_run(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -640,6 +665,176 @@ async fn get_workflow_run(
     )
     .await?;
     Ok(Json(run))
+}
+
+async fn get_workflow_run_delegation(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<WorkflowRunDelegationReadback>, AppError> {
+    let run = state.get_workflow_run(id).await?;
+    let (principal, visible_session_ids) =
+        authorized_workflow_session_ids(&state, &headers, Permission::SessionsRead, &run).await?;
+    let now = Utc::now();
+
+    let steps: Vec<WorkflowDelegationStepView> = state
+        .list_workflow_step_runs(id)
+        .await?
+        .into_iter()
+        .filter(|step| {
+            visible_session_ids.contains(&step.session_id.unwrap_or(run.primary_session_id))
+        })
+        .map(|step| WorkflowDelegationStepView {
+            id: step.id,
+            step_key: step.step_key,
+            step_type: step.step_type,
+            status: step.status,
+            session_id: step.session_id,
+            task_grant_id: step.task_grant_id,
+            context_packet_id: step.context_packet_id,
+            claimed_by_worker: step.claimed_by_worker,
+            active_attempt_id: step.active_attempt_id,
+            external_run_ref: step.external_run_ref,
+            runtime_event_cursor: step.runtime_event_cursor,
+            resume_after_event_seq: step.resume_after_event_seq,
+            lease_expires_at: step.lease_expires_at,
+            started_at: step.started_at,
+            completed_at: step.completed_at,
+            updated_at: step.updated_at,
+        })
+        .collect();
+
+    let bridge_tokens: Vec<SanitizedRuntimeBridgeTokenView> = state
+        .list_runtime_bridge_tokens_for_workflow_run(id)
+        .await?
+        .into_iter()
+        .filter(|token| visible_session_ids.contains(&token.session_id))
+        .map(|token| {
+            let active = token.revoked_at.is_none() && token.expires_at > now;
+            SanitizedRuntimeBridgeTokenView {
+                id: token.id,
+                workflow_run_id: token.workflow_run_id,
+                workflow_step_run_id: token.workflow_step_run_id,
+                session_id: token.session_id,
+                task_grant_id: token.task_grant_id,
+                context_packet_id: token.context_packet_id,
+                parent_bridge_token_id: token.parent_bridge_token_id,
+                attempt_id: token.attempt_id,
+                worker_id: token.worker_id,
+                adapter_name: token.adapter_name,
+                allowed_surface: token.allowed_surface,
+                active,
+                expires_at: token.expires_at,
+                revoked_at: token.revoked_at,
+                revoked_reason: token.revoked_reason,
+                last_used_at: token.last_used_at,
+                created_at: token.created_at,
+            }
+        })
+        .collect();
+
+    let delegated_actions: Vec<WorkflowDelegatedActionView> = state
+        .list_runtime_delegated_actions_for_workflow_run(id)
+        .await?
+        .into_iter()
+        .filter(|action| visible_session_ids.contains(&action.session_id))
+        .map(|action| WorkflowDelegatedActionView {
+            id: action.id,
+            workflow_step_run_id: action.workflow_step_run_id,
+            session_id: action.session_id,
+            attempt_id: action.attempt_id,
+            idempotency_key: action.idempotency_key,
+            action_kind: action.action_kind,
+            tool_name: action.tool_name,
+            tool_call_id: action.tool_call_id,
+            approval_id: action.approval_id,
+            status: action.status,
+            created_at: action.created_at,
+            updated_at: action.updated_at,
+        })
+        .collect();
+
+    let active_bridge_token_count = bridge_tokens.iter().filter(|token| token.active).count();
+    let revoked_bridge_token_count = bridge_tokens
+        .iter()
+        .filter(|token| token.revoked_at.is_some())
+        .count();
+    let expired_bridge_token_count = bridge_tokens
+        .iter()
+        .filter(|token| token.revoked_at.is_none() && !token.active)
+        .count();
+    let waiting_approval_action_count = delegated_actions
+        .iter()
+        .filter(|action| action.status == "waiting_approval")
+        .count();
+    let outcome_unknown_action_count = delegated_actions
+        .iter()
+        .filter(|action| action.status == "outcome_unknown")
+        .count();
+
+    let run_cancellable = !matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
+        && !matches!(
+            run.delegation_status.as_deref(),
+            Some("cancel_requested" | "cancelled" | "completed" | "failed")
+        );
+    let cancel_allowed = if run_cancellable {
+        let cancel_auth_request = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::SessionsRun,
+            resource_type: "session".to_string(),
+            resource_id: Some(run.primary_session_id),
+        };
+        state
+            .authorizer
+            .authorize(&principal, &cancel_auth_request)
+            .await
+            .is_ok()
+            && enforce_resource_scope(&state, &principal, &cancel_auth_request)
+                .await
+                .is_ok()
+    } else {
+        false
+    };
+
+    let adapter_capabilities = run
+        .runtime_adapter
+        .as_deref()
+        .and_then(RuntimeAdapterRegistry::descriptor)
+        .map(|descriptor| descriptor.capabilities);
+    let event_ingestion_policy = EventIngestionPolicy::from_runtime_envelope(&run.runtime_envelope);
+    let runtime_capability_contract = run
+        .runtime_envelope
+        .get("runtime_capability_contract")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    Ok(Json(WorkflowRunDelegationReadback {
+        workflow_run_id: run.id,
+        primary_session_id: run.primary_session_id,
+        status: run.status,
+        execution_strategy: run.execution_strategy,
+        runtime_adapter: run.runtime_adapter,
+        runtime_mode: run.runtime_mode,
+        delegation_status: run.delegation_status,
+        external_run_ref: run.external_run_ref,
+        runtime_event_cursor: run.runtime_event_cursor,
+        event_ingestion_policy,
+        runtime_capability_contract,
+        adapter_capabilities,
+        summary: WorkflowDelegationSummary {
+            step_count: steps.len(),
+            active_bridge_token_count,
+            revoked_bridge_token_count,
+            expired_bridge_token_count,
+            delegated_action_count: delegated_actions.len(),
+            waiting_approval_action_count,
+            outcome_unknown_action_count,
+            cancel_allowed,
+        },
+        steps,
+        bridge_tokens,
+        delegated_actions,
+    }))
 }
 
 async fn cancel_workflow_run(

@@ -427,6 +427,92 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn list_runtime_bridge_tokens_for_workflow_run(
+        &self,
+        workflow_run_id: Uuid,
+    ) -> Result<Vec<RuntimeBridgeToken>, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut tokens: Vec<RuntimeBridgeToken> = inner
+                    .read()
+                    .await
+                    .runtime_bridge_tokens
+                    .values()
+                    .filter(|token| {
+                        token.tenant_id == tenant_id && token.workflow_run_id == workflow_run_id
+                    })
+                    .cloned()
+                    .collect();
+                tokens.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                Ok(tokens)
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {RUNTIME_BRIDGE_TOKEN_COLUMNS}
+                     FROM runtime_bridge_tokens
+                     WHERE tenant_id = $1 AND workflow_run_id = $2
+                     ORDER BY created_at DESC, id DESC"
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(workflow_run_id)
+                    .fetch_all(pool)
+                    .await?;
+                rows.into_iter()
+                    .map(runtime_bridge_token_from_row)
+                    .collect()
+            }
+        }
+    }
+
+    pub(crate) async fn list_runtime_delegated_actions_for_workflow_run(
+        &self,
+        workflow_run_id: Uuid,
+    ) -> Result<Vec<RuntimeDelegatedAction>, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut actions: Vec<RuntimeDelegatedAction> = inner
+                    .read()
+                    .await
+                    .runtime_delegated_actions
+                    .values()
+                    .filter(|action| {
+                        action.tenant_id == tenant_id && action.workflow_run_id == workflow_run_id
+                    })
+                    .cloned()
+                    .collect();
+                actions.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                Ok(actions)
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {RUNTIME_DELEGATED_ACTION_COLUMNS}
+                     FROM runtime_delegated_actions
+                     WHERE tenant_id = $1 AND workflow_run_id = $2
+                     ORDER BY created_at DESC, id DESC"
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(workflow_run_id)
+                    .fetch_all(pool)
+                    .await?;
+                rows.into_iter()
+                    .map(runtime_delegated_action_from_row)
+                    .collect()
+            }
+        }
+    }
+
     pub(crate) async fn claim_or_get_runtime_delegated_action(
         &self,
         action: RuntimeDelegatedAction,
