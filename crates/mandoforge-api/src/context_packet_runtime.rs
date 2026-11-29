@@ -2503,10 +2503,27 @@ pub(crate) async fn authorize_tool_execution(
     state.authorizer.authorize(&principal, &request).await
 }
 
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let header = header_value(headers, "authorization")?.trim();
+    let (scheme, token) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 pub(crate) async fn principal_from_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Principal, AppError> {
+    if extract_bearer_token(headers)
+        .is_some_and(crate::store_runtime_bridge::is_runtime_bridge_token)
+    {
+        return Err(AppError::unauthorized(
+            "runtime bridge token cannot access platform API routes",
+        ));
+    }
     let tenant_id = resolve_request_tenant_id(state, headers)?;
     if worker_token_authenticated(headers) {
         return Ok(Principal {
@@ -2773,6 +2790,7 @@ pub(crate) fn parse_roles_header(value: &str) -> Result<Vec<Role>, AppError> {
 pub(crate) enum ToolInvocationOrigin {
     ManualRoute,
     SessionLoop,
+    DelegatedBridge,
 }
 
 pub(crate) fn task_grant_requires_approval_commit_token(
@@ -3281,6 +3299,7 @@ pub(crate) async fn execute_tool_invocation(
     let result_origin = match origin {
         ToolInvocationOrigin::ManualRoute => "manual",
         ToolInvocationOrigin::SessionLoop => "session_loop",
+        ToolInvocationOrigin::DelegatedBridge => "delegated_bridge",
     };
     let result_event = state
         .commit_tool_invocation_result(tool_call.id, status, result.clone(), result_origin)

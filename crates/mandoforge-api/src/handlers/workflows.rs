@@ -664,6 +664,9 @@ async fn cancel_workflow_run(
         .unwrap_or_else(|| "cancelled by operator".to_string());
     let (updated, newly_cancelled, has_running_step) =
         state.request_workflow_run_cancellation(id).await?;
+    let revoked_bridge_tokens = state
+        .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
+        .await?;
     if newly_cancelled {
         state
             .close_active_task_grants_for_workflow_run(updated.id, "cancelled")
@@ -716,6 +719,7 @@ async fn cancel_workflow_run(
                     "reason": reason,
                     "requested_by": principal.subject_id,
                     "has_running_step": has_running_step,
+                    "revoked_bridge_tokens": revoked_bridge_tokens,
                     "remote_interrupt_state": remote_interrupt_state,
                 }),
             )
@@ -735,6 +739,7 @@ async fn cancel_workflow_run(
                     "reason": reason,
                     "requested_by": principal.subject_id,
                     "has_running_step": has_running_step,
+                    "revoked_bridge_tokens": revoked_bridge_tokens,
                     "remote_interrupt_state": remote_interrupt_state,
                 }),
             ))

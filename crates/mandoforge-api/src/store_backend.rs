@@ -12,12 +12,12 @@ use crate::{
     McpServerRecord, Membership, MemoryWritebackCandidate, Organization, PolicyRevision, Project,
     ProjectGitHubBinding, ProviderAccess, ProviderRecord, RemoteComputer, RemoteComputerAttachment,
     RemoteComputerJobAssignment, RemoteComputerLease, RemoteComputerSidecarHeartbeat,
-    RemoteComputerStateLock, SecretRecord, SemanticLink, SemanticObject, SemanticSource, Session,
-    SessionEvent, SessionLoopJob, SessionThread, Squad, SquadMember, TaskGrant, Team,
-    TenantInvitation, ToolCall, UsageRollup, WorkItem, WorkItemActivityEntry, WorkItemAssignment,
-    WorkItemReview, WorkflowDefinition, WorkflowPackBinding, WorkflowPackInstallation,
-    WorkflowPackProfileAsset, WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun,
-    WorkflowTransition,
+    RemoteComputerStateLock, RuntimeBridgeToken, RuntimeDelegatedAction, SecretRecord,
+    SemanticLink, SemanticObject, SemanticSource, Session, SessionEvent, SessionLoopJob,
+    SessionThread, Squad, SquadMember, TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup,
+    WorkItem, WorkItemActivityEntry, WorkItemAssignment, WorkItemReview, WorkflowDefinition,
+    WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
+    WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun, WorkflowTransition,
 };
 
 #[derive(Default)]
@@ -87,6 +87,8 @@ pub(crate) struct MemoryStore {
     pub(crate) context_packets: HashMap<Uuid, ContextPacket>,
     pub(crate) memory_writeback_candidates: HashMap<Uuid, MemoryWritebackCandidate>,
     pub(crate) project_github_bindings: HashMap<Uuid, ProjectGitHubBinding>,
+    pub(crate) runtime_bridge_tokens: HashMap<Uuid, RuntimeBridgeToken>,
+    pub(crate) runtime_delegated_actions: HashMap<Uuid, RuntimeDelegatedAction>,
 }
 
 #[derive(Clone)]

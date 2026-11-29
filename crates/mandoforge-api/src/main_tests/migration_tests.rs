@@ -82,6 +82,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0082_ontology_onboarding_source_datasets.sql"));
     assert!(names.contains(&"0083_runtime_adapter_delegation_state.sql"));
     assert!(names.contains(&"0084_drop_legacy_ontology_engine.sql"));
+    assert!(names.contains(&"0085_runtime_bridge_and_delegation_actions.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -121,6 +122,21 @@ fn runtime_adapter_delegation_state_migration_constrains_status_and_adds_step_co
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS runtime_event_cursor TEXT"));
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS resume_after_event_seq BIGINT"));
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS active_attempt_id UUID"));
+}
+
+#[test]
+fn runtime_bridge_migration_creates_rls_and_delegated_wakeup_guard() {
+    let migration =
+        include_str!("../../../../db/migrations/0085_runtime_bridge_and_delegation_actions.sql");
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS runtime_bridge_tokens"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS runtime_delegated_actions"));
+    assert!(migration.contains("UNIQUE (tenant_id, session_id, idempotency_key)"));
+    assert!(migration.contains("CHECK (action_kind IN ('tool', 'subgrant'))"));
+    assert!(migration.contains("tenant_isolation_runtime_bridge_tokens"));
+    assert!(migration.contains("tenant_isolation_runtime_delegated_actions"));
+    assert!(migration.contains("NEW.payload ->> 'origin' = 'delegated_bridge'"));
+    assert!(migration.contains("delegation_status = 'resumable'"));
+    assert!(migration.contains("status = 'outcome_unknown'"));
 }
 
 #[test]
@@ -1216,6 +1232,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0054_workflow_pack_bindings.sql"),
         include_str!("../../../../db/migrations/0056_workflow_pack_runtime_objects.sql"),
         include_str!("../../../../db/migrations/0066_workflow_schedules.sql"),
+        include_str!("../../../../db/migrations/0085_runtime_bridge_and_delegation_actions.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

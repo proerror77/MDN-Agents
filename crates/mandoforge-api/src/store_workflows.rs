@@ -692,7 +692,7 @@ impl AppState {
                 let mut store = inner.write().await;
                 let has_active_running_step = store.workflow_step_runs.values().any(|step| {
                     step.workflow_run_id == id
-                        && step.status == "running"
+                        && matches!(step.status.as_str(), "running" | "waiting_approval")
                         && step
                             .lease_expires_at
                             .is_some_and(|expires_at| expires_at > now)
@@ -723,12 +723,14 @@ impl AppState {
                 for step in store.workflow_step_runs.values_mut() {
                     if step.workflow_run_id == id
                         && (matches!(step.status.as_str(), "queued" | "scheduled")
-                            || (step.status == "running"
+                            || (matches!(step.status.as_str(), "running" | "waiting_approval")
                                 && step
                                     .lease_expires_at
                                     .is_none_or(|expires_at| expires_at <= now)))
                     {
                         step.status = "cancelled".to_string();
+                        step.claimed_by_worker = None;
+                        step.claim_owner_version = 0;
                         step.lease_expires_at = None;
                         step.completed_at = Some(now);
                         step.updated_at = now;
@@ -758,7 +760,7 @@ impl AppState {
                         FROM workflow_step_runs
                         WHERE tenant_id = $1
                           AND workflow_run_id = $2
-                          AND status = 'running'
+                          AND status IN ('running', 'waiting_approval')
                           AND lease_expires_at IS NOT NULL
                           AND lease_expires_at > $3
                     )",
@@ -804,11 +806,16 @@ impl AppState {
                     .await?;
                 sqlx::query(
                     "UPDATE workflow_step_runs
-                     SET status = 'cancelled', lease_expires_at = NULL, completed_at = $3, updated_at = $3
+                     SET status = 'cancelled',
+                         claimed_by_worker = NULL,
+                         claim_owner_version = 0,
+                         lease_expires_at = NULL,
+                         completed_at = $3,
+                         updated_at = $3
                      WHERE tenant_id = $1
                        AND workflow_run_id = $2
                        AND (status IN ('queued', 'scheduled')
-                         OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= $3)))",
+                         OR (status IN ('running', 'waiting_approval') AND (lease_expires_at IS NULL OR lease_expires_at <= $3)))",
                 )
                 .bind(tenant_id)
                 .bind(id)
@@ -839,7 +846,7 @@ impl AppState {
                     .workflow_step_runs
                     .get_mut(&step_id)
                     .filter(|step| {
-                        step.status == "running"
+                        matches!(step.status.as_str(), "running" | "waiting_approval")
                             && step.claimed_by_worker.as_deref() == Some(worker_id)
                             && step.claim_owner_version == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
                     })
@@ -868,7 +875,7 @@ impl AppState {
                          resume_after_event_seq = COALESCE($7, resume_after_event_seq),
                          updated_at = $8
                      WHERE tenant_id = $1 AND id = $2
-                       AND status = 'running'
+                       AND status IN ('running', 'waiting_approval')
                        AND claimed_by_worker = $3
                        AND claim_owner_version = $9
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
@@ -887,6 +894,437 @@ impl AppState {
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
                 workflow_step_run_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn mark_delegated_step_waiting_approval_from_bridge(
+        &self,
+        step_id: uuid::Uuid,
+        attempt_id: uuid::Uuid,
+        resume_after_event_seq: i64,
+        approval_id: uuid::Uuid,
+        tool_call_id: uuid::Uuid,
+    ) -> Result<WorkflowStepRun, AppError> {
+        let now = chrono::Utc::now();
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let step = store
+                    .workflow_step_runs
+                    .get_mut(&step_id)
+                    .filter(|step| {
+                        matches!(step.status.as_str(), "running" | "waiting_approval")
+                            && step.active_attempt_id == Some(attempt_id)
+                    })
+                    .ok_or_else(|| {
+                        AppError::forbidden(
+                            "delegated step is no longer active for this bridge attempt",
+                        )
+                    })?;
+                step.status = "waiting_approval".to_string();
+                step.resume_after_event_seq = Some(
+                    step.resume_after_event_seq
+                        .map_or(resume_after_event_seq, |prev| {
+                            prev.min(resume_after_event_seq)
+                        }),
+                );
+                if !step.approval_ids.contains(&approval_id) {
+                    step.approval_ids.push(approval_id);
+                }
+                if !step.tool_call_ids.contains(&tool_call_id) {
+                    step.tool_call_ids.push(tool_call_id);
+                }
+                step.updated_at = now;
+                let workflow_run_id = step.workflow_run_id;
+                let updated_step = step.clone();
+                if let Some(run) = store.workflow_runs.get_mut(&workflow_run_id)
+                    && !matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
+                {
+                    run.delegation_status = Some("waiting_approval".to_string());
+                    run.updated_at = now;
+                }
+                Ok(updated_step)
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let select_sql = format!(
+                    "SELECT {WORKFLOW_STEP_RUN_COLUMNS}
+                     FROM workflow_step_runs
+                     WHERE tenant_id = $1 AND id = $2
+                       AND status IN ('running', 'waiting_approval')
+                       AND active_attempt_id = $3
+                     FOR UPDATE"
+                );
+                let row = sqlx::query(&select_sql)
+                    .bind(tenant_id)
+                    .bind(step_id)
+                    .bind(attempt_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::forbidden(
+                            "delegated step is no longer active for this bridge attempt",
+                        )
+                    })?;
+                let mut step = workflow_step_run_from_row(row)?;
+                step.status = "waiting_approval".to_string();
+                step.resume_after_event_seq = Some(
+                    step.resume_after_event_seq
+                        .map_or(resume_after_event_seq, |prev| {
+                            prev.min(resume_after_event_seq)
+                        }),
+                );
+                if !step.approval_ids.contains(&approval_id) {
+                    step.approval_ids.push(approval_id);
+                }
+                if !step.tool_call_ids.contains(&tool_call_id) {
+                    step.tool_call_ids.push(tool_call_id);
+                }
+                let update_sql = format!(
+                    "UPDATE workflow_step_runs
+                     SET status = 'waiting_approval',
+                         resume_after_event_seq = $3,
+                         approval_ids = $4,
+                         tool_call_ids = $5,
+                         updated_at = $6
+                     WHERE tenant_id = $1 AND id = $2
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let updated_row = sqlx::query(&update_sql)
+                    .bind(tenant_id)
+                    .bind(step_id)
+                    .bind(step.resume_after_event_seq)
+                    .bind(serde_json::to_value(&step.approval_ids)?)
+                    .bind(serde_json::to_value(&step.tool_call_ids)?)
+                    .bind(now)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let updated_step = workflow_step_run_from_row(updated_row)?;
+                sqlx::query(
+                    "UPDATE workflow_runs
+                     SET delegation_status = 'waiting_approval', updated_at = $3
+                     WHERE tenant_id = $1 AND id = $2
+                       AND status NOT IN ('completed', 'failed', 'cancelled')",
+                )
+                .bind(tenant_id)
+                .bind(updated_step.workflow_run_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(updated_step)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn park_workflow_step_for_approval(
+        &self,
+        step_id: uuid::Uuid,
+        worker_id: &str,
+        attempt_id: uuid::Uuid,
+        resume_after_event_seq: i64,
+        external_run_ref: Option<String>,
+        runtime_event_cursor: Option<String>,
+        output_payload: serde_json::Value,
+    ) -> Result<WorkflowStepRun, AppError> {
+        let now = chrono::Utc::now();
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let step = store
+                    .workflow_step_runs
+                    .get_mut(&step_id)
+                    .filter(|step| {
+                        matches!(step.status.as_str(), "running" | "waiting_approval")
+                            && step.claimed_by_worker.as_deref() == Some(worker_id)
+                            && step.claim_owner_version == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
+                    })
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                step.status = "waiting_approval".to_string();
+                step.claimed_by_worker = None;
+                step.claim_owner_version = 0;
+                step.lease_expires_at = None;
+                step.active_attempt_id = Some(attempt_id);
+                step.external_run_ref = external_run_ref.or_else(|| step.external_run_ref.clone());
+                step.runtime_event_cursor =
+                    runtime_event_cursor.or_else(|| step.runtime_event_cursor.clone());
+                step.resume_after_event_seq = Some(
+                    step.resume_after_event_seq
+                        .map_or(resume_after_event_seq, |prev| {
+                            prev.min(resume_after_event_seq)
+                        }),
+                );
+                step.output_payload = output_payload;
+                step.updated_at = now;
+                let workflow_run_id = step.workflow_run_id;
+                let updated_step = step.clone();
+                if let Some(run) = store.workflow_runs.get_mut(&workflow_run_id)
+                    && !matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
+                {
+                    run.delegation_status = Some("waiting_approval".to_string());
+                    if let Some(ref ext) = updated_step.external_run_ref {
+                        run.external_run_ref = Some(ext.clone());
+                    }
+                    if let Some(ref cur) = updated_step.runtime_event_cursor {
+                        run.runtime_event_cursor = Some(cur.clone());
+                    }
+                    run.updated_at = now;
+                }
+                Ok(updated_step)
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let sql = format!(
+                    "UPDATE workflow_step_runs
+                     SET status = 'waiting_approval',
+                         claimed_by_worker = NULL,
+                         claim_owner_version = 0,
+                         lease_expires_at = NULL,
+                         active_attempt_id = $4,
+                         external_run_ref = COALESCE($5, external_run_ref),
+                         runtime_event_cursor = COALESCE($6, runtime_event_cursor),
+                         resume_after_event_seq = LEAST(COALESCE(resume_after_event_seq, $7), $7),
+                         output_payload = $8,
+                         updated_at = $9
+                     WHERE tenant_id = $1 AND id = $2
+                       AND status IN ('running', 'waiting_approval')
+                       AND claimed_by_worker = $3
+                       AND claim_owner_version = $10
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(step_id)
+                    .bind(worker_id)
+                    .bind(attempt_id)
+                    .bind(&external_run_ref)
+                    .bind(&runtime_event_cursor)
+                    .bind(resume_after_event_seq)
+                    .bind(output_payload)
+                    .bind(now)
+                    .bind(crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                let updated_step = workflow_step_run_from_row(row)?;
+                sqlx::query(
+                    "UPDATE workflow_runs
+                     SET delegation_status = 'waiting_approval',
+                         external_run_ref = COALESCE($3, external_run_ref),
+                         runtime_event_cursor = COALESCE($4, runtime_event_cursor),
+                         updated_at = $5
+                     WHERE tenant_id = $1 AND id = $2
+                       AND status NOT IN ('completed', 'failed', 'cancelled')",
+                )
+                .bind(tenant_id)
+                .bind(updated_step.workflow_run_id)
+                .bind(&updated_step.external_run_ref)
+                .bind(&updated_step.runtime_event_cursor)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(updated_step)
+            }
+        }
+    }
+
+    pub(crate) async fn delegated_runtime_step_for_session(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<Option<(WorkflowRun, WorkflowStepRun)>, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let mut matches: Vec<(WorkflowRun, WorkflowStepRun)> = store
+                    .workflow_step_runs
+                    .values()
+                    .filter_map(|step| {
+                        let run = store.workflow_runs.get(&step.workflow_run_id)?;
+                        if run.execution_strategy != "delegated_runtime"
+                            || matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
+                        {
+                            return None;
+                        }
+                        let effective_session_id =
+                            step.session_id.unwrap_or(run.primary_session_id);
+                        if effective_session_id != session_id {
+                            return None;
+                        }
+                        let owned = matches!(step.status.as_str(), "running" | "waiting_approval")
+                            || (step.status == "queued"
+                                && run.delegation_status.as_deref() == Some("resumable"));
+                        owned.then(|| (run.clone(), step.clone()))
+                    })
+                    .collect();
+                matches.sort_by_key(|(_, step)| std::cmp::Reverse(step.updated_at));
+                Ok(matches.into_iter().next())
+            }
+            StoreBackend::Postgres(pool) => {
+                let step_sql = "SELECT step.id, step.workflow_run_id, step.step_key, step.step_type, step.agent_id, step.agent_version_id, step.session_id, step.thread_id, step.handoff_id, step.task_grant_id, step.environment_id, step.status, step.input_payload, step.output_payload, step.artifact_ids, step.approval_ids, step.tool_call_ids, step.claimed_by_worker, step.claim_owner_version, step.lease_expires_at, step.context_packet_id, step.external_run_ref, step.runtime_event_cursor, step.resume_after_event_seq, step.active_attempt_id, step.started_at, step.completed_at, step.scheduled_at, step.created_at, step.updated_at
+                     FROM workflow_step_runs AS step
+                     JOIN workflow_runs AS run
+                       ON run.tenant_id = step.tenant_id
+                      AND run.id = step.workflow_run_id
+                     WHERE step.tenant_id = $1
+                       AND COALESCE(step.session_id, run.primary_session_id) = $2
+                       AND run.execution_strategy = 'delegated_runtime'
+                       AND run.status NOT IN ('completed', 'failed', 'cancelled')
+                       AND (
+                           step.status IN ('running', 'waiting_approval')
+                           OR (step.status = 'queued' AND run.delegation_status = 'resumable')
+                       )
+                     ORDER BY step.updated_at DESC
+                     LIMIT 1";
+                let Some(step_row) = sqlx::query(step_sql)
+                    .bind(tenant_id)
+                    .bind(session_id)
+                    .fetch_optional(pool)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let step = workflow_step_run_from_row(step_row)?;
+                let run = self.get_workflow_run(step.workflow_run_id).await?;
+                Ok(Some((run, step)))
+            }
+        }
+    }
+
+    pub(crate) async fn rearm_delegated_step_after_resolution(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<Option<WorkflowStepRun>, AppError> {
+        let Some((run, step)) = self.delegated_runtime_step_for_session(session_id).await? else {
+            return Ok(None);
+        };
+        if step.status != "waiting_approval" {
+            return Ok(None);
+        }
+        if matches!(
+            run.delegation_status.as_deref(),
+            Some("cancel_requested" | "cancelled" | "outcome_unknown")
+        ) {
+            return Ok(None);
+        }
+
+        let execution_jobs = self.execution_queue.list_for_session(session_id).await?;
+        if execution_jobs
+            .iter()
+            .any(|job| job.status == crate::ExecutionJobStatus::OutcomeUnknown)
+        {
+            let _ = self
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some("outcome_unknown".to_string()),
+                    None,
+                    None,
+                )
+                .await;
+            return Ok(None);
+        }
+        if execution_jobs.iter().any(|job| {
+            matches!(
+                job.status,
+                crate::ExecutionJobStatus::Queued
+                    | crate::ExecutionJobStatus::Running
+                    | crate::ExecutionJobStatus::Executing
+                    | crate::ExecutionJobStatus::Finalizing
+                    | crate::ExecutionJobStatus::CancelRequested
+            )
+        }) {
+            return Ok(None);
+        }
+
+        let approvals = self.list_approvals().await?;
+        if approvals
+            .iter()
+            .any(|approval| approval.session_id == session_id && approval.status == "pending")
+        {
+            return Ok(None);
+        }
+        let tool_calls = self.list_tool_calls(Some(session_id)).await?;
+        if tool_calls.iter().any(|call| {
+            matches!(
+                call.status.as_str(),
+                "waiting_approval" | "queued" | "running"
+            )
+        }) {
+            return Ok(None);
+        }
+
+        let now = chrono::Utc::now();
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let Some(stored_step) = store.workflow_step_runs.get_mut(&step.id) else {
+                    return Ok(None);
+                };
+                if stored_step.status != "waiting_approval" {
+                    return Ok(None);
+                }
+                stored_step.status = "queued".to_string();
+                stored_step.claimed_by_worker = None;
+                stored_step.claim_owner_version = 0;
+                stored_step.lease_expires_at = None;
+                stored_step.updated_at = now;
+                let rearmed = stored_step.clone();
+                if let Some(stored_run) = store.workflow_runs.get_mut(&run.id)
+                    && !matches!(
+                        stored_run.status.as_str(),
+                        "completed" | "failed" | "cancelled"
+                    )
+                    && stored_run.delegation_status.as_deref() == Some("waiting_approval")
+                {
+                    stored_run.delegation_status = Some("resumable".to_string());
+                    stored_run.updated_at = now;
+                }
+                Ok(Some(rearmed))
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let sql = format!(
+                    "UPDATE workflow_step_runs
+                     SET status = 'queued',
+                         claimed_by_worker = NULL,
+                         claim_owner_version = 0,
+                         lease_expires_at = NULL,
+                         updated_at = $3
+                     WHERE tenant_id = $1 AND id = $2
+                       AND status = 'waiting_approval'
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let Some(row) = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(step.id)
+                    .bind(now)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                else {
+                    tx.commit().await?;
+                    return Ok(None);
+                };
+                let rearmed = workflow_step_run_from_row(row)?;
+                sqlx::query(
+                    "UPDATE workflow_runs
+                     SET delegation_status = 'resumable', updated_at = $3
+                     WHERE tenant_id = $1 AND id = $2
+                       AND delegation_status = 'waiting_approval'
+                       AND status NOT IN ('completed', 'failed', 'cancelled')",
+                )
+                .bind(tenant_id)
+                .bind(run.id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(Some(rearmed))
             }
         }
     }

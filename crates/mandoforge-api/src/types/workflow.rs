@@ -632,3 +632,69 @@ pub(crate) struct CreateTaskGrant {
     #[serde(default)]
     pub(crate) immutable_args_hash: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RuntimeBridgeToken {
+    pub(crate) id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    #[serde(skip_serializing)]
+    pub(crate) token_hash: String,
+    pub(crate) workflow_run_id: Uuid,
+    pub(crate) workflow_step_run_id: Uuid,
+    pub(crate) session_id: Uuid,
+    pub(crate) task_grant_id: Uuid,
+    pub(crate) context_packet_id: Uuid,
+    pub(crate) parent_bridge_token_id: Option<Uuid>,
+    pub(crate) attempt_id: Uuid,
+    pub(crate) worker_id: String,
+    pub(crate) adapter_name: String,
+    pub(crate) allowed_surface: String,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) revoked_at: Option<DateTime<Utc>>,
+    pub(crate) revoked_reason: Option<String>,
+    pub(crate) last_used_at: Option<DateTime<Utc>>,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CreateRuntimeBridgeTokenInput {
+    pub(crate) workflow_run_id: Uuid,
+    pub(crate) workflow_step_run_id: Uuid,
+    pub(crate) session_id: Uuid,
+    pub(crate) task_grant_id: Uuid,
+    pub(crate) context_packet_id: Uuid,
+    pub(crate) parent_bridge_token_id: Option<Uuid>,
+    pub(crate) attempt_id: Uuid,
+    pub(crate) worker_id: String,
+    pub(crate) adapter_name: String,
+    pub(crate) allowed_surface: String,
+    pub(crate) ttl_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RuntimeDelegatedAction {
+    pub(crate) id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) workflow_run_id: Uuid,
+    pub(crate) workflow_step_run_id: Uuid,
+    pub(crate) session_id: Uuid,
+    pub(crate) attempt_id: Uuid,
+    pub(crate) idempotency_key: String,
+    pub(crate) action_kind: String,
+    pub(crate) tool_name: String,
+    pub(crate) tool_call_id: Option<Uuid>,
+    pub(crate) approval_id: Option<Uuid>,
+    pub(crate) status: String,
+    pub(crate) response_payload: Value,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuthenticatedRuntimeBridgeContext {
+    pub(crate) token: RuntimeBridgeToken,
+    pub(crate) workflow_run: WorkflowRun,
+    pub(crate) step: WorkflowStepRun,
+    pub(crate) task_grant: TaskGrant,
+    pub(crate) context_packet: ContextPacket,
+}
