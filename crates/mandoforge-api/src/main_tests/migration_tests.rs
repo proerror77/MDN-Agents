@@ -137,6 +137,8 @@ fn runtime_bridge_migration_creates_rls_and_delegated_wakeup_guard() {
     assert!(migration.contains("NEW.payload ->> 'origin' = 'delegated_bridge'"));
     assert!(migration.contains("delegation_status = 'resumable'"));
     assert!(migration.contains("status = 'outcome_unknown'"));
+    assert!(migration.contains("AND claimed_by_worker IS NULL"));
+    assert!(migration.contains("AND claim_owner_version = 0"));
 }
 
 #[test]

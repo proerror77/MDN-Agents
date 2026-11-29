@@ -1291,3 +1291,1045 @@ fi
     server_handle.abort();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn runtime_bridge_semantic_tools_inject_bound_context_packet_and_ignore_forged_id() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "repo_doc",
+                "source_uri": "repo://docs/finance-policy.md",
+                "display_name": "Finance Policy",
+                "metadata": {},
+                "freshness": {"state": "workspace_current"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let semantic_obj: SemanticObject = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-objects",
+            json!({
+                "source_id": source.id,
+                "object_type": "policy",
+                "object_key": "policy:finance-limit",
+                "title": "Finance spend policy",
+                "summary": "All spend above $1000 requires CFO approval.",
+                "content": {"limit_usd": 1000},
+                "semantic_scopes": {"domain": "finance"},
+                "provenance": {"source_ref": "docs/finance-policy.md"},
+                "trust_level": "human_verified",
+                "freshness": "current"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Bridge Semantic Agent {}", Uuid::new_v4()),
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["semantic_object.fetch", "semantic_object.search"],
+                "semantic_scopes": {"domain": "finance"},
+                "system_prompt": "Semantic bridge test"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Bridge semantic injection workflow",
+                "entrypoint": format!("bridge-sem-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "claude_code",
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "semantic_scopes": {"domain": "finance"},
+                        "memory_scope": {
+                            "mode": "snapshot_only",
+                            "allowed_scope_keys": [],
+                            "allowed_object_types": ["policy"],
+                            "allowed_source_types": [],
+                            "allowed_object_ids": [],
+                            "minimum_trust_level": "human_verified",
+                            "max_objects": 10,
+                            "approval_memory_allowed": false,
+                            "handoff_memory_allowed": false,
+                            "writeback_allowed": false
+                        },
+                        "tool_scope": {
+                            "read": ["semantic_object.fetch", "semantic_object.search"],
+                            "write": [],
+                            "external_write": []
+                        }
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": definition["id"], "input_payload": {}}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+    let session_id =
+        Uuid::parse_str(run["primary_session_id"].as_str().expect("session id")).expect("uuid");
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = Uuid::parse_str(steps[0]["id"].as_str().expect("step id")).expect("uuid");
+    let claimed: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/claim"),
+            json!({"agent_id": agent.id, "worker_id": "sem-worker", "lease_seconds": 600}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    let task_grant_id =
+        Uuid::parse_str(claimed["task_grant"]["id"].as_str().expect("grant id")).expect("uuid");
+    let context_packet_id =
+        Uuid::parse_str(claimed["context_packet"]["id"].as_str().expect("packet id"))
+            .expect("uuid");
+    let actual_owner = claimed["step"]["claimed_by_worker"]
+        .as_str()
+        .expect("owner")
+        .to_string();
+    let attempt_id = Uuid::new_v4();
+    state
+        .update_workflow_step_delegation_state(
+            step_id,
+            &actual_owner,
+            Some(attempt_id),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind attempt");
+    state
+        .update_workflow_run_delegation_state(run_id, Some("running".to_string()), None, None)
+        .await
+        .expect("mark running");
+    let (_, raw_token) = state
+        .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
+            workflow_run_id: run_id,
+            workflow_step_run_id: step_id,
+            session_id,
+            task_grant_id,
+            context_packet_id,
+            parent_bridge_token_id: None,
+            attempt_id,
+            worker_id: actual_owner,
+            adapter_name: "claude_code".to_string(),
+            allowed_surface: "mcp_bridge".to_string(),
+            ttl_seconds: 600,
+        })
+        .await
+        .expect("create token");
+    let auth_header = format!("Bearer {raw_token}");
+
+    // 1. forge_semantic_search succeeds WITHOUT caller supplying context_packet_id.
+    let (status, search_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "sem-search-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_semantic_search",
+                    "idempotency_key": "sem-search-1",
+                    "arguments": { "query": "CFO" }
+                }
+            }),
+            &[("authorization", &auth_header)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "search response: {search_body}");
+    assert_eq!(search_body["result"]["isError"], json!(false));
+    assert_eq!(
+        search_body["result"]["structuredContent"]["result"]["results"][0]["id"],
+        json!(semantic_obj.id)
+    );
+
+    // 2. forge_semantic_fetch ignores forged context_packet_id and injects token-bound context_packet_id.
+    let (status, fetch_body) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "sem-fetch-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_semantic_fetch",
+                    "idempotency_key": "sem-fetch-1",
+                    "arguments": {
+                        "context_packet_id": Uuid::new_v4(),
+                        "object_id": semantic_obj.id,
+                        "include_content": true
+                    }
+                }
+            }),
+            &[("authorization", &auth_header)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "fetch response: {fetch_body}");
+    assert_eq!(fetch_body["result"]["isError"], json!(false));
+    assert_eq!(
+        fetch_body["result"]["structuredContent"]["result"]["object"]["id"],
+        json!(semantic_obj.id)
+    );
+    assert_eq!(
+        fetch_body["result"]["structuredContent"]["result"]["object"]["content"]["limit_usd"],
+        json!(1000)
+    );
+}
+
+#[tokio::test]
+async fn runtime_bridge_subgrant_recompiles_narrowed_context_packet_for_child_scope() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "repo_doc",
+                "source_uri": "repo://docs/subgrant-scope.md",
+                "display_name": "Subgrant Scope Docs",
+                "metadata": {},
+                "freshness": {"state": "workspace_current"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let shared_policy: SemanticObject = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-objects",
+            json!({
+                "source_id": source.id,
+                "object_type": "policy",
+                "object_key": "policy:shared-finance",
+                "title": "Shared finance policy",
+                "summary": "Visible to parent and narrowed child.",
+                "content": {"tier": "shared"},
+                "semantic_scopes": {"domain": "finance"},
+                "provenance": {"source_ref": "docs/shared.md"},
+                "trust_level": "human_verified",
+                "freshness": "current"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let alpha_secret: SemanticObject = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-objects",
+            json!({
+                "source_id": source.id,
+                "object_type": "memory",
+                "object_key": "memory:project-alpha-secret",
+                "title": "Project Alpha restricted memo",
+                "summary": "Must NOT leak to narrowed child subgrant.",
+                "content": {"secret": "alpha-only"},
+                "semantic_scopes": {"domain": "finance", "project": "alpha"},
+                "provenance": {"source_ref": "docs/alpha.md"},
+                "trust_level": "human_verified",
+                "freshness": "current"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Bridge Subgrant Scope Agent {}", Uuid::new_v4()),
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["semantic_object.fetch", "semantic_object.search", "file.read"],
+                "semantic_scopes": {"domain": "finance", "project": "alpha"},
+                "system_prompt": "Subgrant context isolation"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Bridge subgrant context isolation",
+                "entrypoint": format!("bridge-sub-ctx-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "claude_code",
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "semantic_scopes": {"domain": "finance", "project": "alpha"},
+                        "memory_scope": {
+                            "mode": "snapshot_only",
+                            "allowed_scope_keys": [],
+                            "allowed_object_types": ["policy", "memory"],
+                            "allowed_source_types": [],
+                            "allowed_object_ids": [],
+                            "minimum_trust_level": "human_verified",
+                            "max_objects": 10,
+                            "approval_memory_allowed": false,
+                            "handoff_memory_allowed": false,
+                            "writeback_allowed": false
+                        },
+                        "tool_scope": {
+                            "read": ["semantic_object.fetch", "semantic_object.search", "file.read"],
+                            "write": [],
+                            "external_write": []
+                        }
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": definition["id"], "input_payload": {}}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+    let session_id =
+        Uuid::parse_str(run["primary_session_id"].as_str().expect("session id")).expect("uuid");
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = Uuid::parse_str(steps[0]["id"].as_str().expect("step id")).expect("uuid");
+    let claimed: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/claim"),
+            json!({"agent_id": agent.id, "worker_id": "sub-ctx-worker", "lease_seconds": 600}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    let parent_grant_id =
+        Uuid::parse_str(claimed["task_grant"]["id"].as_str().expect("grant id")).expect("uuid");
+    let parent_packet_id =
+        Uuid::parse_str(claimed["context_packet"]["id"].as_str().expect("packet id"))
+            .expect("uuid");
+    let actual_owner = claimed["step"]["claimed_by_worker"]
+        .as_str()
+        .expect("owner")
+        .to_string();
+    let attempt_id = Uuid::new_v4();
+    state
+        .update_workflow_step_delegation_state(
+            step_id,
+            &actual_owner,
+            Some(attempt_id),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind attempt");
+    state
+        .update_workflow_run_delegation_state(run_id, Some("running".to_string()), None, None)
+        .await
+        .expect("mark running");
+    let (_, parent_raw_token) = state
+        .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
+            workflow_run_id: run_id,
+            workflow_step_run_id: step_id,
+            session_id,
+            task_grant_id: parent_grant_id,
+            context_packet_id: parent_packet_id,
+            parent_bridge_token_id: None,
+            attempt_id,
+            worker_id: actual_owner,
+            adapter_name: "claude_code".to_string(),
+            allowed_surface: "mcp_bridge".to_string(),
+            ttl_seconds: 600,
+        })
+        .await
+        .expect("create parent token");
+    let parent_auth = format!("Bearer {parent_raw_token}");
+
+    // Parent context packet sees BOTH semantic objects.
+    let (status, parent_ctx) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "parent-ctx-1",
+                "method": "tools/call",
+                "params": {"name": "forge_context_read", "arguments": {}}
+            }),
+            &[("authorization", &parent_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let parent_objects =
+        parent_ctx["result"]["structuredContent"]["rendered_context"]["relevant_objects"]
+            .as_array()
+            .expect("parent relevant_objects");
+    assert_eq!(parent_objects.len(), 2, "parent should see both objects");
+
+    // Issue child subgrant narrowing BOTH semantic_scopes (dropping project=alpha) and memory_scope.
+    let (status, child_subgrant) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/v1/subgrants",
+            json!({
+                "idempotency_key": "narrow-ctx-child-1",
+                "objective": "Finance-only read",
+                "semantic_scopes": {"domain": "finance"},
+                "memory_scope": {
+                    "mode": "snapshot_only",
+                    "allowed_scope_keys": [],
+                    "allowed_object_types": ["policy"],
+                    "allowed_source_types": [],
+                    "allowed_object_ids": [],
+                    "minimum_trust_level": "human_verified",
+                    "max_objects": 10,
+                    "approval_memory_allowed": false,
+                    "handoff_memory_allowed": false,
+                    "writeback_allowed": false
+                },
+                "tool_scope": {"read": ["semantic_object.fetch"], "write": [], "external_write": []}
+            }),
+            &[("authorization", &parent_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "subgrant response: {child_subgrant}"
+    );
+    let child_packet_id = Uuid::parse_str(
+        child_subgrant["context_packet_id"]
+            .as_str()
+            .expect("child context_packet_id"),
+    )
+    .expect("uuid");
+    assert_ne!(
+        child_packet_id, parent_packet_id,
+        "child subgrant must compile and bind a distinct ContextPacket"
+    );
+    assert_eq!(
+        child_subgrant["task_grant"]["context_packet_id"],
+        json!(child_packet_id)
+    );
+    let child_raw_token = child_subgrant["bridge_token"]["token"]
+        .as_str()
+        .expect("child token");
+    let child_auth = format!("Bearer {child_raw_token}");
+
+    // Child forge_context_read MUST render ONLY the shared policy object, NOT alpha_secret!
+    let (status, child_ctx) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "child-ctx-1",
+                "method": "tools/call",
+                "params": {"name": "forge_context_read", "arguments": {}}
+            }),
+            &[("authorization", &child_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        child_ctx["result"]["structuredContent"]["context_packet_id"],
+        json!(child_packet_id)
+    );
+    let child_objects =
+        child_ctx["result"]["structuredContent"]["rendered_context"]["relevant_objects"]
+            .as_array()
+            .expect("child relevant_objects");
+    assert_eq!(
+        child_objects.len(),
+        1,
+        "child must see only 1 object: {child_objects:?}"
+    );
+    assert_eq!(child_objects[0]["id"], json!(shared_policy.id));
+    let child_fetchable =
+        child_ctx["result"]["structuredContent"]["rendered_context"]["fetchable_object_ids"]
+            .as_array()
+            .expect("child fetchable_object_ids");
+    assert_eq!(child_fetchable, &vec![json!(shared_policy.id)]);
+    assert!(
+        !child_ctx
+            .to_string()
+            .contains("Project Alpha restricted memo"),
+        "parent-only semantic object must not leak into child context"
+    );
+
+    // Child forge_semantic_fetch on alpha_secret MUST be rejected even if child guesses its ID.
+    let (status, denied_fetch) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "child-fetch-secret",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_semantic_fetch",
+                    "idempotency_key": "child-fetch-secret",
+                    "arguments": {"object_id": alpha_secret.id, "include_content": true}
+                }
+            }),
+            &[("authorization", &child_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        denied_fetch["result"]["isError"],
+        json!(true),
+        "child must not be able to fetch parent-only semantic object: {denied_fetch}"
+    );
+}
+
+#[tokio::test]
+async fn runtime_bridge_rearm_waits_for_worker_to_park_before_releasing_claim() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = setup_active_bridge_fixture(
+        vec!["file.write"],
+        json!({ "read": [], "write": ["file.write"], "external_write": [] }),
+        "normalized",
+    )
+    .await;
+    let auth_header = format!("Bearer {}", fixture.raw_token);
+
+    // 1. Harness calls approval-gated file.write via bridge while worker STILL holds claim.
+    let (status, body) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "early-approve-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_tool_file_write",
+                    "idempotency_key": "early-approve-write",
+                    "arguments": {"path": "early.txt", "content": "approved early"}
+                }
+            }),
+            &[("authorization", &auth_header)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["result"]["structuredContent"]["status"],
+        json!("approval_required")
+    );
+    let approval_id = body["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .expect("approval id");
+
+    // Step is waiting_approval, STILL leased by the running worker.
+    let step_before_approve = fixture
+        .state
+        .get_workflow_step_run(fixture.step_id)
+        .await
+        .expect("get step");
+    assert_eq!(step_before_approve.status, "waiting_approval");
+    assert_eq!(
+        step_before_approve.claimed_by_worker.as_deref(),
+        Some(fixture.worker_id.as_str())
+    );
+    assert_eq!(
+        step_before_approve.claim_owner_version,
+        WORKFLOW_STEP_CLAIM_OWNER_VERSION
+    );
+
+    // 2. Operator approves BEFORE original worker parks & releases claim!
+    let approved: Value = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/approvals/{approval_id}/approve"),
+            json!({}),
+            &[("x-mandoforge-roles", "approver")],
+        ),
+    )
+    .await;
+    assert_eq!(approved["status"], json!("approved"));
+
+    // Step MUST remain waiting_approval with original worker's claim intact (NOT stolen)!
+    let step_while_worker_still_active = fixture
+        .state
+        .get_workflow_step_run(fixture.step_id)
+        .await
+        .expect("get step after early approve");
+    assert_eq!(step_while_worker_still_active.status, "waiting_approval");
+    assert_eq!(
+        step_while_worker_still_active.claimed_by_worker.as_deref(),
+        Some(fixture.worker_id.as_str()),
+        "early approval must NOT clear claimed_by_worker while original worker still holds lease"
+    );
+    assert_eq!(
+        step_while_worker_still_active.claim_owner_version,
+        WORKFLOW_STEP_CLAIM_OWNER_VERSION
+    );
+
+    // 3. Original worker now finishes exiting, parks cleanly, and invokes race-safe rearm.
+    let parked = fixture
+        .state
+        .park_workflow_step_for_approval(
+            fixture.step_id,
+            &fixture.worker_id,
+            fixture.attempt_id,
+            step_while_worker_still_active
+                .resume_after_event_seq
+                .unwrap_or(0),
+            Some("ext-early-1".to_string()),
+            Some("cursor-early-1".to_string()),
+            json!({"parked": true}),
+        )
+        .await
+        .expect("original worker parking must succeed without claim theft");
+    assert_eq!(parked.status, "waiting_approval");
+    assert!(parked.claimed_by_worker.is_none());
+    assert_eq!(parked.claim_owner_version, 0);
+
+    let rearmed = fixture
+        .state
+        .rearm_delegated_step_after_resolution(fixture.session_id)
+        .await
+        .expect("rearm after park")
+        .expect("step should immediately rearm once claim is released");
+    assert_eq!(rearmed.status, "queued");
+    assert!(rearmed.claimed_by_worker.is_none());
+    let run = fixture
+        .state
+        .get_workflow_run(fixture.run_id)
+        .await
+        .expect("get run");
+    assert_eq!(run.delegation_status.as_deref(), Some("resumable"));
+}
+
+#[tokio::test]
+async fn runtime_bridge_explicit_approval_request_tool_suspends_delegated_step() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = setup_active_bridge_fixture(
+        vec!["approval.request", "file.write"],
+        json!({ "read": [], "write": ["approval.request", "file.write"], "external_write": [] }),
+        "normalized",
+    )
+    .await;
+    let auth_header = format!("Bearer {}", fixture.raw_token);
+
+    let (status, body) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "explicit-approval-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_tool_approval_request",
+                    "idempotency_key": "explicit-approval-req",
+                    "arguments": {
+                        "action": "publish_report",
+                        "risk_level": "high",
+                        "reason": "Need human sign-off before publishing",
+                        "evidence": {"draft": "v1"}
+                    }
+                }
+            }),
+            &[("authorization", &auth_header)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "response: {body}");
+    assert_eq!(body["result"]["isError"], json!(false));
+    let structured = &body["result"]["structuredContent"];
+    assert_eq!(structured["status"], json!("approval_required"));
+    assert_eq!(structured["tool_status"], json!("approval_requested"));
+    assert_eq!(
+        structured["action_directive"],
+        json!("suspend_and_await_resume")
+    );
+    let approval_id =
+        Uuid::parse_str(structured["approval_id"].as_str().expect("approval_id")).expect("uuid");
+    let tool_call_id =
+        Uuid::parse_str(structured["tool_call_id"].as_str().expect("tool_call_id")).expect("uuid");
+
+    let step = fixture
+        .state
+        .get_workflow_step_run(fixture.step_id)
+        .await
+        .expect("get step");
+    assert_eq!(step.status, "waiting_approval");
+    assert!(step.approval_ids.contains(&approval_id));
+    assert!(step.tool_call_ids.contains(&tool_call_id));
+
+    // Subsequent write calls MUST be blocked with 409 Conflict while waiting_approval.
+    let (write_status, _) = request_value(
+        fixture.app,
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "blocked-write-after-explicit-approval",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_tool_file_write",
+                    "idempotency_key": "blocked-write-after-explicit-approval",
+                    "arguments": {"path": "blocked.txt", "content": "nope"}
+                }
+            }),
+            &[("authorization", &auth_header)],
+        ),
+    )
+    .await;
+    assert_eq!(write_status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn runtime_bridge_sequential_tool_calls_bind_exact_executed_tool_call_id() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = setup_active_bridge_fixture(
+        vec!["file.read"],
+        json!({ "read": ["file.read"], "write": [], "external_write": [] }),
+        "normalized",
+    )
+    .await;
+    let session_dir = fixture
+        .state
+        .workspace_root
+        .join(fixture.session_id.to_string());
+    fs::create_dir_all(&session_dir).expect("create session dir");
+    fs::write(session_dir.join("a.txt"), "alpha").expect("write a.txt");
+    fs::write(session_dir.join("b.txt"), "beta").expect("write b.txt");
+    let auth_header = format!("Bearer {}", fixture.raw_token);
+
+    let (status1, body1) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "seq-read-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_tool_file_read",
+                    "idempotency_key": "seq-read-1",
+                    "arguments": {"path": "a.txt"}
+                }
+            }),
+            &[("authorization", &auth_header)],
+        ),
+    )
+    .await;
+    assert_eq!(status1, StatusCode::OK);
+    let tc1 = Uuid::parse_str(
+        body1["result"]["structuredContent"]["tool_call_id"]
+            .as_str()
+            .expect("first tool_call_id"),
+    )
+    .expect("uuid");
+
+    let (status2, body2) = request_value(
+        fixture.app,
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "seq-read-2",
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_tool_file_read",
+                    "idempotency_key": "seq-read-2",
+                    "arguments": {"path": "b.txt"}
+                }
+            }),
+            &[("authorization", &auth_header)],
+        ),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    let tc2 = Uuid::parse_str(
+        body2["result"]["structuredContent"]["tool_call_id"]
+            .as_str()
+            .expect("second tool_call_id"),
+    )
+    .expect("uuid");
+
+    assert_ne!(
+        tc1, tc2,
+        "second sequential tool call must bind to its own tool_call_id, not the first"
+    );
+    let tool_calls = fixture
+        .state
+        .list_tool_calls(Some(fixture.session_id))
+        .await
+        .expect("list tool calls");
+    let first_call = tool_calls.iter().find(|c| c.id == tc1).expect("find tc1");
+    let second_call = tool_calls.iter().find(|c| c.id == tc2).expect("find tc2");
+    assert_eq!(first_call.args["path"], json!("a.txt"));
+    assert_eq!(second_call.args["path"], json!("b.txt"));
+}
+
+#[tokio::test]
+async fn runtime_bridge_worker_spawns_ephemeral_loopback_bridge_when_url_unset() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _unset_bridge = EnvVarGuard::remove("MANDOFORGE_BRIDGE_BASE_URL");
+    let _unset_public = EnvVarGuard::remove("MANDOFORGE_PUBLIC_BASE_URL");
+
+    let dir = test_workspace_root().join(format!("mf-ephemeral-bridge-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let capture_file = dir.join("bridge_probe.json");
+    let script_path = dir.join("mock-ephemeral-claude.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, urllib.request
+
+mcp_url = os.environ["MANDOFORGE_BRIDGE_MCP_URL"]
+token = os.environ["MANDOFORGE_BRIDGE_TOKEN"]
+req = urllib.request.Request(
+    mcp_url,
+    data=json.dumps({{
+        "jsonrpc": "2.0",
+        "id": "ephemeral-ctx-1",
+        "method": "tools/call",
+        "params": {{"name": "forge_context_read", "arguments": {{}}}}
+    }}).encode("utf-8"),
+    headers={{
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {{token}}",
+    }},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    body = json.loads(resp.read().decode("utf-8"))
+with open({capture:?}, "w") as fh:
+    json.dump({{"mcp_url": mcp_url, "context_packet_id": body["result"]["structuredContent"]["context_packet_id"]}}, fh)
+print(json.dumps({{"type": "result", "subtype": "success", "session_id": "ephemeral-worker-1", "result": "ephemeral bridge reached"}}), flush=True)
+"#,
+        capture = capture_file.to_string_lossy(),
+    );
+    fs::write(&script_path, script).expect("write fake claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake claude");
+    }
+
+    let _allow = EnvVarGuard::set("MANDOFORGE_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+    let _profiles = EnvVarGuard::set("MANDOFORGE_AGENT_CLI_ALLOWED_PROFILES", "claude_code");
+    let _cmd = EnvVarGuard::set(
+        "MANDOFORGE_AGENT_CLI_CLAUDE_CODE_COMMAND",
+        script_path.to_str().expect("utf8 path"),
+    );
+    let _args = EnvVarGuard::remove("MANDOFORGE_AGENT_CLI_CLAUDE_CODE_ARGS");
+
+    // Simulate a Worker process (no external mandoforge-api server running on 127.0.0.1:8787).
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = ProcessRole::Worker;
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Worker Ephemeral Bridge Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read"],
+                "system_prompt": "Worker ephemeral bridge test"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Worker Ephemeral Bridge Workflow",
+                "entrypoint": format!("worker-ephemeral-{}", Uuid::new_v4()),
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "claude_code",
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "tool_scope": {"read": ["file.read"], "write": [], "external_write": []}
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": definition["id"], "input_payload": {"goal": "probe"}}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = steps[0]["id"].as_str().expect("step id");
+
+    let run_resp: Value = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/run"),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "k8s-worker-1",
+                "lease_seconds": 600
+            }),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(run_resp["step"]["status"], json!("completed"));
+
+    let probe: Value =
+        serde_json::from_str(&fs::read_to_string(&capture_file).expect("read capture"))
+            .expect("parse capture");
+    let mcp_url = probe["mcp_url"].as_str().expect("mcp_url");
+    assert!(
+        mcp_url.starts_with("http://127.0.0.1:") && mcp_url.ends_with("/api/runtime-bridge/mcp"),
+        "expected ephemeral loopback bridge URL, got: {mcp_url}"
+    );
+    assert_ne!(
+        mcp_url, "http://127.0.0.1:8787/api/runtime-bridge/mcp",
+        "must not fall back to unreachable default 127.0.0.1:8787"
+    );
+    assert_eq!(probe["context_packet_id"], run_resp["context_packet"]["id"]);
+
+    // Ephemeral listener must shut down cleanly after attempt finishes.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let client = reqwest::Client::new();
+    let after_exit = client.post(mcp_url).json(&json!({})).send().await;
+    assert!(
+        after_exit.is_err(),
+        "ephemeral loopback bridge listener should be closed after step finishes"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

@@ -186,15 +186,19 @@ BEGIN
                     updated_at = NOW()
                 WHERE tenant_id = NEW.tenant_id
                   AND id = delegated_step_id
-                  AND status = 'waiting_approval';
+                  AND status = 'waiting_approval'
+                  AND claimed_by_worker IS NULL
+                  AND claim_owner_version = 0;
 
-                UPDATE workflow_runs
-                SET delegation_status = 'resumable',
-                    updated_at = NOW()
-                WHERE tenant_id = NEW.tenant_id
-                  AND id = delegated_run_id
-                  AND delegation_status = 'waiting_approval'
-                  AND status NOT IN ('completed', 'failed', 'cancelled');
+                IF FOUND THEN
+                    UPDATE workflow_runs
+                    SET delegation_status = 'resumable',
+                        updated_at = NOW()
+                    WHERE tenant_id = NEW.tenant_id
+                      AND id = delegated_run_id
+                      AND delegation_status = 'waiting_approval'
+                      AND status NOT IN ('completed', 'failed', 'cancelled');
+                END IF;
             END IF;
         END IF;
         RETURN NEW;

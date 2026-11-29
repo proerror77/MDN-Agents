@@ -415,6 +415,32 @@ pub(crate) async fn generate_and_persist_context_packet(
     session_id: Uuid,
 ) -> Result<ContextPacket, AppError> {
     let packet = build_context_packet(state, session_id).await?;
+    persist_generated_context_packet(state, session_id, packet).await
+}
+
+pub(crate) async fn generate_and_persist_context_packet_for_task_grant(
+    state: &AppState,
+    session_id: Uuid,
+    run: WorkflowRun,
+    grant: TaskGrant,
+    parent_packet: &ContextPacket,
+    semantic_scopes_narrowed: bool,
+) -> Result<ContextPacket, AppError> {
+    let packet = build_context_packet_for_task_grant(
+        state,
+        session_id,
+        Some((run, grant)),
+        Some((parent_packet, semantic_scopes_narrowed)),
+    )
+    .await?;
+    persist_generated_context_packet(state, session_id, packet).await
+}
+
+async fn persist_generated_context_packet(
+    state: &AppState,
+    session_id: Uuid,
+    packet: ContextPacket,
+) -> Result<ContextPacket, AppError> {
     let packet = state.create_context_packet(packet).await?;
     let event_details = context_packet_replay_details(&packet);
     state

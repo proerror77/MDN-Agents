@@ -1111,12 +1111,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     let _ = state
         .revoke_runtime_bridge_tokens_for_step(claim_step.id, "new_attempt_claimed")
         .await;
-    let bridge_base_url = std::env::var("MANDOFORGE_BRIDGE_BASE_URL")
-        .ok()
-        .or_else(|| std::env::var("MANDOFORGE_PUBLIC_BASE_URL").ok())
-        .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
+    let (bridge_base_url, _ephemeral_bridge_guard) =
+        resolve_or_spawn_bridge_base_url(state).await?;
     let bridge_ttl_seconds = capability_contract
         .timeout_seconds
         .unwrap_or(600)
@@ -2003,6 +1999,77 @@ async fn complete_delegated_runtime_waiting_approval(
         session,
         session_loop_job: completed_job,
     }))
+}
+
+struct EphemeralBridgeServerGuard {
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for EphemeralBridgeServerGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.handle.abort();
+    }
+}
+
+/// Resolve the configured Forge Governance Bridge base URL, or spawn an ephemeral
+/// loopback-only bridge listener (`127.0.0.1:0`) exposing ONLY `/api/runtime-bridge/*`
+/// scoped to the active step's tenant. This guarantees delegated local CLI harnesses in
+/// worker deployments (including Kubernetes workers whose NetworkPolicy intentionally
+/// restricts egress to Postgres, OTel, and DNS) always receive a live, reachable,
+/// bridge-only endpoint without exposing any platform `/api/*` routes.
+async fn resolve_or_spawn_bridge_base_url(
+    state: &AppState,
+) -> Result<(String, Option<EphemeralBridgeServerGuard>), AppError> {
+    if let Some(configured) = std::env::var("MANDOFORGE_BRIDGE_BASE_URL")
+        .ok()
+        .or_else(|| std::env::var("MANDOFORGE_PUBLIC_BASE_URL").ok())
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return Ok((configured, None));
+    }
+
+    let attempt_tenant_id = state.current_tenant_id();
+    let bridge_router = handlers::runtime_bridge::router()
+        .route_layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                crate::request_auth::scope_request_tenant_id(attempt_tenant_id, next.run(request))
+                    .await
+            },
+        ))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| {
+            AppError::bad_request(format!(
+                "failed to bind ephemeral loopback runtime bridge listener: {error}"
+            ))
+        })?;
+    let local_addr = listener.local_addr().map_err(|error| {
+        AppError::bad_request(format!(
+            "failed to read ephemeral runtime bridge address: {error}"
+        ))
+    })?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, bridge_router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    Ok((
+        format!("http://{local_addr}"),
+        Some(EphemeralBridgeServerGuard {
+            shutdown_tx: Some(shutdown_tx),
+            handle,
+        }),
+    ))
 }
 
 async fn collect_inbound_delta_events(

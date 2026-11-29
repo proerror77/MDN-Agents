@@ -1207,7 +1207,10 @@ impl AppState {
         let Some((run, step)) = self.delegated_runtime_step_for_session(session_id).await? else {
             return Ok(None);
         };
-        if step.status != "waiting_approval" {
+        if step.status != "waiting_approval"
+            || step.claimed_by_worker.is_some()
+            || step.claim_owner_version != 0
+        {
             return Ok(None);
         }
         if matches!(
@@ -1270,7 +1273,10 @@ impl AppState {
                 let Some(stored_step) = store.workflow_step_runs.get_mut(&step.id) else {
                     return Ok(None);
                 };
-                if stored_step.status != "waiting_approval" {
+                if stored_step.status != "waiting_approval"
+                    || stored_step.claimed_by_worker.is_some()
+                    || stored_step.claim_owner_version != 0
+                {
                     return Ok(None);
                 }
                 stored_step.status = "queued".to_string();
@@ -1302,6 +1308,8 @@ impl AppState {
                          updated_at = $3
                      WHERE tenant_id = $1 AND id = $2
                        AND status = 'waiting_approval'
+                       AND claimed_by_worker IS NULL
+                       AND claim_owner_version = 0
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
                 );
                 let Some(row) = sqlx::query(&sql)

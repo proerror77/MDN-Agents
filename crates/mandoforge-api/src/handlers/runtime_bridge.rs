@@ -9,12 +9,13 @@ use crate::{
     ExecuteTool, RenderContextPacketRequest, RuntimeDelegatedAction, TaskGrant,
     ToolInvocationOrigin,
     context_packet_runtime::{
-        execute_tool_invocation, extract_bearer_token, render_execution_context_for_packet,
+        execute_tool_invocation_with_id, extract_bearer_token, render_execution_context_for_packet,
     },
     execution::redact_runtime_adapter_event,
     new_audit_log,
     policy::agent_version_tool_enabled,
     runtime_adapter::{EventIngestionPolicy, RuntimeAdapterLogMode},
+    semantic_synthesis_runtime::generate_and_persist_context_packet_for_task_grant,
     store_runtime_bridge::is_runtime_bridge_token,
     workflow_task_grants::task_grant_allows_tool,
 };
@@ -455,6 +456,7 @@ async fn execute_bridge_subgrant(
         (None, req_exp) => req_exp,
     };
 
+    let semantic_scopes_narrowed = req.semantic_scopes.is_some();
     let child_grant = TaskGrant {
         id: Uuid::new_v4(),
         workflow_run_id: parent.workflow_run_id,
@@ -497,7 +499,7 @@ async fn execute_bridge_subgrant(
         external_effects: req
             .external_effects
             .unwrap_or_else(|| parent.external_effects.clone()),
-        context_packet_id: Some(auth.token.context_packet_id),
+        context_packet_id: None,
         policy_revision_id: parent.policy_revision_id,
         immutable_args_hash: None,
         audit_trace_id: parent.audit_trace_id,
@@ -507,6 +509,18 @@ async fn execute_bridge_subgrant(
 
     let created_grant = state
         .create_subgrant_for_bridge(parent.id, child_grant)
+        .await?;
+    let child_context_packet = generate_and_persist_context_packet_for_task_grant(
+        state,
+        auth.token.session_id,
+        auth.workflow_run.clone(),
+        created_grant.clone(),
+        &auth.context_packet,
+        semantic_scopes_narrowed,
+    )
+    .await?;
+    let created_grant = state
+        .update_task_grant_context_packet(created_grant.id, child_context_packet.id)
         .await?;
 
     let remaining_parent_ttl = (auth.token.expires_at - now).num_seconds().max(30);
@@ -521,7 +535,7 @@ async fn execute_bridge_subgrant(
             workflow_step_run_id: auth.token.workflow_step_run_id,
             session_id: auth.token.session_id,
             task_grant_id: created_grant.id,
-            context_packet_id: auth.token.context_packet_id,
+            context_packet_id: child_context_packet.id,
             parent_bridge_token_id: Some(auth.token.id),
             attempt_id: auth.token.attempt_id,
             worker_id: auth.token.worker_id.clone(),
@@ -542,6 +556,7 @@ async fn execute_bridge_subgrant(
             json!({
                 "parent_task_grant_id": parent.id,
                 "child_task_grant_id": created_grant.id,
+                "child_context_packet_id": child_context_packet.id,
                 "parent_bridge_token_id": auth.token.id,
                 "child_bridge_token_id": child_token.id,
                 "workflow_run_id": auth.token.workflow_run_id,
@@ -555,10 +570,12 @@ async fn execute_bridge_subgrant(
 
     Ok(json!({
         "status": "issued",
+        "context_packet_id": child_context_packet.id,
         "task_grant": created_grant,
         "bridge_token": {
             "id": child_token.id,
             "parent_bridge_token_id": child_token.parent_bridge_token_id,
+            "context_packet_id": child_token.context_packet_id,
             "token": raw_child_token,
             "expires_at": child_token.expires_at,
             "attempt_id": child_token.attempt_id,
@@ -722,10 +739,12 @@ async fn handle_mcp_rpc(
                     Ok(mut response) => {
                         let stored_payload = json!({
                             "status": "issued",
+                            "context_packet_id": response["context_packet_id"],
                             "task_grant": response["task_grant"],
                             "bridge_token": {
                                 "id": response["bridge_token"]["id"],
                                 "parent_bridge_token_id": response["bridge_token"]["parent_bridge_token_id"],
+                                "context_packet_id": response["bridge_token"]["context_packet_id"],
                                 "expires_at": response["bridge_token"]["expires_at"],
                                 "attempt_id": response["bridge_token"]["attempt_id"],
                             }
@@ -842,15 +861,30 @@ async fn handle_mcp_rpc(
                 )));
             }
 
-            // Authoritative context override: ignore any caller-supplied session/grant/tenant/step IDs.
-            let sanitized_args = strip_authoritative_override_keys(&raw_args);
+            // Authoritative context override: ignore any caller-supplied session/grant/tenant/step IDs,
+            // and inject the token-bound context_packet_id for semantic context tools.
+            let mut sanitized_args = strip_authoritative_override_keys(&raw_args);
+            if matches!(
+                underlying_tool,
+                "semantic_object.fetch" | "semantic_object.search" | "semantic_link.expand"
+            ) {
+                if !sanitized_args.is_object() {
+                    sanitized_args = json!({});
+                }
+                if let Some(obj) = sanitized_args.as_object_mut() {
+                    obj.insert(
+                        "context_packet_id".to_string(),
+                        json!(auth.token.context_packet_id.to_string()),
+                    );
+                }
+            }
             let execute_input = ExecuteTool {
                 session_id: auth.token.session_id,
                 task_grant_id: Some(auth.token.task_grant_id),
                 args: sanitized_args,
             };
 
-            match execute_tool_invocation(
+            match execute_tool_invocation_with_id(
                 &state,
                 underlying_tool,
                 execute_input,
@@ -858,21 +892,17 @@ async fn handle_mcp_rpc(
             )
             .await
             {
-                Ok(result) => {
-                    if result.get("status").and_then(Value::as_str) == Some("approval_required") {
+                Ok((executed_tool_call_id, result)) => {
+                    let result_status = result.get("status").and_then(Value::as_str);
+                    if matches!(
+                        result_status,
+                        Some("approval_required" | "approval_requested")
+                    ) {
                         let approval_id = result
                             .get("approval_id")
                             .and_then(Value::as_str)
                             .and_then(|value| Uuid::parse_str(value).ok());
-                        let tool_call_id = if let Some(aid) = approval_id {
-                            state
-                                .get_approval(aid)
-                                .await
-                                .ok()
-                                .and_then(|approval| approval.tool_call_id)
-                        } else {
-                            None
-                        };
+                        let tool_call_id = Some(executed_tool_call_id);
                         let resume_after_event_seq = state
                             .list_events(auth.token.session_id)
                             .await
@@ -894,6 +924,7 @@ async fn handle_mcp_rpc(
 
                         let response = json!({
                             "status": "approval_required",
+                            "tool_status": result_status,
                             "action_directive": "suspend_and_await_resume",
                             "approval_id": approval_id,
                             "tool_call_id": tool_call_id,
@@ -920,21 +951,10 @@ async fn handle_mcp_rpc(
                             }),
                         )))
                     } else {
-                        let latest_tool_call_id = state
-                            .list_tool_calls(Some(auth.token.session_id))
-                            .await
-                            .ok()
-                            .and_then(|calls| {
-                                calls
-                                    .into_iter()
-                                    .rev()
-                                    .find(|call| call.tool_name == underlying_tool)
-                                    .map(|call| call.id)
-                            });
                         let response = json!({
                             "status": "completed",
                             "tool": underlying_tool,
-                            "tool_call_id": latest_tool_call_id,
+                            "tool_call_id": executed_tool_call_id,
                             "result": result,
                             "idempotency_key": idempotency_key,
                         });
@@ -942,7 +962,7 @@ async fn handle_mcp_rpc(
                             .settle_runtime_delegated_action(
                                 action_record.id,
                                 "completed",
-                                latest_tool_call_id,
+                                Some(executed_tool_call_id),
                                 None,
                                 response.clone(),
                             )
@@ -1050,10 +1070,12 @@ async fn handle_bridge_subgrant(
             Ok(response) => {
                 let stored_payload = json!({
                     "status": "issued",
+                    "context_packet_id": response["context_packet_id"],
                     "task_grant": response["task_grant"],
                     "bridge_token": {
                         "id": response["bridge_token"]["id"],
                         "parent_bridge_token_id": response["bridge_token"]["parent_bridge_token_id"],
+                        "context_packet_id": response["bridge_token"]["context_packet_id"],
                         "expires_at": response["bridge_token"]["expires_at"],
                         "attempt_id": response["bridge_token"]["attempt_id"],
                     }
