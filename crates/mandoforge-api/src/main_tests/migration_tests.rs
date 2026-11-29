@@ -80,6 +80,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0080_session_status_constraints.sql"));
     assert!(names.contains(&"0081_ontology_sdk_applications.sql"));
     assert!(names.contains(&"0082_ontology_onboarding_source_datasets.sql"));
+    assert!(names.contains(&"0083_runtime_adapter_delegation_state.sql"));
     assert!(names.contains(&"0084_drop_legacy_ontology_engine.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
@@ -107,6 +108,19 @@ fn session_status_constraint_migration_is_fail_closed() {
         "CHECK (status IN ('idle', 'running', 'requires_action', 'rescheduling', 'terminated', 'failed'))"
     ));
     assert!(migration.contains("CHECK (status IN ('queued', 'running', 'completed', 'failed'))"));
+}
+
+#[test]
+fn runtime_adapter_delegation_state_migration_constrains_status_and_adds_step_columns() {
+    let migration =
+        include_str!("../../../../db/migrations/0083_runtime_adapter_delegation_state.sql");
+    assert!(migration.contains("workflow_runs_delegation_status_check"));
+    assert!(migration.contains("'cancel_requested'"));
+    assert!(migration.contains("'outcome_unknown'"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS external_run_ref TEXT"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS runtime_event_cursor TEXT"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS resume_after_event_seq BIGINT"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS active_attempt_id UUID"));
 }
 
 #[test]

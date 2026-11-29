@@ -190,6 +190,14 @@ pub(crate) struct WorkflowStepRun {
     pub(crate) claim_owner_version: i16,
     pub(crate) lease_expires_at: Option<DateTime<Utc>>,
     pub(crate) context_packet_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) external_run_ref: Option<String>,
+    #[serde(default)]
+    pub(crate) runtime_event_cursor: Option<String>,
+    #[serde(default)]
+    pub(crate) resume_after_event_seq: Option<i64>,
+    #[serde(default)]
+    pub(crate) active_attempt_id: Option<Uuid>,
     pub(crate) started_at: Option<DateTime<Utc>>,
     pub(crate) completed_at: Option<DateTime<Utc>>,
     pub(crate) scheduled_at: Option<DateTime<Utc>>,
@@ -283,6 +291,12 @@ pub(crate) struct UpdateWorkflowStepRun {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RunDueWorkflowSteps {}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct CancelWorkflowRun {
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkflowScheduledStepActivationRun {

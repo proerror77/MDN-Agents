@@ -90,6 +90,7 @@ mod remote_computer_sidecars;
 mod remote_computer_state_sync;
 mod remote_computer_supervision_runtime;
 mod request_auth;
+mod runtime_adapter;
 mod runtime_config;
 mod runtime_support;
 mod sandbox_runtime_protocol;
@@ -193,12 +194,12 @@ use eval_judge::{EvalJudgeClient, EvalJudgeConfig, HttpEvalJudgeClient};
 use eval_judge::{EvalJudgeRequest, EvalJudgeResponse, ReservedEvalJudgeClient};
 pub(crate) use eval_runtime::*;
 use execution::{
-    AgentCliRequest, ExecutionWorker, ExecutionWorkerOutcome, InlineExecutionWorker,
-    QueueBackedExecutionWorker, claim_execution_job, run_agent_cli, run_claimed_execution_job,
-    truncate_output,
+    AgentCliExecutionOptions, AgentCliRequest, AgentCliStreamingOutcome, ExecutionWorker,
+    ExecutionWorkerOutcome, InlineExecutionWorker, QueueBackedExecutionWorker, claim_execution_job,
+    run_agent_cli_streaming, run_claimed_execution_job, truncate_output,
 };
 #[cfg(test)]
-use execution::{codex_jsonl_event_type, parse_codex_jsonl, run_execution_job};
+use execution::{codex_jsonl_event_type, parse_codex_jsonl, run_agent_cli, run_execution_job};
 #[cfg(test)]
 use execution_queue::ExecutionJobRequest;
 use execution_queue::{ExecutionJobStatus, ExecutionQueue};
@@ -266,6 +267,7 @@ pub(crate) use remote_computer_state_sync::{
 };
 pub(crate) use remote_computer_supervision_runtime::*;
 pub(crate) use request_auth::*;
+pub(crate) use runtime_adapter::*;
 #[cfg(test)]
 pub(crate) use runtime_config::{
     ExecutionQueueBackendSelection, allow_in_memory_store_from_lookup,
@@ -496,16 +498,16 @@ pub(crate) use types::worker::{
     WorkerReadinessReport,
 };
 pub(crate) use types::workflow::{
-    AgentInboxEntry, AgentInboxSnapshot, ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse,
-    CreateTaskGrant, CreateWorkflowDefinition, CreateWorkflowRun, CreateWorkflowStepRun,
-    RunDueWorkflowSteps, RunWorkflowStepRun, RunWorkflowStepRunResponse, SessionRuntimeRefs,
-    TaskBoardItem, TaskBoardSnapshot, TaskGrant, UpdateWorkflowDefinition, UpdateWorkflowStepRun,
-    WorkflowDefinition, WorkflowGraphConditionEvaluation, WorkflowGraphConsoleEdge,
-    WorkflowGraphConsoleNode, WorkflowGraphFanInReadiness, WorkflowGraphNumericComparator,
-    WorkflowGraphReadyStep, WorkflowGraphRetryPolicy, WorkflowGraphTimeComparator, WorkflowRun,
-    WorkflowRunGraphConsole, WorkflowScheduledStepActivationRun,
-    WorkflowScheduledStepActivationSweep, WorkflowStepRun, WorkflowTransition,
-    WorkflowTransitionFilter, WorkflowTransitionQuery,
+    AgentInboxEntry, AgentInboxSnapshot, CancelWorkflowRun, ClaimWorkflowStepRun,
+    ClaimWorkflowStepRunResponse, CreateTaskGrant, CreateWorkflowDefinition, CreateWorkflowRun,
+    CreateWorkflowStepRun, RunDueWorkflowSteps, RunWorkflowStepRun, RunWorkflowStepRunResponse,
+    SessionRuntimeRefs, TaskBoardItem, TaskBoardSnapshot, TaskGrant, UpdateWorkflowDefinition,
+    UpdateWorkflowStepRun, WorkflowDefinition, WorkflowGraphConditionEvaluation,
+    WorkflowGraphConsoleEdge, WorkflowGraphConsoleNode, WorkflowGraphFanInReadiness,
+    WorkflowGraphNumericComparator, WorkflowGraphReadyStep, WorkflowGraphRetryPolicy,
+    WorkflowGraphTimeComparator, WorkflowRun, WorkflowRunGraphConsole,
+    WorkflowScheduledStepActivationRun, WorkflowScheduledStepActivationSweep, WorkflowStepRun,
+    WorkflowTransition, WorkflowTransitionFilter, WorkflowTransitionQuery,
 };
 pub(crate) use types::workflow_pack::{
     InstallWorkflowPack, ValidateWorkflowPack, WorkflowPackActionProjection,
