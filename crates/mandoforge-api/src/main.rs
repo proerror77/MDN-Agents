@@ -711,6 +711,7 @@ fn build_router(state: AppState) -> Router {
         .merge(handlers::approval_notifications::router())
         .merge(handlers::execution_jobs::router())
         .merge(handlers::remote_computers::router())
+        .merge(handlers::runtime_bridge::router())
         .merge(handlers::audit_logs::router())
         .fallback_service(ServeDir::new("web"))
         .route_layer(middleware::from_fn_with_state(
