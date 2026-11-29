@@ -672,9 +672,15 @@ async fn get_workflow_run_delegation(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<WorkflowRunDelegationReadback>, AppError> {
+    let principal =
+        authorize_collection_request(&state, &headers, Permission::SessionsRead, "session").await?;
     let run = state.get_workflow_run(id).await?;
-    let (principal, visible_session_ids) =
-        authorized_workflow_session_ids(&state, &headers, Permission::SessionsRead, &run).await?;
+    let visible_session_ids = visible_session_ids_for_principal(&state, &principal).await?;
+    if !visible_session_ids.contains(&run.primary_session_id) {
+        return Err(AppError::forbidden(
+            "principal has no membership for the workflow primary session",
+        ));
+    }
     let now = Utc::now();
 
     let steps: Vec<WorkflowDelegationStepView> = state
@@ -772,11 +778,13 @@ async fn get_workflow_run_delegation(
         .filter(|action| action.status == "outcome_unknown")
         .count();
 
-    let run_cancellable = !matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
-        && !matches!(
-            run.delegation_status.as_deref(),
-            Some("cancel_requested" | "cancelled" | "completed" | "failed")
-        );
+    let run_cancellable = !matches!(
+        run.status.as_str(),
+        "completed" | "failed" | "canceled" | "cancelled" | "skipped"
+    ) && !matches!(
+        run.delegation_status.as_deref(),
+        Some("cancel_requested" | "cancelled")
+    );
     let cancel_allowed = if run_cancellable {
         let cancel_auth_request = AuthorizationRequest {
             tenant_id: state.current_tenant_id(),

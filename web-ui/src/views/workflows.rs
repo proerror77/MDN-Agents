@@ -195,16 +195,60 @@ fn RunsTasksSummary(props: &RunsTasksDataProps) -> Html {
     }
 }
 
+fn normalize_rfc3339_utc_key(ts: &str) -> String {
+    let trimmed = ts.trim();
+    let base = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .or_else(|| trimmed.strip_suffix("+00:00"))
+        .or_else(|| trimmed.strip_suffix("-00:00"));
+    let Some(base) = base else {
+        return trimmed.to_string();
+    };
+    let (prefix, frac) = match base.split_once('.') {
+        Some((prefix, frac)) => (prefix, frac),
+        None => (base, ""),
+    };
+    if !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+        return trimmed.to_string();
+    }
+    let mut padded = frac.chars().take(9).collect::<String>();
+    while padded.len() < 9 {
+        padded.push('0');
+    }
+    format!("{prefix}.{padded}Z")
+}
+
+fn is_timestamp_at_least(candidate: &str, baseline: &str) -> bool {
+    if baseline.trim().is_empty() {
+        return true;
+    }
+    if candidate.trim().is_empty() {
+        return false;
+    }
+    normalize_rfc3339_utc_key(candidate) >= normalize_rfc3339_utc_key(baseline)
+}
+
 #[component]
 fn RunsPanel(props: &WorkflowsProps) -> Html {
     let selected = use_state(|| None::<WorkflowRun>);
+    let selected_id = use_mut_ref(|| None::<String>);
     let on_created = {
         let selected = selected.clone();
-        Callback::from(move |run| selected.set(Some(run)))
+        let selected_id = selected_id.clone();
+        Callback::from(move |run: WorkflowRun| {
+            *selected_id.borrow_mut() = Some(run.id.clone());
+            selected.set(Some(run));
+        })
     };
     let on_updated = {
         let selected = selected.clone();
-        Callback::from(move |run| selected.set(Some(run)))
+        let selected_id = selected_id.clone();
+        Callback::from(move |run: WorkflowRun| {
+            if selected_id.borrow().as_deref() == Some(run.id.as_str()) {
+                selected.set(Some(run));
+            }
+        })
     };
     let current = selected.as_ref().map(|selected| {
         props
@@ -213,7 +257,7 @@ fn RunsPanel(props: &WorkflowsProps) -> Html {
             .data
             .iter()
             .find(|run| run.id == selected.id)
-            .filter(|polled| polled.updated_at >= selected.updated_at)
+            .filter(|polled| is_timestamp_at_least(&polled.updated_at, &selected.updated_at))
             .unwrap_or(selected)
             .clone()
     });
@@ -251,8 +295,12 @@ fn RunsPanel(props: &WorkflowsProps) -> Html {
                             _ => task_status_label(&run.status, props.lang).to_string(),
                         };
                         let selected = selected.clone();
+                        let selected_id = selected_id.clone();
                         let value = run.clone();
-                        html! { <button class="secondary task-history-item" onclick={Callback::from(move |_| selected.set(Some(value.clone())))}>
+                        html! { <button class="secondary task-history-item" onclick={Callback::from(move |_| {
+                            *selected_id.borrow_mut() = Some(value.id.clone());
+                            selected.set(Some(value.clone()));
+                        })}>
                             <strong>{ title }</strong><span>{ status_text }</span>
                         </button> }
                     }) }
@@ -472,10 +520,10 @@ fn TaskResult(props: &TaskResultProps) -> Html {
 
     let run_terminal_or_cancelling = matches!(
         props.run.status.as_str(),
-        "completed" | "failed" | "canceled" | "cancelled"
+        "completed" | "failed" | "canceled" | "cancelled" | "skipped"
     ) || matches!(
         props.run.delegation_status.as_deref(),
-        Some("cancel_requested" | "cancelled" | "completed" | "failed")
+        Some("cancel_requested" | "cancelled")
     );
     let delegation_loaded = delegation.data.workflow_run_id == props.run.id;
     let can_cancel =
@@ -602,8 +650,16 @@ fn TaskResult(props: &TaskResultProps) -> Html {
         .delegated_actions
         .iter()
         .map(|action| {
-            let title = format!("{} ({})", action.tool_name, action.action_kind);
-            let mut details = vec![format!("key:{}", action.idempotency_key)];
+            let title = format!(
+                "{} ({}) · {}",
+                action.tool_name,
+                action.action_kind,
+                short_id(&action.id)
+            );
+            let mut details = vec![
+                format!("key:{}", action.idempotency_key),
+                format!("step:{}", short_id(&action.workflow_step_run_id)),
+            ];
             if let Some(approval_id) = action.approval_id.as_deref() {
                 details.push(format!("approval:{}", short_id(approval_id)));
             }
@@ -845,9 +901,9 @@ fn RuntimeAdaptersPanel(props: &RuntimeAdaptersPanelProps) -> Html {
         .iter()
         .map(|adapter| {
             let status = if adapter.workflow_delegation_allowed {
-                "active"
+                "delegatable"
             } else {
-                "neutral"
+                "cli_only"
             };
             let title = format!("{} ({})", adapter.name, adapter.log_mode);
             let detail = format!(
@@ -973,5 +1029,34 @@ fn WorkflowGraph(props: &WorkflowGraphProps) -> Html {
                 <FlowMeter label={props.lang.text("Failed", "失败")} value={failed_runs} max={props.runs.len().max(1)} tone={if failed_runs > 0 { "bad" } else { "good" }} />
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod workflow_view_tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_timestamp_comparison_handles_variable_fractional_seconds() {
+        assert!(is_timestamp_at_least(
+            "2026-11-29T17:00:00.999999Z",
+            "2026-11-29T17:00:00Z"
+        ));
+        assert!(is_timestamp_at_least(
+            "2026-11-29T17:00:00.500200Z",
+            "2026-11-29T17:00:00.500Z"
+        ));
+        assert!(!is_timestamp_at_least(
+            "2026-11-29T17:00:00.500Z",
+            "2026-11-29T17:00:00.500200Z"
+        ));
+        assert!(is_timestamp_at_least(
+            "2026-11-29T17:00:00+00:00",
+            "2026-11-29T17:00:00Z"
+        ));
+        assert!(is_timestamp_at_least(
+            "2026-11-29T17:00:00.000Z",
+            "2026-11-29T17:00:00Z"
+        ));
     }
 }

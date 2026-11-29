@@ -1,6 +1,7 @@
 use super::*;
 
 struct DelegationReadbackFixture {
+    state: AppState,
     app: Router,
     run_id: Uuid,
     step_id: Uuid,
@@ -175,6 +176,7 @@ async fn setup_delegated_pi_readback_fixture(
         .expect("issue parent bridge token");
 
     DelegationReadbackFixture {
+        state,
         app,
         run_id,
         step_id,
@@ -728,6 +730,135 @@ async fn agent_manager_delegation_readback_enforces_session_scope_and_rejects_br
     assert_eq!(entry["runtime_adapter"], json!("pi"));
     assert!(entry.get("step_graph").is_none());
     assert!(entry.get("handoff_rules").is_none());
+}
+
+#[tokio::test]
+async fn agent_manager_delegation_cancel_allowed_matches_cancel_endpoint_and_avoids_existence_oracle()
+ {
+    let fixture = setup_delegated_pi_readback_fixture(None, None).await;
+
+    // 1. Auth runs before DB lookup: nonexistent run UUID with bridge token returns 401, not 404.
+    let missing_id = Uuid::new_v4();
+    let (oracle_status, oracle_body) = request_value(
+        fixture.app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{missing_id}/delegation"))
+            .header(
+                "authorization",
+                format!("Bearer {}", fixture.raw_parent_token),
+            )
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    assert_eq!(
+        oracle_status,
+        StatusCode::UNAUTHORIZED,
+        "bridge token on nonexistent run must return 401 before DB lookup, got: {oracle_body}"
+    );
+
+    // 2. Non-terminal run with delegation_status='failed' or 'completed' (multi-step/requires_action)
+    //    remains cancellable and cancel_allowed=true matches POST /cancel.
+    for delegation_status in ["failed", "completed"] {
+        fixture
+            .state
+            .update_workflow_run_delegation_state(
+                fixture.run_id,
+                Some(delegation_status.to_string()),
+                None,
+                None,
+            )
+            .await
+            .expect("update delegation status");
+        let (status, readback) = request_value(
+            fixture.app.clone(),
+            Request::builder()
+                .uri(format!("/api/workflow-runs/{}/delegation", fixture.run_id))
+                .header("x-mandoforge-subject", "ops-operator")
+                .header("x-mandoforge-roles", "operator")
+                .body(Body::empty())
+                .expect("valid request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            readback["summary"]["cancel_allowed"],
+            json!(true),
+            "non-terminal run with delegation_status={delegation_status} must allow cancel"
+        );
+    }
+
+    // 3. Terminal single-l 'canceled' and 'skipped' runs report cancel_allowed=false and match POST /cancel.
+    fixture
+        .state
+        .update_workflow_run_status(
+            fixture.run_id,
+            "skipped".to_string(),
+            None,
+            Some(Utc::now()),
+        )
+        .await
+        .expect("mark skipped");
+    let (status, skipped_readback) = request_value(
+        fixture.app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{}/delegation", fixture.run_id))
+            .header("x-mandoforge-subject", "ops-operator")
+            .header("x-mandoforge-roles", "operator")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(skipped_readback["summary"]["cancel_allowed"], json!(false));
+
+    let (cancel_skipped_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-runs/{}/cancel", fixture.run_id),
+            json!({"reason": "should reject skipped"}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(cancel_skipped_status, StatusCode::BAD_REQUEST);
+
+    fixture
+        .state
+        .update_workflow_run_status(
+            fixture.run_id,
+            "canceled".to_string(),
+            None,
+            Some(Utc::now()),
+        )
+        .await
+        .expect("mark canceled");
+    let (status, canceled_readback) = request_value(
+        fixture.app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{}/delegation", fixture.run_id))
+            .header("x-mandoforge-subject", "ops-operator")
+            .header("x-mandoforge-roles", "operator")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(canceled_readback["summary"]["cancel_allowed"], json!(false));
+
+    let (cancel_idempotent_status, _) = request_value(
+        fixture.app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-runs/{}/cancel", fixture.run_id),
+            json!({"reason": "idempotent single-l canceled"}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(cancel_idempotent_status, StatusCode::OK);
 }
 
 #[tokio::test]

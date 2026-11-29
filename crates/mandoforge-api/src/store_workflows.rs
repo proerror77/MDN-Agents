@@ -701,10 +701,10 @@ impl AppState {
                     .workflow_runs
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("workflow run not found"))?;
-                if run.status == "cancelled" {
+                if matches!(run.status.as_str(), "cancelled" | "canceled") {
                     return Ok((run.clone(), false, has_active_running_step));
                 }
-                if matches!(run.status.as_str(), "completed" | "failed") {
+                if matches!(run.status.as_str(), "completed" | "failed" | "skipped") {
                     return Err(AppError::bad_request(
                         "terminal workflow run cannot be cancelled",
                     ));
@@ -770,11 +770,11 @@ impl AppState {
                 .bind(now)
                 .fetch_one(&mut *tx)
                 .await?;
-                if current.status == "cancelled" {
+                if matches!(current.status.as_str(), "cancelled" | "canceled") {
                     tx.commit().await?;
                     return Ok((current, false, has_active_running_step));
                 }
-                if matches!(current.status.as_str(), "completed" | "failed") {
+                if matches!(current.status.as_str(), "completed" | "failed" | "skipped") {
                     return Err(AppError::bad_request(
                         "terminal workflow run cannot be cancelled",
                     ));
