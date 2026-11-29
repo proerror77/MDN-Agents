@@ -1,8 +1,11 @@
-use crate::api::{WorkflowDefinition, WorkflowRun, api_post, create_workflow_task_body};
+use crate::api::{
+    RuntimeAdapterInfo, WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_post,
+    create_workflow_task_body,
+};
 use crate::components::{ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows};
 use crate::state::{ConsoleData, UiLang};
 use crate::{board_column, is_active_status, label_or, short_id, status_tone};
-use serde_json::Value;
+use serde_json::{Value, json};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
@@ -199,6 +202,10 @@ fn RunsPanel(props: &WorkflowsProps) -> Html {
         let selected = selected.clone();
         Callback::from(move |run| selected.set(Some(run)))
     };
+    let on_updated = {
+        let selected = selected.clone();
+        Callback::from(move |run| selected.set(Some(run)))
+    };
     let current = selected.as_ref().map(|selected| {
         props
             .data
@@ -206,6 +213,7 @@ fn RunsPanel(props: &WorkflowsProps) -> Html {
             .data
             .iter()
             .find(|run| run.id == selected.id)
+            .filter(|polled| polled.updated_at >= selected.updated_at)
             .unwrap_or(selected)
             .clone()
     });
@@ -221,10 +229,31 @@ fn RunsPanel(props: &WorkflowsProps) -> Html {
                         let title = props.data.sessions.data.iter().find(|session| session.id == run.primary_session_id)
                             .map(|session| session.title.as_str()).filter(|title| !title.is_empty())
                             .unwrap_or_else(|| label_or(&run.title, props.lang.text("Task", "任务")));
+                        let status_text = match (
+                            run.runtime_adapter.as_deref(),
+                            run.delegation_status.as_deref(),
+                        ) {
+                            (Some(adapter), Some(delegation_status))
+                                if delegation_status != run.status =>
+                            {
+                                format!(
+                                    "{} · {} ({})",
+                                    adapter,
+                                    task_status_label(&run.status, props.lang),
+                                    task_status_label(delegation_status, props.lang),
+                                )
+                            }
+                            (Some(adapter), _) => format!(
+                                "{} · {}",
+                                adapter,
+                                task_status_label(&run.status, props.lang),
+                            ),
+                            _ => task_status_label(&run.status, props.lang).to_string(),
+                        };
                         let selected = selected.clone();
                         let value = run.clone();
                         html! { <button class="secondary task-history-item" onclick={Callback::from(move |_| selected.set(Some(value.clone())))}>
-                            <strong>{ title }</strong><span>{ task_status_label(&run.status, props.lang) }</span>
+                            <strong>{ title }</strong><span>{ status_text }</span>
                         </button> }
                     }) }
                 </div>
@@ -232,6 +261,7 @@ fn RunsPanel(props: &WorkflowsProps) -> Html {
             </Panel>
             if let Some(run) = current {
                 <TaskResult key={run.id.clone()} run={run.clone()} data={props.data.clone()} lang={props.lang}
+                    on_updated={on_updated.clone()}
                     on_approve_approval={props.on_approve_approval.clone()} on_reject_approval={props.on_reject_approval.clone()} />
             }
             <details>
@@ -240,10 +270,18 @@ fn RunsPanel(props: &WorkflowsProps) -> Html {
                     <Panel title={props.lang.text("Run Graph", "运行图")}>
                         <WorkflowGraph runs={props.data.workflow_runs.data.clone()} definitions={props.data.workflow_definitions.data.clone()} lang={props.lang} />
                     </Panel>
+                    <RuntimeAdaptersPanel
+                        adapters={props.data.runtime_adapters.data.clone()}
+                        error={props.data.runtime_adapters.error.clone()}
+                        lang={props.lang}
+                    />
                     <Panel title={props.lang.text("Scheduler", "调度器")}><JsonPreview value={props.data.scheduler_summary.data.clone()} /></Panel>
                     <Panel title={props.lang.text("Evidence Endpoints", "证据入口")}>
                         <KeyMetrics values={vec![
                             (props.lang.text("Run steps", "运行步骤").to_string(), "/api/workflow-runs/{id}/steps".to_string()),
+                            (props.lang.text("Delegation readback", "委派回读").to_string(), "/api/workflow-runs/{id}/delegation".to_string()),
+                            (props.lang.text("Cancel run", "取消运行").to_string(), "/api/workflow-runs/{id}/cancel".to_string()),
+                            (props.lang.text("Runtime adapters", "执行适配器").to_string(), "/api/runtime-adapters".to_string()),
                             (props.lang.text("Transitions", "状态转换").to_string(), "/api/workflow-runs/{id}/transitions".to_string()),
                             (props.lang.text("Task grants", "任务授权").to_string(), "/api/workflow-runs/{id}/task-grants".to_string()),
                         ]} />
@@ -394,18 +432,23 @@ struct TaskResultProps {
     run: WorkflowRun,
     data: ConsoleData,
     lang: UiLang,
+    on_updated: Callback<WorkflowRun>,
     on_approve_approval: Callback<String>,
     on_reject_approval: Callback<String>,
 }
 
 fn task_status_label(status: &str, lang: UiLang) -> &str {
     match status {
-        "queued" | "initializing" | "scheduled" => lang.text("Queued", "等待执行"),
+        "queued" | "initializing" | "scheduled" | "submitted" => lang.text("Queued", "等待执行"),
         "running" => lang.text("In progress", "执行中"),
+        "waiting_approval" => lang.text("Waiting for approval", "等待审批"),
+        "resumable" => lang.text("Resumable", "可继续执行"),
+        "cancel_requested" => lang.text("Cancel requested", "正在取消"),
         "requires_action" => lang.text("Waiting to continue", "等待继续"),
+        "outcome_unknown" => lang.text("Outcome unknown", "结果未知"),
         "completed" => lang.text("Completed", "已完成"),
         "failed" => lang.text("Failed", "执行失败"),
-        "canceled" => lang.text("Canceled", "已取消"),
+        "canceled" | "cancelled" => lang.text("Cancelled", "已取消"),
         "skipped" => lang.text("Skipped", "已跳过"),
         _ => status,
     }
@@ -418,6 +461,81 @@ fn TaskResult(props: &TaskResultProps) -> Html {
         1_800,
         true,
     );
+    let delegation = crate::use_polling_dynamic::<WorkflowRunDelegationReadback>(
+        "/api/workflow-runs/{id}/delegation".replace("{id}", &props.run.id),
+        1_800,
+        true,
+    );
+    let cancelling = use_state(|| false);
+    let cancel_pending = use_mut_ref(|| false);
+    let cancel_feedback = use_state(String::new);
+
+    let run_terminal_or_cancelling = matches!(
+        props.run.status.as_str(),
+        "completed" | "failed" | "canceled" | "cancelled"
+    ) || matches!(
+        props.run.delegation_status.as_deref(),
+        Some("cancel_requested" | "cancelled" | "completed" | "failed")
+    );
+    let delegation_loaded = delegation.data.workflow_run_id == props.run.id;
+    let can_cancel =
+        !run_terminal_or_cancelling && delegation_loaded && delegation.data.summary.cancel_allowed;
+
+    let on_cancel = {
+        let run_id = props.run.id.clone();
+        let lang = props.lang;
+        let cancelling = cancelling.clone();
+        let cancel_pending = cancel_pending.clone();
+        let cancel_feedback = cancel_feedback.clone();
+        let on_updated = props.on_updated.clone();
+        Callback::from(move |_| {
+            if *cancel_pending.borrow() {
+                return;
+            }
+            *cancel_pending.borrow_mut() = true;
+            cancelling.set(true);
+            cancel_feedback.set(
+                lang.text("Requesting cancellation…", "正在请求取消…")
+                    .to_string(),
+            );
+            let path = "/api/workflow-runs/{id}/cancel".replace("{id}", &run_id);
+            let cancelling = cancelling.clone();
+            let cancel_pending = cancel_pending.clone();
+            let cancel_feedback = cancel_feedback.clone();
+            let on_updated = on_updated.clone();
+            spawn_local(async move {
+                let body = json!({
+                    "reason": "Cancelled by operator from Agent Manager"
+                });
+                match api_post::<WorkflowRun, _>(&path, &body).await {
+                    Ok(updated) => {
+                        if updated.delegation_status.as_deref() == Some("cancel_requested") {
+                            cancel_feedback.set(
+                                lang.text(
+                                    "Cancellation requested; waiting for the active delegated step to stop.",
+                                    "已提交取消请求，正在等待活动委派步骤安全停止。",
+                                )
+                                .to_string(),
+                            );
+                        } else {
+                            cancel_feedback.set(
+                                lang.text("Cancellation confirmed by API.", "API 已确认任务已取消。")
+                                    .to_string(),
+                            );
+                        }
+                        on_updated.emit(updated);
+                    }
+                    Err(error) => cancel_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Cancellation was not confirmed:", "未确认取消成功：")
+                    )),
+                }
+                *cancel_pending.borrow_mut() = false;
+                cancelling.set(false);
+            });
+        })
+    };
+
     let session_ids: std::collections::BTreeSet<_> = steps
         .data
         .iter()
@@ -432,7 +550,7 @@ fn TaskResult(props: &TaskResultProps) -> Html {
         .filter(|approval| {
             if matches!(
                 props.run.status.as_str(),
-                "completed" | "failed" | "canceled" | "skipped"
+                "completed" | "failed" | "canceled" | "cancelled" | "skipped"
             ) && approval.status == "pending"
             {
                 return false;
@@ -444,10 +562,168 @@ fn TaskResult(props: &TaskResultProps) -> Html {
         })
         .cloned()
         .collect::<Vec<_>>();
+
+    let show_delegation = delegation_loaded
+        && (delegation.data.execution_strategy == "delegated_runtime"
+            || !delegation.data.bridge_tokens.is_empty()
+            || !delegation.data.delegated_actions.is_empty());
+
+    let bridge_token_rows: Vec<(String, String, String)> = delegation
+        .data
+        .bridge_tokens
+        .iter()
+        .map(|token| {
+            let status = if token.revoked_at.is_some() {
+                "revoked"
+            } else if token.active {
+                "active"
+            } else {
+                "expired"
+            };
+            let title = format!(
+                "{} · {} · {}",
+                token.adapter_name,
+                token.allowed_surface,
+                short_id(&token.id)
+            );
+            let mut details = vec![format!("worker:{}", token.worker_id)];
+            if let Some(parent_id) = token.parent_bridge_token_id.as_deref() {
+                details.push(format!("parent:{}", short_id(parent_id)));
+            }
+            if let Some(reason) = token.revoked_reason.as_deref() {
+                details.push(format!("reason:{reason}"));
+            }
+            (status.to_string(), title, details.join(" · "))
+        })
+        .collect();
+
+    let delegated_action_rows: Vec<(String, String, String)> = delegation
+        .data
+        .delegated_actions
+        .iter()
+        .map(|action| {
+            let title = format!("{} ({})", action.tool_name, action.action_kind);
+            let mut details = vec![format!("key:{}", action.idempotency_key)];
+            if let Some(approval_id) = action.approval_id.as_deref() {
+                details.push(format!("approval:{}", short_id(approval_id)));
+            }
+            if let Some(tool_call_id) = action.tool_call_id.as_deref() {
+                details.push(format!("tool_call:{}", short_id(tool_call_id)));
+            }
+            (action.status.clone(), title, details.join(" · "))
+        })
+        .collect();
+
     html! {
         <Panel title={props.lang.text("Task progress and result", "任务进展与结果")}>
-            <p><strong>{ task_status_label(&props.run.status, props.lang) }</strong>{ format!(" · {}", short_id(&props.run.id)) }</p>
-            if let Some(error) = steps.error.as_ref() { <p role="alert">{ error }</p> }
+            <div class="row-actions">
+                <p>
+                    <strong>{ task_status_label(&props.run.status, props.lang) }</strong>
+                    if let Some(adapter) = props.run.runtime_adapter.as_deref() {
+                        { format!(" · {adapter}") }
+                    }
+                    if let Some(delegation_status) = props.run.delegation_status.as_deref() {
+                        if delegation_status != props.run.status {
+                            { format!(" · {}", task_status_label(delegation_status, props.lang)) }
+                        }
+                    }
+                    { format!(" · {}", short_id(&props.run.id)) }
+                </p>
+                if can_cancel {
+                    <button
+                        class="action-danger"
+                        disabled={*cancelling}
+                        onclick={on_cancel}
+                    >
+                        { if *cancelling {
+                            props.lang.text("Cancelling…", "正在取消…")
+                        } else {
+                            props.lang.text("Cancel run", "取消运行")
+                        } }
+                    </button>
+                }
+            </div>
+            if !cancel_feedback.is_empty() {
+                <p role="status" aria-live="polite">{ &*cancel_feedback }</p>
+            }
+            if let Some(error) = steps.error.as_ref().or(delegation.error.as_ref()) {
+                <p role="alert">{ error }</p>
+            }
+            if show_delegation {
+                <div class="page-stack">
+                    <KeyMetrics values={vec![
+                        (
+                            props.lang.text("Runtime adapter", "执行适配器").to_string(),
+                            delegation.data.runtime_adapter.clone().unwrap_or_else(|| "native".to_string()),
+                        ),
+                        (
+                            props.lang.text("Delegation status", "委派状态").to_string(),
+                            delegation
+                                .data
+                                .delegation_status
+                                .as_deref()
+                                .map(|value| task_status_label(value, props.lang).to_string())
+                                .unwrap_or_else(|| "none".to_string()),
+                        ),
+                        (
+                            props.lang.text("External run ref", "外部运行句柄").to_string(),
+                            delegation.data.external_run_ref.clone().unwrap_or_else(|| "none".to_string()),
+                        ),
+                        (
+                            props.lang.text("Event cursor", "事件游标").to_string(),
+                            delegation.data.runtime_event_cursor.clone().unwrap_or_else(|| "none".to_string()),
+                        ),
+                        (
+                            props.lang.text("Event policy", "事件采集策略").to_string(),
+                            label_or(&delegation.data.event_ingestion_policy, "normalized").to_string(),
+                        ),
+                        (
+                            props.lang.text("Bridge credentials", "桥接凭证").to_string(),
+                            format!(
+                                "{} active / {} revoked / {} expired",
+                                delegation.data.summary.active_bridge_token_count,
+                                delegation.data.summary.revoked_bridge_token_count,
+                                delegation.data.summary.expired_bridge_token_count,
+                            ),
+                        ),
+                        (
+                            props.lang.text("Delegated actions", "委派动作").to_string(),
+                            format!(
+                                "{} total / {} waiting approval / {} unknown",
+                                delegation.data.summary.delegated_action_count,
+                                delegation.data.summary.waiting_approval_action_count,
+                                delegation.data.summary.outcome_unknown_action_count,
+                            ),
+                        ),
+                    ]} />
+                    if let Some(caps) = delegation.data.adapter_capabilities.as_ref() {
+                        <p class="row-action-note">
+                            { format!(
+                                "interception={} · stream={} · resume={} · cancel={} · subgrant={}",
+                                label_or(&caps.pre_action_interception, "none"),
+                                caps.streaming_events,
+                                caps.native_resume,
+                                caps.active_cancel,
+                                caps.subagent_grant_attenuation,
+                            ) }
+                        </p>
+                    }
+                    <details open={!delegated_action_rows.is_empty()}>
+                        <summary>{ props.lang.text("Delegated actions ledger", "委派动作台账") }</summary>
+                        <Rows
+                            empty={props.lang.text("No delegated bridge actions recorded yet.", "暂无委派桥接动作记录。")}
+                            rows={delegated_action_rows}
+                        />
+                    </details>
+                    <details>
+                        <summary>{ props.lang.text("Scoped bridge tokens (metadata only)", "作用域桥接令牌（仅元数据）") }</summary>
+                        <Rows
+                            empty={props.lang.text("No runtime bridge tokens issued.", "暂无运行桥接令牌。")}
+                            rows={bridge_token_rows}
+                        />
+                    </details>
+                </div>
+            }
             { for steps.data.iter().map(|step| {
                 let reason = step.pointer("/output_payload/worker_execution/error").and_then(Value::as_str)
                     .or_else(|| step.pointer("/output_payload/delegated_runtime/reason").and_then(Value::as_str));
@@ -555,6 +831,50 @@ fn TaskBoardPanel(props: &RunsTasksDataProps) -> Html {
     }
 }
 
+#[derive(Properties, Clone, PartialEq)]
+struct RuntimeAdaptersPanelProps {
+    adapters: Vec<RuntimeAdapterInfo>,
+    error: Option<String>,
+    lang: UiLang,
+}
+
+#[component]
+fn RuntimeAdaptersPanel(props: &RuntimeAdaptersPanelProps) -> Html {
+    let rows: Vec<(String, String, String)> = props
+        .adapters
+        .iter()
+        .map(|adapter| {
+            let status = if adapter.workflow_delegation_allowed {
+                "active"
+            } else {
+                "neutral"
+            };
+            let title = format!("{} ({})", adapter.name, adapter.log_mode);
+            let detail = format!(
+                "interception={} · stream={} · resume={} · cancel={} · subgrant={} · remote={}",
+                label_or(&adapter.capabilities.pre_action_interception, "none"),
+                adapter.capabilities.streaming_events,
+                adapter.capabilities.native_resume,
+                adapter.capabilities.active_cancel,
+                adapter.capabilities.subagent_grant_attenuation,
+                adapter.capabilities.supports_remote_computer,
+            );
+            (status.to_string(), title, detail)
+        })
+        .collect();
+    html! {
+        <Panel title={props.lang.text("Runtime Adapters", "执行适配器能力矩阵")}>
+            if let Some(error) = props.error.as_ref() {
+                <p role="alert">{ error }</p>
+            }
+            <Rows
+                empty={props.lang.text("No runtime adapters reported.", "尚未获取到执行适配器目录。")}
+                rows={rows}
+            />
+        </Panel>
+    }
+}
+
 #[component]
 fn WorkflowTemplatesPanel(props: &RunsTasksDataProps) -> Html {
     html! {
@@ -566,12 +886,25 @@ fn WorkflowTemplatesPanel(props: &RunsTasksDataProps) -> Html {
             </Panel>
             <Panel title={props.lang.text("Template Execution Policy", "模板执行策略")}>
                 <KeyMetrics values={props.data.workflow_definitions.data.iter().take(10).map(|definition| {
+                    let strategy = match definition.runtime_adapter.as_deref() {
+                        Some(adapter) if !adapter.is_empty() => format!(
+                            "{} · {}",
+                            label_or(&definition.execution_strategy, "strategy"),
+                            adapter
+                        ),
+                        _ => label_or(&definition.execution_strategy, "strategy").to_string(),
+                    };
                     (
                         label_or(&definition.name, "workflow").to_string(),
-                        label_or(&definition.execution_strategy, "strategy").to_string(),
+                        strategy,
                     )
                 }).collect::<Vec<_>>()} />
             </Panel>
+            <RuntimeAdaptersPanel
+                adapters={props.data.runtime_adapters.data.clone()}
+                error={props.data.runtime_adapters.error.clone()}
+                lang={props.lang}
+            />
         </div>
     }
 }

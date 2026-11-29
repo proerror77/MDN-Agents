@@ -154,6 +154,7 @@ pub(crate) struct ConsoleData {
     pub(crate) tool_calls: ApiState<Vec<ToolCall>>,
     pub(crate) workflow_runs: ApiState<Vec<WorkflowRun>>,
     pub(crate) workflow_definitions: ApiState<Vec<WorkflowDefinition>>,
+    pub(crate) runtime_adapters: ApiState<Vec<RuntimeAdapterInfo>>,
     pub(crate) task_board: ApiState<TaskBoardSnapshot>,
     pub(crate) work_items: ApiState<Vec<WorkItem>>,
     pub(crate) manager_plans: ApiState<Vec<Value>>,

@@ -35,6 +35,7 @@ const LIVE_CHECKS = [
   ["GET", "/api/tool-calls"],
   ["GET", "/api/workflow-runs"],
   ["GET", "/api/workflow-definitions"],
+  ["GET", "/api/runtime-adapters"],
   ["GET", "/api/task-board"],
   ["GET", "/api/work-items"],
   ["GET", "/api/manager-plans"],

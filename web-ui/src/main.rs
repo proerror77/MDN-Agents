@@ -72,6 +72,14 @@ fn App() -> Html {
             3_000,
             poll_runs_detail,
         ),
+        runtime_adapters: use_polling::<Vec<RuntimeAdapterInfo>>(
+            "/api/runtime-adapters",
+            5_000,
+            matches!(
+                current_view,
+                View::Agents | View::Board | View::Workflows | View::Deploy
+            ),
+        ),
         task_board: use_polling::<TaskBoardSnapshot>("/api/task-board", 1_500, poll_runs_tasks),
         work_items: use_polling::<Vec<WorkItem>>("/api/work-items", 3_000, poll_runs_detail),
         manager_plans: use_polling::<Vec<Value>>(
@@ -1339,6 +1347,9 @@ pub(crate) fn is_active_status(status: &str) -> bool {
             | "executing"
             | "finalizing"
             | "cancel_requested"
+            | "waiting_approval"
+            | "resumable"
+            | "submitted"
             | "queued"
             | "claimed"
             | "in_progress"
@@ -1348,10 +1359,10 @@ pub(crate) fn is_active_status(status: &str) -> bool {
 
 pub(crate) fn board_column(status: &str) -> &'static str {
     match status {
-        "ready" | "queued" | "claimable" => "ready",
+        "ready" | "queued" | "claimable" | "resumable" | "submitted" => "ready",
         "running" | "executing" | "finalizing" | "claimed" | "in_progress" => "running",
         "review" | "requires_review" | "requires_action" | "pending_approval"
-        | "cancel_requested" => "review",
+        | "waiting_approval" | "cancel_requested" => "review",
         "blocked" | "failed" | "outcome_unknown" | "canceled" | "cancelled" => "blocked",
         "completed" | "done" | "succeeded" => "done",
         _ => "backlog",
@@ -1368,12 +1379,12 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
         | "released"
         | "enterprise_product_complete" => "good",
         "running" | "executing" | "finalizing" | "queued" | "claimed" | "in_progress"
-        | "installed" | "staged" => "info",
-        "pending" | "requires_action" | "cancel_requested" | "review" | "warning" | "attention"
-        | "pilot_ready" => "warn",
+        | "resumable" | "submitted" | "installed" | "staged" => "info",
+        "pending" | "requires_action" | "waiting_approval" | "cancel_requested" | "review"
+        | "warning" | "attention" | "pilot_ready" => "warn",
         "active_trigger_failed" => "warn",
         "failed" | "outcome_unknown" | "blocked" | "critical" | "canceled" | "cancelled"
-        | "rolled_back" => "bad",
+        | "revoked" | "expired" | "denied" | "rolled_back" => "bad",
         _ => "neutral",
     }
 }
