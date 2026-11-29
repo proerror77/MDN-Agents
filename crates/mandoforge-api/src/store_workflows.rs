@@ -16,6 +16,10 @@ use crate::{
 
 pub(crate) const TASK_GRANT_COLUMNS: &str = "id, workflow_run_id, workflow_step_run_id, session_id, parent_grant_id, source_event_id, source_handoff_id, issuer_subject, grantee_agent_id, grantee_session_id, agent_class, objective, risk_level, status, expires_at, max_turns, max_tool_calls, max_runtime_seconds, max_cost_usd_micros, turns_used, tool_calls_used, cost_usd_micros_used, semantic_scopes, memory_scope, tool_scope, connector_scope, approval_policy, external_effects, context_packet_id, policy_revision_id, immutable_args_hash, audit_trace_id, created_at, updated_at";
 
+const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at";
+
+const WORKFLOW_STEP_RUN_COLUMNS: &str = "id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at";
+
 async fn insert_workflow_step_run<'e, E>(
     executor: E,
     tenant_id: Uuid,
@@ -24,41 +28,46 @@ async fn insert_workflow_step_run<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let row = sqlx::query(
+    let sql = format!(
         "INSERT INTO workflow_step_runs
-            (id, tenant_id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
-         RETURNING id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at",
-    )
-    .bind(step.id)
-    .bind(tenant_id)
-    .bind(step.workflow_run_id)
-    .bind(&step.step_key)
-    .bind(&step.step_type)
-    .bind(step.agent_id)
-    .bind(step.agent_version_id)
-    .bind(step.session_id)
-    .bind(step.thread_id)
-    .bind(step.handoff_id)
-    .bind(step.task_grant_id)
-    .bind(step.environment_id)
-    .bind(&step.status)
-    .bind(&step.input_payload)
-    .bind(&step.output_payload)
-    .bind(serde_json::to_value(&step.artifact_ids)?)
-    .bind(serde_json::to_value(&step.approval_ids)?)
-    .bind(serde_json::to_value(&step.tool_call_ids)?)
-    .bind(&step.claimed_by_worker)
-    .bind(step.claim_owner_version)
-    .bind(step.lease_expires_at)
-    .bind(step.context_packet_id)
-    .bind(step.started_at)
-    .bind(step.completed_at)
-    .bind(step.scheduled_at)
-    .bind(step.created_at)
-    .bind(step.updated_at)
-    .fetch_one(executor)
-    .await?;
+            (id, tenant_id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+         RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+    );
+    let row = sqlx::query(&sql)
+        .bind(step.id)
+        .bind(tenant_id)
+        .bind(step.workflow_run_id)
+        .bind(&step.step_key)
+        .bind(&step.step_type)
+        .bind(step.agent_id)
+        .bind(step.agent_version_id)
+        .bind(step.session_id)
+        .bind(step.thread_id)
+        .bind(step.handoff_id)
+        .bind(step.task_grant_id)
+        .bind(step.environment_id)
+        .bind(&step.status)
+        .bind(&step.input_payload)
+        .bind(&step.output_payload)
+        .bind(serde_json::to_value(&step.artifact_ids)?)
+        .bind(serde_json::to_value(&step.approval_ids)?)
+        .bind(serde_json::to_value(&step.tool_call_ids)?)
+        .bind(&step.claimed_by_worker)
+        .bind(step.claim_owner_version)
+        .bind(step.lease_expires_at)
+        .bind(step.context_packet_id)
+        .bind(&step.external_run_ref)
+        .bind(&step.runtime_event_cursor)
+        .bind(step.resume_after_event_seq)
+        .bind(step.active_attempt_id)
+        .bind(step.started_at)
+        .bind(step.completed_at)
+        .bind(step.scheduled_at)
+        .bind(step.created_at)
+        .bind(step.updated_at)
+        .fetch_one(executor)
+        .await?;
     workflow_step_run_from_row(row)
 }
 
@@ -607,6 +616,281 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn update_workflow_run_delegation_state(
+        &self,
+        id: uuid::Uuid,
+        delegation_status: Option<String>,
+        external_run_ref: Option<String>,
+        runtime_event_cursor: Option<String>,
+    ) -> Result<WorkflowRun, AppError> {
+        let now = chrono::Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let run = store
+                    .workflow_runs
+                    .get_mut(&id)
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                if let Some(next_status) = delegation_status {
+                    let cancelling_or_cancelled = run.status == "cancelled"
+                        || matches!(
+                            run.delegation_status.as_deref(),
+                            Some("cancel_requested" | "cancelled")
+                        );
+                    if !(cancelling_or_cancelled
+                        && matches!(next_status.as_str(), "submitted" | "running"))
+                    {
+                        run.delegation_status = Some(next_status);
+                    }
+                }
+                if let Some(external_ref) = external_run_ref {
+                    run.external_run_ref = Some(external_ref);
+                }
+                if let Some(cursor) = runtime_event_cursor {
+                    run.runtime_event_cursor = Some(cursor);
+                }
+                run.updated_at = now;
+                Ok(run.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "UPDATE workflow_runs
+                     SET delegation_status = CASE
+                             WHEN $3::text IS NULL THEN delegation_status
+                             WHEN (status = 'cancelled' OR delegation_status IN ('cancel_requested', 'cancelled'))
+                                  AND $3::text IN ('submitted', 'running') THEN delegation_status
+                             ELSE $3::text
+                         END,
+                         external_run_ref = COALESCE($4, external_run_ref),
+                         runtime_event_cursor = COALESCE($5, runtime_event_cursor),
+                         updated_at = $6
+                     WHERE tenant_id = $1 AND id = $2
+                     RETURNING {WORKFLOW_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(id)
+                    .bind(&delegation_status)
+                    .bind(&external_run_ref)
+                    .bind(&runtime_event_cursor)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                workflow_run_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn request_workflow_run_cancellation(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<(WorkflowRun, bool, bool), AppError> {
+        let now = chrono::Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let has_active_running_step = store.workflow_step_runs.values().any(|step| {
+                    step.workflow_run_id == id
+                        && step.status == "running"
+                        && step
+                            .lease_expires_at
+                            .is_some_and(|expires_at| expires_at > now)
+                });
+                let run = store
+                    .workflow_runs
+                    .get_mut(&id)
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                if run.status == "cancelled" {
+                    return Ok((run.clone(), false, has_active_running_step));
+                }
+                if matches!(run.status.as_str(), "completed" | "failed") {
+                    return Err(AppError::bad_request(
+                        "terminal workflow run cannot be cancelled",
+                    ));
+                }
+                run.status = "cancelled".to_string();
+                run.completed_at = Some(now);
+                if run.execution_strategy == "delegated_runtime" {
+                    run.delegation_status = Some(if has_active_running_step {
+                        "cancel_requested".to_string()
+                    } else {
+                        "cancelled".to_string()
+                    });
+                }
+                run.updated_at = now;
+                let updated_run = run.clone();
+                for step in store.workflow_step_runs.values_mut() {
+                    if step.workflow_run_id == id
+                        && (matches!(step.status.as_str(), "queued" | "scheduled")
+                            || (step.status == "running"
+                                && step
+                                    .lease_expires_at
+                                    .is_none_or(|expires_at| expires_at <= now)))
+                    {
+                        step.status = "cancelled".to_string();
+                        step.lease_expires_at = None;
+                        step.completed_at = Some(now);
+                        step.updated_at = now;
+                    }
+                }
+                Ok((updated_run, true, has_active_running_step))
+            }
+            StoreBackend::Postgres(pool) => {
+                let tenant_id = self.current_tenant_id();
+                let mut tx = pool.begin().await?;
+                let select_sql = format!(
+                    "SELECT {WORKFLOW_RUN_COLUMNS}
+                     FROM workflow_runs
+                     WHERE tenant_id = $1 AND id = $2
+                     FOR UPDATE"
+                );
+                let row = sqlx::query(&select_sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                let current = workflow_run_from_row(row)?;
+                let has_active_running_step: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1
+                        FROM workflow_step_runs
+                        WHERE tenant_id = $1
+                          AND workflow_run_id = $2
+                          AND status = 'running'
+                          AND lease_expires_at IS NOT NULL
+                          AND lease_expires_at > $3
+                    )",
+                )
+                .bind(tenant_id)
+                .bind(id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                if current.status == "cancelled" {
+                    tx.commit().await?;
+                    return Ok((current, false, has_active_running_step));
+                }
+                if matches!(current.status.as_str(), "completed" | "failed") {
+                    return Err(AppError::bad_request(
+                        "terminal workflow run cannot be cancelled",
+                    ));
+                }
+                let next_delegation_status = if current.execution_strategy == "delegated_runtime" {
+                    Some(if has_active_running_step {
+                        "cancel_requested".to_string()
+                    } else {
+                        "cancelled".to_string()
+                    })
+                } else {
+                    current.delegation_status.clone()
+                };
+                let update_sql = format!(
+                    "UPDATE workflow_runs
+                     SET status = 'cancelled',
+                         delegation_status = $3,
+                         completed_at = $4,
+                         updated_at = $4
+                     WHERE tenant_id = $1 AND id = $2
+                     RETURNING {WORKFLOW_RUN_COLUMNS}"
+                );
+                let updated_row = sqlx::query(&update_sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .bind(&next_delegation_status)
+                    .bind(now)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE workflow_step_runs
+                     SET status = 'cancelled', lease_expires_at = NULL, completed_at = $3, updated_at = $3
+                     WHERE tenant_id = $1
+                       AND workflow_run_id = $2
+                       AND (status IN ('queued', 'scheduled')
+                         OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= $3)))",
+                )
+                .bind(tenant_id)
+                .bind(id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                let updated_run = workflow_run_from_row(updated_row)?;
+                tx.commit().await?;
+                Ok((updated_run, true, has_active_running_step))
+            }
+        }
+    }
+
+    pub(crate) async fn update_workflow_step_delegation_state(
+        &self,
+        step_id: uuid::Uuid,
+        worker_id: &str,
+        active_attempt_id: Option<uuid::Uuid>,
+        external_run_ref: Option<String>,
+        runtime_event_cursor: Option<String>,
+        resume_after_event_seq: Option<i64>,
+    ) -> Result<WorkflowStepRun, AppError> {
+        let now = chrono::Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let step = store
+                    .workflow_step_runs
+                    .get_mut(&step_id)
+                    .filter(|step| {
+                        step.status == "running"
+                            && step.claimed_by_worker.as_deref() == Some(worker_id)
+                            && step.claim_owner_version == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
+                    })
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                if let Some(attempt_id) = active_attempt_id {
+                    step.active_attempt_id = Some(attempt_id);
+                }
+                if let Some(external_ref) = external_run_ref {
+                    step.external_run_ref = Some(external_ref);
+                }
+                if let Some(cursor) = runtime_event_cursor {
+                    step.runtime_event_cursor = Some(cursor);
+                }
+                if let Some(seq) = resume_after_event_seq {
+                    step.resume_after_event_seq = Some(seq);
+                }
+                step.updated_at = now;
+                Ok(step.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "UPDATE workflow_step_runs
+                     SET active_attempt_id = COALESCE($4, active_attempt_id),
+                         external_run_ref = COALESCE($5, external_run_ref),
+                         runtime_event_cursor = COALESCE($6, runtime_event_cursor),
+                         resume_after_event_seq = COALESCE($7, resume_after_event_seq),
+                         updated_at = $8
+                     WHERE tenant_id = $1 AND id = $2
+                       AND status = 'running'
+                       AND claimed_by_worker = $3
+                       AND claim_owner_version = $9
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(step_id)
+                    .bind(worker_id)
+                    .bind(active_attempt_id)
+                    .bind(&external_run_ref)
+                    .bind(&runtime_event_cursor)
+                    .bind(resume_after_event_seq)
+                    .bind(now)
+                    .bind(crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                workflow_step_run_from_row(row)
+            }
+        }
+    }
+
     pub(crate) async fn create_workflow_step_run(
         &self,
         step: WorkflowStepRun,
@@ -843,8 +1127,8 @@ impl AppState {
 
                 sqlx::query(
                     "INSERT INTO workflow_step_runs
-                        (id, tenant_id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)",
+                        (id, tenant_id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
                 )
                 .bind(step.id)
                 .bind(self.current_tenant_id())
@@ -867,6 +1151,10 @@ impl AppState {
                 .bind(step.claim_owner_version)
                 .bind(step.lease_expires_at)
                 .bind(step.context_packet_id)
+                .bind(&step.external_run_ref)
+                .bind(&step.runtime_event_cursor)
+                .bind(step.resume_after_event_seq)
+                .bind(step.active_attempt_id)
                 .bind(step.started_at)
                 .bind(step.completed_at)
                 .bind(step.scheduled_at)
@@ -920,18 +1208,19 @@ impl AppState {
                 .await?;
                 let grant = task_grant_from_row(grant_row)?;
 
-                let step_row = sqlx::query(
+                let step_sql = format!(
                     "UPDATE workflow_step_runs
                      SET task_grant_id = $3, updated_at = $4
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(step.id)
-                .bind(grant.id)
-                .bind(now)
-                .fetch_one(&mut *tx)
-                .await?;
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let step_row = sqlx::query(&step_sql)
+                    .bind(self.current_tenant_id())
+                    .bind(step.id)
+                    .bind(grant.id)
+                    .bind(now)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 let step = workflow_step_run_from_row(step_row)?;
                 tx.commit().await?;
                 Ok((step, grant))
@@ -952,16 +1241,17 @@ impl AppState {
                 .cloned()
                 .ok_or_else(|| AppError::not_found("workflow step run not found")),
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at
+                let sql = format!(
+                    "SELECT {WORKFLOW_STEP_RUN_COLUMNS}
                      FROM workflow_step_runs
-                     WHERE tenant_id = $1 AND id = $2",
-                )
-                .bind(self.current_tenant_id())
-                .bind(id)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                     WHERE tenant_id = $1 AND id = $2"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
                 workflow_step_run_from_row(row)
             }
         }
@@ -981,30 +1271,35 @@ impl AppState {
                 Ok(step)
             }
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
+                let sql = format!(
                     "UPDATE workflow_step_runs
-                     SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15
+                     SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $16, runtime_event_cursor = $17, resume_after_event_seq = $18, active_attempt_id = $19
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(step.id)
-                .bind(&step.status)
-                .bind(&step.output_payload)
-                .bind(serde_json::to_value(&step.artifact_ids)?)
-                .bind(serde_json::to_value(&step.approval_ids)?)
-                .bind(serde_json::to_value(&step.tool_call_ids)?)
-                .bind(&step.claimed_by_worker)
-                .bind(step.lease_expires_at)
-                .bind(step.context_packet_id)
-                .bind(step.started_at)
-                .bind(step.completed_at)
-                .bind(step.scheduled_at)
-                .bind(step.updated_at)
-                .bind(step.claim_owner_version)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(step.id)
+                    .bind(&step.status)
+                    .bind(&step.output_payload)
+                    .bind(serde_json::to_value(&step.artifact_ids)?)
+                    .bind(serde_json::to_value(&step.approval_ids)?)
+                    .bind(serde_json::to_value(&step.tool_call_ids)?)
+                    .bind(&step.claimed_by_worker)
+                    .bind(step.lease_expires_at)
+                    .bind(step.context_packet_id)
+                    .bind(step.started_at)
+                    .bind(step.completed_at)
+                    .bind(step.scheduled_at)
+                    .bind(step.updated_at)
+                    .bind(step.claim_owner_version)
+                    .bind(&step.external_run_ref)
+                    .bind(&step.runtime_event_cursor)
+                    .bind(step.resume_after_event_seq)
+                    .bind(step.active_attempt_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
                 workflow_step_run_from_row(row)
             }
         }?;
@@ -1109,33 +1404,38 @@ impl AppState {
                         "workflow step session is already in use",
                     ));
                 }
-                let row = sqlx::query(
+                let sql = format!(
                     "UPDATE workflow_step_runs
-                     SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15
+                     SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $17, runtime_event_cursor = $18, resume_after_event_seq = $19, active_attempt_id = $20
                      WHERE tenant_id = $1 AND id = $2
                        AND ((status = 'queued' AND claimed_by_worker IS NULL AND claim_owner_version = 0)
                          OR (status = 'running' AND claim_owner_version = 1 AND lease_expires_at <= $16))
-                     RETURNING id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(step.id)
-                .bind(&step.status)
-                .bind(&step.output_payload)
-                .bind(serde_json::to_value(&step.artifact_ids)?)
-                .bind(serde_json::to_value(&step.approval_ids)?)
-                .bind(serde_json::to_value(&step.tool_call_ids)?)
-                .bind(&step.claimed_by_worker)
-                .bind(step.lease_expires_at)
-                .bind(step.context_packet_id)
-                .bind(step.started_at)
-                .bind(step.completed_at)
-                .bind(step.scheduled_at)
-                .bind(step.updated_at)
-                .bind(step.claim_owner_version)
-                .bind(now)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(step.id)
+                    .bind(&step.status)
+                    .bind(&step.output_payload)
+                    .bind(serde_json::to_value(&step.artifact_ids)?)
+                    .bind(serde_json::to_value(&step.approval_ids)?)
+                    .bind(serde_json::to_value(&step.tool_call_ids)?)
+                    .bind(&step.claimed_by_worker)
+                    .bind(step.lease_expires_at)
+                    .bind(step.context_packet_id)
+                    .bind(step.started_at)
+                    .bind(step.completed_at)
+                    .bind(step.scheduled_at)
+                    .bind(step.updated_at)
+                    .bind(step.claim_owner_version)
+                    .bind(now)
+                    .bind(&step.external_run_ref)
+                    .bind(&step.runtime_event_cursor)
+                    .bind(step.resume_after_event_seq)
+                    .bind(step.active_attempt_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
                 let step = workflow_step_run_from_row(row)?;
                 tx.commit().await?;
                 Ok(step)
@@ -1246,33 +1546,38 @@ impl AppState {
                 Ok(step)
             }
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
+                let sql = format!(
                     "UPDATE workflow_step_runs
-                     SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15
+                     SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $17, runtime_event_cursor = $18, resume_after_event_seq = $19, active_attempt_id = $20
                      WHERE tenant_id = $1 AND id = $2
                        AND ((status = 'running' AND claimed_by_worker = $16 AND claim_owner_version = $15)
                          OR (status = 'requires_action' AND (lease_expires_at IS NULL OR lease_expires_at <= now())))
-                     RETURNING id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(step.id)
-                .bind(&step.status)
-                .bind(&step.output_payload)
-                .bind(serde_json::to_value(&step.artifact_ids)?)
-                .bind(serde_json::to_value(&step.approval_ids)?)
-                .bind(serde_json::to_value(&step.tool_call_ids)?)
-                .bind(&step.claimed_by_worker)
-                .bind(step.lease_expires_at)
-                .bind(step.context_packet_id)
-                .bind(step.started_at)
-                .bind(step.completed_at)
-                .bind(step.scheduled_at)
-                .bind(step.updated_at)
-                .bind(step.claim_owner_version)
-                .bind(worker_id)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(step.id)
+                    .bind(&step.status)
+                    .bind(&step.output_payload)
+                    .bind(serde_json::to_value(&step.artifact_ids)?)
+                    .bind(serde_json::to_value(&step.approval_ids)?)
+                    .bind(serde_json::to_value(&step.tool_call_ids)?)
+                    .bind(&step.claimed_by_worker)
+                    .bind(step.lease_expires_at)
+                    .bind(step.context_packet_id)
+                    .bind(step.started_at)
+                    .bind(step.completed_at)
+                    .bind(step.scheduled_at)
+                    .bind(step.updated_at)
+                    .bind(step.claim_owner_version)
+                    .bind(worker_id)
+                    .bind(&step.external_run_ref)
+                    .bind(&step.runtime_event_cursor)
+                    .bind(step.resume_after_event_seq)
+                    .bind(step.active_attempt_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
                 workflow_step_run_from_row(row)
             }
         }?;
@@ -1333,20 +1638,21 @@ impl AppState {
                 Ok(step.clone())
             }
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
+                let sql = format!(
                     "UPDATE workflow_step_runs
                      SET lease_expires_at = now() + $1 * interval '1 second', updated_at = $2
                      WHERE tenant_id = $3 AND id = $4 AND status = 'running' AND claimed_by_worker = $5 AND claim_owner_version = 1
-                     RETURNING id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at",
-                )
-                .bind(lease_seconds)
-                .bind(now)
-                .bind(self.current_tenant_id())
-                .bind(id)
-                .bind(worker_id)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(lease_seconds)
+                    .bind(now)
+                    .bind(self.current_tenant_id())
+                    .bind(id)
+                    .bind(worker_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
                 workflow_step_run_from_row(row)
             }
         }
@@ -1375,7 +1681,7 @@ impl AppState {
                 Ok(Some(step.clone()))
             }
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
+                let sql = format!(
                     "UPDATE workflow_step_runs
                      SET status = 'queued', updated_at = $3
                      WHERE tenant_id = $1
@@ -1383,13 +1689,14 @@ impl AppState {
                        AND status = 'scheduled'
                        AND scheduled_at IS NOT NULL
                        AND scheduled_at <= $3
-                     RETURNING id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(step_id)
-                .bind(checked_at)
-                .fetch_optional(pool)
-                .await?;
+                     RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(step_id)
+                    .bind(checked_at)
+                    .fetch_optional(pool)
+                    .await?;
                 row.map(workflow_step_run_from_row).transpose()
             }
         }
@@ -1453,16 +1760,17 @@ impl AppState {
                 Ok(steps)
             }
             StoreBackend::Postgres(pool) => {
-                let rows = sqlx::query(
-                    "SELECT id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, started_at, completed_at, scheduled_at, created_at, updated_at
+                let sql = format!(
+                    "SELECT {WORKFLOW_STEP_RUN_COLUMNS}
                      FROM workflow_step_runs
                      WHERE tenant_id = $1 AND workflow_run_id = $2
-                     ORDER BY created_at ASC",
-                )
-                .bind(self.current_tenant_id())
-                .bind(workflow_run_id)
-                .fetch_all(pool)
-                .await?;
+                     ORDER BY created_at ASC"
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(workflow_run_id)
+                    .fetch_all(pool)
+                    .await?;
                 rows.into_iter().map(workflow_step_run_from_row).collect()
             }
         }

@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    AgentInboxSnapshot, AppError, AppState, ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse,
-    CreateSession, CreateTaskGrant, CreateWorkflowDefinition, CreateWorkflowRun,
-    CreateWorkflowStepRun, Permission, Principal, Role, RunDueWorkflowSteps, RunWorkflowStepRun,
-    RunWorkflowStepRunResponse, SessionStatus, TaskBoardSnapshot, TaskGrant,
+    AgentInboxSnapshot, AppError, AppState, CancelWorkflowRun, ClaimWorkflowStepRun,
+    ClaimWorkflowStepRunResponse, CreateSession, CreateTaskGrant, CreateWorkflowDefinition,
+    CreateWorkflowRun, CreateWorkflowStepRun, Permission, Principal, Role, RunDueWorkflowSteps,
+    RunWorkflowStepRun, RunWorkflowStepRunResponse, SessionStatus, TaskBoardSnapshot, TaskGrant,
     UpdateWorkflowDefinition, UpdateWorkflowStepRun, WorkflowDefinition, WorkflowRun,
     WorkflowRunGraphConsole, WorkflowScheduledStepActivationRun, WorkflowStepRun,
     WorkflowTransition, WorkflowTransitionQuery, activate_due_workflow_steps_for_run,
@@ -65,6 +65,7 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_workflow_runs).post(create_workflow_run),
         )
         .route("/api/workflow-runs/{id}", get(get_workflow_run))
+        .route("/api/workflow-runs/{id}/cancel", post(cancel_workflow_run))
         .route(
             "/api/workflow-runs/{id}/transitions",
             get(list_workflow_transitions),
@@ -642,6 +643,107 @@ async fn get_workflow_run(
     Ok(Json(run))
 }
 
+async fn cancel_workflow_run(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<CancelWorkflowRun>>,
+) -> Result<Json<WorkflowRun>, AppError> {
+    let current = state.get_workflow_run(id).await?;
+    authorize_request(
+        &state,
+        &headers,
+        Permission::SessionsRun,
+        "session",
+        Some(current.primary_session_id),
+    )
+    .await?;
+    let principal = principal_from_request(&state, &headers).await?;
+    let reason = input
+        .and_then(|Json(body)| body.reason)
+        .and_then(normalize_optional_text)
+        .unwrap_or_else(|| "cancelled by operator".to_string());
+    let (updated, newly_cancelled, has_running_step) =
+        state.request_workflow_run_cancellation(id).await?;
+    if newly_cancelled {
+        state
+            .close_active_task_grants_for_workflow_run(updated.id, "cancelled")
+            .await?;
+        let mut remote_interrupt_state: Option<String> = None;
+        if !has_running_step
+            && updated.execution_strategy == "delegated_runtime"
+            && updated.runtime_adapter.as_deref() == Some("codex_app_server")
+            && let Some(external_ref) = updated.external_run_ref.as_deref()
+            && let Some(config) = state.codex_app_server_config.as_ref()
+        {
+            let turn_id = external_ref
+                .split_once(':')
+                .map(|(_, turn_id)| turn_id)
+                .unwrap_or(external_ref);
+            remote_interrupt_state = match state
+                .codex_app_server_client
+                .interrupt_turn(config, turn_id)
+                .await
+            {
+                Ok(response) => Some(response.status.unwrap_or_else(|| "interrupted".to_string())),
+                Err(error) => Some(format!("interrupt_error:{}", error.message)),
+            };
+        }
+        if !has_running_step {
+            let _ = set_managed_session_status(
+                &state,
+                updated.primary_session_id,
+                SessionStatus::Terminated,
+                "workflow run cancelled",
+            )
+            .await;
+        }
+        let event_type = if has_running_step && updated.execution_strategy == "delegated_runtime" {
+            "workflow.run.cancel_requested"
+        } else {
+            "workflow.run.cancelled"
+        };
+        state
+            .append_event(
+                "user",
+                Some(updated.id),
+                updated.primary_session_id,
+                event_type,
+                json!({
+                    "workflow_run_id": updated.id,
+                    "status": updated.status,
+                    "delegation_status": updated.delegation_status,
+                    "external_run_ref": updated.external_run_ref,
+                    "reason": reason,
+                    "requested_by": principal.subject_id,
+                    "has_running_step": has_running_step,
+                    "remote_interrupt_state": remote_interrupt_state,
+                }),
+            )
+            .await?;
+        state
+            .append_audit_log(new_audit_log(
+                Some(updated.primary_session_id),
+                "user",
+                Some(updated.id),
+                event_type,
+                "workflow_run",
+                Some(updated.id),
+                json!({
+                    "status": updated.status,
+                    "delegation_status": updated.delegation_status,
+                    "external_run_ref": updated.external_run_ref,
+                    "reason": reason,
+                    "requested_by": principal.subject_id,
+                    "has_running_step": has_running_step,
+                    "remote_interrupt_state": remote_interrupt_state,
+                }),
+            ))
+            .await?;
+    }
+    Ok(Json(updated))
+}
+
 async fn create_workflow_run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1138,6 +1240,10 @@ async fn create_workflow_step_run(
             claim_owner_version: 0,
             lease_expires_at: None,
             context_packet_id: None,
+            external_run_ref: None,
+            runtime_event_cursor: None,
+            resume_after_event_seq: None,
+            active_attempt_id: None,
             started_at: None,
             completed_at: None,
             scheduled_at: None,

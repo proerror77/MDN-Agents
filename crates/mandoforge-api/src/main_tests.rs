@@ -2247,6 +2247,8 @@ mod remote_computer_execution_tests;
 mod remote_computer_lease_tests;
 #[path = "main_tests/remote_computer_lifecycle_tests.rs"]
 mod remote_computer_lifecycle_tests;
+#[path = "main_tests/runtime_adapter_contract_tests.rs"]
+mod runtime_adapter_contract_tests;
 #[path = "main_tests/scheduler_deployment_tests.rs"]
 mod scheduler_deployment_tests;
 #[path = "main_tests/scheduler_due_run_tests.rs"]
@@ -16265,6 +16267,10 @@ async fn workflow_step_key_reservation_is_atomic() {
                     claim_owner_version: 0,
                     lease_expires_at: None,
                     context_packet_id: None,
+                    external_run_ref: None,
+                    runtime_event_cursor: None,
+                    resume_after_event_seq: None,
+                    active_attempt_id: None,
                     started_at: None,
                     completed_at: None,
                     scheduled_at: None,
@@ -17387,6 +17393,10 @@ fn test_workflow_step_run(
         claim_owner_version: 0,
         lease_expires_at: None,
         context_packet_id: None,
+        external_run_ref: None,
+        runtime_event_cursor: None,
+        resume_after_event_seq: None,
+        active_attempt_id: None,
         started_at: None,
         completed_at: workflow_step_status_terminal(status).then_some(created_at),
         scheduled_at: None,

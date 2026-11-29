@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Component, Path as FsPath, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 
@@ -10,12 +11,17 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::codex_app_server::{CodexThreadRequest, CodexTurnRequest, CodexTurnResponse};
 use crate::execution_queue::{ExecutionJob, ExecutionJobRequest};
 use crate::mcp_gateway::McpCallRequest;
+use crate::process_control::{
+    configure_process_group, signal_process_group_term, terminate_process_group,
+};
 use crate::remote_computer_runner::{
     RemoteComputerRunnerConfig, RemoteComputerRunnerDryRunRequest, poll_agent_sandbox_binding,
     poll_kubernetes_pod_running_in_namespace, remote_computer_runner_for_config,
@@ -23,12 +29,14 @@ use crate::remote_computer_runner::{
 use crate::shell_runner::{run_shell_command, shell_runner};
 use crate::{
     AppError, AppState, Approval, Artifact, CreateRemoteComputer,
-    CreateRemoteComputerJobAssignment, CreateRemoteComputerLease, Environment, ExecuteTool,
-    RemoteComputer, RemoteComputerJobAssignment, RemoteComputerLease,
-    RemoteComputerRuntimeIdentity, RemoteComputerSubstrate, SandboxRuntimeOperation,
-    SandboxRuntimeRequest, ToolCall, delete_remote_computer_runtime_resource,
-    deterministic_record_id, metadata_with_remote_computer_runtime_identity, new_audit_log,
-    normalize_agent_cli_executable, record_remote_computer_job_assignment_event,
+    CreateRemoteComputerJobAssignment, CreateRemoteComputerLease, Environment,
+    EventIngestionPolicy, ExecuteTool, RemoteComputer, RemoteComputerJobAssignment,
+    RemoteComputerLease, RemoteComputerRuntimeIdentity, RemoteComputerSubstrate,
+    RuntimeAdapterLogMode, RuntimeAdapterRegistry, RuntimeAdapterStreamUpdate, RuntimeEventSink,
+    SandboxRuntimeOperation, SandboxRuntimeRequest, ToolCall,
+    delete_remote_computer_runtime_resource, deterministic_record_id,
+    metadata_with_remote_computer_runtime_identity, new_audit_log, normalize_agent_cli_executable,
+    record_remote_computer_job_assignment_event,
     record_remote_computer_job_assignment_event_for_execution_claim,
     remote_computer_runtime_identity, required_remote_computer_runtime_identity,
     resolve_mcp_runtime_secret_refs, revalidate_task_grant_for_tool_invocation,
@@ -3844,7 +3852,16 @@ async fn execute_approved_remote_computer_agent_cli(
             )
             .await?;
     }
-    let turn_recording = RuntimeAdapterTurnRecording::default();
+    let turn_recording = record_runtime_adapter_turn_metadata(
+        state,
+        approval.session_id,
+        &profile,
+        &profile_config,
+        &adapter_events,
+        &request.args,
+        Some(tool_call.id),
+    )
+    .await?;
     let status = exec_result.get("status").cloned().unwrap_or(Value::Null);
     let exec_succeeded = kubernetes_exec_status_succeeded(&status);
     let event_type = if exec_succeeded {
@@ -4916,13 +4933,102 @@ fn non_empty_string(value: &str) -> Option<String> {
     }
 }
 
+pub(crate) struct AgentCliExecutionOptions<'a> {
+    pub(crate) ingestion_policy: EventIngestionPolicy,
+    pub(crate) event_sink: Option<&'a dyn RuntimeEventSink>,
+    pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
+    pub(crate) cancel_grace_period: Duration,
+}
+
+impl Default for AgentCliExecutionOptions<'_> {
+    fn default() -> Self {
+        Self {
+            ingestion_policy: EventIngestionPolicy::Normalized,
+            event_sink: None,
+            cancel_rx: None,
+            cancel_grace_period: agent_cli_cancel_grace_period(),
+        }
+    }
+}
+
+pub(crate) enum AgentCliStreamingOutcome {
+    Completed {
+        result: Value,
+        external_run_ref: Option<String>,
+        cursor: Option<String>,
+    },
+    Cancelled {
+        external_run_ref: Option<String>,
+        cursor: Option<String>,
+        reason: String,
+    },
+}
+
+fn agent_cli_cancel_grace_period() -> Duration {
+    std::env::var("MANDOFORGE_ADAPTER_CANCEL_GRACE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(50, 10_000)))
+        .unwrap_or_else(|| Duration::from_secs(2))
+}
+
+struct ProcessGroupGuard {
+    process_group_id: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(process_group_id: Option<u32>) -> Self {
+        Self { process_group_id }
+    }
+
+    fn terminate_now(&mut self) {
+        if let Some(pgid) = self.process_group_id.take() {
+            terminate_process_group(pgid);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.process_group_id = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.process_group_id.take() {
+            terminate_process_group(pgid);
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) async fn run_agent_cli(
     state: &AppState,
     session_id: Uuid,
     request: AgentCliRequest,
 ) -> Result<Value, AppError> {
-    run_agent_cli_inner(state, session_id, request, None).await
+    match run_agent_cli_inner(
+        state,
+        session_id,
+        request,
+        None,
+        AgentCliExecutionOptions::default(),
+    )
+    .await?
+    {
+        AgentCliStreamingOutcome::Completed { result, .. } => Ok(result),
+        AgentCliStreamingOutcome::Cancelled { reason, .. } => {
+            Err(AppError::bad_request(reason).with_known_execution_outcome())
+        }
+    }
+}
+
+pub(crate) async fn run_agent_cli_streaming(
+    state: &AppState,
+    session_id: Uuid,
+    request: AgentCliRequest,
+    options: AgentCliExecutionOptions<'_>,
+) -> Result<AgentCliStreamingOutcome, AppError> {
+    run_agent_cli_inner(state, session_id, request, None, options).await
 }
 
 async fn run_agent_cli_with_commit(
@@ -4931,7 +5037,20 @@ async fn run_agent_cli_with_commit(
     request: AgentCliRequest,
     commit: &mut ExecutionCommit<'_>,
 ) -> Result<Value, AppError> {
-    run_agent_cli_inner(state, session_id, request, Some(commit)).await
+    match run_agent_cli_inner(
+        state,
+        session_id,
+        request,
+        Some(commit),
+        AgentCliExecutionOptions::default(),
+    )
+    .await?
+    {
+        AgentCliStreamingOutcome::Completed { result, .. } => Ok(result),
+        AgentCliStreamingOutcome::Cancelled { reason, .. } => {
+            Err(AppError::bad_request(reason).with_known_execution_outcome())
+        }
+    }
 }
 
 async fn run_agent_cli_inner(
@@ -4939,7 +5058,8 @@ async fn run_agent_cli_inner(
     session_id: Uuid,
     request: AgentCliRequest,
     commit: Option<&mut ExecutionCommit<'_>>,
-) -> Result<Value, AppError> {
+    mut options: AgentCliExecutionOptions<'_>,
+) -> Result<AgentCliStreamingOutcome, AppError> {
     let profile = normalize_agent_cli_profile(&request.profile)?;
     let config = agent_cli_profile_config_for_session(state, session_id, &profile).await?;
     let runtime_type = config.runtime_type.clone();
@@ -4968,7 +5088,12 @@ async fn run_agent_cli_inner(
         .await?;
 
     let mut command = Command::new(&config.command);
+    configure_process_group(&mut command);
     command.kill_on_drop(true);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     command.current_dir(&workspace);
     for arg in &config.args {
         command.arg(arg);
@@ -4992,25 +5117,268 @@ async fn run_agent_cli_inner(
     if let Some(commit) = commit {
         commit.begin().await?;
     }
-    let output = tokio::time::timeout(Duration::from_secs(timeout_seconds), command.output())
-        .await
-        .map_err(|_| AppError::bad_request("agent CLI execution timed out"))??;
 
-    let stdout_full = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr_full = String::from_utf8_lossy(&output.stderr).to_string();
-    let adapter_events = parse_runtime_adapter_events(&runtime_type, &stdout_full);
-    record_runtime_adapter_events(state, session_id, &profile, &config, &adapter_events, None)
-        .await?;
-    let turn_recording = record_runtime_adapter_turn_metadata(
-        state,
-        session_id,
-        &profile,
-        &config,
-        &adapter_events,
-        &request_args,
-        None,
-    )
-    .await?;
+    let mut child = command.spawn()?;
+    let process_group_id = child.id();
+    let mut process_guard = ProcessGroupGuard::new(process_group_id);
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::internal("agent CLI stdout pipe unavailable"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::internal("agent CLI stderr pipe unavailable"))?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = stderr_pipe;
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).to_string()
+    });
+
+    let mode = runtime_adapter_log_mode(&runtime_type);
+    let event_limit = runtime_adapter_event_limit();
+    let parse_limit = event_limit.saturating_add(1);
+    let mut stdout_reader = BufReader::new(stdout_pipe);
+    let mut raw_line = Vec::new();
+    let mut stdout_full = String::new();
+    let mut adapter_events = Vec::new();
+    let mut parsed_event_count = 0usize;
+    let mut truncation_recorded = false;
+    let mut external_run_ref: Option<String> = None;
+    let mut latest_cursor: Option<String> = None;
+
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds));
+    tokio::pin!(deadline);
+
+    let mut cancelled = options.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
+    let mut timed_out = false;
+
+    while !cancelled {
+        raw_line.clear();
+        let read_result = tokio::select! {
+            biased;
+            _ = async {
+                match options.cancel_rx.as_mut() {
+                    Some(rx) => {
+                        loop {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                cancelled = true;
+                break;
+            }
+            _ = &mut deadline => {
+                timed_out = true;
+                break;
+            }
+            bytes = stdout_reader.read_until(b'\n', &mut raw_line) => bytes,
+        };
+
+        let bytes_read = match read_result {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) => return Err(error.into()),
+        };
+        let _ = bytes_read;
+
+        let line = String::from_utf8_lossy(&raw_line);
+        stdout_full.push_str(&line);
+
+        if mode == RuntimeAdapterLogMode::Stdout {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(raw_event) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let event = redact_runtime_adapter_event(raw_event);
+        let adapter_event_type = runtime_adapter_event_type(&event);
+        let event_index = parsed_event_count;
+        parsed_event_count += 1;
+
+        if external_run_ref.is_none() {
+            external_run_ref = runtime_adapter_external_run_ref(&adapter_event_type, &event);
+        }
+        let cursor = format!("event:{parsed_event_count}");
+        latest_cursor = Some(cursor.clone());
+
+        if adapter_events.len() < parse_limit {
+            adapter_events.push(RuntimeAdapterEvent {
+                index: event_index,
+                adapter_event_type: adapter_event_type.clone(),
+                event: event.clone(),
+            });
+        }
+
+        if options.ingestion_policy.records_raw_events() {
+            if event_index < event_limit {
+                state
+                    .append_event(
+                        "runtime_adapter",
+                        None,
+                        session_id,
+                        "runtime_adapter.event",
+                        json!({
+                            "profile": profile,
+                            "runtime_type": &runtime_type,
+                            "log_mode": mode.as_str(),
+                            "adapter_event_type": &adapter_event_type,
+                            "event_index": event_index,
+                            "event": &event,
+                        }),
+                    )
+                    .await?;
+            } else if !truncation_recorded {
+                truncation_recorded = true;
+                state
+                    .append_event(
+                        "runtime_adapter",
+                        None,
+                        session_id,
+                        "runtime_adapter.events_truncated",
+                        json!({
+                            "profile": profile,
+                            "runtime_type": &runtime_type,
+                            "log_mode": mode.as_str(),
+                            "event_count": parsed_event_count,
+                            "recorded_event_count": event_limit,
+                        }),
+                    )
+                    .await?;
+            }
+        }
+
+        if let Some(sink) = options.event_sink {
+            sink.record_progress(RuntimeAdapterStreamUpdate {
+                external_run_ref: external_run_ref.clone(),
+                cursor,
+            })
+            .await?;
+        }
+    }
+
+    let mut status = None;
+    if !timed_out && !cancelled {
+        tokio::select! {
+            biased;
+            _ = async {
+                match options.cancel_rx.as_mut() {
+                    Some(rx) => {
+                        loop {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                cancelled = true;
+            }
+            _ = &mut deadline => {
+                timed_out = true;
+            }
+            waited = child.wait() => {
+                status = Some(waited?);
+            }
+        }
+    }
+
+    if timed_out {
+        process_guard.terminate_now();
+        let _ = child.wait().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
+        return Err(AppError::bad_request("agent CLI execution timed out"));
+    }
+
+    if cancelled {
+        if let Some(pgid) = process_group_id {
+            signal_process_group_term(pgid);
+        }
+        let waited = tokio::time::timeout(options.cancel_grace_period, child.wait()).await;
+        if waited.is_err() {
+            process_guard.terminate_now();
+            let _ = child.wait().await;
+        } else {
+            // Ensure no background descendants survive even if leader exited on SIGTERM.
+            process_guard.terminate_now();
+        }
+        let stderr_full = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let limit = execution_output_limit_bytes();
+        let stdout = truncate_output(&stdout_full, limit);
+        let stderr = truncate_output(&stderr_full, limit);
+        state
+            .append_event(
+                "tool",
+                None,
+                session_id,
+                "agent_cli.task.cancelled",
+                json!({
+                    "profile": profile,
+                    "runtime_type": runtime_type,
+                    "stdout": stdout.text,
+                    "stdout_bytes": stdout.original_bytes,
+                    "stdout_truncated": stdout.truncated,
+                    "stderr": stderr.text,
+                    "stderr_bytes": stderr.original_bytes,
+                    "stderr_truncated": stderr.truncated,
+                    "runtime_adapter_event_count": adapter_events.len(),
+                    "external_run_ref": external_run_ref,
+                    "runtime_event_cursor": latest_cursor,
+                    "runner": "agent-cli"
+                }),
+            )
+            .await?;
+        return Ok(AgentCliStreamingOutcome::Cancelled {
+            external_run_ref,
+            cursor: latest_cursor,
+            reason: "agent CLI execution cancelled".to_string(),
+        });
+    }
+
+    let status = status.ok_or_else(|| AppError::internal("agent CLI exit status missing"))?;
+    process_guard.terminate_now();
+    process_guard.disarm();
+    let stderr_full = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+    let turn_recording = if options.ingestion_policy.records_normalized_turn_metadata() {
+        record_runtime_adapter_turn_metadata(
+            state,
+            session_id,
+            &profile,
+            &config,
+            &adapter_events,
+            &request_args,
+            None,
+        )
+        .await?
+    } else {
+        RuntimeAdapterTurnRecording::default()
+    };
     let limit = execution_output_limit_bytes();
     let stdout = truncate_output(&stdout_full, limit);
     let stderr = truncate_output(&stderr_full, limit);
@@ -5018,7 +5386,7 @@ async fn run_agent_cli_inner(
         AgentCliProfileConfigSource::Managed => "managed",
         AgentCliProfileConfigSource::Environment => "environment",
     };
-    let event_type = if output.status.success() {
+    let event_type = if status.success() {
         "agent_cli.task.completed"
     } else {
         "agent_cli.task.failed"
@@ -5033,7 +5401,7 @@ async fn run_agent_cli_inner(
                 "profile": profile,
                 "profile_source": profile_source,
                 "runtime_type": runtime_type,
-                "exit_code": output.status.code(),
+                "exit_code": status.code(),
                 "stdout": stdout.text,
                 "stdout_bytes": stdout.original_bytes,
                 "stdout_truncated": stdout.truncated,
@@ -5043,34 +5411,42 @@ async fn run_agent_cli_inner(
                 "runtime_adapter_event_count": adapter_events.len(),
                 "runtime_turn_event_count": turn_recording.event_count,
                 "runtime_final_artifact_count": turn_recording.final_artifact_count,
+                "external_run_ref": external_run_ref,
+                "runtime_event_cursor": latest_cursor,
                 "runner": "agent-cli"
             }),
         )
         .await?;
-    if !output.status.success() {
+    if !status.success() {
         return Err(AppError::bad_request(format!(
             "agent CLI execution failed with exit code {:?}",
-            output.status.code()
+            status.code()
         ))
         .with_known_execution_outcome());
     }
 
-    Ok(json!({
-        "runner": "agent-cli",
-        "profile": profile,
-        "profile_source": profile_source,
-        "runtime_type": runtime_type,
-        "status": output.status.code(),
-        "stdout": stdout.text,
-        "stdout_bytes": stdout.original_bytes,
-        "stdout_truncated": stdout.truncated,
-        "stderr": stderr.text,
-        "stderr_bytes": stderr.original_bytes,
-        "stderr_truncated": stderr.truncated,
-        "runtime_adapter_event_count": adapter_events.len(),
-        "runtime_turn_event_count": turn_recording.event_count,
-        "runtime_final_artifact_count": turn_recording.final_artifact_count
-    }))
+    Ok(AgentCliStreamingOutcome::Completed {
+        result: json!({
+            "runner": "agent-cli",
+            "profile": profile,
+            "profile_source": profile_source,
+            "runtime_type": runtime_type,
+            "status": status.code(),
+            "stdout": stdout.text,
+            "stdout_bytes": stdout.original_bytes,
+            "stdout_truncated": stdout.truncated,
+            "stderr": stderr.text,
+            "stderr_bytes": stderr.original_bytes,
+            "stderr_truncated": stderr.truncated,
+            "runtime_adapter_event_count": adapter_events.len(),
+            "runtime_turn_event_count": turn_recording.event_count,
+            "runtime_final_artifact_count": turn_recording.final_artifact_count,
+            "external_run_ref": external_run_ref,
+            "runtime_event_cursor": latest_cursor
+        }),
+        external_run_ref,
+        cursor: latest_cursor,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5277,7 +5653,7 @@ async fn agent_cli_profile_config(
         env: Vec::new(),
         timeout_seconds,
         remote_computer_required: false,
-        runtime_type: "agent_cli".to_string(),
+        runtime_type: RuntimeAdapterRegistry::inferred_env_profile_runtime_type(profile),
         source: AgentCliProfileConfigSource::Environment,
     })
 }
@@ -5322,18 +5698,7 @@ fn managed_agent_cli_profile_config(
 }
 
 fn agent_runtime_profile_is_cli_executable(runtime_type: &str) -> bool {
-    matches!(
-        runtime_type,
-        "agent_cli" | "codex_cli" | "claude_code" | "gemini" | "opencode" | "aider"
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuntimeAdapterLogMode {
-    CodexJsonl,
-    ClaudeStreamJson,
-    GenericJsonl,
-    Stdout,
+    RuntimeAdapterRegistry::is_cli_executable(runtime_type)
 }
 
 #[derive(Debug, Clone)]
@@ -5344,21 +5709,16 @@ struct RuntimeAdapterEvent {
 }
 
 fn runtime_adapter_log_mode(runtime_type: &str) -> RuntimeAdapterLogMode {
-    match runtime_type {
-        "codex_cli" => RuntimeAdapterLogMode::CodexJsonl,
-        "claude_code" => RuntimeAdapterLogMode::ClaudeStreamJson,
-        "gemini" | "opencode" | "aider" => RuntimeAdapterLogMode::GenericJsonl,
-        _ => RuntimeAdapterLogMode::Stdout,
-    }
+    RuntimeAdapterRegistry::log_mode(runtime_type)
 }
 
-fn runtime_adapter_log_mode_name(mode: RuntimeAdapterLogMode) -> &'static str {
-    match mode {
-        RuntimeAdapterLogMode::CodexJsonl => "codex_jsonl",
-        RuntimeAdapterLogMode::ClaudeStreamJson => "claude_stream_json",
-        RuntimeAdapterLogMode::GenericJsonl => "generic_jsonl",
-        RuntimeAdapterLogMode::Stdout => "stdout",
-    }
+fn runtime_adapter_external_run_ref(adapter_event_type: &str, event: &Value) -> Option<String> {
+    string_value_at(event, &["session_id"])
+        .or_else(|| string_value_at(event, &["thread_id"]))
+        .or_else(|| string_value_at(event, &["conversation_id"]))
+        .or_else(|| string_value_at(event, &["resume_handle", "session_id"]))
+        .or_else(|| string_value_at(event, &["resume_handle", "thread_id"]))
+        .or_else(|| runtime_adapter_turn_id(adapter_event_type, event))
 }
 
 fn parse_runtime_adapter_events(runtime_type: &str, stdout: &str) -> Vec<RuntimeAdapterEvent> {
@@ -5452,6 +5812,7 @@ fn runtime_adapter_usage_counter_key(lower_key: &str) -> bool {
     )
 }
 
+#[allow(dead_code)]
 async fn record_runtime_adapter_events(
     state: &AppState,
     session_id: Uuid,
@@ -5475,7 +5836,7 @@ async fn record_runtime_adapter_events(
                 json!({
                     "profile": profile,
                     "runtime_type": &config.runtime_type,
-                    "log_mode": runtime_adapter_log_mode_name(mode),
+                    "log_mode": mode.as_str(),
                     "adapter_event_type": &event.adapter_event_type,
                     "event_index": event.index,
                     "event": &event.event,
@@ -5493,7 +5854,7 @@ async fn record_runtime_adapter_events(
                 json!({
                     "profile": profile,
                     "runtime_type": &config.runtime_type,
-                    "log_mode": runtime_adapter_log_mode_name(mode),
+                    "log_mode": mode.as_str(),
                     "event_count": events.len(),
                     "recorded_event_count": limit,
                 }),
@@ -5757,7 +6118,7 @@ async fn record_runtime_adapter_turn_metadata(
 }
 
 fn runtime_adapter_turn_metadata_supported(runtime_type: &str) -> bool {
-    matches!(runtime_type, "codex_cli" | "claude_code")
+    RuntimeAdapterRegistry::supports_turn_metadata(runtime_type)
 }
 
 fn build_runtime_adapter_turn_metadata(
