@@ -56,2164 +56,6 @@ impl Drop for EnvVarGuard {
     }
 }
 
-async fn assert_ontology_onboarding_create_is_atomic(state: &AppState) {
-    let run_id = Uuid::new_v4();
-    let collision_key = format!("ontology:onboarding:collision:{}", Uuid::new_v4());
-    state
-        .create_semantic_object(CreateSemanticObject {
-            source_id: None,
-            object_type: "artifact".to_string(),
-            object_key: collision_key.clone(),
-            title: "Atomic onboarding collision".to_string(),
-            summary: "Forces the onboarding transaction to roll back.".to_string(),
-            content: json!({}),
-            semantic_scopes: json!({}),
-            source_uri: Some("mandoforge://test/onboarding-atomicity".to_string()),
-            provenance: json!({"source": "test"}),
-            trust_level: "source_attested".to_string(),
-            freshness: "current".to_string(),
-            status: "active".to_string(),
-        })
-        .await
-        .expect("create collision object");
-    let datasets = ontology_demo_datasets()
-        .into_iter()
-        .take(1)
-        .collect::<Vec<_>>();
-    let profiles = ontology_profile_demo_datasets(&datasets);
-    let source_dataset_manifest = ontology_onboarding_source_dataset_manifest(&datasets);
-    let now = Utc::now();
-    let audit = new_audit_log(
-        None,
-        "user",
-        None,
-        "ontology_onboarding.demo_run_created",
-        "ontology_onboarding_run",
-        Some(run_id),
-        json!({"run_id": run_id}),
-    );
-    let audit_id = audit.id;
-    let result = state
-        .create_ontology_onboarding_run(
-            OntologyOnboardingRunRecord {
-                id: run_id,
-                industry: "ecommerce".to_string(),
-                source_mode: "demo_ecommerce".to_string(),
-                domain_scope: "commerce".to_string(),
-                source_dataset_manifest: Some(source_dataset_manifest),
-                source_profiles: Some(profiles),
-                status: "pending_review".to_string(),
-                dataset_count: 1,
-                profile_count: 1,
-                proposal_count: 1,
-                approved_count: 0,
-                materialized_count: 0,
-                actor_subject: "atomic-test".to_string(),
-                created_at: now,
-                updated_at: now,
-            },
-            vec![CreateSemanticObject {
-                source_id: None,
-                object_type: "ontology_onboarding_proposal".to_string(),
-                object_key: collision_key,
-                title: "Atomic onboarding proposal".to_string(),
-                summary: "Must roll back with the run and audit.".to_string(),
-                content: json!({"run_id": run_id}),
-                semantic_scopes: json!({}),
-                source_uri: Some(format!(
-                    "mandoforge://ontology/onboarding/runs/{run_id}/proposals/atomic"
-                )),
-                provenance: json!({"source": "test"}),
-                trust_level: "source_attested".to_string(),
-                freshness: "current".to_string(),
-                status: "active".to_string(),
-            }],
-            audit,
-        )
-        .await;
-    result.expect_err("duplicate proposal key must fail atomically");
-    assert!(
-        state
-            .find_ontology_onboarding_run_record(run_id)
-            .await
-            .expect("find rolled back run")
-            .is_none()
-    );
-    assert!(
-        state
-            .list_semantic_objects()
-            .await
-            .expect("list semantic objects")
-            .iter()
-            .all(|object| ontology_onboarding_object_run_id(object) != Some(run_id))
-    );
-    assert!(
-        state
-            .list_audit_logs(None)
-            .await
-            .expect("list audit logs")
-            .iter()
-            .all(|entry| entry.id != audit_id)
-    );
-}
-
-#[test]
-fn ontology_onboarding_demo_profiles_have_expected_tables_and_evidence() {
-    let datasets = ontology_demo_datasets();
-    let profiles = ontology_profile_demo_datasets(&datasets);
-    let table_names = profiles
-        .iter()
-        .map(|profile| profile.table_name.as_str())
-        .collect::<Vec<_>>();
-
-    assert_eq!(profiles.len(), 8);
-    assert!(table_names.contains(&"customers"));
-    assert!(table_names.contains(&"orders"));
-    assert!(table_names.contains(&"order_items"));
-
-    let orders = profiles
-        .iter()
-        .find(|profile| profile.table_name == "orders")
-        .expect("orders profile");
-    assert_eq!(orders.row_count, 4);
-    assert!(orders.primary_key_candidates.contains(&"id".to_string()));
-    assert!(orders.foreign_key_candidates.iter().any(|candidate| {
-        candidate.field == "customer_id"
-            && candidate.references_table == "customers"
-            && candidate.references_field == "id"
-            && candidate.join_success_rate >= 0.99
-    }));
-    assert!(orders.currency_fields.contains(&"total_price".to_string()));
-}
-
-#[test]
-fn ontology_onboarding_demo_generates_required_proposals() {
-    let datasets = ontology_demo_datasets();
-    let profiles = ontology_profile_demo_datasets(&datasets);
-    let proposals = ontology_generate_demo_proposals(&datasets, &profiles);
-
-    let object_count = proposals
-        .iter()
-        .filter(|proposal| proposal.proposal_type == "object")
-        .count();
-    let relation_count = proposals
-        .iter()
-        .filter(|proposal| proposal.proposal_type == "relation")
-        .count();
-    let metric_count = proposals
-        .iter()
-        .filter(|proposal| proposal.proposal_type == "metric")
-        .count();
-    let action_count = proposals
-        .iter()
-        .filter(|proposal| proposal.proposal_type == "action")
-        .count();
-    let logic_count = proposals
-        .iter()
-        .filter(|proposal| proposal.proposal_type == "logic")
-        .count();
-
-    assert!(object_count >= 8);
-    assert!(relation_count >= 7);
-    assert!(metric_count >= 5);
-    assert!(action_count >= 4);
-    assert!(logic_count >= 8);
-    assert!(proposals.iter().all(|proposal| proposal.confidence >= 0.70));
-    assert!(
-        proposals
-            .iter()
-            .all(|proposal| proposal.evidence.is_object())
-    );
-    assert!(proposals.iter().any(|proposal| {
-        proposal.proposal_type == "relation"
-            && proposal.name == "Customer places Order"
-            && proposal.evidence["join_success_rate"]
-                .as_f64()
-                .unwrap_or_default()
-                >= 0.99
-    }));
-    assert!(proposals.iter().any(|proposal| {
-        proposal.proposal_type == "action"
-            && proposal.name == "refund_order"
-            && proposal.content["policy"]["approval_required"].as_bool() == Some(true)
-            && proposal.content["transaction_profile"].as_str() == Some("proposal_only")
-            && proposal.content["transaction_policy"]["execution_mode"].as_str()
-                == Some("proposal_only")
-    }));
-    assert!(proposals.iter().any(|proposal| {
-        proposal.proposal_type == "logic"
-            && proposal.name == "Customer identity rule"
-            && proposal.content["enabled"].as_bool() == Some(false)
-    }));
-}
-
-#[tokio::test]
-async fn ontology_onboarding_run_uses_durable_control_plane_record() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-
-    let records = state
-        .list_ontology_onboarding_run_records()
-        .await
-        .expect("run records");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].id, run.id);
-    assert_eq!(records[0].domain_scope, "commerce");
-    assert_eq!(
-        records[0]
-            .source_dataset_manifest
-            .as_ref()
-            .expect("durable source dataset manifest")
-            .len(),
-        run.dataset_count
-    );
-    assert_eq!(
-        records[0]
-            .source_profiles
-            .as_ref()
-            .expect("durable source profiles")
-            .len(),
-        run.profile_count
-    );
-    assert!(
-        records[0]
-            .source_dataset_manifest
-            .as_ref()
-            .expect("durable source dataset manifest")
-            .iter()
-            .all(|dataset| {
-                dataset.rows.is_empty()
-                    && dataset
-                        .fields
-                        .iter()
-                        .all(|field| field.sample_values.is_empty())
-            })
-    );
-    assert_eq!(records[0].proposal_count as usize, run.proposal_count);
-    assert_eq!(
-        list_ontology_onboarding_runs_for_state(&state)
-            .await
-            .expect("listed runs")
-            .len(),
-        1
-    );
-
-    let proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "metric")
-        .expect("metric proposal");
-    review_ontology_onboarding_proposal_for_test(&state, proposal.id, "approve", None)
-        .await
-        .expect("review proposal");
-    let reviewed = state
-        .find_ontology_onboarding_run_record(run.id)
-        .await
-        .expect("reviewed run record")
-        .expect("durable run record");
-    assert_eq!(reviewed.status, "reviewing");
-    assert_eq!(reviewed.approved_count, 1);
-
-    materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize run");
-    let materialized = state
-        .find_ontology_onboarding_run_record(run.id)
-        .await
-        .expect("materialized run record")
-        .expect("durable run record");
-    assert_eq!(materialized.status, "materialized");
-    assert_eq!(materialized.materialized_count, 1);
-
-    let StoreBackend::Memory(inner) = &state.store else {
-        panic!("memory store");
-    };
-    let mut store = inner.write().await;
-    let stale = store
-        .ontology_onboarding_runs
-        .get_mut(&run.id)
-        .expect("durable run record");
-    stale.status = "reviewing".to_string();
-    stale.materialized_count = 0;
-    drop(store);
-    assert_eq!(
-        materialize_ontology_onboarding_run_for_test(&state, run.id)
-            .await
-            .expect("reconcile materialized run")
-            .status,
-        "no_approved_changes"
-    );
-    let reconciled = state
-        .find_ontology_onboarding_run_record(run.id)
-        .await
-        .expect("reconciled run record")
-        .expect("durable run record");
-    assert_eq!(reconciled.status, "materialized");
-    assert_eq!(reconciled.materialized_count, 1);
-    assert!(
-        state
-            .list_semantic_objects()
-            .await
-            .expect("semantic objects")
-            .iter()
-            .all(|object| object.object_type != "ontology_onboarding_run")
-    );
-}
-
-#[tokio::test]
-async fn ontology_onboarding_create_is_atomic_in_memory() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    assert_ontology_onboarding_create_is_atomic(&state).await;
-}
-
-#[tokio::test]
-async fn ontology_onboarding_adapter_source_survives_readback() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let adapted = ontology_source_adapters::adapt_salesforce(
-        ontology_source_adapters::SalesforceAdapterInput {
-            objects: None,
-            instance_label: Some("durable-salesforce".to_string()),
-        },
-    )
-    .expect("adapt Salesforce source");
-    let expected_manifest = ontology_onboarding_source_dataset_manifest(&adapted.bundle.datasets);
-    let run = create_ontology_onboarding_run_from_adapter(&state, adapted, "adapter-test")
-        .await
-        .expect("create adapter run");
-    let readback = get_ontology_onboarding_run_for_state(&state, run.id)
-        .await
-        .expect("read adapter run");
-
-    assert_eq!(readback.dataset_count, run.dataset_count);
-    assert_eq!(readback.profile_count, run.profile_count);
-    assert_eq!(
-        serde_json::to_value(&readback.datasets).expect("serialize readback datasets"),
-        serde_json::to_value(expected_manifest).expect("serialize expected Salesforce manifest")
-    );
-    assert_eq!(
-        serde_json::to_value(&readback.profiles).expect("serialize readback profiles"),
-        serde_json::to_value(&run.profiles).expect("serialize created profiles")
-    );
-}
-
-#[tokio::test]
-async fn ontology_onboarding_readback_reconciles_generic_proposal_mutations() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let object = state
-        .list_semantic_objects()
-        .await
-        .expect("semantic objects")
-        .into_iter()
-        .find(|object| ontology_onboarding_object_run_id(object) == Some(run.id))
-        .expect("onboarding proposal object");
-    let mut approved_content = object.content.clone();
-    approved_content["review_status"] = json!("approved");
-    state
-        .update_semantic_object(
-            object.id,
-            UpdateSemanticObject {
-                title: None,
-                summary: None,
-                content: Some(approved_content),
-                semantic_scopes: None,
-                source_uri: None,
-                provenance: None,
-                trust_level: None,
-                freshness: None,
-                status: None,
-            },
-        )
-        .await
-        .expect("generic proposal update");
-    assert_eq!(
-        state
-            .find_ontology_onboarding_run_record(run.id)
-            .await
-            .expect("stale run record")
-            .expect("durable run record")
-            .approved_count,
-        0
-    );
-    let stale_record = state
-        .find_ontology_onboarding_run_record(run.id)
-        .await
-        .expect("stale run record")
-        .expect("durable run record");
-    let current_objects = ontology_onboarding_proposal_objects(&state)
-        .await
-        .expect("current proposal objects")
-        .into_iter()
-        .filter(|candidate| ontology_onboarding_object_run_id(candidate) == Some(run.id))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        ontology_onboarding_run_from_record(&stale_record, &current_objects)
-            .expect("consistent run snapshot")
-            .approved_count,
-        1
-    );
-    assert_eq!(
-        get_ontology_onboarding_run_for_state(&state, run.id)
-            .await
-            .expect("reconciled updated run")
-            .approved_count,
-        1
-    );
-
-    state
-        .archive_semantic_object(object.id)
-        .await
-        .expect("generic proposal archive");
-    let readback = get_ontology_onboarding_run_for_state(&state, run.id)
-        .await
-        .expect("reconciled archived run");
-    assert_eq!(readback.proposal_count, run.proposal_count - 1);
-    assert_eq!(readback.approved_count, 0);
-    let record = state
-        .find_ontology_onboarding_run_record(run.id)
-        .await
-        .expect("reconciled run record")
-        .expect("durable run record");
-    assert_eq!(record.proposal_count as usize, readback.proposal_count);
-    assert_eq!(record.approved_count as usize, readback.approved_count);
-}
-
-#[tokio::test]
-async fn ontology_onboarding_legacy_run_remains_readable_without_duplication() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let StoreBackend::Memory(inner) = &state.store else {
-        panic!("memory store");
-    };
-    inner.write().await.ontology_onboarding_runs.remove(&run.id);
-
-    let listed = list_ontology_onboarding_runs_for_state(&state)
-        .await
-        .expect("legacy runs");
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id, run.id);
-    assert_eq!(
-        get_ontology_onboarding_run_for_state(&state, run.id)
-            .await
-            .expect("legacy run")
-            .proposal_count,
-        run.proposal_count
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires MANDOFORGE_TEST_POSTGRES_URL"]
-async fn postgres_ontology_onboarding_run_records_are_tenant_scoped() {
-    let database_url = std::env::var("MANDOFORGE_TEST_POSTGRES_URL")
-        .expect("MANDOFORGE_TEST_POSTGRES_URL is required");
-    let bootstrap_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url)
-        .await
-        .expect("connect bootstrap postgres");
-    run_migrations(&bootstrap_pool)
-        .await
-        .expect("run migrations");
-    let tenant_a = Uuid::new_v4();
-    let tenant_b = Uuid::new_v4();
-    for (tenant_id, label) in [(tenant_a, "a"), (tenant_b, "b")] {
-        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
-            .bind(tenant_id)
-            .bind(format!("Onboarding Postgres tenant {label}"))
-            .bind(format!(
-                "onboarding-postgres-{label}-{}",
-                tenant_id.simple()
-            ))
-            .execute(&bootstrap_pool)
-            .await
-            .expect("insert tenant");
-    }
-
-    let tenant_pool = |tenant_id| {
-        let database_url = database_url.clone();
-        async move {
-            let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_id}'");
-            PgPoolOptions::new()
-                .max_connections(2)
-                .after_connect(move |connection, _| {
-                    let tenant_setting = tenant_setting.clone();
-                    Box::pin(async move {
-                        connection.execute(tenant_setting.as_str()).await?;
-                        Ok(())
-                    })
-                })
-                .connect(&database_url)
-                .await
-                .expect("connect tenant postgres")
-        }
-    };
-    let mut state_a = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    state_a.store = StoreBackend::Postgres(tenant_pool(tenant_a).await);
-    state_a.tenant_id = tenant_a;
-    let mut state_b = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    state_b.store = StoreBackend::Postgres(tenant_pool(tenant_b).await);
-    state_b.tenant_id = tenant_b;
-
-    assert_ontology_onboarding_create_is_atomic(&state_a).await;
-
-    let run = create_ontology_onboarding_run_with_actor(
-        &state_a,
-        "ecommerce",
-        "demo_ecommerce",
-        "postgres-test",
-    )
-    .await
-    .expect("create tenant A run");
-    let record = state_a
-        .find_ontology_onboarding_run_record(run.id)
-        .await
-        .expect("find tenant A run")
-        .expect("tenant A run");
-    assert_eq!(record.actor_subject, "postgres-test");
-    assert_eq!(record.proposal_count as usize, run.proposal_count);
-    let StoreBackend::Postgres(tenant_a_pool) = &state_a.store else {
-        panic!("tenant A PostgreSQL store");
-    };
-    let partial_snapshot_error = sqlx::query(
-        "UPDATE ontology_onboarding_runs
-         SET source_profiles = NULL
-         WHERE tenant_id = $1 AND id = $2",
-    )
-    .bind(tenant_a)
-    .bind(run.id)
-    .execute(tenant_a_pool)
-    .await
-    .expect_err("database must reject a partial source snapshot");
-    assert_eq!(
-        partial_snapshot_error
-            .as_database_error()
-            .and_then(|error| error.constraint()),
-        Some("ontology_onboarding_source_snapshot_shape")
-    );
-    let raw_manifest_error = sqlx::query(
-        "UPDATE ontology_onboarding_runs
-         SET source_dataset_manifest = jsonb_set(
-             source_dataset_manifest,
-             '{0,rows}',
-             '[{\"secret\":\"must-not-persist\"}]'::jsonb
-         )
-         WHERE tenant_id = $1 AND id = $2",
-    )
-    .bind(tenant_a)
-    .bind(run.id)
-    .execute(tenant_a_pool)
-    .await
-    .expect_err("database must reject raw rows in source manifest");
-    assert_eq!(
-        raw_manifest_error
-            .as_database_error()
-            .and_then(|error| error.constraint()),
-        Some("ontology_onboarding_source_snapshot_shape")
-    );
-    assert_eq!(
-        state_a
-            .list_ontology_onboarding_run_records()
-            .await
-            .expect("list tenant A runs")
-            .iter()
-            .filter(|candidate| candidate.id == run.id)
-            .count(),
-        1
-    );
-    assert!(
-        state_b
-            .find_ontology_onboarding_run_record(run.id)
-            .await
-            .expect("find tenant B run")
-            .is_none()
-    );
-
-    let proposal_ids = run
-        .proposals
-        .iter()
-        .filter(|proposal| proposal.proposal_type == "metric")
-        .take(2)
-        .map(|proposal| proposal.id)
-        .collect::<Vec<_>>();
-    assert_eq!(proposal_ids.len(), 2);
-    let (first_review, second_review) = tokio::join!(
-        review_ontology_onboarding_proposal_for_test(&state_a, proposal_ids[0], "approve", None,),
-        review_ontology_onboarding_proposal_for_test(&state_a, proposal_ids[1], "approve", None,),
-    );
-    first_review.expect("review first Postgres proposal");
-    second_review.expect("review second Postgres proposal");
-    assert_eq!(
-        state_a
-            .find_ontology_onboarding_run_record(run.id)
-            .await
-            .expect("find reviewed run")
-            .expect("reviewed run")
-            .approved_count,
-        2
-    );
-}
-
-#[test]
-fn ontology_builder_dag_validates_execution_levels_and_cycles() {
-    let dag = ontology_builder_dag_for_mode("pipeline_mapping_v2", None, Some("raw_snapshot"))
-        .expect("pipeline mapping dag");
-    assert!(dag.execution_levels.iter().any(|level| {
-        level.node_ids.contains(&"metadata_scan".to_string())
-            && level.node_ids.contains(&"schema_profile".to_string())
-    }));
-    assert!(dag.stale_node_ids.contains(&"proposal_engine".to_string()));
-
-    let nodes = vec![
-        ontology_builder_node("a", "A", "test", "ready", "A"),
-        ontology_builder_node("b", "B", "test", "ready", "B"),
-    ];
-    let edges = vec![
-        ontology_builder_edge("a", "b", "depends_on", "A before B"),
-        ontology_builder_edge("b", "a", "depends_on", "B before A"),
-    ];
-    assert!(ontology_topological_execution_levels(&nodes, &edges).is_err());
-}
-
-#[test]
-fn ontology_builder_seed_pack_generates_non_ecommerce_proposals() {
-    let source = ontology_insurance_demo_source_bundle();
-    let seed = ontology_insurance_seed_pack();
-    let profiles = ontology_profile_demo_datasets(&source.datasets);
-    let proposals = ontology_generate_seed_proposals_for_run(
-        Uuid::new_v4(),
-        &seed,
-        &source.datasets,
-        &profiles,
-    );
-
-    assert!(proposals.iter().any(|proposal| {
-        proposal.proposal_type == "object"
-            && proposal.name == "Policy"
-            && proposal.content["domain_scope"].as_str() == Some("insurance")
-    }));
-    assert!(proposals.iter().any(|proposal| {
-        proposal.proposal_type == "relation"
-            && proposal.name == "Insured files Claim"
-            && proposal.evidence["join_success_rate"]
-                .as_f64()
-                .unwrap_or_default()
-                >= 0.99
-    }));
-    assert!(
-        proposals.iter().any(|proposal| {
-            proposal.proposal_type == "metric" && proposal.name == "Loss Ratio"
-        })
-    );
-    assert!(proposals.iter().any(|proposal| {
-        proposal.proposal_type == "action"
-            && proposal.name == "approve_claim"
-            && proposal.content["tool_namespace"].as_str() == Some("insurance")
-            && proposal.content["audit_event"].as_str() == Some("insurance.approve_claim")
-    }));
-    assert!(proposals.iter().any(|proposal| {
-        proposal.proposal_type == "logic"
-            && proposal.name == "Policy identity rule"
-            && proposal.content["source_mode"].as_str() == Some("demo_insurance")
-    }));
-}
-
-#[test]
-fn ontology_intelligence_schema_understanding_maps_ecommerce_orders() {
-    let source = ontology_demo_source_bundle();
-    let seed = ontology_ecommerce_seed_pack();
-    let profiles = ontology_profile_demo_datasets(&source.datasets);
-    let response =
-        ontology_schema_understanding_for_datasets(None, &seed, &source.datasets, &profiles, 5);
-
-    assert_eq!(response.industry, "ecommerce");
-    assert_eq!(response.source_mode, "demo_ecommerce");
-    assert_eq!(response.candidate_count, 8);
-    let orders = response
-        .candidates
-        .iter()
-        .find(|candidate| candidate.table_name == "orders")
-        .expect("orders candidate");
-    assert_eq!(orders.object_type_candidate, "Order");
-    assert!(orders.confidence >= 0.90);
-    assert_eq!(orders.recommendation, "draft_ready");
-    assert_eq!(
-        orders.evidence["seed_ontology_match"].as_str(),
-        Some("Order")
-    );
-    assert!(
-        orders
-            .properties
-            .iter()
-            .any(|property| property.field_name == "id" && property.semantic_role == "primary_key")
-    );
-    assert!(orders.properties.iter().any(|property| {
-        property.field_name == "customer_id" && property.semantic_role == "foreign_key"
-    }));
-    assert!(
-        orders
-            .taxonomy_layers
-            .iter()
-            .any(|layer| { layer.layer == 2 && layer.label == "Commerce" })
-    );
-}
-
-#[tokio::test]
-async fn ontology_intelligence_schema_understanding_preserves_insurance_source_mode() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run =
-        create_ontology_onboarding_run_with_actor(&state, "insurance", "demo_insurance", "test")
-            .await
-            .expect("insurance run");
-    let response = ontology_schema_understanding_for_request(
-        &state,
-        &SchemaUnderstandingRequest {
-            run_id: Some(run.id),
-            industry: None,
-            source_mode: None,
-            max_sample_rows: Some(2),
-        },
-    )
-    .await
-    .expect("schema understanding");
-
-    assert_eq!(response.run_id, Some(run.id));
-    assert_eq!(response.industry, "insurance");
-    assert_eq!(response.source_mode, "demo_insurance");
-    assert!(response.candidates.iter().any(|candidate| {
-        candidate.table_name == "claims"
-            && candidate.object_type_candidate == "Claim"
-            && candidate.evidence["source_mode"].as_str() == Some("demo_insurance")
-    }));
-}
-
-#[test]
-fn ontology_intelligence_schema_understanding_marks_low_evidence_for_review() {
-    let dataset = ontology_demo_dataset(
-        "mystery_events",
-        "demo_unknown",
-        "mystery_events",
-        vec![("payload", "string"), ("note", "string")],
-        vec![
-            json!({"payload":"opaque","note":null}),
-            json!({"payload":"opaque","note":null}),
-        ],
-    );
-    let datasets = vec![dataset];
-    let profiles = ontology_profile_demo_datasets(&datasets);
-    let seed = OntologySeedPack {
-        industry: "unknown".to_string(),
-        domain_scope: "unknown".to_string(),
-        source_mode: "demo_unknown".to_string(),
-        tool_namespace: "unknown".to_string(),
-        objects: Vec::new(),
-        relations: Vec::new(),
-        metrics: Vec::new(),
-        actions: Vec::new(),
-    };
-    let response = ontology_schema_understanding_for_datasets(None, &seed, &datasets, &profiles, 5);
-    let candidate = response.candidates.first().expect("candidate");
-
-    assert_eq!(candidate.object_type_candidate, "MysteryEvent");
-    assert!(candidate.confidence < 0.70);
-    assert_eq!(candidate.recommendation, "needs_review");
-    assert!(candidate.evidence["seed_ontology_match"].is_null());
-    assert!(
-        candidate
-            .taxonomy_layers
-            .iter()
-            .any(|layer| { layer.layer == 3 && layer.rationale.contains("requires human review") })
-    );
-}
-
-#[tokio::test]
-async fn ontology_intelligence_order_subgraph_contains_business_context() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let response = ontology_subgraph_proposals_for_request(
-        &state,
-        &SubgraphProposalRequest {
-            run_id: Some(run.id),
-            industry: None,
-            source_mode: None,
-            target_object: Some("Order".to_string()),
-            review_decision: None,
-        },
-    )
-    .await
-    .expect("subgraph proposals");
-
-    assert_eq!(response.run_id, Some(run.id));
-    assert_eq!(response.subgraph_count, 1);
-    let order_subgraph = response.subgraphs.first().expect("order subgraph");
-    let member_names = order_subgraph
-        .members
-        .iter()
-        .map(|member| member.name.as_str())
-        .collect::<BTreeSet<_>>();
-
-    assert!(member_names.contains("Customer"));
-    assert!(member_names.contains("Order"));
-    assert!(member_names.contains("OrderLine"));
-    assert!(member_names.contains("SKU"));
-    assert!(member_names.contains("Customer places Order"));
-    assert!(member_names.contains("Order contains OrderLine"));
-    assert!(member_names.contains("GMV"));
-    assert!(member_names.contains("refund_order"));
-    assert!(
-        order_subgraph
-            .members
-            .iter()
-            .all(|member| member.proposal_id != Uuid::nil())
-    );
-    assert_eq!(
-        order_subgraph.evidence["authority"].as_str(),
-        Some("proposal_only")
-    );
-}
-
-#[tokio::test]
-async fn ontology_intelligence_subgraph_nodes_are_projected_into_review_graph() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let graph = ontology_review_graph_for_run(&state, &run)
-        .await
-        .expect("review graph");
-
-    let order_subgraph = graph
-        .nodes
-        .iter()
-        .find(|node| node.node_type == "subgraph" && node.label == "Order business subgraph")
-        .expect("order subgraph node");
-    assert!(order_subgraph.source_proposal_id.is_some());
-    assert!(
-        order_subgraph
-            .evidence
-            .get("member_proposal_ids")
-            .and_then(Value::as_array)
-            .map(|ids| !ids.is_empty())
-            .unwrap_or(false)
-    );
-    assert!(graph.edges.iter().any(|edge| {
-        edge.edge_type == "groups"
-            && edge.from == "subgraph:order"
-            && edge.source_proposal_id.is_some()
-    }));
-}
-
-#[tokio::test]
-async fn ontology_intelligence_rejected_subgraph_does_not_materialize_children() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let response = ontology_subgraph_proposals_for_request(
-        &state,
-        &SubgraphProposalRequest {
-            run_id: Some(run.id),
-            industry: None,
-            source_mode: None,
-            target_object: Some("Order".to_string()),
-            review_decision: Some("reject".to_string()),
-        },
-    )
-    .await
-    .expect("rejected subgraph preview");
-
-    let order_subgraph = response.subgraphs.first().expect("order subgraph");
-    assert_eq!(order_subgraph.review_status, "rejected");
-    assert_eq!(order_subgraph.recommendation, "do_not_materialize_children");
-
-    let materialized = materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize after rejected subgraph preview");
-    assert_eq!(materialized.semantic_object_count, 0);
-    assert_eq!(materialized.semantic_link_count, 0);
-    assert_eq!(materialized.tool_spec_count, 0);
-}
-
-async fn create_resolution_business_object(
-    state: &AppState,
-    domain_scope: &str,
-    object_name: &str,
-) -> SemanticObject {
-    state
-        .create_semantic_object(CreateSemanticObject {
-            source_id: None,
-            object_type: "business_object".to_string(),
-            object_key: format!(
-                "{}.{}",
-                ontology_slug(domain_scope),
-                ontology_slug(object_name)
-            ),
-            title: object_name.to_string(),
-            summary: format!("{domain_scope} ontology object {object_name}"),
-            content: json!({
-                "object_type": object_name,
-                "domain_scope": domain_scope,
-            }),
-            semantic_scopes: json!({
-                "domain_scope": domain_scope,
-                "workflow_scope": "entity-resolution-test",
-                "memory_scope": "ontology",
-                "share_policy": "test",
-            }),
-            source_uri: Some(format!(
-                "mandoforge://tests/entity-resolution/{}",
-                ontology_slug(object_name)
-            )),
-            provenance: json!({"source": "test"}),
-            trust_level: "source_attested".to_string(),
-            freshness: "current".to_string(),
-            status: "active".to_string(),
-        })
-        .await
-        .expect("business object")
-}
-
-#[tokio::test]
-async fn ontology_intelligence_entity_resolution_suggests_customer_client_merge() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let client = create_resolution_business_object(&state, "commerce", "Client").await;
-    let response = ontology_entity_resolution_for_request(
-        &state,
-        &EntityResolutionRequest {
-            run_id: None,
-            candidate_name: Some("Customer".to_string()),
-            candidate_object_type: Some("Customer".to_string()),
-            domain_scope: Some("commerce".to_string()),
-            min_score: Some(0.50),
-        },
-    )
-    .await
-    .expect("entity resolution");
-
-    let candidate = response.candidates.first().expect("candidate");
-    assert_eq!(candidate.candidate_name, "Customer");
-    assert!(candidate.decision.is_duplicate);
-    assert_eq!(candidate.decision.existing_node_uuid, Some(client.id));
-    assert_eq!(candidate.decision.decision, "merge_into_existing");
-    assert!(candidate.decision.review_required);
-    assert!(candidate.retrieval_hits.iter().any(|hit| {
-        hit.object_id == client.id
-            && hit
-                .match_reasons
-                .iter()
-                .any(|reason| reason == "alias_synonym")
-    }));
-}
-
-#[tokio::test]
-async fn ontology_intelligence_entity_resolution_rejects_incompatible_merge() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    create_resolution_business_object(&state, "commerce", "Customer").await;
-    let response = ontology_entity_resolution_for_request(
-        &state,
-        &EntityResolutionRequest {
-            run_id: None,
-            candidate_name: Some("Claim".to_string()),
-            candidate_object_type: Some("Claim".to_string()),
-            domain_scope: Some("commerce".to_string()),
-            min_score: Some(0.50),
-        },
-    )
-    .await
-    .expect("entity resolution");
-
-    let candidate = response.candidates.first().expect("candidate");
-    assert!(!candidate.decision.is_duplicate);
-    assert_eq!(candidate.decision.decision, "new_entity");
-    assert!(candidate.retrieval_hits.is_empty());
-}
-
-#[tokio::test]
-async fn ontology_intelligence_entity_resolution_projects_merge_suggestion_to_graph() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    create_resolution_business_object(&state, "commerce", "Client").await;
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let graph = ontology_review_graph_for_run(&state, &run)
-        .await
-        .expect("review graph");
-
-    assert!(graph.nodes.iter().any(|node| {
-        node.node_type == "merge_candidate"
-            && node.label == "Client"
-            && node.source_proposal_id.is_some()
-    }));
-    assert!(graph.edges.iter().any(|edge| {
-        edge.edge_type == "merge_suggests"
-            && edge.from == "object:customer"
-            && edge.source_proposal_id.is_some()
-    }));
-}
-
-#[tokio::test]
-async fn ontology_intelligence_merge_risk_blocks_object_materialization() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    create_resolution_business_object(&state, "commerce", "Client").await;
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let customer_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "object" && proposal.name == "Customer")
-        .expect("customer proposal")
-        .id;
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        customer_proposal,
-        "approve",
-        Some("approved but should be blocked by merge risk"),
-    )
-    .await
-    .expect("approve customer");
-    let materialized = materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize");
-
-    assert_eq!(materialized.semantic_object_count, 0);
-    assert_eq!(materialized.semantic_link_count, 0);
-    let objects = state.list_semantic_objects().await.expect("objects");
-    assert!(!objects.iter().any(|object| {
-        object.object_type == "business_object" && object.object_key == "commerce.customer"
-    }));
-}
-
-#[tokio::test]
-async fn ontology_intelligence_review_appends_confidence_calibration_record() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let customer_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "object" && proposal.name == "Customer")
-        .expect("customer proposal")
-        .id;
-
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        customer_proposal,
-        "approve",
-        Some("seed mapping and profile evidence match"),
-    )
-    .await
-    .expect("approve customer");
-
-    let calibration = ontology_confidence_calibration_for_run(&state, run.id)
-        .await
-        .expect("calibration");
-    assert_eq!(calibration.record_count, 1);
-    let record = calibration.records.first().expect("record");
-    assert_eq!(record.run_id, run.id);
-    assert_eq!(record.proposal_id, customer_proposal);
-    assert_eq!(record.proposal_type, "object");
-    assert_eq!(record.proposal_name, "Customer");
-    assert_eq!(record.reviewer_decision, "approve");
-    assert_eq!(record.reviewer_status, "approved");
-    assert!(record.model_confidence > 0.0);
-    assert!(record.deterministic_validator_score > 0.0);
-    assert!(record.source_quality_score > 0.0);
-    assert_eq!(
-        record.evidence["thresholds_are_customer_tunable"].as_bool(),
-        Some(true)
-    );
-
-    let objects = state.list_semantic_objects().await.expect("objects");
-    assert!(objects.iter().any(|object| {
-        object.object_type == "ontology_confidence_calibration"
-            && object.content["proposal_id"] == json!(customer_proposal)
-            && object.content["reviewer_status"] == json!("approved")
-    }));
-}
-
-#[tokio::test]
-async fn ontology_intelligence_calibration_summary_buckets_by_type_and_outcome() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let object_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "object" && proposal.name == "Order")
-        .expect("order proposal")
-        .id;
-    let relation_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "relation" && proposal.name == "Customer places Order"
-        })
-        .expect("customer order relation")
-        .id;
-
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        object_proposal,
-        "approve",
-        Some("object evidence is sufficient"),
-    )
-    .await
-    .expect("approve object");
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        relation_proposal,
-        "reject",
-        Some("gate exercises rejected relation calibration"),
-    )
-    .await
-    .expect("reject relation");
-
-    let calibration = ontology_confidence_calibration_for_run(&state, run.id)
-        .await
-        .expect("calibration");
-    assert_eq!(calibration.record_count, 2);
-    assert!(calibration.buckets.iter().any(|bucket| {
-        bucket.proposal_type == "object"
-            && bucket.reviewer_status == "approved"
-            && bucket.count == 1
-            && bucket.average_model_confidence > 0.0
-            && bucket.average_validator_score > 0.0
-    }));
-    assert!(calibration.buckets.iter().any(|bucket| {
-        bucket.proposal_type == "relation"
-            && bucket.reviewer_status == "rejected"
-            && bucket.count == 1
-            && bucket.average_source_quality_score > 0.0
-    }));
-}
-
-#[tokio::test]
-async fn ontology_intelligence_calibration_threshold_policy_is_advisory() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let action_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action" && proposal.name == "refund_order")
-        .expect("refund action proposal")
-        .id;
-
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        action_proposal,
-        "approve",
-        Some("action remains approval gated"),
-    )
-    .await
-    .expect("approve action");
-
-    let calibration = ontology_confidence_calibration_for_run(&state, run.id)
-        .await
-        .expect("calibration");
-    assert_eq!(
-        calibration.threshold_policy["customer_tunable"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(
-        calibration.threshold_policy["not_a_global_production_benchmark"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(
-        calibration.threshold_policy["configuration_surface"]["scope"].as_str(),
-        Some("customer_or_domain_policy")
-    );
-    assert_eq!(
-        calibration.records[0].evidence["threshold_policy_ref"].as_str(),
-        Some("advisory_default_v1")
-    );
-}
-
-#[tokio::test]
-async fn ontology_onboarding_generic_run_supports_insurance_seed() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run =
-        create_ontology_onboarding_run_with_actor(&state, "insurance", "demo_insurance", "test")
-            .await
-            .expect("insurance run");
-
-    assert_eq!(run.source_mode, "demo_insurance");
-    assert!(
-        run.proposals
-            .iter()
-            .any(|proposal| proposal.proposal_type == "object" && proposal.name == "Claim")
-    );
-    let rehydrated = get_ontology_onboarding_run_for_state(&state, run.id)
-        .await
-        .expect("rehydrated insurance run");
-    assert_eq!(rehydrated.source_mode, "demo_insurance");
-    assert_eq!(rehydrated.dataset_count, 4);
-    assert!(rehydrated.datasets.iter().any(|dataset| {
-        dataset.table_name == "claims" && dataset.source_system == "demo_insurance"
-    }));
-    let action_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action" && proposal.name == "approve_claim")
-        .expect("approve claim proposal")
-        .id;
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        action_proposal,
-        "approve",
-        Some("insurance action contract has policy and audit metadata"),
-    )
-    .await
-    .expect("approve action");
-
-    let materialized = materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize insurance action");
-    assert_eq!(materialized.tool_spec_count, 1);
-
-    let specs = ontology_onboarding_tool_specs_for_run(&state, run.id)
-        .await
-        .expect("tool specs");
-    assert!(specs.iter().any(|spec| {
-        spec.name == "insurance.approve_claim"
-            && spec.target_object == "Claim"
-            && spec.approval_required
-    }));
-}
-
-#[tokio::test]
-async fn ontology_onboarding_unknown_industry_uses_generic_seed() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run =
-        create_ontology_onboarding_run_with_actor(&state, "manufacturing", "erp_upload", "test")
-            .await
-            .expect("generic onboarding run");
-
-    assert_eq!(run.source_mode, "erp_upload");
-    assert_eq!(run.dataset_count, 1);
-    assert!(run.datasets.iter().any(|dataset| {
-        dataset.table_name == "entities" && dataset.source_system == "manufacturing"
-    }));
-    assert!(run.proposals.iter().any(|proposal| {
-        proposal.proposal_type == "object"
-            && proposal.name == "Entity"
-            && proposal.content["domain_scope"].as_str() == Some("domain_manufacturing")
-            && proposal.content["tool_namespace"].as_str() == Some("tools.manufacturing")
-    }));
-
-    let rehydrated = get_ontology_onboarding_run_for_state(&state, run.id)
-        .await
-        .expect("rehydrated generic run");
-    assert_eq!(rehydrated.source_mode, "erp_upload");
-    assert_eq!(rehydrated.dataset_count, 1);
-}
-
-#[tokio::test]
-async fn ontology_onboarding_prompt_packet_and_review_graph_are_operator_ready() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-
-    let prompt_packet = ontology_prompt_packet_for_run(&run).expect("prompt packet");
-    assert_eq!(prompt_packet.industry, "ecommerce");
-    assert_eq!(prompt_packet.curated_datasets.len(), 8);
-    assert!(
-        prompt_packet
-            .allowed_ontology_triples
-            .iter()
-            .any(|triple| triple["from_object"] == json!("Customer")
-                && triple["to_object"] == json!("Order"))
-    );
-    assert!(
-        prompt_packet
-            .policy_reminders
-            .iter()
-            .any(|reminder| reminder.contains("approval-gated"))
-    );
-
-    let graph = ontology_review_graph_for_run(&state, &run)
-        .await
-        .expect("review graph");
-    assert!(graph.nodes.iter().any(|node| node.node_type == "dataset"));
-    assert!(graph.nodes.iter().any(|node| {
-        node.node_type == "object" && node.label == "Customer" && node.source_proposal_id.is_some()
-    }));
-    assert!(graph.nodes.iter().any(|node| node.node_type == "logic"));
-    assert!(graph.nodes.iter().any(|node| node.node_type == "action"));
-    assert!(graph.nodes.iter().any(|node| node.node_type == "tool"));
-    assert!(
-        graph
-            .edges
-            .iter()
-            .any(|edge| edge.edge_type == "maps_to" && edge.source_proposal_id.is_some())
-    );
-    assert!(
-        graph
-            .edges
-            .iter()
-            .any(|edge| edge.edge_type == "relates_to")
-    );
-    assert!(
-        graph
-            .edges
-            .iter()
-            .any(|edge| edge.edge_type == "depends_on")
-    );
-    assert!(graph.edges.iter().any(|edge| edge.edge_type == "validates"));
-    assert!(
-        graph
-            .edges
-            .iter()
-            .any(|edge| edge.edge_type == "compiles_to")
-    );
-}
-
-#[tokio::test]
-async fn ontology_onboarding_curated_dataset_review_updates_proposal_recommendation() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let draft_id = format!("curated:{}:orders", run.id);
-    let reviewed = review_ontology_curated_dataset_with_actor(
-        &state,
-        &draft_id,
-        "reject",
-        Some("orders curated draft needs owner clarification"),
-        "test",
-    )
-    .await
-    .expect("review curated dataset");
-    assert_eq!(reviewed.review_status, "rejected");
-    assert_eq!(reviewed.reviewer_metadata["reviewer"], json!("test"));
-
-    let refreshed = get_ontology_onboarding_run_for_state(&state, run.id)
-        .await
-        .expect("refreshed run");
-    assert!(refreshed.proposals.iter().any(|proposal| {
-        proposal.name == "Order"
-            && proposal.proposal_type == "object"
-            && proposal.recommendation == "needs_more_evidence"
-    }));
-    assert!(refreshed.proposals.iter().any(|proposal| {
-        proposal.name == "Customer places Order"
-            && proposal.proposal_type == "relation"
-            && proposal.recommendation == "needs_more_evidence"
-    }));
-}
-
-#[tokio::test]
-async fn ontology_onboarding_logic_rule_materializes_disabled() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let logic_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "logic" && proposal.name == "Customer identity rule"
-        })
-        .expect("logic proposal")
-        .id;
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        logic_proposal,
-        "approve",
-        Some("identity rule should be stored disabled"),
-    )
-    .await
-    .expect("approve logic");
-    let materialized = materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize logic");
-    assert_eq!(materialized.semantic_object_count, 1);
-    let semantic_objects = state.list_semantic_objects().await.expect("objects");
-    assert!(semantic_objects.iter().any(|object| {
-        object.object_type == "ontology_logic_rule"
-            && object.object_key == "commerce.logic.customer_identity_rule"
-            && object.content["enabled"].as_bool() == Some(false)
-    }));
-}
-
-#[tokio::test]
-async fn ontology_onboarding_demo_review_and_materialize_flow() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-
-    assert_eq!(run.dataset_count, 8);
-    assert!(run.proposal_count >= 24);
-
-    let object_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "object" && proposal.name == "Customer")
-        .expect("customer proposal")
-        .id;
-    let relation_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "relation" && proposal.name == "Customer places Order"
-        })
-        .expect("customer order relation")
-        .id;
-
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        object_proposal,
-        "approve",
-        Some("seed mapping and profile evidence match"),
-    )
-    .await
-    .expect("approve object");
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        relation_proposal,
-        "approve",
-        Some("join evidence is above threshold"),
-    )
-    .await
-    .expect("approve relation");
-
-    let materialized = materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize");
-    assert!(materialized.semantic_object_count >= 1);
-    assert!(materialized.semantic_link_count >= 1);
-
-    let semantic_objects = state.list_semantic_objects().await.expect("objects");
-    assert!(semantic_objects.iter().any(|object| {
-        object.object_type == "business_object" && object.object_key == "commerce.customer"
-    }));
-    let semantic_links = state.list_semantic_links().await.expect("links");
-    assert!(
-        semantic_links
-            .iter()
-            .any(|link| { link.relation_type == "places" })
-    );
-}
-
-#[tokio::test]
-async fn ontology_onboarding_generates_agent_tool_specs() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-
-    for proposal in run
-        .proposals
-        .iter()
-        .filter(|proposal| proposal.proposal_type == "action")
-    {
-        review_ontology_onboarding_proposal_for_test(
-            &state,
-            proposal.id,
-            "approve",
-            Some("action contract has policy and audit metadata"),
-        )
-        .await
-        .expect("approve action");
-    }
-
-    let materialized = materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize actions");
-    assert!(materialized.tool_spec_count >= 4);
-
-    let specs = ontology_onboarding_tool_specs_for_run(&state, run.id)
-        .await
-        .expect("tool specs");
-    let names = specs
-        .iter()
-        .map(|spec| spec.name.as_str())
-        .collect::<Vec<_>>();
-    assert!(names.contains(&"commerce.refund_order"));
-    assert!(names.contains(&"commerce.issue_coupon"));
-    assert!(names.contains(&"commerce.adjust_inventory"));
-    assert!(names.contains(&"commerce.escalate_ticket"));
-    assert!(specs.iter().any(|spec| spec.name == "commerce.refund_order"
-        && spec.approval_required
-        && spec.read_write_risk == "write_approval_required"
-        && spec.transaction_profile == OntologyActionTransactionProfile::ProposalOnly
-        && spec.execution_mode == "proposal_only"
-        && spec.source_refs["source_mapping"].is_string()));
-}
-
-#[tokio::test]
-async fn ontology_release_candidate_requires_materialized_proposals() {
-    let app = test_app().await;
-    let headers = [
-        ("x-mandoforge-subject", "admin-1"),
-        ("x-mandoforge-roles", "admin"),
-    ];
-    let run: OntologyOnboardingRun = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/ontology/onboarding/demo-runs",
-            json!({}),
-            &headers,
-        ),
-    )
-    .await;
-
-    let (status, body) = request_value(
-        app,
-        json_request_with_headers(
-            "POST",
-            &format!("/api/ontology/onboarding/runs/{}/release-candidate", run.id),
-            json!({}),
-            &headers,
-        ),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("approved materialized")
-    );
-}
-
-#[tokio::test]
-async fn ontology_release_candidate_captures_materialized_proposals() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let action_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action")
-        .map(|proposal| proposal.id)
-        .expect("action proposal");
-    let action_target = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.id == action_proposal)
-        .and_then(|proposal| proposal.content.get("target_object"))
-        .and_then(Value::as_str)
-        .expect("action target");
-    let object_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "object"
-                && proposal.content.get("object_type").and_then(Value::as_str)
-                    == Some(action_target)
-        })
-        .map(|proposal| proposal.id)
-        .expect("action target object proposal");
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        object_proposal,
-        "approve",
-        Some("release object"),
-    )
-    .await
-    .expect("approve object");
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        action_proposal,
-        "approve",
-        Some("release action"),
-    )
-    .await
-    .expect("approve action");
-
-    let materialized = materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize approved proposals");
-    assert!(materialized.semantic_object_count >= 1);
-
-    let release = create_ontology_release_candidate_with_actor(
-        &state,
-        run.id,
-        CreateOntologyReleaseCandidateRequest {
-            version: Some("commerce-vtest-001".to_string()),
-            migration_policy: Some(default_ontology_release_migration_policy()),
-            release_class: None,
-        },
-        "test",
-    )
-    .await
-    .expect("release candidate");
-
-    assert_eq!(release.status, "candidate");
-    assert_eq!(release.domain_scope, "commerce");
-    assert_eq!(release.source_run_id, Some(run.id));
-    assert!(release.object_count >= 1);
-    assert!(release.action_count >= 1);
-    assert!(
-        release
-            .materialized_object_ids
-            .as_array()
-            .is_some_and(|ids| !ids.is_empty())
-    );
-    let audit_logs = state.list_audit_logs(None).await.expect("audit logs");
-    assert!(audit_logs.iter().any(|log| {
-        log.action == "ontology_release.candidate_created"
-            && log.resource_id == Some(release.id)
-            && log.details["source_run_id"] == json!(run.id)
-    }));
-}
-
-#[tokio::test]
-async fn ontology_release_candidate_excludes_rejected_materialized_proposals() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let action_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action")
-        .map(|proposal| proposal.id)
-        .expect("action proposal");
-    let action_target = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.id == action_proposal)
-        .and_then(|proposal| proposal.content.get("target_object"))
-        .and_then(Value::as_str)
-        .expect("action target");
-    let target_object_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "object"
-                && proposal.content.get("object_type").and_then(Value::as_str)
-                    == Some(action_target)
-        })
-        .map(|proposal| proposal.id)
-        .expect("action target object proposal");
-    let rejected_object_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "object" && proposal.id != target_object_proposal
-        })
-        .map(|proposal| proposal.id)
-        .expect("rejected object proposal");
-    for proposal_id in [
-        target_object_proposal,
-        rejected_object_proposal,
-        action_proposal,
-    ] {
-        review_ontology_onboarding_proposal_for_test(
-            &state,
-            proposal_id,
-            "approve",
-            Some("release fixture"),
-        )
-        .await
-        .expect("approve proposal");
-    }
-    materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize approved proposals");
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        rejected_object_proposal,
-        "reject",
-        Some("business owner pulled approval after materialization"),
-    )
-    .await
-    .expect("reject materialized object proposal");
-
-    let release = create_ontology_release_candidate_with_actor(
-        &state,
-        run.id,
-        CreateOntologyReleaseCandidateRequest {
-            version: Some("commerce-vtest-rejected-materialized".to_string()),
-            migration_policy: Some(default_ontology_release_migration_policy()),
-            release_class: None,
-        },
-        "test",
-    )
-    .await
-    .expect("release candidate");
-
-    assert!(release.object_count >= 1);
-    assert!(release.action_count >= 1);
-    assert!(
-        !release
-            .evidence_refs
-            .as_array()
-            .expect("evidence refs")
-            .iter()
-            .any(|evidence| evidence["proposal_id"] == json!(rejected_object_proposal))
-    );
-}
-
-#[tokio::test]
-async fn ontology_release_candidate_tracks_reused_materialized_objects_by_key() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let first = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("first run");
-    let first_action = first
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action" && proposal.name == "refund_order")
-        .map(|proposal| proposal.id)
-        .expect("first action proposal");
-    let first_target_object = first
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "object"
-                && proposal.content.get("object_type").and_then(Value::as_str) == Some("Order")
-        })
-        .map(|proposal| proposal.id)
-        .expect("first action target object proposal");
-    for proposal_id in [first_target_object, first_action] {
-        review_ontology_onboarding_proposal_for_test(
-            &state,
-            proposal_id,
-            "approve",
-            Some("first release fixture"),
-        )
-        .await
-        .expect("approve first release fixture");
-    }
-    materialize_ontology_onboarding_run_for_test(&state, first.id)
-        .await
-        .expect("materialize first run");
-    let first_action_object = state
-        .list_semantic_objects()
-        .await
-        .expect("objects")
-        .into_iter()
-        .find(|object| object.object_key == "commerce.action.refund_order")
-        .expect("first action object");
-    let first_release = create_ontology_release_candidate_with_actor(
-        &state,
-        first.id,
-        CreateOntologyReleaseCandidateRequest {
-            version: Some("commerce-vtest-reused-action-parent".to_string()),
-            migration_policy: Some(default_ontology_release_migration_policy()),
-            release_class: None,
-        },
-        "test",
-    )
-    .await
-    .expect("first release candidate");
-    gate_ontology_release_with_actor(&state, first_release.id, "test")
-        .await
-        .expect("gate first release");
-    promote_ontology_release_with_actor(&state, first_release.id, "test")
-        .await
-        .expect("promote first release");
-
-    let second = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("second run");
-    let second_action = second
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action" && proposal.name == "refund_order")
-        .map(|proposal| proposal.id)
-        .expect("second action proposal");
-    let second_target_object = second
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "object"
-                && proposal.content.get("object_type").and_then(Value::as_str) == Some("Order")
-        })
-        .map(|proposal| proposal.id)
-        .expect("second action target object proposal");
-    for proposal_id in [second_target_object, second_action] {
-        review_ontology_onboarding_proposal_for_test(
-            &state,
-            proposal_id,
-            "approve",
-            Some("second release fixture"),
-        )
-        .await
-        .expect("approve second release fixture");
-    }
-    materialize_ontology_onboarding_run_for_test(&state, second.id)
-        .await
-        .expect("materialize second run");
-
-    let release = create_ontology_release_candidate_with_actor(
-        &state,
-        second.id,
-        CreateOntologyReleaseCandidateRequest {
-            version: Some("commerce-vtest-reused-action".to_string()),
-            migration_policy: Some(default_ontology_release_migration_policy()),
-            release_class: None,
-        },
-        "test",
-    )
-    .await
-    .expect("release candidate");
-
-    assert!(
-        release
-            .materialized_object_ids
-            .as_array()
-            .expect("object ids")
-            .iter()
-            .any(|id| id == &json!(first_action_object.id))
-    );
-    let gated = gate_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("gate release");
-    assert_eq!(gated.gate_result["status"], json!("passed"));
-}
-
-#[tokio::test]
-async fn ontology_release_generated_versions_include_entropy() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let action_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action")
-        .map(|proposal| proposal.id)
-        .expect("action proposal");
-    let target_object = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.id == action_proposal)
-        .and_then(|proposal| proposal.content.get("target_object"))
-        .and_then(Value::as_str)
-        .expect("action target");
-    let target_object_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| {
-            proposal.proposal_type == "object"
-                && proposal.content.get("object_type").and_then(Value::as_str)
-                    == Some(target_object)
-        })
-        .map(|proposal| proposal.id)
-        .expect("action target object proposal");
-    for proposal_id in [target_object_proposal, action_proposal] {
-        review_ontology_onboarding_proposal_for_test(
-            &state,
-            proposal_id,
-            "approve",
-            Some("release fixture"),
-        )
-        .await
-        .expect("approve release fixture");
-    }
-    materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize action");
-
-    let first = create_ontology_release_candidate_with_actor(
-        &state,
-        run.id,
-        CreateOntologyReleaseCandidateRequest {
-            version: None,
-            migration_policy: Some(default_ontology_release_migration_policy()),
-            release_class: None,
-        },
-        "test",
-    )
-    .await
-    .expect("first candidate");
-    let second = create_ontology_release_candidate_with_actor(
-        &state,
-        run.id,
-        CreateOntologyReleaseCandidateRequest {
-            version: None,
-            migration_policy: Some(default_ontology_release_migration_policy()),
-            release_class: None,
-        },
-        "test",
-    )
-    .await
-    .expect("second candidate");
-
-    assert_ne!(first.version, second.version);
-}
-
-#[tokio::test]
-async fn ontology_release_versions_are_unique_per_domain() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let now = Utc::now();
-    let base_release = OntologyRelease {
-        id: Uuid::new_v4(),
-        version: "shared-v1".to_string(),
-        domain_scope: "commerce".to_string(),
-        source_run_id: None,
-        parent_release_id: None,
-        rollback_target_release_id: None,
-        status: "candidate".to_string(),
-        release_class: "repo_controlled".to_string(),
-        object_count: 0,
-        relation_count: 0,
-        action_count: 0,
-        migration_policy: default_ontology_release_migration_policy(),
-        gate_result: json!({}),
-        materialized_object_ids: json!([]),
-        materialized_link_ids: json!([]),
-        evidence_refs: json!([]),
-        promoted_by: None,
-        promoted_at: None,
-        rolled_back_by: None,
-        rolled_back_at: None,
-        archived_at: None,
-        created_at: now,
-        updated_at: now,
-    };
-
-    state
-        .create_ontology_release(base_release.clone())
-        .await
-        .expect("first domain release");
-
-    let mut other_domain = base_release.clone();
-    other_domain.id = Uuid::new_v4();
-    other_domain.domain_scope = "insurance".to_string();
-    state
-        .create_ontology_release(other_domain)
-        .await
-        .expect("same version in another domain");
-
-    let mut duplicate_domain = base_release;
-    duplicate_domain.id = Uuid::new_v4();
-    duplicate_domain.domain_scope = "Commerce".to_string();
-    let err = state
-        .create_ontology_release(duplicate_domain)
-        .await
-        .expect_err("same domain version should be rejected");
-    assert!(
-        err.message
-            .contains("ontology release version already exists for domain")
-    );
-}
-
-async fn ontology_release_candidate_for_test(state: &AppState, version: &str) -> OntologyRelease {
-    let run = create_demo_ontology_onboarding_run_for_test(state)
-        .await
-        .expect("demo run");
-    let action = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action")
-        .expect("action proposal");
-    let target_object = action
-        .content
-        .get("target_object")
-        .and_then(Value::as_str)
-        .expect("action target object");
-    let proposal_ids = run
-        .proposals
-        .iter()
-        .filter(|proposal| {
-            proposal.id == action.id
-                || (proposal.proposal_type == "object"
-                    && proposal.content.get("object_type").and_then(Value::as_str)
-                        == Some(target_object))
-        })
-        .map(|proposal| proposal.id)
-        .collect::<Vec<_>>();
-    for proposal_id in proposal_ids {
-        review_ontology_onboarding_proposal_for_test(
-            state,
-            proposal_id,
-            "approve",
-            Some("release candidate fixture"),
-        )
-        .await
-        .expect("approve proposal");
-    }
-    materialize_ontology_onboarding_run_for_test(state, run.id)
-        .await
-        .expect("materialize");
-    create_ontology_release_candidate_with_actor(
-        state,
-        run.id,
-        CreateOntologyReleaseCandidateRequest {
-            version: Some(version.to_string()),
-            migration_policy: Some(default_ontology_release_migration_policy()),
-            release_class: None,
-        },
-        "test",
-    )
-    .await
-    .expect("candidate")
-}
-
-#[tokio::test]
-async fn ontology_release_accepts_legacy_action_snapshot_without_executor() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let mut release = ontology_release_candidate_for_test(&state, "legacy-action-v1").await;
-    let evidence = release
-        .evidence_refs
-        .as_array_mut()
-        .and_then(|items| {
-            items
-                .iter_mut()
-                .find(|item| item.get("tool_spec").is_some())
-        })
-        .expect("action contract evidence");
-    let tool_spec = evidence
-        .get_mut("tool_spec")
-        .and_then(Value::as_object_mut)
-        .expect("action tool spec");
-    tool_spec.remove("executor");
-    let action_name = tool_spec["name"].as_str().expect("action name").to_string();
-    let legacy_digest = normalized_json_sha256(&Value::Object(tool_spec.clone()));
-    evidence["contract_digest"] = json!(legacy_digest);
-
-    let (decoded, digest) = ontology_action_tool_spec_for_release(&release, &action_name)
-        .expect("legacy action contract remains readable");
-    assert_eq!(digest, legacy_digest);
-    assert_eq!(decoded.executor, json!({}));
-
-    release
-        .evidence_refs
-        .as_array_mut()
-        .and_then(|items| {
-            items
-                .iter_mut()
-                .find(|item| item.get("tool_spec").is_some())
-        })
-        .expect("action contract evidence")["tool_spec"]["description"] = json!("tampered");
-    let error = ontology_action_tool_spec_for_release(&release, &action_name)
-        .expect_err("legacy snapshot tampering must still fail closed");
-    assert!(error.message.contains("digest does not match"));
-}
-
-async fn ontology_release_trigger_workflow_definition_for_test(
-    state: &AppState,
-    domain_scope: &str,
-) -> WorkflowDefinition {
-    state.seed_demo_agent().await.expect("seed demo agent");
-    let agent = state
-        .list_agents()
-        .await
-        .expect("agents")
-        .into_iter()
-        .next()
-        .expect("seeded agent");
-    let now = Utc::now();
-    state
-        .create_workflow_definition(WorkflowDefinition {
-            id: Uuid::new_v4(),
-            pack_installation_id: None,
-            pack_id: None,
-            pack_version: None,
-            name: "Ontology release downstream workflow".to_string(),
-            entrypoint: "ontology-release-downstream".to_string(),
-            trigger_type: "ontology_release".to_string(),
-            default_agent_id: agent.id,
-            default_environment_id: None,
-            input_schema_ref: None,
-            output_schema_ref: None,
-            step_graph: empty_json_object(),
-            handoff_rules: json!({
-                "ontology_release_trigger": {
-                    "enabled": true,
-                    "event": "ontology_release.promoted",
-                    "domain_scope": domain_scope
-                },
-                "root_task_grant": {
-                    "semantic_scopes": {
-                        "domain_scope": domain_scope,
-                        "workflow_scope": "ontology-release-downstream"
-                    }
-                }
-            }),
-            execution_strategy: default_workflow_execution_strategy(),
-            runtime_adapter: None,
-            runtime_mode: None,
-            runtime_capability_contract: empty_json_object(),
-            event_ingestion_policy: default_event_ingestion_policy(),
-            approval_policy_ref: None,
-            eval_gate_refs: Vec::new(),
-            release_state: "released".to_string(),
-            created_at: now,
-            updated_at: now,
-            archived_at: None,
-        })
-        .await
-        .expect("workflow definition")
-}
-
-#[tokio::test]
-async fn ontology_release_gate_requires_migration_policy() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let mut release =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-gate-missing-policy").await;
-    release.migration_policy = json!({});
-    state
-        .update_ontology_release(release.clone(), None)
-        .await
-        .expect("clear policy");
-
-    let gated = gate_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("gate");
-
-    assert_eq!(gated.status, "failed_gate");
-    assert_eq!(gated.gate_result["status"], "failed");
-    assert!(
-        gated.gate_result["blockers"]
-            .as_array()
-            .is_some_and(|blockers| !blockers.is_empty())
-    );
-}
-
-#[tokio::test]
-async fn ontology_release_promote_supersedes_previous_active_release() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let first = ontology_release_candidate_for_test(&state, "commerce-vtest-001").await;
-    gate_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("gate first");
-    let first_active = promote_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("promote first");
-    assert_eq!(first_active.status, "active");
-
-    let second = ontology_release_candidate_for_test(&state, "commerce-vtest-002").await;
-    gate_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("gate second");
-    let second_active = promote_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("promote second");
-
-    assert_eq!(second_active.status, "active");
-    assert_eq!(
-        second_active.rollback_target_release_id,
-        Some(first_active.id)
-    );
-    let old = state
-        .get_ontology_release(first_active.id)
-        .await
-        .expect("old release");
-    assert_eq!(old.status, "superseded");
-}
-
 #[path = "main_tests/approval_notification_controller_tests.rs"]
 mod approval_notification_controller_tests;
 #[path = "main_tests/codex_app_server_tests.rs"]
@@ -2231,10 +73,6 @@ mod migration_tests;
 
 #[path = "main_tests/observability_controller_tests.rs"]
 mod observability_controller_tests;
-#[path = "main_tests/ontology_release_workflow_trigger_tests.rs"]
-mod ontology_release_workflow_trigger_tests;
-#[path = "main_tests/ontology_sdk_tests.rs"]
-mod ontology_sdk_tests;
 #[path = "main_tests/postgres_event_stream_tests.rs"]
 mod postgres_event_stream_tests;
 #[path = "main_tests/provider_controller_tests.rs"]
@@ -2261,264 +99,6 @@ mod worker_readiness_tests;
 mod workflow_pack_lifecycle_postgres_tests;
 #[path = "main_tests/workflow_store_postgres_tests.rs"]
 mod workflow_store_postgres_tests;
-
-#[tokio::test]
-async fn ontology_release_promote_refreshes_stale_rollback_target() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let first =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-stale-target-001").await;
-    gate_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("gate first");
-    let first_active = promote_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("promote first");
-
-    let stale_candidate =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-stale-target-002").await;
-    let stale_candidate = gate_ontology_release_with_actor(&state, stale_candidate.id, "test")
-        .await
-        .expect("gate stale candidate");
-    assert_eq!(
-        stale_candidate.rollback_target_release_id,
-        Some(first_active.id)
-    );
-
-    let third =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-stale-target-003").await;
-    gate_ontology_release_with_actor(&state, third.id, "test")
-        .await
-        .expect("gate third");
-    let third_active = promote_ontology_release_with_actor(&state, third.id, "test")
-        .await
-        .expect("promote third");
-
-    let promoted_stale = promote_ontology_release_with_actor(&state, stale_candidate.id, "test")
-        .await
-        .expect("promote stale candidate");
-
-    assert_eq!(
-        promoted_stale.rollback_target_release_id,
-        Some(third_active.id)
-    );
-}
-
-#[tokio::test]
-async fn ontology_release_rollback_rejects_non_active_release() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let first =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-rollback-active-001").await;
-    gate_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("gate first");
-    let first_active = promote_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("promote first");
-
-    let second =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-rollback-active-002").await;
-    gate_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("gate second");
-    let second_active = promote_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("promote second");
-
-    let old = state
-        .get_ontology_release(first_active.id)
-        .await
-        .expect("old release");
-    assert_eq!(old.status, "superseded");
-    let error = rollback_ontology_release_with_actor(&state, first_active.id, "test")
-        .await
-        .expect_err("superseded releases cannot rollback");
-    assert!(
-        error
-            .message
-            .contains("only active ontology releases can be rolled back"),
-        "{error:?}"
-    );
-    let active = state
-        .active_ontology_release_for_domain("commerce")
-        .await
-        .expect("active lookup")
-        .expect("active release");
-    assert_eq!(active.id, second_active.id);
-}
-
-#[tokio::test]
-async fn ontology_release_rollback_restores_previous_release_without_deleting_semantics() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let first = ontology_release_candidate_for_test(&state, "commerce-vtest-rollback-001").await;
-    gate_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("gate first");
-    let first_active = promote_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("promote first");
-
-    let second = ontology_release_candidate_for_test(&state, "commerce-vtest-rollback-002").await;
-    gate_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("gate second");
-    let second_active = promote_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("promote second");
-    let before_rollback_objects = state
-        .list_semantic_objects()
-        .await
-        .expect("objects before rollback")
-        .len();
-    rollback_ontology_release_with_actor(&state, second_active.id, "test")
-        .await
-        .expect("rollback");
-
-    let active = state
-        .active_ontology_release_for_domain("commerce")
-        .await
-        .expect("active lookup")
-        .expect("active release");
-    assert_eq!(active.id, first_active.id);
-    let after_objects = state
-        .list_semantic_objects()
-        .await
-        .expect("objects after")
-        .len();
-    assert_eq!(before_rollback_objects, after_objects);
-}
-
-#[tokio::test]
-async fn ontology_release_archive_rejects_active_rollback_target() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let first =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-archive-target-001").await;
-    gate_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("gate first");
-    let first_active = promote_ontology_release_with_actor(&state, first.id, "test")
-        .await
-        .expect("promote first");
-
-    let second =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-archive-target-002").await;
-    gate_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("gate second");
-    let second_active = promote_ontology_release_with_actor(&state, second.id, "test")
-        .await
-        .expect("promote second");
-    assert_eq!(
-        second_active.rollback_target_release_id,
-        Some(first_active.id)
-    );
-
-    let error = archive_ontology_release_with_actor(&state, first_active.id, "test")
-        .await
-        .expect_err("active rollback target cannot be archived");
-    assert!(
-        error
-            .message
-            .contains("rollback target for the active release"),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn ontology_onboarding_action_materialization_stores_transaction_profile() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let run = create_demo_ontology_onboarding_run_for_test(&state)
-        .await
-        .expect("demo run");
-    let refund_proposal = run
-        .proposals
-        .iter()
-        .find(|proposal| proposal.proposal_type == "action" && proposal.name == "refund_order")
-        .expect("refund proposal")
-        .id;
-
-    review_ontology_onboarding_proposal_for_test(
-        &state,
-        refund_proposal,
-        "approve",
-        Some("refund action remains proposal-only until transaction policy is configured"),
-    )
-    .await
-    .expect("approve refund action");
-    materialize_ontology_onboarding_run_for_test(&state, run.id)
-        .await
-        .expect("materialize action");
-
-    let objects = state.list_semantic_objects().await.expect("objects");
-    assert!(objects.iter().any(|object| {
-        object.object_type == "ontology_action_type"
-            && object.object_key == "commerce.action.refund_order"
-            && object.content["transaction_profile"] == json!("proposal_only")
-            && object.content["execution_mode"] == json!("proposal_only")
-    }));
-}
-
-#[test]
-fn ontology_onboarding_cross_system_action_without_profile_cannot_compile() {
-    let run_id = Uuid::new_v4();
-    let proposal = ontology_proposal(
-        run_id,
-        "action",
-        "unsafe_refund",
-        "unsafe_refund -> Order".to_string(),
-        0.82,
-        json!({"domain_scope":"commerce","tool_namespace":"commerce"}),
-        json!({
-            "action": "unsafe_refund",
-            "domain_scope": "commerce",
-            "tool_namespace": "commerce",
-            "target_object": "Order",
-            "inputs": {"order_id": "string"},
-            "effects": [{"type": "update_attribute", "target": "Order.status"}],
-            "policy": {"approval_required": true},
-            "executor": {"type": "http_api", "ref": "POST /orders/{order_id}/refund"},
-            "audit_event": "commerce.unsafe_refund"
-        }),
-    );
-
-    let error = ontology_tool_spec_from_action_proposal(run_id, &proposal)
-        .expect_err("missing transaction profile must fail closed");
-    assert!(error.message.contains("missing transaction_profile"));
-}
-
-#[test]
-fn ontology_onboarding_read_only_tool_is_not_marked_write_approval_required() {
-    let run_id = Uuid::new_v4();
-    let proposal = ontology_proposal(
-        run_id,
-        "action",
-        "inspect_order",
-        "inspect_order -> Order".to_string(),
-        0.82,
-        json!({"domain_scope":"commerce","tool_namespace":"commerce"}),
-        json!({
-            "action": "inspect_order",
-            "domain_scope": "commerce",
-            "tool_namespace": "commerce",
-            "target_object": "Order",
-            "inputs": {"order_id": "string"},
-            "effects": [],
-            "policy": {"approval_required": false},
-            "executor": {"type": "local_query", "ref": "orders.by_id"},
-            "audit_event": "commerce.inspect_order"
-        }),
-    );
-
-    let spec =
-        ontology_tool_spec_from_action_proposal(run_id, &proposal).expect("read-only tool spec");
-    assert!(spec.read_only);
-    assert!(!spec.approval_required);
-    assert_eq!(spec.read_write_risk, "read_only");
-    assert_eq!(
-        spec.transaction_profile,
-        OntologyActionTransactionProfile::LocalSerializable
-    );
-    assert_eq!(spec.execution_mode, "read_only");
-}
 
 #[test]
 fn workflow_pack_manifest_summary_labels_connector_kinds() {
@@ -2809,7 +389,7 @@ Stage 2 is not complete.
     assert_eq!(gaps[1], "Second controller-backed blocker.");
 
     let readiness = build_stage2_completion_readiness();
-    assert_eq!(readiness.evidence_requirements.len(), 23);
+    assert_eq!(readiness.evidence_requirements.len(), 21);
     assert_eq!(readiness.evidence_requirements[0].id, "tenant-routing");
     assert!(
         readiness.evidence_requirements[0]
@@ -3103,38 +683,6 @@ Stage 2 is not complete.
             .contains(&"remote-computer-session-pod-lifecycle-evidence.json".to_string())
     );
 
-    let ontology_trigger = readiness
-        .evidence_requirements
-        .iter()
-        .find(|requirement| requirement.id == "ontology-release-workflow-trigger")
-        .expect("missing ontology release workflow trigger evidence requirement");
-    assert!(
-        ontology_trigger
-            .evidence_scripts
-            .contains(&"./scripts/ontology-release-workflow-trigger-gate.sh".to_string())
-    );
-    assert!(
-        ontology_trigger
-            .required_artifacts
-            .contains(&"ontology-release-workflow-trigger/summary.json".to_string())
-    );
-
-    let ontology_engine_production = readiness
-        .evidence_requirements
-        .iter()
-        .find(|requirement| requirement.id == "ontology-engine-production")
-        .expect("missing ontology engine production evidence requirement");
-    assert!(
-        ontology_engine_production
-            .evidence_scripts
-            .contains(&"./scripts/ontology-engine-production-gate.sh".to_string())
-    );
-    assert!(
-        ontology_engine_production
-            .required_artifacts
-            .contains(&"ontology-engine-production/summary.json".to_string())
-    );
-
     for optional_enterprise_id in [
         "tenant-routing",
         "production-deployment-safety",
@@ -3148,8 +696,6 @@ Stage 2 is not complete.
         "observability-ops-production",
         "live-connector-production-semantics",
         "runtime-production-recovery",
-        "ontology-engine-production",
-        "ontology-release-workflow-trigger",
     ] {
         let requirement = readiness
             .evidence_requirements
@@ -3252,10 +798,10 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
     assert!(readiness.contract_present);
     assert!(readiness.completion_blocked);
     assert_eq!(readiness.required_evidence_class, "customer_grade");
-    assert_eq!(readiness.lane_count, 9);
+    assert_eq!(readiness.lane_count, 8);
     assert_eq!(readiness.ready_lane_count, 0);
     assert_eq!(readiness.pilot_ready_lane_count, 2);
-    assert_eq!(readiness.blocked_lane_count, 7);
+    assert_eq!(readiness.blocked_lane_count, 6);
     assert!(
         readiness
             .next_actions
@@ -3322,8 +868,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
         read_repo_file(&root, "scripts/verify-stage2-controller-env-template.sh");
     let production_evidence_preflight =
         read_repo_file(&root, "scripts/stage2-production-evidence-preflight.sh");
-    let ontology_trigger_gate =
-        read_repo_file(&root, "scripts/ontology-release-workflow-trigger-gate.sh");
     let enterprise_contract_gate = read_repo_file(
         &root,
         "scripts/enterprise-product-completion-contract-gate.sh",
@@ -3428,7 +972,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             "customer-grade production gates must reject Whiskey/pilot/mock target identities"
         ) && manifest_verifier.contains("scripts/production-deployment-safety-gate.sh")
             && manifest_verifier.contains("scripts/workflowpack-enterprise-lifecycle-gate.sh")
-            && manifest_verifier.contains("scripts/ontology-engine-production-gate.sh")
             && manifest_verifier.contains("scripts/live-connector-production-semantics-gate.sh"),
         "Stage 2 manifest verifier must ensure customer-grade production gates reject Whiskey/pilot/mock identities"
     );
@@ -3453,21 +996,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             && production_evidence_preflight.contains("stage2-production-evidence-preflight")
             && production_evidence_preflight.contains("checks_jsonl"),
         "Stage 2 production evidence preflight must fail closed without production archive metadata and emit machine-readable summary evidence"
-    );
-    assert!(
-        ontology_trigger_gate.contains("validate_customer_grade_metadata")
-            && ontology_trigger_gate.contains("MANDOFORGE_STAGE2_EVIDENCE_ARCHIVE_URI")
-            && ontology_trigger_gate.contains("support_owner")
-            && ontology_trigger_gate.contains("evidence_archive"),
-        "ontology release workflow trigger gate must emit customer-grade target and archive metadata"
-    );
-    assert!(
-        manifest_verifier.contains(
-            "ontology release workflow trigger gate must require customer-grade production target and immutable archive metadata"
-        ) && manifest_verifier.contains(
-            "Stage 2 completion audit and archive verifier must validate ontology trigger support owner and immutable archive metadata"
-        ),
-        "Stage 2 manifest verifier must enforce ontology trigger metadata semantics"
     );
     assert!(
         archive_script.contains("ALLOW_UNVERIFIED_STAGE2_EVIDENCE_ARCHIVE")
@@ -3519,12 +1047,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
         .expect(
             "production launch preflight must run the live connector production semantics gate",
         );
-    let ontology_engine_gate_pos = production_launch_preflight
-        .find("scripts/ontology-engine-production-gate.sh")
-        .expect("production launch preflight must run the ontology engine production gate");
-    let ontology_trigger_gate_pos = production_launch_preflight
-        .find("scripts/ontology-release-workflow-trigger-gate.sh")
-        .expect("production launch preflight must run the ontology release workflow trigger gate");
     let security_controls_gate_pos = production_launch_preflight
         .find("scripts/enterprise-security-production-controls-gate.sh")
         .expect("production launch preflight must run the enterprise security controls gate");
@@ -3554,8 +1076,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             && enterprise_contract_gate_pos > deployment_safety_gate_pos
             && enterprise_contract_gate_pos > remote_state_gate_pos
             && enterprise_contract_gate_pos > live_connector_gate_pos
-            && enterprise_contract_gate_pos > ontology_engine_gate_pos
-            && enterprise_contract_gate_pos > ontology_trigger_gate_pos
             && enterprise_contract_gate_pos > security_controls_gate_pos
             && enterprise_contract_gate_pos > observability_ops_gate_pos
             && enterprise_contract_gate_pos > product_surfaces_gate_pos
@@ -3575,14 +1095,12 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             && enterprise_contract_gate.contains("write_lane_result")
             && enterprise_contract_gate.contains("readiness_checklist_dir")
             && enterprise_contract_gate.contains("\"lane_results\"")
-            && enterprise_contract_gate.contains("ontology_trigger_summary_ready()")
             && enterprise_contract_gate.contains("archive_metadata_ready()")
             && enterprise_contract_gate.contains("MANDOFORGE_STAGE2_EVIDENCE_ARCHIVE_URI")
             && enterprise_contract_gate.contains("\"evidence_archive\"")
             && enterprise_contract_gate.contains("scripts/production-deployment-safety-gate.sh")
             && enterprise_contract_gate
                 .contains("scripts/live-connector-production-semantics-gate.sh")
-            && enterprise_contract_gate.contains("ontology-release-workflow-trigger/summary.json")
             && enterprise_contract_gate.contains("enterprise_product_complete"),
         "enterprise completion contract gate must compute completion by rerunning customer-grade lane gates"
     );
@@ -3593,7 +1111,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             && enterprise_readiness_gate.contains("required_result_sources")
             && enterprise_readiness_gate.contains("length == $required_lane_count")
             && enterprise_readiness_gate.contains("length == $required_result_count")
-            && enterprise_readiness_gate.contains("ontology-release-workflow-trigger-gate")
             && enterprise_readiness_gate.contains("summary_path_safe()")
             && enterprise_readiness_gate.contains("checklist_summary_path_ready()")
             && enterprise_readiness_gate.contains("archive_metadata_ready == true")
@@ -3679,8 +1196,8 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             )
             && archive_verifier
                 .contains("enterprise-product-completion-contract-gate/checklist.json")
-            && archive_verifier.contains("lane_count // 0) == 9")
-            && archive_verifier.contains("lane_results // []) | length == 10")
+            && archive_verifier.contains("lane_count // 0) == 8")
+            && archive_verifier.contains("lane_results // []) | length == 8")
             && archive_verifier.contains("relative_artifact_path_safe()")
             && archive_verifier.contains("enterprise_checklist_summary_paths_exist()")
             && archive_verifier.contains("enterprise-archive-metadata-negative")
@@ -3805,35 +1322,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             .any(|blocker| blocker.contains("GitHub/SWE"))
     );
 
-    let ontology = readiness
-        .lanes
-        .iter()
-        .find(|lane| lane.id == "ontology-engine")
-        .expect("ontology lane");
-    assert_eq!(ontology.status, "blocked");
-    assert!(
-        ontology
-            .current_boundary
-            .contains("ontology-ready is not a full ontology engine")
-    );
-    assert!(
-        ontology
-            .evidence_scripts
-            .contains(&"./scripts/ontology-release-workflow-trigger-gate.sh".to_string())
-    );
-    assert!(
-        ontology
-            .required_evidence
-            .iter()
-            .any(|evidence| { evidence.contains("trigger matching workflow runs") })
-    );
-    assert!(
-        ontology
-            .blockers
-            .iter()
-            .any(|blocker| { blocker.contains("workflow trigger gate") })
-    );
-
     let product_surfaces = readiness
         .lanes
         .iter()
@@ -3905,14 +1393,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             "live-connector-production-semantics-gate",
         ),
         (
-            "enterprise-product-completion-contract-gate/lane-gates/ontology-engine/summary.json",
-            "ontology-engine-production-gate",
-        ),
-        (
-            "ontology-release-workflow-trigger/summary.json",
-            "ontology-release-workflow-trigger-gate",
-        ),
-        (
             "enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/summary.json",
             "workflowpack-enterprise-lifecycle-gate",
         ),
@@ -3961,14 +1441,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             "live-connector-production-semantics-gate",
         ),
         (
-            "enterprise-product-completion-contract-gate/lane-gates/ontology-engine/summary.json",
-            "ontology-engine-production-gate",
-        ),
-        (
-            "ontology-release-workflow-trigger/summary.json",
-            "ontology-release-workflow-trigger-gate",
-        ),
-        (
             "enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/summary.json",
             "workflowpack-enterprise-lifecycle-gate",
         ),
@@ -3998,12 +1470,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             ),
             "live-connector-production-semantics-gate" => format!(
                 r#"{{"source":"{source}","required_evidence_class":"customer_grade","status":"ready","blocked_count":0,"connector_count":11,"source_evidence_dir":"live-connector-production-semantics"}}"#
-            ),
-            "ontology-engine-production-gate" => format!(
-                r#"{{"source":"{source}","required_evidence_class":"customer_grade","status":"ready","blocked_count":0,"ontology_engine_evidence_file":"ontology-engine-production/summary.json"}}"#
-            ),
-            "ontology-release-workflow-trigger-gate" => format!(
-                r#"{{"source":"{source}","required_evidence_class":"customer_grade","status":"ready","blocked_count":0,"target":{{"id":"prod-ontology-trigger","kind":"production_ontology_workflow_trigger","environment":"production"}},"support_owner":"ontology-oncall","evidence_archive":{{"uri":"s3://prod-evidence/ontology-trigger","immutable":true,"digest":"sha256:abc","retention_policy":"p1y"}},"domain_scope":"commerce","workflow_definition_id":"workflow-prod","workflow_run_id":"run-prod","ontology_release_id":"release-prod","checks":{{"workflow_run_queued":true}}}}"#
             ),
             "workflowpack-enterprise-lifecycle-gate" => format!(
                 r#"{{"source":"{source}","required_evidence_class":"customer_grade","status":"ready","blocked_count":0,"workflowpack_enterprise_lifecycle_evidence_file":"workflowpack-enterprise-lifecycle/summary.json"}}"#
@@ -4043,7 +1509,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             "runtime-production",
             "remote-computer-multinode",
             "live-connector-production",
-            "ontology-engine",
             "workflowpack-enterprise-lifecycle",
             "enterprise-security-admin",
             "observability-ops",
@@ -4054,7 +1519,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             "runtime-production",
             "remote-computer-multinode",
             "live-connector-production",
-            "ontology-engine",
             "workflowpack-enterprise-lifecycle",
             "enterprise-security-admin",
             "observability-ops",
@@ -4066,8 +1530,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             {"lane":"runtime-production","expected_source":"runtime-production-readiness-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/runtime-production/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/runtime-production/output.log","issue":null},
             {"lane":"remote-computer-multinode","expected_source":"remote-computer-production-state-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/remote-computer-multinode/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/remote-computer-multinode/output.log","issue":null},
             {"lane":"live-connector-production","expected_source":"live-connector-production-semantics-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/live-connector-production/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/live-connector-production/output.log","issue":null},
-            {"lane":"ontology-engine","expected_source":"ontology-engine-production-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/ontology-engine/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/ontology-engine/output.log","issue":null},
-            {"lane":"ontology-release-workflow-trigger","expected_source":"ontology-release-workflow-trigger-gate","status":"ready","summary_path":"ontology-release-workflow-trigger/summary.json","output_log":null,"issue":null},
             {"lane":"workflowpack-enterprise-lifecycle","expected_source":"workflowpack-enterprise-lifecycle-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/output.log","issue":null},
             {"lane":"enterprise-security-admin","expected_source":"enterprise-security-production-controls-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/enterprise-security-admin/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/enterprise-security-admin/output.log","issue":null},
             {"lane":"observability-ops","expected_source":"observability-ops-production-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/observability-ops/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/observability-ops/output.log","issue":null},
@@ -4103,7 +1565,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             "runtime-production",
             "remote-computer-multinode",
             "live-connector-production",
-            "ontology-engine",
             "workflowpack-enterprise-lifecycle",
             "enterprise-security-admin",
             "observability-ops",
@@ -4114,7 +1575,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             "runtime-production",
             "remote-computer-multinode",
             "live-connector-production",
-            "ontology-engine",
             "workflowpack-enterprise-lifecycle",
             "enterprise-security-admin",
             "observability-ops",
@@ -4126,8 +1586,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             {"lane":"runtime-production","expected_source":"runtime-production-readiness-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/runtime-production/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/runtime-production/output.log","issue":null},
             {"lane":"remote-computer-multinode","expected_source":"remote-computer-production-state-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/remote-computer-multinode/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/remote-computer-multinode/output.log","issue":null},
             {"lane":"live-connector-production","expected_source":"live-connector-production-semantics-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/live-connector-production/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/live-connector-production/output.log","issue":null},
-            {"lane":"ontology-engine","expected_source":"ontology-engine-production-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/ontology-engine/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/ontology-engine/output.log","issue":null},
-            {"lane":"ontology-release-workflow-trigger","expected_source":"ontology-release-workflow-trigger-gate","status":"ready","summary_path":"ontology-release-workflow-trigger/summary.json","output_log":null,"issue":null},
             {"lane":"workflowpack-enterprise-lifecycle","expected_source":"workflowpack-enterprise-lifecycle-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/output.log","issue":null},
             {"lane":"enterprise-security-admin","expected_source":"enterprise-security-production-controls-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/enterprise-security-admin/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/enterprise-security-admin/output.log","issue":null},
             {"lane":"observability-ops","expected_source":"observability-ops-production-gate","status":"ready","summary_path":"enterprise-product-completion-contract-gate/lane-gates/observability-ops/summary.json","output_log":"enterprise-product-completion-contract-gate/lane-gates/observability-ops/output.log","issue":null},
@@ -4141,7 +1599,7 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
 
     assert_eq!(readiness.status, "blocked");
     assert!(readiness.completion_blocked);
-    assert_eq!(readiness.ready_lane_count, 8);
+    assert_eq!(readiness.ready_lane_count, 7);
     fs::write(
         evidence_root.join("stage2-production-evidence-preflight.json"),
         r#"{
@@ -4163,7 +1621,7 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
 
     assert_eq!(readiness.status, "enterprise_product_complete");
     assert!(!readiness.completion_blocked);
-    assert_eq!(readiness.ready_lane_count, 9);
+    assert_eq!(readiness.ready_lane_count, 8);
     assert_eq!(readiness.pilot_ready_lane_count, 0);
     assert_eq!(readiness.blocked_lane_count, 0);
     let evidence_archive = readiness
@@ -4186,12 +1644,6 @@ fn enterprise_product_readiness_uses_customer_grade_evidence_summaries() {
             lane.status == "ready" && lane.current_evidence_class == "customer_grade"
         })
     );
-    let ontology = readiness
-        .lanes
-        .iter()
-        .find(|lane| lane.id == "ontology-engine")
-        .expect("ontology lane");
-    assert!(ontology.blockers.is_empty());
 }
 
 #[test]
@@ -4399,7 +1851,6 @@ fn registry_contains_allowed_stage1_tools() {
         "artifact.create",
         "approval.request",
         "file.read",
-        "ontology_type.lookup",
         "semantic_link.expand",
         "semantic_object.fetch",
         "sql.get_schema",
@@ -10580,215 +8031,6 @@ async fn unknown_scoped_resource_type_fails_closed_for_non_admin() {
 }
 
 #[tokio::test]
-async fn ontology_registry_exposes_core_objects_and_allowed_relations() {
-    let app = test_app().await;
-
-    let registry: Value = request_json(
-        app,
-        Request::builder()
-            .uri("/api/ontology/registry")
-            .header("x-mandoforge-roles", "admin")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-
-    assert_eq!(registry["version"], "core-v0.1");
-    assert!(
-        registry["object_types"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|object| { object["name"] == "memory" && object["memory_level"] == "L0-L4" })
-    );
-    assert!(
-        registry["relation_types"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|relation| {
-                relation["name"] == "derived_from"
-                    && relation["from_entity_type"] == "semantic_object"
-                    && relation["to_entity_type"] == "artifact"
-            })
-    );
-    assert!(
-        registry["relation_types"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|relation| {
-                relation["name"] == "defines_scope_for"
-                    && relation["from_entity_type"] == "semantic_object"
-                    && relation["to_entity_type"] == "workflow"
-            })
-    );
-}
-
-#[tokio::test]
-async fn ontology_engine_readiness_reports_release_lifecycle_blockers() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let readiness = build_ontology_engine_readiness(&state)
-        .await
-        .expect("readiness");
-
-    assert_eq!(readiness.status, "blocked");
-    assert!(readiness.completion_blocked);
-    assert_eq!(readiness.required_evidence_class, "customer_grade");
-    assert_eq!(readiness.registry_version, "core-v0.1");
-    assert!(readiness.object_type_count >= 20);
-    assert!(readiness.relation_type_count >= 10);
-    assert_eq!(readiness.check_count, 8);
-    assert_eq!(readiness.ready_check_count, 4);
-    assert_eq!(readiness.pilot_ready_check_count, 1);
-    assert_eq!(readiness.blocked_check_count, 3);
-
-    for ready_check in [
-        "core-registry",
-        "relation-constraints",
-        "builder-review-proposals",
-        "context-packet-rendering",
-    ] {
-        let check = readiness
-            .checks
-            .iter()
-            .find(|check| check.id == ready_check)
-            .unwrap_or_else(|| panic!("missing {ready_check} ontology readiness check"));
-        assert_eq!(check.status, "ready");
-        assert_eq!(check.required_evidence_class, "customer_grade");
-    }
-
-    let lifecycle = readiness
-        .checks
-        .iter()
-        .find(|check| check.id == "domain-ontology-lifecycle")
-        .expect("domain lifecycle check");
-    assert_eq!(lifecycle.status, "blocked");
-    assert!(
-        lifecycle
-            .blockers
-            .iter()
-            .any(|blocker| { blocker.contains("promoted, rolled back, or migrated") })
-    );
-
-    let release = readiness
-        .checks
-        .iter()
-        .find(|check| check.id == "approved-release-materialization")
-        .expect("release materialization check");
-    assert_eq!(release.status, "blocked");
-    assert!(
-        release
-            .next_actions
-            .iter()
-            .any(|action| action.contains("immutable ontology versions"))
-    );
-}
-
-#[tokio::test]
-async fn ontology_engine_readiness_uses_promoted_release_evidence() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let release = ontology_release_candidate_for_test(&state, "commerce-vtest-readiness").await;
-    gate_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("gate release");
-    let mut release = promote_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("promote release");
-    release.status = ONTOLOGY_RELEASE_STATUS_ACTIVE_TRIGGER_FAILED.to_string();
-    state
-        .update_ontology_release(release, Some(ONTOLOGY_RELEASE_STATUS_ACTIVE))
-        .await
-        .expect("mark trigger-failed release current");
-
-    let readiness = build_ontology_engine_readiness(&state)
-        .await
-        .expect("readiness");
-
-    assert_eq!(readiness.status, "blocked");
-    assert!(readiness.completion_blocked);
-    assert_eq!(readiness.check_count, 8);
-    assert_eq!(readiness.ready_check_count, 7);
-    assert_eq!(readiness.pilot_ready_check_count, 1);
-    assert_eq!(readiness.blocked_check_count, 0);
-    assert_eq!(
-        ontology_readiness_check_status(&readiness, "domain-ontology-lifecycle"),
-        "ready"
-    );
-    assert_eq!(
-        ontology_readiness_check_status(&readiness, "approved-release-materialization"),
-        "ready"
-    );
-    assert_eq!(
-        ontology_readiness_check_status(&readiness, "migration-policy"),
-        "ready"
-    );
-    assert_eq!(
-        ontology_readiness_check_status(&readiness, "conflict-trust-runtime-gates"),
-        "pilot_ready"
-    );
-    let migration = readiness
-        .checks
-        .iter()
-        .find(|check| check.id == "migration-policy")
-        .expect("migration check");
-    assert!(migration.blockers.is_empty());
-    assert!(migration.evidence.iter().any(|evidence| {
-        evidence.contains("active_release") && evidence.contains("version=commerce-vtest-readiness")
-    }));
-    assert!(migration.evidence.iter().any(|evidence| {
-        evidence.contains("migration_policy_rollback=previous_active_release")
-    }));
-}
-
-fn ontology_readiness_check_status<'a>(
-    readiness: &'a OntologyEngineReadiness,
-    id: &str,
-) -> &'a str {
-    readiness
-        .checks
-        .iter()
-        .find(|check| check.id == id)
-        .unwrap_or_else(|| panic!("missing {id} ontology readiness check"))
-        .status
-        .as_str()
-}
-
-#[tokio::test]
-async fn semantic_links_reject_relations_not_declared_in_ontology() {
-    let app = test_app().await;
-
-    let (status, body) = request_value(
-        app,
-        json_request_with_headers(
-            "POST",
-            "/api/semantic-links",
-            json!({
-                "from_entity_type": "semantic_object",
-                "from_entity_id": Uuid::new_v4().to_string(),
-                "relation_type": "freeform_relation",
-                "to_entity_type": "semantic_object",
-                "to_entity_id": Uuid::new_v4().to_string(),
-                "metadata": {"source": "ontology-test"},
-                "provenance": {"created_from": "test"},
-                "confidence": 0.75
-            }),
-            &[("x-mandoforge-roles", "admin")],
-        ),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("semantic relation_type is not allowed by ontology registry"),
-        "unexpected error body: {body}"
-    );
-}
-
-#[tokio::test]
 async fn semantic_ingestion_batch_materializes_source_objects_links_and_audit() {
     let app = test_app().await;
 
@@ -10829,8 +8071,8 @@ async fn semantic_ingestion_batch_materializes_source_objects_links_and_audit() 
                         "object_type": "memory",
                         "object_key": "memory:semantic-ingestion:write-rule",
                         "title": "Write rule",
-                        "summary": "Batch ingestion must write through ontology-governed links.",
-                        "content": {"rule": "ontology link required"},
+                        "summary": "Batch ingestion must write through validated semantic links.",
+                        "content": {"rule": "semantic link required"},
                         "semantic_scopes": {
                             "project_scope": "mandoforge",
                             "workflow_scope": "semantic-ingestion",
@@ -10898,7 +8140,7 @@ async fn semantic_ingestion_batch_materializes_source_objects_links_and_audit() 
 }
 
 #[tokio::test]
-async fn semantic_ingestion_batch_rejects_disallowed_relations_before_writing() {
+async fn semantic_ingestion_batch_rejects_empty_relations_before_writing() {
     let app = test_app().await;
 
     let (status, body) = request_value(
@@ -10940,7 +8182,7 @@ async fn semantic_ingestion_batch_rejects_disallowed_relations_before_writing() 
                 "links": [
                     {
                         "from_ref": "a",
-                        "relation_type": "freeform_relation",
+                        "relation_type": "   ",
                         "to_ref": "b"
                     }
                 ]
@@ -10955,7 +8197,7 @@ async fn semantic_ingestion_batch_rejects_disallowed_relations_before_writing() 
         body["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("semantic relation_type is not allowed by ontology registry"),
+            .contains("semantic relation_type cannot be empty"),
         "unexpected error body: {body}"
     );
 
@@ -11163,7 +8405,7 @@ async fn semantic_productization_search_graph_and_governance_run() {
 }
 
 #[tokio::test]
-async fn semantic_workbench_resolves_conflicts_expands_ontology_and_queues_dreaming() {
+async fn semantic_workbench_resolves_conflicts_and_queues_dreaming() {
     let app = test_app().await;
     let admin_headers = [
         ("x-mandoforge-subject", "admin-1"),
@@ -11263,31 +8505,6 @@ async fn semantic_workbench_resolves_conflicts_expands_ontology_and_queues_dream
     assert_eq!(workbench["domain_pilots"][0]["domain_scope"], "legal");
     assert_eq!(workbench["conflict_queue"].as_array().unwrap().len(), 1);
     assert_eq!(workbench["aging_candidates"].as_array().unwrap().len(), 1);
-    assert!(
-        workbench["ontology_expansion_suggestions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["domain_scope"] == "legal")
-    );
-
-    let expansion: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/semantic-ontology/expand",
-            json!({
-                "domain_scope": "legal",
-                "object_types": ["contract_clause", "legal_position"],
-                "relation_types": ["cites_clause"],
-                "reason": "legal pack pilot ontology"
-            }),
-            &admin_headers,
-        ),
-    )
-    .await;
-    assert_eq!(expansion["status"], "proposed");
-    assert_eq!(expansion["object"]["object_type"], "ontology_expansion");
 
     let resolution: Value = request_json(
         app.clone(),
@@ -11372,158 +8589,6 @@ async fn semantic_workbench_resolves_conflicts_expands_ontology_and_queues_dream
     assert!(queue["items"].as_array().unwrap().iter().any(|item| {
         item["candidate_type"] == "dreaming_synthesis" && item["status"] == "pending"
     }));
-}
-
-#[tokio::test]
-async fn semantic_ontology_builder_creates_review_only_ai_first_draft() {
-    let app = test_app().await;
-    let admin_headers = [
-        ("x-mandoforge-subject", "admin-1"),
-        ("x-mandoforge-roles", "admin"),
-    ];
-
-    let before_registry: Value = request_json(
-        app.clone(),
-        Request::builder()
-            .uri("/api/ontology/registry")
-            .header("x-mandoforge-roles", "admin")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-
-    let preview: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/semantic-ontology/builder",
-            json!({
-                "domain_scope": "legal",
-                "workflow_scope": "contract-review",
-                "memory_scope": "legal-policy",
-                "source_text": "Contract review uses Contract, Clause, and Risk concepts.",
-                "source_refs": ["repo://docs/legal-contract-review-preview.md"],
-                "preview_only": true
-            }),
-            &admin_headers,
-        ),
-    )
-    .await;
-    assert_eq!(preview["status"], "preview");
-    assert_eq!(preview["object"], Value::Null);
-    assert_eq!(preview["builder"]["authority"], json!("proposal_only"));
-
-    let built: Value = request_json(
-            app.clone(),
-            json_request_with_headers(
-                "POST",
-                "/api/semantic-ontology/builder",
-                json!({
-                    "domain_scope": "legal",
-                    "workflow_scope": "contract-review",
-                    "memory_scope": "legal-policy",
-                    "objective": "Build the first draft ontology for legal contract review.",
-                    "source_text": "Contract review uses Contract, Party, Clause, Obligation, Risk, Jurisdiction, and Approval Requirement concepts.",
-                    "source_refs": ["repo://docs/legal-contract-review.md"],
-                    "agent_draft": {
-                        "object_types": ["Contract", "Clause", "Obligation", "Risk", "ApprovalRequirement"],
-                        "relation_types": ["contains", "creates_obligation", "triggers_risk", "requires_approval"],
-                        "rationale": "AI first draft extracted legal review nouns and relations."
-                    }
-                }),
-                &admin_headers,
-            ),
-        )
-        .await;
-
-    assert_eq!(built["status"], "proposed");
-    assert_eq!(built["builder"]["mode"], "ai_first_draft");
-    assert_eq!(built["builder"]["authority"], "proposal_only");
-    assert_eq!(built["builder"]["requires_review"], json!(true));
-    assert_eq!(built["object"]["object_type"], "ontology_expansion");
-    assert_eq!(built["object"]["content"]["status"], "proposed");
-    assert_eq!(built["object"]["content"]["domain_scope"], json!("legal"));
-    assert!(
-        built["object"]["content"]["object_types"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("approval_requirement"))
-    );
-    assert!(
-        built["object"]["content"]["relation_types"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("requires_approval"))
-    );
-    assert_eq!(
-        built["object"]["content"]["review_gates"],
-        json!([
-            "human_review_required",
-            "scope_isolation_check",
-            "relation_policy_review",
-            "source_provenance_check"
-        ])
-    );
-    assert!(
-        built["object"]["content"]["prompt_packet"]["system"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("proposal")
-    );
-    assert_eq!(
-        built["object"]["semantic_scopes"]["share_policy"],
-        json!("review_required")
-    );
-
-    let after_registry: Value = request_json(
-        app.clone(),
-        Request::builder()
-            .uri("/api/ontology/registry")
-            .header("x-mandoforge-roles", "admin")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-    assert_eq!(
-        before_registry["version"], after_registry["version"],
-        "builder must not directly mutate the registry"
-    );
-
-    let proposals: Vec<SemanticObject> = request_json(
-        app.clone(),
-        Request::builder()
-            .uri("/api/semantic-objects")
-            .header("x-mandoforge-subject", "admin-1")
-            .header("x-mandoforge-roles", "admin")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-    assert!(proposals.iter().any(|object| {
-        object.object_type == "ontology_expansion"
-            && object.content["builder"]["mode"] == json!("ai_first_draft")
-            && object.content["source_refs"] == json!(["repo://docs/legal-contract-review.md"])
-    }));
-    assert!(!proposals.iter().any(|object| {
-        object.object_type == "ontology_expansion"
-            && object.content["source_refs"]
-                == json!(["repo://docs/legal-contract-review-preview.md"])
-    }));
-
-    let audit_logs: Vec<AuditLog> = request_json(
-        app,
-        Request::builder()
-            .uri("/api/audit-logs")
-            .header("x-mandoforge-roles", "admin")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-    assert!(
-        audit_logs
-            .iter()
-            .any(|log| log.action == "semantic_ontology.builder_proposed")
-    );
 }
 
 #[tokio::test]
@@ -11871,46 +8936,12 @@ async fn workflow_pack_supersede_does_not_rewrite_historical_records() {
 }
 
 #[tokio::test]
-async fn ontology_proposal_review_and_pack_wizard_are_operator_ready() {
+async fn pack_marketplace_and_wizard_are_operator_ready() {
     let app = test_app().await;
     let admin_headers = [
         ("x-mandoforge-subject", "admin-1"),
         ("x-mandoforge-roles", "admin"),
     ];
-    let expansion: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/semantic-ontology/expand",
-            json!({
-                "domain_scope": "legal",
-                "object_types": ["contract_clause"],
-                "relation_types": ["cites_clause"],
-                "reason": "operator-ready ontology lifecycle"
-            }),
-            &admin_headers,
-        ),
-    )
-    .await;
-    let proposal_id = expansion["object"]["id"].as_str().expect("proposal id");
-    let reviewed: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            &format!("/api/semantic-ontology/proposals/{proposal_id}/review"),
-            json!({
-                "decision": "approve",
-                "reason": "legal pilot approved"
-            }),
-            &admin_headers,
-        ),
-    )
-    .await;
-    assert_eq!(reviewed["status"], "approved");
-    assert_eq!(
-        reviewed["object"]["content"]["review"]["decision"],
-        "approve"
-    );
 
     let marketplace: Value = request_json(
         app.clone(),
@@ -12794,7 +9825,7 @@ steps:
     let write = tool_scope["write"].as_array().expect("write tool scope");
 
     assert!(read.contains(&json!("file.read")));
-    assert!(read.contains(&json!("ontology_type.lookup")));
+    assert!(read.contains(&json!("semantic_object.search")));
     assert!(write.contains(&json!("artifact.create")));
 }
 
@@ -13441,7 +10472,6 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         "file.read",
         "semantic_object.fetch",
         "semantic_object.search",
-        "ontology_type.lookup",
     ] {
         assert!(
             root_tool_scope["read"]
@@ -13507,7 +10537,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     assert!(
         analyzer_version["tools"]
             .as_array()
-            .is_some_and(|tools| { tools.iter().any(|tool| tool == "ontology_type.lookup") })
+            .is_some_and(|tools| { tools.iter().any(|tool| tool == "semantic_object.search") })
     );
     assert!(
         writer_version["tools"]
@@ -13906,7 +10936,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             .agent
             .tools
             .iter()
-            .any(|tool| tool == "ontology_type.lookup" || tool == "artifact.create"),
+            .any(|tool| tool == "artifact.create"),
         "root delegation ceiling must not expand the pinned reader AgentVersion"
     );
     let initial_steps: Vec<Value> = request_json(
@@ -14873,7 +11903,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
             && object["spec"]["semantic_scopes"]["lane_scope"] == json!("customer-service")
     }));
     assert!(runtime_objects.iter().any(|object| {
-        object["runtime_kind"] == json!("ontology_action_type")
+        object["runtime_kind"] == json!("action_contract")
             && object["object_key"] == json!("action:submit-review-explanation:contract")
             && object["spec"]["object_type"] == json!("tmall_review")
             && object["spec"]["connector_id"] == json!("tmall-top")
@@ -14905,32 +11935,10 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
             && object.object_key == format!("workflow_pack:{}:connector:tmall-top", installed.id)
             && object.semantic_scopes["workflow_scope"] == json!("tmall")
     }));
-    let review_object_type = semantic_objects
-        .iter()
-        .find(|object| {
-            object.object_type == "ontology_object_type"
-                && object.object_key
-                    == format!(
-                        "workflow_pack:{}:ontology-object-type:tmall_review",
-                        installed.id
-                    )
-        })
-        .expect("tmall_review ontology object type");
-    let refund_relation_type = semantic_objects
-        .iter()
-        .find(|object| {
-            object.object_type == "ontology_relation_type"
-                && object.object_key
-                    == format!(
-                        "workflow_pack:{}:ontology-relation-type:references_order",
-                        installed.id
-                    )
-        })
-        .expect("references_order ontology relation type");
     let submit_review_action = semantic_objects
         .iter()
         .find(|object| {
-            object.object_type == "ontology_action_type"
+            object.object_type == "action"
                 && object.object_key
                     == format!(
                         "workflow_pack:{}:action-type:submit-review-explanation",
@@ -14939,7 +11947,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
                 && object.content["definition"]["approval"]["payload_digest_required"]
                     == json!(true)
         })
-        .expect("submit-review-explanation ontology action type");
+        .expect("submit-review-explanation action contract");
 
     let semantic_links: Vec<SemanticLink> = request_json(
         app.clone(),
@@ -14952,12 +11960,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
     .await;
     assert!(semantic_links.iter().any(|link| {
         link.from_entity_id == submit_review_action.id.to_string()
-            && link.to_entity_id == review_object_type.id.to_string()
-            && link.relation_type == "acts_on_object_type"
-    }));
-    assert!(semantic_links.iter().any(|link| {
-        link.from_entity_id == refund_relation_type.id.to_string()
-            && link.relation_type == "relation_to_object_type"
+            && link.relation_type == "uses_connector"
     }));
 
     let semantic_workbench: Value = request_json(
@@ -14972,7 +11975,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
     assert!(
         semantic_workbench["graph"]["node_count"]
             .as_u64()
-            .is_some_and(|count| count >= 9)
+            .is_some_and(|count| count >= 5)
     );
 
     let released: WorkflowPackInstallation = request_json(
@@ -15079,49 +12082,17 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
 #[tokio::test]
 async fn ecommerce_expansion_packs_stage_semantic_context_os_skeletons() {
     let app = test_app().await;
-    for (pack_id, workflow_scope, expected_object_type, expected_relation_type, expected_action) in [
-        (
-            "ecommerce-core",
-            "core",
-            "ecommerce_store",
-            "belongs-to-store",
-            None,
-        ),
-        (
-            "ecommerce-taobao",
-            "taobao",
-            "taobao_review",
-            "references-order",
-            Some("submit-review-reply"),
-        ),
+    for (pack_id, workflow_scope, expected_action) in [
+        ("ecommerce-core", "core", None),
+        ("ecommerce-taobao", "taobao", Some("submit-review-reply")),
         (
             "ecommerce-xiaohongshu",
             "xiaohongshu",
-            "xiaohongshu_comment",
-            "comment-on-note",
             Some("reply-shop-comment"),
         ),
-        (
-            "ecommerce-xianyu",
-            "xianyu",
-            "xianyu_conversation",
-            "message-in-conversation",
-            Some("send-chat-message"),
-        ),
-        (
-            "ecommerce-tiktok-shop",
-            "tiktok-shop",
-            "tiktok_shop_review",
-            "references-order",
-            Some("reply-review"),
-        ),
-        (
-            "ecommerce-amazon",
-            "amazon",
-            "amazon_listing",
-            "references-listing",
-            Some("update-listing-content"),
-        ),
+        ("ecommerce-xianyu", "xianyu", Some("send-chat-message")),
+        ("ecommerce-tiktok-shop", "tiktok-shop", Some("reply-review")),
+        ("ecommerce-amazon", "amazon", Some("update-listing-content")),
     ] {
         let installed: WorkflowPackInstallation = request_json(
             app.clone(),
@@ -15176,7 +12147,7 @@ async fn ecommerce_expansion_packs_stage_semantic_context_os_skeletons() {
         if let Some(action_id) = expected_action {
             assert!(
                 runtime_objects.iter().any(|object| {
-                    object["runtime_kind"] == json!("ontology_action_type")
+                    object["runtime_kind"] == json!("action_contract")
                         && object["object_key"] == json!(format!("action:{action_id}:contract"))
                         && object["spec"]["approval"]["payload_digest_required"] == json!(true)
                 }),
@@ -15195,25 +12166,14 @@ async fn ecommerce_expansion_packs_stage_semantic_context_os_skeletons() {
         .await;
         assert!(
             semantic_objects.iter().any(|object| {
-                object.object_type == "ontology_object_type"
+                object.object_type == "workflow"
                     && object.object_key
                         == format!(
-                            "workflow_pack:{}:ontology-object-type:{}",
-                            installed.id, expected_object_type
+                            "workflow_pack:{}:workflow:connector-readiness",
+                            installed.id
                         )
             }),
-            "{pack_id} should project ontology object type {expected_object_type}"
-        );
-        assert!(
-            semantic_objects.iter().any(|object| {
-                object.object_type == "ontology_relation_type"
-                    && object.object_key
-                        == format!(
-                            "workflow_pack:{}:ontology-relation-type:{}",
-                            installed.id, expected_relation_type
-                        )
-            }),
-            "{pack_id} should project ontology relation type {expected_relation_type}"
+            "{pack_id} should project connector-readiness workflow semantic object"
         );
 
         let semantic_workbench: Value = request_json(
@@ -20451,8 +17411,7 @@ async fn workflow_context_packet_applies_task_grant_memory_scope() {
                     "file.write",
                     "semantic_object.fetch",
                     "semantic_object.search",
-                    "semantic_link.expand",
-                    "ontology_type.lookup"
+                    "semantic_link.expand"
                 ],
                 "semantic_scopes": semantic_scopes,
                 "release_state": "active"
@@ -31621,8 +28580,7 @@ async fn context_packet_includes_managed_agent_scope_runtime_and_policy() {
                     "file.read",
                     "secret.read",
                     "semantic_object.fetch",
-                    "semantic_link.expand",
-                    "ontology_type.lookup"
+                    "semantic_link.expand"
                 ],
                 "tool_policy": {"risk": "approval_required", "write_gate": "human_review"},
                 "skill_ids": ["backend-coding"],
@@ -31731,681 +28689,6 @@ async fn context_packet_includes_managed_agent_scope_runtime_and_policy() {
             && event.payload["context_packet_id"] == json!(packet.id)
             && event.payload["policy_reminder_count"] == json!(packet.policy_reminders.len())
     }));
-}
-
-#[tokio::test]
-async fn rendered_context_pins_active_ontology_release_by_domain_scope() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let release = ontology_release_candidate_for_test(&state, "commerce-vtest-runtime-pin").await;
-    gate_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("gate release");
-    let active = promote_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("promote release");
-    let app = build_router(state.clone());
-    let admin_headers = [
-        ("x-mandoforge-subject", "admin-1"),
-        ("x-mandoforge-roles", "admin"),
-    ];
-    let semantic_scopes = json!({
-        "project_scope": "mandoforge",
-        "repo_scope": "mandoforge",
-        "service_scope": "mandoforge-api",
-        "domain_scope": "commerce",
-        "workflow_scope": "ontology-release-runtime",
-        "memory_scope": "release-context"
-    });
-
-    let agent: Agent = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/agents",
-            json!({
-                "name": "Ontology Release Runtime Agent",
-                "kind": "specialist",
-                "agent_role": "specialist",
-                "provider": "openai-compatible",
-                "model": "gpt-5.5-mini",
-                "system_prompt": "Use the pinned ontology release.",
-                "tools": [
-                    "semantic_object.fetch",
-                    "semantic_object.search",
-                    "semantic_link.expand",
-                    "ontology_type.lookup"
-                ],
-                "tool_policy": {"read_only": true},
-                "semantic_scopes": semantic_scopes,
-                "release_state": "active"
-            }),
-            &admin_headers,
-        ),
-    )
-    .await;
-    let session: Session = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/sessions",
-            json!({
-                "agent_id": agent.id,
-                "title": "render pinned ontology release",
-                "message": "Render context with the active commerce ontology."
-            }),
-            &admin_headers,
-        ),
-    )
-    .await;
-
-    let packet: ContextPacket = request_json(
-        app.clone(),
-        Request::builder()
-            .method("POST")
-            .uri(format!("/api/sessions/{}/context-packet", session.id))
-            .header("x-mandoforge-subject", "admin-1")
-            .header("x-mandoforge-roles", "admin")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-    let replacement =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-runtime-pin-replacement").await;
-    gate_ontology_release_with_actor(&state, replacement.id, "test")
-        .await
-        .expect("gate replacement release");
-    promote_ontology_release_with_actor(&state, replacement.id, "test")
-        .await
-        .expect("promote replacement release");
-    let rendered: RenderedExecutionContext = request_json(
-        app,
-        json_request_with_headers(
-            "POST",
-            &format!("/api/context-packets/{}/render", packet.id),
-            json!({
-                "max_prompt_tokens": 512,
-                "max_objects": 3,
-                "allow_on_demand_fetch": true
-            }),
-            &admin_headers,
-        ),
-    )
-    .await;
-
-    assert_eq!(rendered.context_packet_id, packet.id);
-    assert_eq!(rendered.ontology_scope["domain_scope"], "commerce");
-    assert_eq!(
-        rendered.ontology_scope["ontology_release"]["id"],
-        json!(active.id)
-    );
-    assert_eq!(
-        rendered.ontology_scope["ontology_release"]["version"],
-        json!("commerce-vtest-runtime-pin")
-    );
-    assert_eq!(
-        rendered.ontology_scope["ontology_release"]["status"],
-        json!("active")
-    );
-    assert_eq!(
-        rendered.ontology_scope["ontology_release"]["gate_status"],
-        json!("passed")
-    );
-    assert_eq!(
-        rendered.ontology_scope["ontology_release"]["pinned_by"],
-        json!("active_ontology_release")
-    );
-    assert!(
-        rendered.ontology_scope["ontology_release"]["catalog_summary"]["objects"]
-            .as_array()
-            .is_some_and(|objects| !objects.is_empty())
-    );
-    assert!(
-        rendered.ontology_scope["ontology_release"]["catalog_summary"]["actions"]
-            .as_array()
-            .is_some_and(|actions| actions.iter().all(|action| {
-                action["api_name"].is_string() && action["input_schema"].is_object()
-            }))
-    );
-    assert!(
-        !rendered
-            .available_tools
-            .iter()
-            .any(|tool| tool == "codex.exec")
-    );
-}
-
-#[tokio::test]
-async fn workflow_run_pins_ontology_release_before_context_packet_generation() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let initial =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-workflow-runtime-pin").await;
-    gate_ontology_release_with_actor(&state, initial.id, "test")
-        .await
-        .expect("gate initial release");
-    let initial = promote_ontology_release_with_actor(&state, initial.id, "test")
-        .await
-        .expect("promote initial release");
-    let definition =
-        ontology_release_trigger_workflow_definition_for_test(&state, "commerce").await;
-    let run = create_workflow_run_from_definition(
-        &state,
-        &definition,
-        "Pinned ontology workflow".to_string(),
-        empty_json_object(),
-        empty_json_object(),
-    )
-    .await
-    .expect("workflow run");
-    assert_eq!(
-        run.runtime_envelope["ontology_release"]["id"],
-        json!(initial.id)
-    );
-    assert_eq!(
-        run.runtime_envelope["ontology_release"]["pinned_by"],
-        json!("workflow_run_start")
-    );
-
-    let replacement = ontology_release_candidate_for_test(
-        &state,
-        "commerce-vtest-workflow-runtime-pin-replacement",
-    )
-    .await;
-    gate_ontology_release_with_actor(&state, replacement.id, "test")
-        .await
-        .expect("gate replacement release");
-    let replacement = promote_ontology_release_with_actor(&state, replacement.id, "test")
-        .await
-        .expect("promote replacement release");
-    assert_ne!(replacement.id, initial.id);
-
-    let packet = build_context_packet(&state, run.primary_session_id)
-        .await
-        .expect("context packet");
-    assert_eq!(
-        packet.replay_summary["ontology_release"]["id"],
-        json!(initial.id)
-    );
-    assert_eq!(
-        packet.replay_summary["task_grant_authority"]["approval_policy"]["ontology_release_snapshot"]
-            ["id"],
-        json!(initial.id)
-    );
-    let layers = packet.replay_summary["context_layers"]
-        .as_object()
-        .expect("eight context layers");
-    assert_eq!(layers.len(), 8);
-    for layer in [
-        "work_surfaces",
-        "collaboration",
-        "manager_agent",
-        "managed_runtime",
-        "governance",
-        "ontology_action_contract",
-        "environment_scheduling",
-        "execution_substrate",
-    ] {
-        assert!(layers.contains_key(layer), "missing context layer {layer}");
-    }
-    assert_eq!(packet.task["workflow_run_id"], json!(run.id));
-    assert!(packet.source_refs.iter().any(|source| {
-        source.source_type == "ontology_release" && source.source_id == initial.id.to_string()
-    }));
-    let rendered = render_execution_context_for_packet(
-        &state,
-        &packet,
-        RenderContextPacketRequest {
-            max_prompt_tokens: None,
-            max_objects: None,
-            max_summary_chars: None,
-            max_policy_reminders: None,
-            allow_full_content: None,
-            allow_on_demand_fetch: None,
-        },
-    )
-    .await
-    .expect("render context");
-    assert_eq!(
-        rendered.ontology_scope["ontology_release"]["id"],
-        json!(initial.id)
-    );
-    let (_, original_packet_id, _, _) =
-        build_provider_context_packet(&state, run.primary_session_id, false)
-            .await
-            .expect("reuse provider context");
-    let (_, refreshed_packet_id, refreshed, _) =
-        build_provider_context_packet(&state, run.primary_session_id, true)
-            .await
-            .expect("refresh provider context");
-    assert!(original_packet_id.is_some());
-    assert_ne!(refreshed_packet_id, original_packet_id);
-    assert_eq!(
-        refreshed.expect("refreshed context")["ontology_scope"]["ontology_release"]["id"],
-        json!(initial.id)
-    );
-}
-
-#[tokio::test]
-async fn http_workflow_run_pins_ontology_release_into_root_task_grant() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let initial =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-http-workflow-pin").await;
-    gate_ontology_release_with_actor(&state, initial.id, "test")
-        .await
-        .expect("gate initial release");
-    let initial = promote_ontology_release_with_actor(&state, initial.id, "test")
-        .await
-        .expect("promote initial release");
-    let definition =
-        ontology_release_trigger_workflow_definition_for_test(&state, "commerce").await;
-    let app = build_router(state.clone());
-
-    let run: WorkflowRun = request_json(
-        app,
-        json_request_with_headers(
-            "POST",
-            "/api/workflow-runs",
-            json!({"workflow_definition_id": definition.id}),
-            &[("x-mandoforge-roles", "operator")],
-        ),
-    )
-    .await;
-
-    assert_eq!(
-        run.runtime_envelope["ontology_release"]["id"],
-        json!(initial.id)
-    );
-    assert_eq!(
-        run.runtime_envelope["ontology_release"]["pinned_by"],
-        json!("workflow_run_start")
-    );
-    let root_grant = state
-        .get_task_grant(run.root_task_grant_id.expect("root task grant"))
-        .await
-        .expect("root task grant");
-    assert_eq!(
-        root_grant.approval_policy["ontology_release_snapshot"]["id"],
-        json!(initial.id)
-    );
-}
-
-#[tokio::test]
-async fn ontology_action_tool_executes_pinned_contract_as_proposal_only() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let mut approval_policy =
-        serde_json::to_value(PolicyConfig::default()).expect("serialize default policy");
-    approval_policy["approval_required"]
-        .as_array_mut()
-        .expect("approval rules")
-        .push(json!({"tool": "ontology.action.execute", "risk": "medium"}));
-    state
-        .activate_runtime_policy(
-            Uuid::new_v4(),
-            serde_json::from_value(approval_policy).expect("ontology approval policy"),
-            100,
-        )
-        .await;
-    let release = ontology_release_candidate_for_test(&state, "commerce-vtest-action-tool").await;
-    gate_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("gate release");
-    let release = promote_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("promote release");
-    let agent = state
-        .create_agent(CreateAgent {
-            name: "Ontology Action Agent".to_string(),
-            kind: "specialist".to_string(),
-            provider: "openai-compatible".to_string(),
-            model: "gpt-5.5-mini".to_string(),
-            team_id: None,
-            project_id: None,
-            runtime_profile_id: None,
-            agent_role: "specialist".to_string(),
-            system_prompt: "Execute only pinned ontology action contracts.".to_string(),
-            runtime_config: empty_json_object(),
-            tools: vec!["ontology.action.execute".to_string()],
-            tool_policy: empty_json_object(),
-            mcp_server_ids: Vec::new(),
-            skill_ids: Vec::new(),
-            workflow_pack_ids: Vec::new(),
-            remote_computer_profile: empty_json_object(),
-            semantic_scopes: json!({
-                "domain_scope": "commerce",
-                "workflow_scope": "ontology-action-tool",
-                "share_policy": "tenant_only"
-            }),
-            release_state: "active".to_string(),
-        })
-        .await
-        .expect("agent");
-    let now = Utc::now();
-    let definition = state
-        .create_workflow_definition(WorkflowDefinition {
-            id: Uuid::new_v4(),
-            pack_installation_id: None,
-            pack_id: None,
-            pack_version: None,
-            name: "Ontology action contract workflow".to_string(),
-            entrypoint: "ontology-action-tool".to_string(),
-            trigger_type: "manual".to_string(),
-            default_agent_id: agent.id,
-            default_environment_id: None,
-            input_schema_ref: None,
-            output_schema_ref: None,
-            step_graph: empty_json_object(),
-            handoff_rules: json!({
-                "root_task_grant": {
-                    "semantic_scopes": {
-                        "domain_scope": "commerce",
-                        "workflow_scope": "ontology-action-tool",
-                        "share_policy": "tenant_only"
-                    },
-                    "tool_scope": {
-                        "read": [],
-                        "write": ["ontology.action.execute"],
-                        "external_write": []
-                    }
-                }
-            }),
-            execution_strategy: default_workflow_execution_strategy(),
-            runtime_adapter: None,
-            runtime_mode: None,
-            runtime_capability_contract: empty_json_object(),
-            event_ingestion_policy: default_event_ingestion_policy(),
-            approval_policy_ref: None,
-            eval_gate_refs: Vec::new(),
-            release_state: "released".to_string(),
-            created_at: now,
-            updated_at: now,
-            archived_at: None,
-        })
-        .await
-        .expect("definition");
-    let run = create_workflow_run_from_definition(
-        &state,
-        &definition,
-        "Draft refund proposal".to_string(),
-        empty_json_object(),
-        empty_json_object(),
-    )
-    .await
-    .expect("workflow run");
-    let packet = generate_and_persist_context_packet(&state, run.primary_session_id)
-        .await
-        .expect("context packet");
-    let grant_id = run.root_task_grant_id.expect("root task grant");
-    state
-        .update_task_grant_context_packet(grant_id, packet.id)
-        .await
-        .expect("bind context packet");
-    let (_, _, rendered, provider_tools) =
-        build_provider_context_packet(&state, run.primary_session_id, false)
-            .await
-            .expect("provider context");
-    let rendered = rendered.expect("rendered context");
-    assert_eq!(rendered["task"]["workflow_run_id"], json!(run.id));
-    assert_eq!(
-        rendered["context_layers"]["ontology_action_contract"]["ontology_release"]["id"],
-        json!(release.id)
-    );
-    assert!(
-        provider_tools
-            .iter()
-            .any(|tool| tool == "ontology.action.execute")
-    );
-    assert!(
-        rendered["available_tools"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool == "ontology.action.execute"))
-    );
-    let approval_required = execute_tool_invocation(
-        &state,
-        "ontology.action.execute",
-        ExecuteTool {
-            session_id: run.primary_session_id,
-            task_grant_id: Some(grant_id),
-            args: json!({
-                "context_packet_id": packet.id,
-                "action": "commerce.refund_order",
-                "parameters": {
-                    "order_id": "order-1",
-                    "amount": 12.5,
-                    "reason": "customer request"
-                }
-            }),
-        },
-        ToolInvocationOrigin::ManualRoute,
-    )
-    .await
-    .expect("ontology action approval request");
-    assert_eq!(approval_required["status"], json!("approval_required"));
-    let approval_id = Uuid::parse_str(
-        approval_required["approval_id"]
-            .as_str()
-            .expect("approval id"),
-    )
-    .expect("valid approval id");
-    let pending_approval = state
-        .get_approval(approval_id)
-        .await
-        .expect("pending ontology action approval");
-    let pending_tool_call_id = pending_approval.tool_call_id.expect("approval tool call");
-    let pending_tool_call = state
-        .get_tool_call(pending_tool_call_id)
-        .await
-        .expect("pending ontology action call");
-    let mut changed_action_args = pending_tool_call.args.clone();
-    changed_action_args["action"] = json!("commerce.cancel_order");
-    let error = state
-        .update_tool_call_args(pending_tool_call_id, changed_action_args)
-        .await
-        .expect_err("approval modification cannot change ontology action identity");
-    assert_eq!(error.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        state
-            .get_tool_call(pending_tool_call_id)
-            .await
-            .expect("unchanged ontology action call")
-            .args["action"],
-        json!("commerce.refund_order")
-    );
-    let _ = decide_approval(
-        state.clone(),
-        approval_id,
-        "approved",
-        Some("test-approver".to_string()),
-    )
-    .await
-    .expect("approved ontology action proposal");
-    let approval = state
-        .get_approval(approval_id)
-        .await
-        .expect("approved ontology action");
-    let completed_call = state
-        .get_tool_call(approval.tool_call_id.expect("approval tool call"))
-        .await
-        .expect("completed ontology action call");
-    assert_eq!(completed_call.status, "completed");
-    let result = completed_call
-        .result
-        .expect("ontology action proposal result");
-
-    assert_eq!(result["status"], json!("proposal_created"));
-    assert_eq!(result["approval"], json!("approved"));
-    assert_eq!(result["ontology_release_id"], json!(release.id));
-    assert_eq!(result["action"], json!("commerce.refund_order"));
-    assert_eq!(result["execution_mode"], json!("proposal_only"));
-    let artifact_id = result["artifact_id"].as_str().expect("artifact id");
-    let artifacts = state
-        .list_artifacts(run.primary_session_id)
-        .await
-        .expect("artifacts");
-    assert!(artifacts.iter().any(|artifact| {
-        artifact.id.to_string() == artifact_id
-            && artifact.content["status"] == json!("draft")
-            && artifact.content["ontology_release_id"] == json!(release.id)
-    }));
-    assert_eq!(
-        build_harness_context(&state, run.primary_session_id, None, None)
-            .await
-            .expect("approved ontology action context")
-            .approved_tool_result_count,
-        1
-    );
-    let invalid_approval = execute_tool_invocation(
-        &state,
-        "ontology.action.execute",
-        ExecuteTool {
-            session_id: run.primary_session_id,
-            task_grant_id: Some(grant_id),
-            args: json!({
-                "context_packet_id": packet.id,
-                "action": "commerce.refund_order",
-                "parameters": {"order_id": "order-invalid", "amount": "not-a-number"}
-            }),
-        },
-        ToolInvocationOrigin::ManualRoute,
-    )
-    .await
-    .expect("invalid action still requires approval before worker validation");
-    let invalid_approval_id = Uuid::parse_str(
-        invalid_approval["approval_id"]
-            .as_str()
-            .expect("invalid action approval id"),
-    )
-    .expect("valid approval id");
-    let artifacts_before_invalid = state
-        .list_artifacts(run.primary_session_id)
-        .await
-        .expect("artifacts before invalid approval")
-        .len();
-    let error = decide_approval(
-        state.clone(),
-        invalid_approval_id,
-        "approved",
-        Some("test-approver".to_string()),
-    )
-    .await
-    .expect_err("invalid approved proposal must fail without retry");
-    assert!(error.message.contains("amount must be decimal"));
-    let invalid_job = state
-        .execution_queue
-        .list()
-        .await
-        .expect("execution jobs")
-        .into_iter()
-        .find(|job| job.approval_id == invalid_approval_id)
-        .expect("invalid action execution job");
-    assert_eq!(invalid_job.status, ExecutionJobStatus::Failed);
-    let invalid_approval = state
-        .get_approval(invalid_approval_id)
-        .await
-        .expect("invalid approved action");
-    assert_eq!(
-        state
-            .get_tool_call(invalid_approval.tool_call_id.expect("invalid tool call"))
-            .await
-            .expect("failed invalid tool call")
-            .status,
-        "failed"
-    );
-    assert_eq!(
-        state
-            .list_artifacts(run.primary_session_id)
-            .await
-            .expect("artifacts after invalid approval")
-            .len(),
-        artifacts_before_invalid
-    );
-    state
-        .activate_runtime_policy(Uuid::new_v4(), PolicyConfig::default(), 100)
-        .await;
-    let error = execute_tool_invocation(
-        &state,
-        "ontology.action.execute",
-        ExecuteTool {
-            session_id: run.primary_session_id,
-            task_grant_id: Some(grant_id),
-            args: json!({
-                "context_packet_id": packet.id,
-                "action": "commerce.refund_order",
-                "parameters": {
-                    "order_id": "order-2",
-                    "amount": "not-a-number"
-                }
-            }),
-        },
-        ToolInvocationOrigin::ManualRoute,
-    )
-    .await
-    .expect_err("published input contract must reject invalid parameters");
-    assert!(error.message.contains("amount must be decimal"));
-
-    let error = execute_tool_invocation(
-        &state,
-        "ontology.action.execute",
-        ExecuteTool {
-            session_id: run.primary_session_id,
-            task_grant_id: Some(grant_id),
-            args: json!({
-                "context_packet_id": packet.id,
-                "action": "commerce.refund_order",
-                "parameters": {
-                    "order_id": "order-3",
-                    "amount": 8.0,
-                    "reason": "customer request",
-                    "unpublished_override": true
-                }
-            }),
-        },
-        ToolInvocationOrigin::ManualRoute,
-    )
-    .await
-    .expect_err("published input contract must reject undeclared parameters");
-    assert!(error.message.contains("unpublished_override"));
-    assert!(error.message.contains("not declared"));
-}
-
-#[tokio::test]
-async fn rendered_context_does_not_pin_release_from_memory_or_workflow_scope() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let release =
-        ontology_release_candidate_for_test(&state, "commerce-vtest-runtime-pin-domain-only").await;
-    gate_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("gate release");
-    promote_ontology_release_with_actor(&state, release.id, "test")
-        .await
-        .expect("promote release");
-
-    let metadata = active_ontology_release_metadata_for_scopes(
-        &state,
-        &json!({
-            "domain_scope": "unknown-domain",
-            "workflow_scope": "commerce",
-            "memory_scope": "commerce"
-        }),
-    )
-    .await
-    .expect("release lookup");
-
-    assert_eq!(metadata, Some(Value::Null));
-}
-
-#[tokio::test]
-async fn rendered_context_marks_missing_active_ontology_release_as_null() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let metadata = active_ontology_release_metadata_for_scopes(
-        &state,
-        &json!({
-            "domain_scope": "commerce",
-            "workflow_scope": "ontology-release-runtime"
-        }),
-    )
-    .await
-    .expect("release metadata lookup");
-
-    assert_eq!(metadata, Some(Value::Null));
 }
 
 #[tokio::test]
@@ -32530,8 +28813,7 @@ async fn context_packets_are_versioned_persisted_and_include_semantic_objects() 
                     "file.read",
                     "semantic_object.fetch",
                     "semantic_object.search",
-                    "semantic_link.expand",
-                    "ontology_type.lookup"
+                    "semantic_link.expand"
                 ],
                 "tool_policy": {"read_only": true},
                 "workflow_pack_ids": ["coding-pack"],
@@ -32629,13 +28911,13 @@ async fn context_packets_are_versioned_persisted_and_include_semantic_objects() 
     .await;
     assert_eq!(rendered.context_packet_id, packet_v1.id);
     assert_eq!(rendered.context_packet_version, 1);
-    assert_eq!(rendered.ontology_scope["workflow_scope"], "context-os");
+    assert_eq!(rendered.semantic_scope["workflow_scope"], "context-os");
     assert_eq!(
         rendered
             .context_layers
             .as_object()
             .map(|layers| layers.len()),
-        Some(8)
+        Some(7)
     );
     assert_eq!(
         rendered.relevant_objects.len(),
@@ -32805,44 +29087,6 @@ async fn context_packets_are_versioned_persisted_and_include_semantic_objects() 
     assert_eq!(
         tool_expanded_links["links"][0]["id"],
         json!(semantic_link.id)
-    );
-
-    let (ontology_lookup_status, ontology_lookup) = request_value(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/tools/ontology_type.lookup/execute",
-            json!({
-                "session_id": session.id,
-                "args": {
-                    "context_packet_id": packet_v1.id,
-                    "type_name": "semantic_object",
-                    "kind": "object_type"
-                }
-            }),
-            &[
-                ("x-mandoforge-subject", "admin-1"),
-                ("x-mandoforge-roles", "admin"),
-            ],
-        ),
-    )
-    .await;
-    assert_eq!(
-        ontology_lookup_status,
-        StatusCode::OK,
-        "{ontology_lookup:?}"
-    );
-    assert_eq!(ontology_lookup["context_packet_id"], json!(packet_v1.id));
-    assert_eq!(ontology_lookup["registry_version"], json!("core-v0.1"));
-    assert_eq!(
-        ontology_lookup["registry_scope"]["release_model"],
-        json!(
-            "core registry scoped by ContextPacket; active domain ontology release metadata is pinned when available"
-        )
-    );
-    assert_eq!(
-        ontology_lookup["object_types"][0]["name"],
-        "semantic_object"
     );
 
     let packet_v2: ContextPacket = request_json(
@@ -41027,8 +37271,7 @@ async fn workflow_step_run_endpoint_claims_and_executes_session_loop() {
                     "artifact.create",
                     "semantic_object.fetch",
                     "semantic_object.search",
-                    "semantic_link.expand",
-                    "ontology_type.lookup"
+                    "semantic_link.expand"
                 ],
                 "semantic_scopes": semantic_scopes,
                 "release_state": "active"
@@ -41096,8 +37339,7 @@ async fn workflow_step_run_endpoint_claims_and_executes_session_loop() {
                                 "sql.query",
                                 "semantic_object.fetch",
                                 "semantic_object.search",
-                                "semantic_link.expand",
-                                "ontology_type.lookup"
+                                "semantic_link.expand"
                             ],
                             "write": ["artifact.create", "shell.exec"],
                             "external_write": []

@@ -707,23 +707,6 @@ pub(crate) async fn build_scheduler_due_plan(
         },
     ));
 
-    let retryable_ontology_release_triggers = state
-        .retryable_ontology_release_workflow_triggers(100)
-        .await?;
-    actions.push(scheduler_due_plan_item(
-        "ontology",
-        "ontology_release_workflow_trigger_retry",
-        "auto",
-        retryable_ontology_release_triggers.len(),
-        0,
-        retryable_ontology_release_triggers.len(),
-        if retryable_ontology_release_triggers.is_empty() {
-            "no failed or stale ontology release workflow trigger needs retry"
-        } else {
-            "retry failed or stale ontology release workflow triggers"
-        },
-    ));
-
     let stale_remote_computer_attachments = state.list_stale_remote_computer_attachments().await?;
     let remote_computer_leases = state.list_remote_computer_leases().await?;
     let expired_remote_computer_leases = remote_computer_leases
@@ -981,18 +964,6 @@ pub(crate) async fn execute_scheduler_due_tasks(
             failed_semantic_aging_policy_sweep(checked_at)
         }
     };
-    let ontology_release_workflow_triggers =
-        match drain_due_ontology_release_workflow_triggers(state, "system", 100).await {
-            Ok(run) => run,
-            Err(error) => {
-                scheduler_task_failed(
-                    &mut task_errors,
-                    "ontology_release_workflow_triggers",
-                    error,
-                );
-                failed_ontology_release_workflow_trigger_drain(checked_at)
-            }
-        };
     let usage = match build_usage_summary(state).await {
         Ok(usage) => Some(usage),
         Err(error) => {
@@ -1138,11 +1109,6 @@ pub(crate) async fn execute_scheduler_due_tasks(
     if semantic_aging_policies.archived_count > 0 || semantic_aging_policies.failed_count > 0 {
         actions.push("semantic_aging_policies_processed".to_string());
     }
-    if ontology_release_workflow_triggers.triggered_count > 0
-        || ontology_release_workflow_triggers.failed_count > 0
-    {
-        actions.push("ontology_release_workflow_triggers_processed".to_string());
-    }
     if cost_alert_delivery.is_some() {
         actions.push("usage_cost_alert_delivery_processed".to_string());
     }
@@ -1194,7 +1160,6 @@ pub(crate) async fn execute_scheduler_due_tasks(
         workflow_scheduled_steps: Some(workflow_scheduled_steps),
         semantic_synthesis_schedules: Some(semantic_synthesis_schedules),
         semantic_aging_policies: Some(semantic_aging_policies),
-        ontology_release_workflow_triggers: Some(ontology_release_workflow_triggers),
         mcp_health_runs,
         mcp_rollout_runs,
         codex_app_server_stale_polls,
@@ -1232,9 +1197,6 @@ pub(crate) async fn execute_scheduler_due_tasks(
                 "semantic_synthesis_schedule_failed_count": run.semantic_synthesis_schedules.as_ref().map(|semantic| semantic.failed_count).unwrap_or(0),
                 "semantic_aging_policy_status": run.semantic_aging_policies.as_ref().map(|semantic| semantic.status.clone()),
                 "semantic_aging_policy_archived_count": run.semantic_aging_policies.as_ref().map(|semantic| semantic.archived_count).unwrap_or(0),
-                "ontology_release_workflow_trigger_status": run.ontology_release_workflow_triggers.as_ref().map(|trigger| trigger.status.clone()),
-                "ontology_release_workflow_trigger_triggered_count": run.ontology_release_workflow_triggers.as_ref().map(|trigger| trigger.triggered_count).unwrap_or(0),
-                "ontology_release_workflow_trigger_failed_count": run.ontology_release_workflow_triggers.as_ref().map(|trigger| trigger.failed_count).unwrap_or(0),
                 "cost_alert_delivery_status": run.cost_alert_delivery.as_ref().map(|delivery| delivery.status.clone()),
                 "remote_computer_sidecar_supervision_status": run.remote_computer_sidecar_supervision.status,
                 "remote_computer_sidecar_missing_heartbeat_count": run.remote_computer_sidecar_supervision.missing_heartbeat_count,
@@ -1373,20 +1335,6 @@ fn failed_semantic_aging_policy_sweep(checked_at: DateTime<Utc>) -> SemanticAgin
         archived_object_ids: Vec::new(),
         runs: Vec::new(),
         actions: Vec::new(),
-    }
-}
-
-fn failed_ontology_release_workflow_trigger_drain(
-    checked_at: DateTime<Utc>,
-) -> OntologyReleaseWorkflowTriggerDrain {
-    OntologyReleaseWorkflowTriggerDrain {
-        status: "failed".to_string(),
-        checked_at,
-        retryable_count: 0,
-        triggered_count: 0,
-        skipped_count: 0,
-        failed_count: 1,
-        trigger_ids: Vec::new(),
     }
 }
 

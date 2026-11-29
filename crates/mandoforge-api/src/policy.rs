@@ -91,8 +91,6 @@ impl Default for PolicyConfig {
                     "semantic_object.fetch".to_string(),
                     "semantic_object.search".to_string(),
                     "semantic_link.expand".to_string(),
-                    "ontology.action.execute".to_string(),
-                    "ontology_type.lookup".to_string(),
                 ],
             )]),
             sql_policy: SqlPolicy {
@@ -311,9 +309,8 @@ fn tool_risk_level(name: &str) -> &'static str {
         | "artifact.create"
         | "semantic_object.fetch"
         | "semantic_object.search"
-        | "semantic_link.expand"
-        | "ontology_type.lookup" => "low",
-        "file.write" | "sql.query" | "ontology.action.execute" => "medium",
+        | "semantic_link.expand" => "low",
+        "file.write" | "sql.query" => "medium",
         "shell.exec"
         | "codex.exec"
         | "agent_cli.exec"

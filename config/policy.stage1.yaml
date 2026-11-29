@@ -35,9 +35,8 @@ allowed_tools:
     - artifact.create
     - mcp.call
     - semantic_object.fetch
+    - semantic_object.search
     - semantic_link.expand
-    - ontology.action.execute
-    - ontology_type.lookup
 sql_policy:
   default_mode: read_only
   max_rows: 500

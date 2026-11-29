@@ -27,7 +27,7 @@ steps:
   - agent: platform-analyzer
     handoff_intent: classify-delivery-risk
     task: classify delivery eligibility, duplicate-send risk, missing order evidence, buyer blacklist state, and approval gates
-    required_profiles: [store, ontology-seed]
+    required_profiles: [store]
     required_schemas: [delivery-plan]
     skills: [xianyu-delivery-triage]
     observability:

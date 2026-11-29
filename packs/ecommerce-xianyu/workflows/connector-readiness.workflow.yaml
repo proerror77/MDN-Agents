@@ -27,7 +27,7 @@ steps:
   - agent: platform-analyzer
     handoff_intent: classify-connector-readiness
     task: classify cookie validity, tenant binding, sample freshness, permission coverage, and risk-verification blockers
-    required_profiles: [store, ontology-seed]
+    required_profiles: [store]
     required_schemas: [connector-readiness-report]
     skills: [xianyu-connector-readiness]
     observability:

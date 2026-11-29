@@ -24,10 +24,10 @@ Managed Runtime Layer
   Session / Event Log / Tool Router / Policy
   Approval / Audit / Artifact / Eval
         |
-Semantic Layer / Ontology Service
-  Business Objects / Metrics / Relations
-  Actions / Permissions / Tool Bindings
-  Retrieval Context / Data Contracts
+Semantic & Memory Layer
+  Semantic Sources / Objects / Links
+  Context Packets / Memory Governance
+  External Domain Ontologies via MCP & Tools
         |
 Enterprise Data Foundation
   Warehouse / Lakehouse / Postgres / Vector
@@ -321,56 +321,33 @@ around policy, approval, memory scope, connector scope, or worker leases.
 
 ## Semantic Layer
 
-The semantic layer gives agents stable business context:
+The semantic and memory layer gives agents bounded, replayable context while
+leaving domain ontologies owned by external customer systems connected through
+governed MCP and Tool adapters:
 
 - Semantic sources.
 - Semantic objects.
 - Semantic links.
-- Ontology registry.
 - Context packets.
 - Memory writeback candidates.
 
-Ontology Builder is the operator path for turning enterprise data evidence into
-reviewed semantic artifacts. The current path is proposal-first:
-
-```text
-seed pack + source bundle/profile
-  -> onboarding run
-  -> schema understanding and subgraph proposals
-  -> prompt packet and review graph
-  -> human proposal review
-  -> materialized semantic objects and links
-  -> compiled agent tool specs
-```
-
-The Semantic console exposes this through the fast-onboarding panel and the
-run-scoped Ontology Review Graph. The detailed operator flow and API examples
-are in [Ontology Builder Usage](ontology-builder-usage.md).
-
-The current ontology contract is `/api/ontology/registry` version `core-v0.1`.
-It exposes the canonical object catalog and the allowed semantic relation
-triples. New semantic links must match a declared
-`from_entity_type/relation_type/to_entity_type` triple before they can be
-persisted. This keeps memory and evidence relations inspectable instead of
-letting workers mint arbitrary relation names at write time.
-
-Workers and managed agents should submit normalized semantic material through
+Workers and managed agents submit normalized semantic material through
 `POST /api/semantic-ingestion/batches` when they need to persist multiple
 objects and links from the same source. The batch contract creates one
 `SemanticSource`, materializes temp-ref addressed `SemanticObject` records, then
-creates ontology-governed `SemanticLink` records after all relation triples have
-been validated. This gives ingestion, reflection, and future dreaming workflows
-one audited write path instead of a collection of ad hoc object/link writes.
+creates validated `SemanticLink` records (`from_object_id`, `relation_type`,
+`to_object_id`). This gives ingestion, reflection, and dreaming workflows one
+audited write path instead of ad hoc object/link writes.
 
-Context packets should be replayable so operators can inspect what an agent saw
-before it acted. The provider harness renders the active packet into the model
-context and exposes only the tool schemas allowed by both the current
-AgentVersion and active TaskGrant, so bounded ontology context and callable
-tools stay aligned. Ontology lookup tools are read-only: `semantic_object.fetch`
-can only fetch packet-visible objects, `semantic_object.search` is packet-only
-unless the grant explicitly enables `memory_scope.mode: scoped_lookup`, and
-`ontology_type.lookup` returns the core registry version plus the packet scope
-used for the lookup. Memory writeback remains approval-gated.
+Context packets are replayable so operators can inspect what an agent saw before
+it acted. The provider harness renders the active packet into the model context
+and exposes only the tool schemas allowed by both the current AgentVersion and
+active TaskGrant, keeping bounded semantic context and callable tools aligned.
+Built-in semantic lookup tools are read-only: `semantic_object.fetch` only
+fetches packet-visible objects, `semantic_object.search` stays packet-only unless
+the grant explicitly enables `memory_scope.mode: scoped_lookup`, and
+`semantic_link.expand` expands links inside the packet boundary. Memory
+writeback remains approval-gated.
 
 Reflection and dreaming use the same governed writeback path. Workers submit
 structured synthesis results to

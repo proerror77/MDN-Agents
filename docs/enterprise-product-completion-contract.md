@@ -4,10 +4,12 @@ This contract defines what must be true before MandoForge can be called a full
 enterprise product instead of a repo-controlled or production-like pilot.
 
 The current repository has a strong Agent OS kernel, governed runtime, Workflow
-Pack substrate, Context OS semantic layer, and ecommerce live-adapter path. That
-is not the same as full enterprise product completion. Enterprise completion
-requires production evidence across runtime, deployment, security, ontology,
-connectors, workflow-pack operations, and operator surfaces.
+Pack substrate, lightweight Semantic/Memory kernel, and ecommerce live-adapter
+path. Domain ontologies belong to external or customer-owned business systems
+connected via governed MCP/Tool adapters rather than a built-in ontology engine.
+That is not the same as full enterprise product completion. Enterprise completion
+requires production evidence across runtime, deployment, security, connectors,
+workflow-pack operations, observability, and operator surfaces.
 
 ## Completion Rule
 
@@ -22,7 +24,6 @@ completion audits:
 pilot ready != enterprise product complete
 single-node production-like evidence != multi-node production completion
 generic connector governance != platform-specific live connector completion
-ontology-ready semantic storage != ontology engine completion
 ```
 
 ## Evidence Classes
@@ -201,54 +202,6 @@ rate-limit/error taxonomy, idempotent writes with external reconciliation,
 webhook or polling provenance, compensation or explicit non-compensable policy,
 secret redaction, and immutable deployment archive metadata.
 
-### ontology-engine
-
-The semantic layer must become a versioned ontology service with reviewable
-changes and runtime enforcement.
-
-Required evidence:
-
-- Core ontology objects and relations are versioned and queryable.
-- Domain ontologies are versioned per pack or domain and can be promoted,
-  rolled back, and migrated.
-- Promoted ontology releases trigger matching downstream WorkflowRuns with
-  idempotent trigger evidence, workflow run readback, scheduler drain readback,
-  and durable audit logs.
-- Ontology relation constraints are enforced before policy decisions rely on
-  semantic links.
-- Ontology Builder creates reviewable proposals and approved ontology changes
-  create durable audit evidence.
-- Conflicts, contradictions, stale facts, and trust-level downgrades are visible
-  to operators and block high-risk actions when required.
-- Context packets can be rendered with exact source refs, ontology version,
-  relation expansion, and trust/freshness gates.
-
-Primary repo surfaces:
-
-- `docs/drafts/context-os-memory-architecture.md`
-- `docs/architecture.md`
-- `crates/mandoforge-api/src/store_semantic_kernel.rs`
-- `crates/mandoforge-api/src/store_context_packets.rs`
-- `GET /api/ontology/engine-readiness`
-- `scripts/ontology-engine-readiness-gate.sh`
-- `scripts/ontology-engine-production-gate.sh`
-- `scripts/ontology-release-workflow-trigger-gate.sh`
-- `scripts/verify-ecommerce-tmall-context-os.sh`
-
-Current boundary:
-
-The repo is ontology-ready and has Context OS primitives. Enterprise completion
-requires a promoted ontology registry, domain ontology lifecycle, migration
-policy, operator-facing release workflow, and archived customer-grade evidence
-that ontology promotion drives the next WorkflowRun.
-
-Customer-grade completion must archive Ontology Engine production evidence at
-`ontology-engine-production/summary.json`. The evidence must prove versioned
-core and domain registries, promotion/rollback/migration policy, relation
-constraints enforced before policy decisions, conflict and trust downgrade
-runtime blocking, reviewable Builder approvals, and context packets with source
-refs, ontology version, relation expansion, and trust/freshness gates.
-
 ### workflowpack-enterprise-lifecycle
 
 Workflow Packs must be operational products, not only valid manifests.
@@ -326,8 +279,8 @@ Required evidence:
   session, workflow run, tool call, worker, connector, and provider.
 - Alerts exist for failed jobs, stale leases, delivery failures, connector
   degradation, provider degradation, budget breach, and queue backlog.
-- Deployment version, migration version, pack version, ontology version, and
-  connector version are visible in operations surfaces.
+- Deployment version, migration version, pack version, and connector version
+  are visible in operations surfaces.
 - Incident timeline and manual repair actions are auditable.
 - SLOs and operational runbooks exist for runtime, connector, worker, approval,
   and Remote Computer incidents.
@@ -344,9 +297,9 @@ Customer-grade completion must archive operations evidence at
 `observability-ops-production/summary.json`. The evidence must prove correlation
 across metrics, traces, logs, audit trails, and cost data; alert delivery for
 failed jobs, stale leases, delivery failures, connector/provider degradation,
-budget breach, and queue backlog; deployment/migration/pack/ontology/connector
-version visibility; incident timeline audit; manual repair audit and replay;
-SLO coverage; rehearsed runbooks; and immutable incident evidence archives.
+budget breach, and queue backlog; deployment/migration/pack/connector version
+visibility; incident timeline audit; manual repair audit and replay; SLO
+coverage; rehearsed runbooks; and immutable incident evidence archives.
 
 ### product-surfaces
 
@@ -359,8 +312,8 @@ Required evidence:
   policies, approvals, connectors, budgets, and release state.
 - Operator Console covers blocked work, approvals, runs, replay, artifacts,
   execution jobs, session-loop jobs, and manual repair.
-- Builder Console covers Workflow Pack configuration, Ontology Builder,
-  connector mapping, eval gates, and release gates.
+- Builder Console covers Workflow Pack configuration, connector mapping, eval
+  gates, and release gates.
 - Ops Console covers health, workers, queues, costs, alerts, deployments, and
   incident evidence.
 - UI truth gates prove these surfaces read live APIs and do not present fake
@@ -384,7 +337,8 @@ Primary repo surfaces:
 2. Close Remote Computer multi-node distributed state.
 3. Promote ecommerce live connectors from generic live-call proof to
    platform-specific production semantics.
-4. Promote Context OS into a versioned Ontology Engine with release workflow.
+4. Connect external domain ontologies and business systems through governed
+   MCP/Tool adapters while keeping bounded semantic context packets replayable.
 5. Add enterprise identity, security, audit export, and data-governance controls.
 6. Prove operations readiness with SLOs, alerts, runbooks, and repair evidence.
 7. Run a customer-grade enterprise completion archive and verify it with a

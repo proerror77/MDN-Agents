@@ -27,7 +27,7 @@ steps:
   - agent: platform-analyzer
     handoff_intent: classify-conversation-intent
     task: classify buyer intent, bargain state, product constraints, risk-verification state, and manual-handoff need
-    required_profiles: [store, ontology-seed]
+    required_profiles: [store]
     required_schemas: [customer-reply-draft]
     skills: [xianyu-customer-service-conversation]
     observability:

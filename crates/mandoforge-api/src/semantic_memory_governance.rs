@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::*;
@@ -541,4 +542,342 @@ pub(crate) fn memory_governance_writeback_ref(
         updated_at: candidate.updated_at,
         decided_at: candidate.decided_at,
     }
+}
+
+pub(crate) fn normalize_semantic_token(value: &str) -> String {
+    value.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+pub(crate) fn validate_semantic_link_relation_type(relation_type: &str) -> Result<(), AppError> {
+    if normalize_semantic_token(relation_type).is_empty() {
+        return Err(AppError::bad_request(
+            "semantic relation_type cannot be empty",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn semantic_object_matches_product_query(
+    object: &SemanticObject,
+    query: &SemanticProductQuery,
+) -> bool {
+    text_filter_matches(&query.object_type, &object.object_type)
+        && text_filter_matches(&query.status, &object.status)
+        && text_filter_matches(&query.trust_level, &object.trust_level)
+        && text_filter_matches(&query.freshness, &object.freshness)
+        && semantic_scope_filter_matches(
+            &query.domain_scope,
+            &object.semantic_scopes,
+            "domain_scope",
+        )
+        && semantic_scope_filter_matches(
+            &query.workflow_scope,
+            &object.semantic_scopes,
+            "workflow_scope",
+        )
+        && semantic_scope_filter_matches(
+            &query.memory_scope,
+            &object.semantic_scopes,
+            "memory_scope",
+        )
+}
+
+pub(crate) fn text_filter_matches(filter: &Option<String>, actual: &str) -> bool {
+    filter
+        .as_ref()
+        .and_then(|value| normalize_optional_text(value.clone()))
+        .map(|expected| expected == actual)
+        .unwrap_or(true)
+}
+
+pub(crate) fn semantic_scope_filter_matches(
+    filter: &Option<String>,
+    scopes: &Value,
+    key: &str,
+) -> bool {
+    filter
+        .as_ref()
+        .and_then(|value| normalize_optional_text(value.clone()))
+        .map(|expected| scopes.get(key).and_then(Value::as_str) == Some(expected.as_str()))
+        .unwrap_or(true)
+}
+
+pub(crate) fn validate_semantic_ingestion_batch(
+    input: &CreateSemanticIngestionBatch,
+) -> Result<(), AppError> {
+    if input.objects.is_empty() {
+        return Err(AppError::bad_request(
+            "semantic ingestion batch requires at least one object",
+        ));
+    }
+    let mut refs = HashSet::new();
+    for object in &input.objects {
+        let temp_ref = normalize_ingestion_temp_ref(&object.temp_ref)?;
+        if !refs.insert(temp_ref.clone()) {
+            return Err(AppError::bad_request(format!(
+                "semantic ingestion object temp_ref is duplicated: {temp_ref}"
+            )));
+        }
+    }
+    for link in &input.links {
+        let from_ref = normalize_ingestion_temp_ref(&link.from_ref)?;
+        if !refs.contains(&from_ref) {
+            return Err(AppError::bad_request(format!(
+                "semantic ingestion link from_ref is unknown: {from_ref}"
+            )));
+        }
+        let to_ref = normalize_ingestion_temp_ref(&link.to_ref)?;
+        if !refs.contains(&to_ref) {
+            return Err(AppError::bad_request(format!(
+                "semantic ingestion link to_ref is unknown: {to_ref}"
+            )));
+        }
+        validate_semantic_link_relation_type(&link.relation_type)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn materialize_semantic_ingestion_batch(
+    state: &AppState,
+    headers: &HeaderMap,
+    input: CreateSemanticIngestionBatch,
+) -> Result<SemanticIngestionBatchResult, AppError> {
+    let source = state.create_semantic_source(input.source).await?;
+    record_semantic_source_audit(state, headers, &source, "semantic_source.created").await?;
+
+    let mut objects = Vec::new();
+    let mut object_refs = Vec::new();
+    let mut ids_by_ref = HashMap::new();
+    for object_input in input.objects {
+        let temp_ref = normalize_ingestion_temp_ref(&object_input.temp_ref)?;
+        let object = state
+            .create_semantic_object(CreateSemanticObject {
+                source_id: Some(source.id),
+                object_type: object_input.object_type,
+                object_key: object_input.object_key,
+                title: object_input.title,
+                summary: object_input.summary,
+                content: object_input.content,
+                semantic_scopes: object_input.semantic_scopes,
+                source_uri: None,
+                provenance: merge_json_objects(
+                    object_input.provenance,
+                    json!({
+                        "ingestion_source_id": source.id,
+                        "ingestion_source_uri": source.source_uri,
+                        "ingestion_temp_ref": temp_ref,
+                    }),
+                )?,
+                trust_level: object_input.trust_level,
+                freshness: object_input.freshness,
+                status: object_input.status,
+            })
+            .await?;
+        record_semantic_object_audit(state, headers, &object, "semantic_object.created").await?;
+        ids_by_ref.insert(temp_ref.clone(), object.id);
+        object_refs.push(SemanticIngestionObjectRef {
+            temp_ref,
+            semantic_object_id: object.id,
+            object_key: object.object_key.clone(),
+            title: object.title.clone(),
+        });
+        objects.push(object);
+    }
+
+    let mut links = Vec::new();
+    for link_input in input.links {
+        let from_ref = normalize_ingestion_temp_ref(&link_input.from_ref)?;
+        let to_ref = normalize_ingestion_temp_ref(&link_input.to_ref)?;
+        let from_id = ids_by_ref
+            .get(&from_ref)
+            .ok_or_else(|| AppError::bad_request("semantic ingestion link from_ref is unknown"))?;
+        let to_id = ids_by_ref
+            .get(&to_ref)
+            .ok_or_else(|| AppError::bad_request("semantic ingestion link to_ref is unknown"))?;
+        let link = state
+            .create_semantic_link(CreateSemanticLink {
+                from_entity_type: "semantic_object".to_string(),
+                from_entity_id: from_id.to_string(),
+                relation_type: link_input.relation_type,
+                to_entity_type: "semantic_object".to_string(),
+                to_entity_id: to_id.to_string(),
+                metadata: link_input.metadata,
+                provenance: merge_json_objects(
+                    link_input.provenance,
+                    json!({
+                        "ingestion_source_id": source.id,
+                        "ingestion_source_uri": source.source_uri,
+                        "from_temp_ref": from_ref,
+                        "to_temp_ref": to_ref,
+                    }),
+                )?,
+                confidence: link_input.confidence,
+                status: link_input.status,
+            })
+            .await?;
+        record_semantic_link_audit(state, headers, &link, "semantic_link.created").await?;
+        links.push(link);
+    }
+
+    let ingested_at = Utc::now();
+    let result = SemanticIngestionBatchResult {
+        status: "completed".to_string(),
+        source,
+        objects,
+        object_refs,
+        links,
+        ingested_at,
+    };
+    record_semantic_ingestion_batch_audit(state, headers, &result).await?;
+    Ok(result)
+}
+
+pub(crate) fn normalize_ingestion_temp_ref(value: &str) -> Result<String, AppError> {
+    let temp_ref = value.trim();
+    if temp_ref.is_empty() {
+        Err(AppError::bad_request(
+            "semantic ingestion object temp_ref cannot be empty",
+        ))
+    } else {
+        Ok(temp_ref.to_string())
+    }
+}
+
+pub(crate) fn merge_json_objects(base: Value, extra: Value) -> Result<Value, AppError> {
+    let mut merged = base.as_object().cloned().ok_or_else(|| {
+        AppError::bad_request("semantic ingestion provenance must be a JSON object")
+    })?;
+    let extra = extra.as_object().ok_or_else(|| {
+        AppError::bad_request("semantic ingestion provenance must be a JSON object")
+    })?;
+    for (key, value) in extra {
+        merged.insert(key.clone(), value.clone());
+    }
+    Ok(Value::Object(merged))
+}
+
+pub(crate) async fn record_semantic_ingestion_batch_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    result: &SemanticIngestionBatchResult,
+) -> Result<(), AppError> {
+    let principal = principal_from_request(state, headers).await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "semantic_ingestion.batch_created",
+            "semantic_source",
+            Some(result.source.id),
+            json!({
+                "subject": principal.subject_id,
+                "source_id": result.source.id,
+                "source_uri": result.source.source_uri,
+                "object_count": result.objects.len(),
+                "link_count": result.links.len(),
+                "object_refs": result.object_refs,
+                "ingested_at": result.ingested_at,
+            }),
+        ))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_semantic_source_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    source: &SemanticSource,
+    action: &str,
+) -> Result<(), AppError> {
+    let principal = principal_from_request(state, headers).await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            action,
+            "semantic_source",
+            Some(source.id),
+            json!({
+                "subject": principal.subject_id,
+                "source_type": source.source_type,
+                "source_uri": source.source_uri,
+                "display_name": source.display_name,
+                "owner_type": source.owner_type,
+                "owner_id": source.owner_id,
+                "status": source.status,
+                "last_ingested_at": source.last_ingested_at,
+                "metadata": source.metadata,
+                "provenance": source.provenance,
+                "freshness": source.freshness,
+            }),
+        ))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_semantic_object_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    object: &SemanticObject,
+    action: &str,
+) -> Result<(), AppError> {
+    let principal = principal_from_request(state, headers).await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            action,
+            "semantic_object",
+            Some(object.id),
+            json!({
+                "subject": principal.subject_id,
+                "source_id": object.source_id,
+                "object_type": object.object_type,
+                "object_key": object.object_key,
+                "title": object.title,
+                "source_uri": object.source_uri,
+                "trust_level": object.trust_level,
+                "freshness": object.freshness,
+                "status": object.status,
+                "semantic_scopes": object.semantic_scopes,
+                "provenance": object.provenance,
+            }),
+        ))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_semantic_link_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    link: &SemanticLink,
+    action: &str,
+) -> Result<(), AppError> {
+    let principal = principal_from_request(state, headers).await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            action,
+            "semantic_link",
+            Some(link.id),
+            json!({
+                "subject": principal.subject_id,
+                "from_entity_type": link.from_entity_type,
+                "from_entity_id": link.from_entity_id,
+                "relation_type": link.relation_type,
+                "to_entity_type": link.to_entity_type,
+                "to_entity_id": link.to_entity_id,
+                "confidence": link.confidence,
+                "status": link.status,
+                "metadata": link.metadata,
+                "provenance": link.provenance,
+            }),
+        ))
+        .await?;
+    Ok(())
 }

@@ -21,8 +21,6 @@ manifests=(
   deploy/stage2-evidence/worker-remote-computer-evidence-job.example.yaml
   deploy/stage2-evidence/remote-computer-production-state-job.example.yaml
   deploy/stage2-evidence/live-connector-production-semantics-job.example.yaml
-  deploy/stage2-evidence/ontology-engine-production-job.example.yaml
-  deploy/stage2-evidence/ontology-release-workflow-trigger-job.example.yaml
   deploy/stage2-evidence/provider-governance-evidence-job.example.yaml
   deploy/stage2-evidence/tenant-isolation-evidence-job.example.yaml
   deploy/stage2-evidence/vault-evidence-job.example.yaml
@@ -68,8 +66,6 @@ completion_audit_script="scripts/stage2-completion-audit-gate.sh"
 runtime_production_script="scripts/runtime-production-readiness-gate.sh"
 production_deployment_safety_script="scripts/production-deployment-safety-gate.sh"
 live_connector_semantics_script="scripts/live-connector-production-semantics-gate.sh"
-ontology_engine_production_script="scripts/ontology-engine-production-gate.sh"
-ontology_release_workflow_trigger_script="scripts/ontology-release-workflow-trigger-gate.sh"
 workflowpack_enterprise_lifecycle_script="scripts/workflowpack-enterprise-lifecycle-gate.sh"
 whiskey_deploy_script="scripts/whiskey-adoption-deploy.sh"
 whiskey_evidence_script="scripts/whiskey-adoption-evidence.sh"
@@ -221,16 +217,6 @@ fi
 
 if [[ ! -x "$live_connector_semantics_script" ]]; then
   echo "missing live connector production semantics script: $live_connector_semantics_script" >&2
-  exit 1
-fi
-
-if [[ ! -x "$ontology_engine_production_script" ]]; then
-  echo "missing ontology engine production script: $ontology_engine_production_script" >&2
-  exit 1
-fi
-
-if [[ ! -x "$ontology_release_workflow_trigger_script" ]]; then
-  echo "missing ontology release workflow trigger script: $ontology_release_workflow_trigger_script" >&2
   exit 1
 fi
 
@@ -512,11 +498,6 @@ if ! grep -q "name: mandoforge-live-connector-production-semantics" "$stage2_pro
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-ontology-release-workflow-trigger" "$stage2_production_render_file"; then
-  echo "Stage 2 production evidence kustomize render is missing the ontology release workflow trigger Job" >&2
-  exit 1
-fi
-
 if ! grep -q "name: mandoforge-provider-governance-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the provider governance evidence Job" >&2
   exit 1
@@ -746,8 +727,6 @@ for customer_grade_gate in \
   scripts/runtime-production-readiness-gate.sh \
   scripts/remote-computer-production-state-gate.sh \
   scripts/workflowpack-enterprise-lifecycle-gate.sh \
-  scripts/ontology-engine-production-gate.sh \
-  scripts/ontology-release-workflow-trigger-gate.sh \
   scripts/enterprise-security-production-controls-gate.sh \
   scripts/observability-ops-production-gate.sh \
   scripts/product-surfaces-production-gate.sh \
@@ -769,15 +748,13 @@ runtime_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/r
 deployment_safety_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/production-deployment-safety-gate.sh" | head -1 | cut -d: -f1)"
 remote_state_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/remote-computer-production-state-gate.sh" | head -1 | cut -d: -f1)"
 live_connector_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/live-connector-production-semantics-gate.sh" | head -1 | cut -d: -f1)"
-ontology_engine_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/ontology-engine-production-gate.sh" | head -1 | cut -d: -f1)"
-ontology_trigger_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/ontology-release-workflow-trigger-gate.sh" | head -1 | cut -d: -f1)"
 security_controls_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/enterprise-security-production-controls-gate.sh" | head -1 | cut -d: -f1)"
 observability_ops_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/observability-ops-production-gate.sh" | head -1 | cut -d: -f1)"
 product_surfaces_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/product-surfaces-production-gate.sh" | head -1 | cut -d: -f1)"
 workflowpack_lifecycle_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/workflowpack-enterprise-lifecycle-gate.sh" | head -1 | cut -d: -f1)"
 enterprise_contract_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/enterprise-product-completion-contract-gate.sh" | head -1 | cut -d: -f1)"
 enterprise_readiness_gate_line="$(printf '%s\n' "$preflight_gates_block" | grep -n "scripts/enterprise-product-readiness-gate.sh" | head -1 | cut -d: -f1)"
-if [[ -z "$stage2_gate_line" || -z "$runtime_gate_line" || -z "$deployment_safety_gate_line" || -z "$remote_state_gate_line" || -z "$live_connector_gate_line" || -z "$ontology_engine_gate_line" || -z "$ontology_trigger_gate_line" || -z "$security_controls_gate_line" || -z "$observability_ops_gate_line" || -z "$product_surfaces_gate_line" || -z "$workflowpack_lifecycle_gate_line" || -z "$enterprise_contract_gate_line" || -z "$enterprise_readiness_gate_line" ]] \
+if [[ -z "$stage2_gate_line" || -z "$runtime_gate_line" || -z "$deployment_safety_gate_line" || -z "$remote_state_gate_line" || -z "$live_connector_gate_line" || -z "$security_controls_gate_line" || -z "$observability_ops_gate_line" || -z "$product_surfaces_gate_line" || -z "$workflowpack_lifecycle_gate_line" || -z "$enterprise_contract_gate_line" || -z "$enterprise_readiness_gate_line" ]] \
   || [[ "$stage2_gate_line" -gt "$runtime_gate_line" ]] \
   || [[ "$stage2_gate_line" -gt "$deployment_safety_gate_line" ]] \
   || [[ "$stage2_gate_line" -gt "$remote_state_gate_line" ]] \
@@ -788,8 +765,6 @@ if [[ -z "$stage2_gate_line" || -z "$runtime_gate_line" || -z "$deployment_safet
   || [[ "$enterprise_contract_gate_line" -lt "$deployment_safety_gate_line" ]] \
   || [[ "$enterprise_contract_gate_line" -lt "$remote_state_gate_line" ]] \
   || [[ "$enterprise_contract_gate_line" -lt "$live_connector_gate_line" ]] \
-  || [[ "$enterprise_contract_gate_line" -lt "$ontology_engine_gate_line" ]] \
-  || [[ "$enterprise_contract_gate_line" -lt "$ontology_trigger_gate_line" ]] \
   || [[ "$enterprise_contract_gate_line" -lt "$security_controls_gate_line" ]] \
   || [[ "$enterprise_contract_gate_line" -lt "$observability_ops_gate_line" ]] \
   || [[ "$enterprise_contract_gate_line" -lt "$product_surfaces_gate_line" ]] \
@@ -828,7 +803,6 @@ if ! grep -q "ENTERPRISE_PRODUCT_EVIDENCE_DIR" scripts/enterprise-product-comple
   || ! grep -q "write_lane_result" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "readiness_checklist_dir" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q '"lane_results"' scripts/enterprise-product-completion-contract-gate.sh \
-  || ! grep -q "ontology_trigger_summary_ready()" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "expected_source" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "required_evidence_class" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "archive_metadata_ready()" scripts/enterprise-product-completion-contract-gate.sh \
@@ -836,7 +810,6 @@ if ! grep -q "ENTERPRISE_PRODUCT_EVIDENCE_DIR" scripts/enterprise-product-comple
   || ! grep -q '"evidence_archive"' scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "scripts/production-deployment-safety-gate.sh" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "scripts/live-connector-production-semantics-gate.sh" scripts/enterprise-product-completion-contract-gate.sh \
-  || ! grep -q "ontology-release-workflow-trigger/summary.json" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "enterprise_product_complete" scripts/enterprise-product-completion-contract-gate.sh; then
   echo "enterprise product completion contract gate must compute completion by rerunning customer-grade lane gates" >&2
   exit 1
@@ -852,7 +825,6 @@ if ! grep -q "completion_checklist_ready()" scripts/enterprise-product-readiness
   || ! grep -q "checklist_summary_path_ready()" scripts/enterprise-product-readiness-gate.sh \
   || ! grep -q "archive_metadata_ready == true" scripts/enterprise-product-readiness-gate.sh \
   || ! grep -q "evidence_archive.digest" scripts/enterprise-product-readiness-gate.sh \
-  || ! grep -q "ontology-release-workflow-trigger-gate" scripts/enterprise-product-readiness-gate.sh \
   || ! grep -q "ENTERPRISE_PRODUCT_COMPLETION_CHECKLIST" scripts/enterprise-product-readiness-gate.sh \
   || ! grep -q "enterprise-product-completion-contract-gate/checklist.json" scripts/enterprise-product-readiness-gate.sh; then
   echo "enterprise product readiness gate must validate the local completion checklist, exact lane results, and lane summary paths when API readiness reports complete" >&2
@@ -885,9 +857,6 @@ for contract_primary_script in \
   scripts/native-connector-production-readiness-gate.sh \
   scripts/observability-collector-evidence-gate.sh \
   scripts/observability-ops-production-gate.sh \
-  scripts/ontology-engine-production-gate.sh \
-  scripts/ontology-engine-readiness-gate.sh \
-  scripts/ontology-release-workflow-trigger-gate.sh \
   scripts/product-surfaces-production-gate.sh \
   scripts/production-deployment-safety-gate.sh \
   scripts/production-launch-preflight.sh \
@@ -980,94 +949,6 @@ if ! grep -q "token_lifecycle.refresh_tested" "$live_connector_semantics_script"
   || ! grep -q "no_raw_secret_leakage" "$live_connector_semantics_script" \
   || ! grep -q "deployment_archive.immutable" "$live_connector_semantics_script"; then
   echo "live connector production semantics gate must require token, reconciliation, webhook, secret-redaction, and immutable archive evidence" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology-release-workflow-trigger-gate.sh" deploy/stage2-evidence/ontology-release-workflow-trigger-job.example.yaml; then
-  echo "ontology release workflow trigger Job does not run the dedicated gate" >&2
-  exit 1
-fi
-
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/ontology-release-workflow-trigger-job.example.yaml; then
-  echo "ontology release workflow trigger Job does not persist evidence to the production evidence PVC" >&2
-  exit 1
-fi
-
-if ! grep -q "MANDOFORGE_ONTOLOGY_WORKFLOW_TRIGGER_DOMAIN_SCOPE" deploy/stage2-evidence/ontology-release-workflow-trigger-job.example.yaml; then
-  echo "ontology release workflow trigger Job does not bind the domain scope" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology-release-workflow-trigger-gate.sh" scripts/production-launch-preflight.sh; then
-  echo "production launch preflight must run the ontology release workflow trigger gate" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology-release-workflow-trigger-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs; then
-  echo "enterprise readiness must require the ontology release workflow trigger gate" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology-release-workflow-trigger-gate.sh" docs/enterprise-product-completion-contract.md; then
-  echo "enterprise completion contract must list the ontology release workflow trigger gate" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology_release.workflow_run_triggered" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "/api/workflow-definitions" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "/api/workflow-runs" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "/api/audit-logs" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "/api/scheduler/run-due" "$ontology_release_workflow_trigger_script"; then
-  echo "ontology release workflow trigger gate must require workflow definition, workflow run, audit, and scheduler drain evidence" >&2
-  exit 1
-fi
-
-if ! grep -q "validate_customer_grade_metadata" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "evidence_class" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "support_owner" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "evidence_archive" "$ontology_release_workflow_trigger_script" \
-  || ! grep -q "MANDOFORGE_STAGE2_EVIDENCE_ARCHIVE_URI" "$ontology_release_workflow_trigger_script"; then
-  echo "ontology release workflow trigger gate must require customer-grade production target and immutable archive metadata" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology-release-workflow-trigger/summary.json" "$stage2_readiness_source" || ! grep -q "ontology-release-workflow-trigger/summary.json" scripts/stage2-completion-audit-gate.sh || ! grep -q "ontology-release-workflow-trigger/summary.json" scripts/verify-stage2-evidence-archive.sh; then
-  echo "Stage 2 readiness, completion audit, and archive verifier must require ontology release workflow trigger summary evidence" >&2
-  exit 1
-fi
-
-if ! grep -q "workflow_trigger_reported" scripts/stage2-completion-audit-gate.sh || ! grep -q "scheduler_drain_exposed" scripts/verify-stage2-evidence-archive.sh; then
-  echo "Stage 2 completion audit and archive verifier must semantically validate ontology release workflow trigger summary evidence" >&2
-  exit 1
-fi
-
-if ! grep -q "evidence_archive.retention_policy" scripts/stage2-completion-audit-gate.sh \
-  || ! grep -q "evidence_archive.retention_policy" scripts/verify-stage2-evidence-archive.sh \
-  || ! grep -q "support_owner" scripts/stage2-completion-audit-gate.sh \
-  || ! grep -q "support_owner" scripts/verify-stage2-evidence-archive.sh; then
-  echo "Stage 2 completion audit and archive verifier must validate ontology trigger support owner and immutable archive metadata" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology-engine-production-gate.sh" deploy/stage2-evidence/ontology-engine-production-job.example.yaml; then
-  echo "ontology engine production Job does not run the dedicated gate" >&2
-  exit 1
-fi
-
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/ontology-engine-production-job.example.yaml; then
-  echo "ontology engine production Job does not persist evidence to the production evidence PVC" >&2
-  exit 1
-fi
-
-if ! grep -q "ontology-engine-production/summary.json" "$stage2_readiness_source" || ! grep -q "ontology-engine-production/summary.json" scripts/stage2-completion-audit-gate.sh || ! grep -q "ontology-engine-production/summary.json" scripts/verify-stage2-evidence-archive.sh; then
-  echo "Stage 2 readiness, completion audit, and archive verifier must require ontology engine production summary evidence" >&2
-  exit 1
-fi
-
-if ! grep -q "relation_constraints" scripts/stage2-completion-audit-gate.sh \
-  || ! grep -q "ontology-engine-production-gate.sh" scripts/verify-stage2-evidence-archive.sh \
-  || ! grep -q "trust_downgrade_blocks_high_risk" scripts/ontology-engine-production-gate.sh; then
-  echo "Stage 2 completion audit and archive verifier must semantically validate ontology engine production summary evidence" >&2
   exit 1
 fi
 
@@ -3048,8 +2929,8 @@ fi
 if ! grep -q "api-enterprise-product-readiness.json" scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "enterprise-product-readiness-gate/api-enterprise-product-readiness.json" scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "enterprise-product-completion-contract-gate/checklist.json" scripts/verify-stage2-evidence-archive.sh \
-  || ! grep -Fq 'lane_count // 0) == 9' scripts/verify-stage2-evidence-archive.sh \
-  || ! grep -Fq 'lane_results // []) | length == 10' scripts/verify-stage2-evidence-archive.sh \
+  || ! grep -Fq 'lane_count // 0) == 8' scripts/verify-stage2-evidence-archive.sh \
+  || ! grep -Fq 'lane_results // []) | length == 8' scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "relative_artifact_path_safe()" scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "enterprise_checklist_summary_paths_exist()" scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "enterprise-archive-metadata-negative" scripts/verify-stage2-evidence-archive.sh \

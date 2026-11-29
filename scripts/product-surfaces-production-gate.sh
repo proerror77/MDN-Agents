@@ -64,7 +64,7 @@ static_contract_check() {
     "/api/enterprise-product/readiness" \
     "/api/enterprise-security/admin-readiness" \
     "/api/native-connectors/production-readiness" \
-    "/api/ontology/engine-readiness" \
+    "/api/semantic-graph" \
     "/api/remote-computers/production-path" \
     "/api/usage/finance-operations/summary"; do
     grep -R -q "$route" web-ui/src scripts/verify-ui-api-truth-gate.mjs \
@@ -169,7 +169,7 @@ surface_issue() {
     and (surface("builder-console").authorization_boundaries_checked == true)
     and (surface("builder-console").no_fake_completion_state == true)
     and routes_checked("builder-console")
-    and has_features("builder-console"; ["workflow_packs","ontology_builder","connector_mapping","eval_gates","release_gates"])
+    and has_features("builder-console"; ["workflow_packs","connector_mapping","eval_gates","release_gates"])
     and (surface("ops-console").status // "unknown" | ready)
     and (surface("ops-console").live_api_readback == true)
     and (surface("ops-console").authorization_boundaries_checked == true)

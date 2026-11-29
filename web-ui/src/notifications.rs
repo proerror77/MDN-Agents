@@ -91,7 +91,7 @@ pub(crate) fn NotificationCenter(props: &NotificationCenterProps) -> Html {
                                 <div>
                                     <span>{ props.lang.text("Normal", "正常") }</span>
                                     <strong>{ props.lang.text("Queue empty", "队列为空") }</strong>
-                                    <p>{ props.lang.text("Approvals, failed jobs, connectors, ontology gates, and enterprise readiness have no immediate action.", "审批、失败任务、连接器、本体闸门和企业上线面目前都没有需要立即处理的通知。") }</p>
+                                    <p>{ props.lang.text("Approvals, failed jobs, connectors, and enterprise readiness have no immediate action.", "审批、失败任务、连接器和企业上线面目前都没有需要立即处理的通知。") }</p>
                                 </div>
                             </article>
                         }
@@ -217,16 +217,6 @@ pub(crate) fn console_notifications(data: &ConsoleData, lang: UiLang) -> Vec<Con
         &data.native_connector_production_readiness.data,
         View::Deploy,
         lang.text("Open System Ops", "查看上线"),
-    ) {
-        notifications.push(notification);
-    }
-
-    if let Some(notification) = json_gate_notification(
-        "ontology:engine-readiness",
-        lang.text("Ontology engine readiness is blocked", "本体引擎就绪被阻塞"),
-        &data.ontology_engine_readiness.data,
-        View::Semantic,
-        lang.text("Open Ontology", "查看本体"),
     ) {
         notifications.push(notification);
     }

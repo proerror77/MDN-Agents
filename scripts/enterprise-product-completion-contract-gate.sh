@@ -20,7 +20,6 @@ required_lanes=(
   runtime-production
   remote-computer-multinode
   live-connector-production
-  ontology-engine
   workflowpack-enterprise-lifecycle
   enterprise-security-admin
   observability-ops
@@ -53,9 +52,6 @@ required_files=(
   scripts/native-connector-production-readiness-gate.sh
   scripts/live-connector-production-semantics-gate.sh
   scripts/verify-ecommerce-platform-closed-loop.sh
-  scripts/ontology-engine-readiness-gate.sh
-  scripts/ontology-engine-production-gate.sh
-  scripts/ontology-release-workflow-trigger-gate.sh
   scripts/verify-ecommerce-tmall-context-os.sh
   scripts/verify-workflow-pack-manifest.sh
   scripts/workflow-pack-evidence-gate.sh
@@ -161,31 +157,6 @@ relative_evidence_path() {
   esac
 }
 
-ontology_trigger_summary_ready() {
-  local path="$ENTERPRISE_EVIDENCE_DIR/ontology-release-workflow-trigger/summary.json"
-  summary_ready_file "$path" "ontology-release-workflow-trigger-gate" || return 1
-  jq -e '
-    ((.target.environment // "") == "production")
-    and ((.target.id // .target.deployment_id // .target.cluster_id // "") | length > 0)
-    and ((.target.kind // "") | length > 0)
-    and ((.support_owner // .workflow_owner // .oncall_owner // "") | length > 0)
-    and ((.evidence_archive.immutable // .archive.immutable // false) == true)
-    and ((.evidence_archive.uri // .archive.uri // "") | length > 0)
-    and ((.evidence_archive.digest // .archive.digest // "") | length > 0)
-    and ((.evidence_archive.retention_policy // .archive.retention_policy // "") | length > 0)
-    and ((.domain_scope // "") | length > 0)
-    and ((.workflow_definition_id // "") | length > 0)
-    and ((.workflow_run_id // "") | length > 0)
-    and ((.ontology_release_id // "") | length > 0)
-    and (.checks.release_promoted == true)
-    and (.checks.workflow_trigger_reported == true)
-    and (.checks.workflow_run_queued == true)
-    and (.checks.audit_log_recorded == true)
-    and (.checks.scheduler_drain_exposed == true)
-    and (.checks.readiness_reflected == true)
-  ' "$path" >/dev/null
-}
-
 write_lane_result() {
   local lane="$1"
   local expected_source="$2"
@@ -205,28 +176,6 @@ write_lane_result() {
       status: $status,
       summary_path: $summary_path,
       output_log: $output_log,
-      issue: (if $issue == "" then null else $issue end)
-    }' >>"$lane_results_jsonl"
-}
-
-write_summary_lane_result() {
-  local lane="$1"
-  local expected_source="$2"
-  local summary_path="$3"
-  local result_status="$4"
-  local issue="$5"
-  jq -n \
-    --arg lane "$lane" \
-    --arg expected_source "$expected_source" \
-    --arg status "$result_status" \
-    --arg summary_path "$summary_path" \
-    --arg issue "$issue" \
-    '{
-      lane: $lane,
-      expected_source: $expected_source,
-      status: $status,
-      summary_path: $summary_path,
-      output_log: null,
       issue: (if $issue == "" then null else $issue end)
     }' >>"$lane_results_jsonl"
 }
@@ -265,22 +214,6 @@ lane_ready() {
         SOURCE_EVIDENCE_DIR="$ENTERPRISE_EVIDENCE_DIR/live-connector-production-semantics" \
         ALLOW_BLOCKED=0 \
         scripts/live-connector-production-semantics-gate.sh
-      ;;
-    ontology-engine)
-      ontology_trigger_summary_path="$ENTERPRISE_EVIDENCE_DIR/ontology-release-workflow-trigger/summary.json"
-      gate_passed "$1" "ontology-engine-production-gate" \
-        env EVIDENCE_DIR="$AUDIT_DIR/lane-gates/$1" \
-        SOURCE_EVIDENCE_DIR="$ENTERPRISE_EVIDENCE_DIR" \
-        ONTOLOGY_ENGINE_PRODUCTION_EVIDENCE_FILE="$ENTERPRISE_EVIDENCE_DIR/ontology-engine-production/summary.json" \
-        ALLOW_BLOCKED=0 \
-        scripts/ontology-engine-production-gate.sh \
-        || return 1
-      if ontology_trigger_summary_ready; then
-        write_summary_lane_result "ontology-release-workflow-trigger" "ontology-release-workflow-trigger-gate" "$ontology_trigger_summary_path" "ready" ""
-        return 0
-      fi
-      write_summary_lane_result "ontology-release-workflow-trigger" "ontology-release-workflow-trigger-gate" "$ontology_trigger_summary_path" "blocked" "ontology trigger summary is missing or incomplete"
-      return 1
       ;;
     workflowpack-enterprise-lifecycle)
       gate_passed "$1" "workflowpack-enterprise-lifecycle-gate" \

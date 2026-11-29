@@ -41,7 +41,11 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
     let ready_packs = ready_pack_count(&data.workflow_pack_installations.data);
     let blocked_packs = blocked_pack_count(&data.workflow_pack_installations.data);
     let connector_status = json_status(&data.native_connector_production_readiness.data);
-    let ontology_status = json_status(&data.ontology_engine_readiness.data);
+    let semantic_tone = if data.semantic_graph.data.conflicts.is_empty() {
+        "good"
+    } else {
+        "warn"
+    };
     let enterprise = &data.enterprise_product_readiness.data;
     let primary_next_action = enterprise
         .next_actions
@@ -108,7 +112,7 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
                             object_count={data.semantic_graph.data.node_count}
                             link_count={data.semantic_graph.data.edge_count}
                             reflection_count={data.semantic_reflection_queue.data.queue.len()}
-                            ontology_status={ontology_status.clone()}
+                            semantic_tone={semantic_tone}
                             target={View::Semantic}
                             on_view={props.on_view.clone()}
                         />
@@ -145,7 +149,7 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
                     <CockpitDiagnosisItem
                         icon="◎"
                         label={lang.text("Pattern in focus", "当前模式")}
-                        title={lang.text("Managed agents need ontology, capability, and runtime gates to agree.", "托管智能体需要本体、能力包和运行闸门保持一致。")}
+                        title={lang.text("Managed agents need semantic context, capability, and runtime gates to agree.", "托管智能体需要语义上下文、能力包和运行闸门保持一致。")}
                         detail={lang.text(
                             "This view summarizes the Agent OS loop before you drill into a specific page.",
                             "这个页面先汇总 Agent OS 循环，再让你进入具体页面处理。"
@@ -183,8 +187,8 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
                             lang.text("Enterprise lanes are not reporting blockers.", "企业上线面当前没有报告阻塞。").to_string()
                         }}
                         detail={lang.text(
-                            "Open System Ops for production evidence, or Ontology for semantic mapping and proposal review.",
-                            "进入 System Ops 查看生产证据，或进入 Ontology 审核语义映射和本体提案。"
+                            "Open System Ops for production evidence, or Semantic for context packets and memory governance.",
+                            "进入 System Ops 查看生产证据，或进入语义与记忆查看上下文包与记忆治理。"
                         ).to_string()}
                         tone={readiness_tone}
                     />
@@ -206,7 +210,7 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
                             ]}
                         />
                         <CockpitMetricPanel
-                            title={lang.text("Ontology", "本体")}
+                            title={lang.text("Semantic", "语义")}
                             subtitle={lang.text("Semantic coverage", "语义覆盖")}
                             rows={vec![
                                 (lang.text("Objects", "对象").to_string(), data.semantic_graph.data.node_count, data.semantic_graph.data.node_count.max(1), "good"),
@@ -261,11 +265,11 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
                 />
                 <OperatorTaskCard
                     number="03"
-                    title={lang.text("Ontology", "本体与工具")}
-                    subtitle={lang.text("本体与工具", "Ontology")}
-                    description={lang.text("Turn tables, fields, relationships, metrics, and actions into governed agent tools.", "把数据表、字段、关系、指标和动作变成智能体可调用的治理工具。")}
+                    title={lang.text("Semantic", "语义与记忆")}
+                    subtitle={lang.text("语义与记忆", "Semantic")}
+                    description={lang.text("Inspect scoped semantic objects, links, memory writebacks, and rendered context packets.", "检查受作用域约束的语义对象、关系、记忆写回与渲染后的上下文包。")}
                     status={if lang == UiLang::En { format!("{} objects / {} links", data.semantic_graph.data.node_count, data.semantic_graph.data.edge_count) } else { format!("{} 对象 / {} 关系", data.semantic_graph.data.node_count, data.semantic_graph.data.edge_count) }}
-                    tone={status_tone(&ontology_status)}
+                    tone={semantic_tone}
                     target={View::Semantic}
                     on_view={props.on_view.clone()}
                 />
@@ -305,7 +309,7 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
             <section class="overview-signals">
                 <OverviewButton label={lang.text("Open Managed Agents", "查看托管智能体")} target={View::Agents} on_view={props.on_view.clone()} />
                 <OverviewButton label={lang.text("Open Runs & Tasks", "查看运行与任务")} target={View::Workflows} on_view={props.on_view.clone()} />
-                <OverviewButton label={lang.text("Open Ontology", "查看本体工具")} target={View::Semantic} on_view={props.on_view.clone()} />
+                <OverviewButton label={lang.text("Open Semantic", "查看语义与记忆")} target={View::Semantic} on_view={props.on_view.clone()} />
                 <OverviewButton label={lang.text("Open System Ops", "查看系统运维")} target={View::Deploy} on_view={props.on_view.clone()} />
             </section>
 
@@ -330,17 +334,17 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
                     />
                     <Rows empty={lang.text("No capability packs installed yet.", "还没有安装应用包。")} rows={pack_overview_rows(&data.workflow_pack_installations.data, &data.workflow_pack_marketplace.data)} />
                 </Panel>
-                <Panel title={lang.text("Connector and Ontology Gates", "连接器与本体闸门")}>
+                <Panel title={lang.text("Connector and Semantic Gates", "连接器与语义状态")}>
                     <KeyMetrics values={vec![
                         (lang.text("Native connectors", "原生连接器").to_string(), connector_status.clone()),
-                        (lang.text("Ontology engine", "本体引擎").to_string(), ontology_status.clone()),
                         (lang.text("Semantic objects", "语义对象").to_string(), data.semantic_objects.data.len().to_string()),
                         (lang.text("Relation edges", "关系边").to_string(), data.semantic_graph.data.edge_count.to_string()),
+                        (lang.text("Graph conflicts", "图谱冲突").to_string(), data.semantic_graph.data.conflicts.len().to_string()),
                         (lang.text("Reflection queue", "反思队列").to_string(), data.semantic_reflection_queue.data.queue.len().to_string()),
                     ]} />
                     <div class="overview-gate-actions">
                         <OverviewButton label={lang.text("Open System Ops", "查看系统运维")} target={View::Deploy} on_view={props.on_view.clone()} />
-                        <OverviewButton label={lang.text("Open Ontology", "查看本体工具")} target={View::Semantic} on_view={props.on_view.clone()} />
+                        <OverviewButton label={lang.text("Open Semantic", "查看语义与记忆")} target={View::Semantic} on_view={props.on_view.clone()} />
                     </div>
                 </Panel>
                 <Panel title={lang.text("Needs Attention", "当前需要处理")}>
@@ -360,7 +364,7 @@ pub(crate) fn OverviewView(props: &OverviewProps) -> Html {
                     <KeyMetrics values={vec![
                         (lang.text("Enterprise product", "企业产品状态").to_string(), "/api/enterprise-product/readiness".to_string()),
                         (lang.text("Connector production", "连接器生产状态").to_string(), "/api/native-connectors/production-readiness".to_string()),
-                        (lang.text("Ontology readiness", "本体就绪状态").to_string(), "/api/ontology/engine-readiness".to_string()),
+                        (lang.text("Semantic graph", "语义图快照").to_string(), "/api/semantic-graph".to_string()),
                         (lang.text("Pack lifecycle", "应用包生命周期").to_string(), "/api/workflow-packs/installations".to_string()),
                     ]} />
                 </Panel>
@@ -408,7 +412,7 @@ struct CockpitCycleFocusProps {
     object_count: usize,
     link_count: usize,
     reflection_count: usize,
-    ontology_status: String,
+    semantic_tone: &'static str,
     target: View,
     on_view: Callback<View>,
 }
@@ -421,18 +425,18 @@ fn CockpitCycleFocus(props: &CockpitCycleFocusProps) -> Html {
     let max = total.max(1);
     html! {
         <button
-            class={classes!("cockpit-cycle-focus", status_tone(&props.ontology_status))}
+            class={classes!("cockpit-cycle-focus", props.semantic_tone)}
             onclick={Callback::from(move |_| on_view.emit(target))}
         >
             <header>
                 <span class="cycle-icon">{ "◌" }</span>
                 <span class="cycle-number">{ "03" }</span>
-                <strong>{ props.lang.text("Ontology", "本体与工具") }</strong>
-                <b>{ props.lang.text("RUNNING", "运行中") }</b>
+                <strong>{ props.lang.text("Semantic", "语义与记忆") }</strong>
+                <b>{ props.lang.text("ACTIVE", "活跃") }</b>
             </header>
             <p>{ props.lang.text(
-                "Builds reviewed object, link, metric, and action proposals from enterprise data.",
-                "从企业数据生成可审核的对象、关系、指标和动作提案。"
+                "Maintains scoped semantic objects, links, memory writebacks, and bounded context packets.",
+                "维护受作用域约束的语义对象、关系、记忆写回与有界上下文包。"
             ) }</p>
             <FlowMeter label={props.lang.text("Objects", "对象")} value={props.object_count} max={max} tone="good" />
             <FlowMeter label={props.lang.text("Links", "关系")} value={props.link_count} max={max} tone="info" />

@@ -22,7 +22,7 @@ const required = [
   ["state.rs", "View::Overview => \"Overview\""],
   ["state.rs", "View::Agents => \"Managed Agents\""],
   ["state.rs", "View::Workflows => \"Runs & Tasks\""],
-  ["state.rs", "View::Semantic => \"Ontology\""],
+  ["state.rs", "View::Semantic => \"Semantic\""],
   ["state.rs", "View::Packs => \"Capabilities\""],
   ["state.rs", "View::Deploy => \"System Ops\""],
   ["main.rs", "mandoforge.uiLang"],
@@ -31,7 +31,7 @@ const required = [
   ["main.rs", "matches!(*active_view, View::Workflows)"],
   ["main.rs", "fn use_polling<T>(path: &'static str, interval_ms: u32, enabled: bool)"],
   ["main.rs", "fn use_polling_dynamic<T>(path: String, interval_ms: u32, enabled: bool)"],
-  ["api.rs", "DEFAULT_ONTOLOGY_DOMAIN_SCOPE"],
+  ["api.rs", "DEFAULT_SEMANTIC_DOMAIN_SCOPE"],
   ["settings.rs", "Console Defaults"],
 ];
 

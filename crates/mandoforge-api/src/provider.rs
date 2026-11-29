@@ -11,7 +11,7 @@ use crate::{
     secrets::{SecretProvider, SecretProviderConfig, SecretRef, secret_provider_from_env},
 };
 
-const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MandoForge's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded ontology, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed ontology detail, use only the listed ontology tools and include the current context_packet_id in the tool arguments. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains.";
+const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MandoForge's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded semantic, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed context detail, use only the listed semantic tools and include the current context_packet_id in the tool arguments. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains.";
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HarnessContext {
@@ -629,38 +629,6 @@ fn provider_tool_schema_catalog() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "ontology.action.execute",
-                "description": "Validate one published proposal-only ontology action and create an auditable approval-bound proposal. Direct side effects and customer writeback are disabled.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "context_packet_id": {"type": "string", "description": "The current rendered_context_packet.context_packet_id."},
-                        "action": {"type": "string", "description": "Published action name from the pinned ontology release."},
-                        "parameters": {"type": "object", "description": "Parameters matching the published proposal-only action contract."}
-                    },
-                    "required": ["context_packet_id", "action", "parameters"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "ontology_type.lookup",
-                "description": "Look up ontology object or relation type definitions scoped to the current context packet.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "context_packet_id": {"type": "string", "description": "The current rendered_context_packet.context_packet_id."},
-                        "type_name": {"type": "string", "description": "Object or relation type name to look up. Omit or use an empty string to return the scoped registry summary."},
-                        "kind": {"type": "string", "enum": ["object_type", "relation_type", "all"]}
-                    },
-                    "required": ["context_packet_id"]
-                }
-            }
-        }),
     ]
 }
 
@@ -952,19 +920,6 @@ mod tests {
 
         assert!(parsed.tool_calls.is_empty());
         assert_eq!(parsed.final_message.as_deref(), Some("done"));
-    }
-
-    #[test]
-    fn ontology_action_provider_schema_is_proposal_only() {
-        let schemas = provider_tool_schemas(&["ontology.action.execute".to_string()]);
-        let schema = &schemas[0]["function"];
-
-        assert!(
-            schema["description"]
-                .as_str()
-                .is_some_and(|description| description.contains("proposal-only"))
-        );
-        assert!(schema["parameters"]["properties"]["idempotency_key"].is_null());
     }
 
     #[test]

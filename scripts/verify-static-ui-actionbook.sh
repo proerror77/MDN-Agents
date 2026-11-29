@@ -118,10 +118,10 @@ wait_for_static_ui() {
     hasHeader: normalizedText.includes('mandoforge co-work') && normalizedText.includes('managed agents'),
     hasMetrics: normalizedText.includes('running agents') && normalizedText.includes('queue') && normalizedText.includes('approvals') && normalizedText.includes('errors'),
     hasLiveLog: normalizedText.includes('live operation log'),
-    hasWorkflowNavigation: normalizedText.includes('managed agents') && normalizedText.includes('runs & tasks') && normalizedText.includes('ontology') && normalizedText.includes('capabilities') && normalizedText.includes('system ops'),
-    hasExecutionPanels: normalizedText.includes('runtime pressure') && normalizedText.includes('enterprise readiness') && normalizedText.includes('connector and ontology gates') && normalizedText.includes('evidence endpoints'),
+    hasWorkflowNavigation: normalizedText.includes('managed agents') && normalizedText.includes('runs & tasks') && normalizedText.includes('semantic') && normalizedText.includes('capabilities') && normalizedText.includes('system ops'),
+    hasExecutionPanels: normalizedText.includes('runtime pressure') && normalizedText.includes('enterprise readiness') && normalizedText.includes('connector and semantic gates') && normalizedText.includes('evidence endpoints'),
     hasVisualizations: Boolean(document.querySelector('.agent-os-cockpit')),
-    hasTaskLauncher: normalizedText.includes('managed agents') && normalizedText.includes('runs & tasks') && normalizedText.includes('ontology') && normalizedText.includes('system ops'),
+    hasTaskLauncher: normalizedText.includes('managed agents') && normalizedText.includes('runs & tasks') && normalizedText.includes('semantic') && normalizedText.includes('system ops'),
     metricCards: document.querySelectorAll('.metric').length,
   };
   result.ok = result.title === 'MandoForge Agent OS Console'
@@ -200,17 +200,17 @@ asset_patterns=(
   "Managed Agents"
   "Live operation log"
   "Runs & Tasks"
-  "Ontology Builder"
-  "Ontology onboarding journey"
-  "Preview proposal"
+  "Semantic & Memory Workbench"
+  "Prompt compiler"
+  "Render context"
   "Workflow"
   "System Ops"
   "Enterprise completion"
   "/api/enterprise-product/readiness"
   "Connector production readiness"
   "/api/native-connectors/production-readiness"
-  "Ontology engine readiness"
-  "/api/ontology/engine-readiness"
+  "/api/semantic-graph"
+  "/api/memory-governance/summary"
   "Transitions"
   "Start task"
   "/api/workflow-runs"

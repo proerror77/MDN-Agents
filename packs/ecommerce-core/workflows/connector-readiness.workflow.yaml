@@ -46,19 +46,16 @@ steps:
       required_evidence:
         - context_packet
         - source_refs
-  - agent: ontology-analyzer
+  - agent: readiness-analyzer
     handoff_intent: classify-connector-readiness
     task: identify missing credentials, permissions, webhook configuration, and sample-read evidence
     required_profiles:
       - store
       - connector-account
-      - ontology-seed
-    required_schemas:
-      - ontology-seed
     skills:
       - ecommerce-core-readiness
     observability:
-      step_key: step-2-ontology-analyzer
+      step_key: step-2-readiness-analyzer
       expected_events:
         - workflow.step.started
         - context_packet.generated

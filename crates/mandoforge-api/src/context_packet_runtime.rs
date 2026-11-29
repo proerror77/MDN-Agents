@@ -61,14 +61,6 @@ pub(crate) async fn build_context_packet(
         .as_ref()
         .map(|grant| merge_semantic_scopes(&base_semantic_scopes, &grant.semantic_scopes))
         .unwrap_or(base_semantic_scopes);
-    let ontology_release = if let Some(snapshot) = context_workflow_run
-        .as_ref()
-        .and_then(|run| run.runtime_envelope.get("ontology_release"))
-    {
-        Some(snapshot.clone())
-    } else {
-        active_ontology_release_metadata_for_scopes(state, &effective_semantic_scopes).await?
-    };
     let events = state.list_events(session_id).await?;
     let policy = state.policy_for_session(session_id).await;
     let (effective_runtime_profile_id, runtime_profile_source, runtime_profile_lookup) =
@@ -125,17 +117,6 @@ pub(crate) async fn build_context_packet(
             "task_grant_bound",
         ));
     }
-    if let Some(release_id) = ontology_release
-        .as_ref()
-        .and_then(|release| release.get("id"))
-        .and_then(Value::as_str)
-    {
-        source_refs.push(ContextPacketSourceRef {
-            source_type: "ontology_release".to_string(),
-            source_id: release_id.to_string(),
-            freshness: "pinned_snapshot".to_string(),
-        });
-    }
     let last_user_message = events
         .iter()
         .rev()
@@ -159,7 +140,6 @@ pub(crate) async fn build_context_packet(
         runtime_profile.as_ref(),
         context_workflow_run.as_ref(),
         context_task_grant.as_ref(),
-        ontology_release.as_ref(),
     );
     let task = json!({
         "title": session.title,
@@ -185,7 +165,7 @@ pub(crate) async fn build_context_packet(
             })
         })
         .unwrap_or_else(|| agent_version.approval_policy.clone());
-    let mut replay_summary = json!({
+    let replay_summary = json!({
         "version": version,
         "source_ref_count": source_refs.len(),
         "retrieved_object_count": retrieved_objects.len(),
@@ -203,9 +183,6 @@ pub(crate) async fn build_context_packet(
         "task_grant_authority": context_task_grant.as_ref().map(task_grant_context_authority),
         "context_layers": context_layers,
     });
-    if let Some(ontology_release) = ontology_release {
-        replay_summary["ontology_release"] = ontology_release;
-    }
     Ok(ContextPacket {
         id: Uuid::new_v4(),
         session_id,
@@ -284,7 +261,6 @@ pub(crate) fn context_packet_layer_projection(
     runtime_profile: Option<&ContextPacketRuntimeProfile>,
     workflow_run: Option<&WorkflowRun>,
     task_grant: Option<&TaskGrant>,
-    ontology_release: Option<&Value>,
 ) -> Value {
     json!({
         "work_surfaces": {
@@ -311,9 +287,6 @@ pub(crate) fn context_packet_layer_projection(
             "parent_grant_id": task_grant.and_then(|grant| grant.parent_grant_id),
             "policy_revision_id": task_grant.and_then(|grant| grant.policy_revision_id),
             "risk_level": task_grant.map(|grant| grant.risk_level.as_str()),
-        },
-        "ontology_action_contract": {
-            "ontology_release": ontology_release.cloned(),
         },
         "environment_scheduling": {
             "environment_id": session.environment_id,
@@ -1056,24 +1029,15 @@ pub(crate) fn render_execution_context(
         relevant_objects.push(rendered);
     }
 
-    let mut available_tools = if allow_on_demand_fetch {
+    let available_tools = if allow_on_demand_fetch {
         vec![
             "semantic_object.fetch".to_string(),
             "semantic_object.search".to_string(),
             "semantic_link.expand".to_string(),
-            "ontology_type.lookup".to_string(),
         ]
     } else {
         Vec::new()
     };
-    if packet
-        .agent
-        .tools
-        .iter()
-        .any(|tool| tool == "ontology.action.execute")
-    {
-        available_tools.push("ontology.action.execute".to_string());
-    }
     let fetchable_object_ids = if allow_on_demand_fetch {
         packet
             .retrieved_objects
@@ -1091,7 +1055,7 @@ pub(crate) fn render_execution_context(
         context_packet_version: packet.version,
         task,
         context_layers,
-        ontology_scope: render_ontology_scope(&packet.semantic_scopes),
+        semantic_scope: render_semantic_scope(&packet.semantic_scopes),
         role: packet.agent.agent_role.clone(),
         must_follow,
         relevant_objects,
@@ -1176,98 +1140,11 @@ fn compact_non_null_json(value: &Value) -> Option<Value> {
 }
 
 pub(crate) async fn render_execution_context_for_packet(
-    state: &AppState,
+    _state: &AppState,
     packet: &ContextPacket,
     input: RenderContextPacketRequest,
 ) -> Result<RenderedExecutionContext, AppError> {
-    let mut rendered = render_execution_context(packet, input);
-    let release_metadata = match packet.replay_summary.get("ontology_release") {
-        Some(snapshot) => Some(snapshot.clone()),
-        None => active_ontology_release_metadata_for_scopes(state, &packet.semantic_scopes).await?,
-    };
-    if let Some(release_metadata) = release_metadata {
-        if !rendered.ontology_scope.is_object() {
-            rendered.ontology_scope = json!({});
-        }
-        if let Some(scope) = rendered.ontology_scope.as_object_mut() {
-            scope.insert("ontology_release".to_string(), release_metadata);
-        }
-    }
-    Ok(rendered)
-}
-
-pub(crate) async fn active_ontology_release_metadata_for_scopes(
-    state: &AppState,
-    semantic_scopes: &Value,
-) -> Result<Option<Value>, AppError> {
-    let Some(scopes) = semantic_scopes.as_object() else {
-        return Ok(None);
-    };
-    let Some(scope) = scopes
-        .get("domain_scope")
-        .and_then(Value::as_str)
-        .map(str::trim)
-    else {
-        return Ok(None);
-    };
-    if scope.is_empty() {
-        return Ok(None);
-    }
-    if let Some(release) = state.active_ontology_release_for_domain(scope).await? {
-        return Ok(Some(ontology_release_runtime_metadata(&release)));
-    }
-    Ok(Some(Value::Null))
-}
-
-pub(crate) fn ontology_release_runtime_metadata(release: &OntologyRelease) -> Value {
-    let catalog_digest = release
-        .evidence_refs
-        .as_array()
-        .and_then(|entries| {
-            entries.iter().find(|entry| {
-                entry.get("schema").and_then(Value::as_str)
-                    == Some(crate::ONTOLOGY_RELEASE_CATALOG_SCHEMA)
-            })
-        })
-        .and_then(|entry| entry.get("digest"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let catalog_summary = release_catalog_from_evidence(release)
-        .ok()
-        .map(|(catalog, _)| {
-            json!({
-                "objects": catalog.objects.iter().take(50).map(|object| object.api_name.as_str()).collect::<Vec<_>>(),
-                "relations": catalog.relations.iter().take(50).map(|relation| relation.api_name.as_str()).collect::<Vec<_>>(),
-                "actions": catalog.actions.iter().take(20).map(|action| json!({
-                    "api_name": action.api_name,
-                    "runtime_name": action.runtime_name,
-                    "target_object_api_name": action.target_object_api_name,
-                    "execution_mode": action.execution_mode,
-                    "approval_required": action.approval_required,
-                    "input_schema": action.input_schema,
-                })).collect::<Vec<_>>(),
-                "truncated": catalog.objects.len() > 50 || catalog.relations.len() > 50 || catalog.actions.len() > 20,
-            })
-        })
-        .unwrap_or(Value::Null);
-    json!({
-        "id": release.id,
-        "version": release.version,
-        "domain_scope": release.domain_scope,
-        "status": release.status,
-        "release_class": release.release_class,
-        "object_count": release.object_count,
-        "relation_count": release.relation_count,
-        "action_count": release.action_count,
-        "catalog_digest": catalog_digest,
-        "catalog_summary": catalog_summary,
-        "source_run_id": release.source_run_id,
-        "parent_release_id": release.parent_release_id,
-        "rollback_target_release_id": release.rollback_target_release_id,
-        "gate_status": release.gate_result.get("status").and_then(Value::as_str),
-        "promoted_at": release.promoted_at,
-        "pinned_by": "active_ontology_release",
-    })
+    Ok(render_execution_context(packet, input))
 }
 
 pub(crate) fn bounded_render_budget(
@@ -1279,7 +1156,7 @@ pub(crate) fn bounded_render_budget(
     requested.unwrap_or(default).clamp(minimum, maximum)
 }
 
-pub(crate) fn render_ontology_scope(semantic_scopes: &Value) -> Value {
+pub(crate) fn render_semantic_scope(semantic_scopes: &Value) -> Value {
     let Some(scopes) = semantic_scopes.as_object() else {
         return json!({});
     };
@@ -1502,7 +1379,7 @@ pub(crate) async fn expand_semantic_links_for_context(
     let relation_type = input
         .relation_type
         .as_deref()
-        .map(normalized_ontology_token)
+        .map(normalize_semantic_token)
         .filter(|value| !value.is_empty());
     let mut outside_packet_count = 0usize;
     let mut relation_filtered_count = 0usize;
@@ -1519,7 +1396,7 @@ pub(crate) async fn expand_semantic_links_for_context(
     {
         if relation_type
             .as_ref()
-            .is_some_and(|expected| normalized_ontology_token(&link.relation_type) != *expected)
+            .is_some_and(|expected| normalize_semantic_token(&link.relation_type) != *expected)
         {
             relation_filtered_count += 1;
             continue;
@@ -2497,522 +2374,6 @@ impl ToolExecutor for SemanticLinkExpandTool {
     }
 }
 
-#[async_trait]
-impl ToolExecutor for OntologyTypeLookupTool {
-    fn descriptor(&self) -> ToolDescriptor {
-        ToolDescriptor {
-            name: "ontology_type.lookup",
-            risk: "low",
-            description: "Look up ontology object and relation type definitions",
-        }
-    }
-
-    async fn execute(
-        &self,
-        state: &AppState,
-        input: &ExecuteTool,
-        _tool_call: &ToolCall,
-    ) -> Result<Value, AppError> {
-        let packet = context_packet_for_tool_invocation(state, input).await?;
-        let requested_name = input
-            .args
-            .get("type_name")
-            .or_else(|| input.args.get("name"))
-            .and_then(Value::as_str)
-            .map(normalized_ontology_token)
-            .filter(|value| !value.is_empty());
-        let kind = input
-            .args
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .unwrap_or("all");
-        let registry = ontology_registry();
-        let include_object_types = matches!(kind, "all" | "object_type" | "object_types");
-        let include_relation_types = matches!(kind, "all" | "relation_type" | "relation_types");
-        if !include_object_types && !include_relation_types {
-            return Err(AppError::bad_request(
-                "ontology_type.lookup kind must be all, object_type, or relation_type",
-            ));
-        }
-        let object_types = if include_object_types {
-            registry
-                .object_types
-                .into_iter()
-                .filter(|object_type| {
-                    requested_name
-                        .as_ref()
-                        .is_none_or(|name| normalized_ontology_token(&object_type.name) == *name)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let relation_types = if include_relation_types {
-            registry
-                .relation_types
-                .into_iter()
-                .filter(|relation_type| {
-                    requested_name
-                        .as_ref()
-                        .is_none_or(|name| normalized_ontology_token(&relation_type.name) == *name)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let result = json!({
-            "status": "ok",
-            "context_packet_id": packet.id,
-            "context_packet_version": packet.version,
-            "registry_version": registry.version,
-            "registry_scope": {
-                "type": "core",
-                "domain": packet.semantic_scopes.get("domain_scope").and_then(Value::as_str).unwrap_or("global"),
-                "workflow_scope": packet.semantic_scopes.get("workflow_scope").and_then(Value::as_str),
-                "memory_scope": packet.semantic_scopes.get("memory_scope").and_then(Value::as_str),
-                "release_model": "core registry scoped by ContextPacket; active domain ontology release metadata is pinned when available"
-            },
-            "ontology_scope": render_ontology_scope(&packet.semantic_scopes),
-            "requested_name": requested_name,
-            "kind": kind,
-            "object_types": object_types,
-            "relation_types": relation_types,
-        });
-        record_ontology_type_lookup(state, &packet, &result).await?;
-        Ok(result)
-    }
-}
-
-pub(crate) struct ValidatedOntologyActionProposal {
-    packet: ContextPacket,
-    grant: TaskGrant,
-    release: OntologyRelease,
-    spec: OntologyOnboardingToolSpec,
-    contract_digest: String,
-    action_name: String,
-    parameters: Value,
-}
-
-struct PreparedOntologyActionProposal {
-    artifact: Artifact,
-    details: Value,
-    result: Value,
-}
-
-pub(crate) fn ontology_action_name_from_args(args: &Value) -> Result<&str, AppError> {
-    args.get("action")
-        .or_else(|| args.get("action_name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::bad_request("ontology action requires action"))
-}
-
-pub(crate) async fn validate_ontology_action_proposal(
-    state: &AppState,
-    input: &ExecuteTool,
-) -> Result<ValidatedOntologyActionProposal, AppError> {
-    let (packet, grant) = context_packet_and_grant_for_tool_invocation(state, input).await?;
-    let grant = grant.ok_or_else(|| {
-        AppError::forbidden("ontology action execution requires a workflow TaskGrant")
-    })?;
-    let release_snapshot = packet
-        .replay_summary
-        .get("ontology_release")
-        .filter(|release| release.is_object())
-        .ok_or_else(|| AppError::forbidden("context packet has no pinned ontology release"))?;
-    let release_id = release_snapshot
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| AppError::forbidden("pinned ontology release id is missing or invalid"))?;
-    let grant_release_id = grant
-        .approval_policy
-        .get("ontology_release_snapshot")
-        .and_then(|release| release.get("id"))
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok());
-    if grant_release_id != Some(release_id) {
-        return Err(AppError::forbidden(
-            "context packet ontology release is outside the TaskGrant authority",
-        ));
-    }
-    let release = state.get_ontology_release(release_id).await?;
-    if matches!(release.status.as_str(), "rolled_back" | "archived") {
-        return Err(AppError::forbidden(
-            "pinned ontology release has been revoked for new action proposals",
-        ));
-    }
-    if release_snapshot.get("version").and_then(Value::as_str) != Some(release.version.as_str())
-        || release_snapshot.get("domain_scope").and_then(Value::as_str)
-            != Some(release.domain_scope.as_str())
-    {
-        return Err(AppError::forbidden(
-            "pinned ontology release metadata does not match the release registry",
-        ));
-    }
-    let action_name = ontology_action_name_from_args(&input.args)?;
-    let (spec, contract_digest) = ontology_action_tool_spec_for_release(&release, action_name)?;
-    let parameters = input
-        .args
-        .get("parameters")
-        .cloned()
-        .unwrap_or_else(empty_json_object);
-    validate_ontology_action_parameters(&spec.input_schema, &parameters)?;
-    if !spec.read_only && spec.execution_mode != "proposal_only" {
-        return Err(AppError::forbidden(
-            "ontology action side effects are disabled unless the published contract is proposal_only",
-        ));
-    }
-    Ok(ValidatedOntologyActionProposal {
-        packet,
-        grant,
-        release,
-        spec,
-        contract_digest,
-        action_name: action_name.to_string(),
-        parameters,
-    })
-}
-
-impl ValidatedOntologyActionProposal {
-    fn prepare(self, input: &ExecuteTool, tool_call: &ToolCall) -> PreparedOntologyActionProposal {
-        let Self {
-            packet,
-            grant,
-            release,
-            spec,
-            contract_digest,
-            action_name,
-            parameters,
-        } = self;
-        let artifact = Artifact {
-            id: Uuid::new_v4(),
-            session_id: input.session_id,
-            artifact_type: "ontology_action_proposal".to_string(),
-            name: format!("{}-proposal.json", workflow_slug(&action_name)),
-            path: None,
-            content: json!({
-                "status": "draft",
-                "ontology_release_id": release.id,
-                "ontology_version": release.version,
-                "domain_scope": release.domain_scope,
-                "action": spec.name,
-                "action_contract_id": spec.id,
-                "contract_digest": contract_digest,
-                "target_object": spec.target_object,
-                "parameters": parameters,
-                "effects": spec.effects,
-                "executor": spec.executor,
-                "approval_required": spec.approval_required,
-                "transaction_profile": spec.transaction_profile,
-                "execution_mode": spec.execution_mode,
-                "commit_status": "blocked_pending_explicit_production_policy",
-                "context_packet_id": packet.id,
-                "task_grant_id": grant.id,
-            }),
-            created_at: Utc::now(),
-        };
-        let details = json!({
-            "artifact_id": artifact.id,
-            "ontology_release_id": release.id,
-            "action": spec.name,
-            "action_contract_id": spec.id,
-            "contract_digest": contract_digest,
-            "execution_mode": spec.execution_mode,
-            "declared_audit_event": spec.audit_event,
-            "tool_call_id": tool_call.id,
-            "task_grant_id": grant.id,
-            "context_packet_id": packet.id,
-        });
-        let result = json!({
-            "status": "proposal_created",
-            "artifact_id": artifact.id,
-            "ontology_release_id": release.id,
-            "action": spec.name,
-            "execution_mode": spec.execution_mode,
-            "approval_required": spec.approval_required,
-            "commit_status": "blocked_pending_explicit_production_policy",
-        });
-        PreparedOntologyActionProposal {
-            artifact,
-            details,
-            result,
-        }
-    }
-
-    pub(crate) async fn execute(
-        self,
-        state: &AppState,
-        input: &ExecuteTool,
-        tool_call: &ToolCall,
-    ) -> Result<Value, AppError> {
-        let PreparedOntologyActionProposal {
-            artifact,
-            details,
-            result,
-        } = self.prepare(input, tool_call);
-        let artifact = state.insert_artifact(artifact).await?;
-        state
-            .append_event(
-                "system",
-                Some(artifact.id),
-                input.session_id,
-                "artifact.created",
-                json!({
-                    "artifact_id": artifact.id,
-                    "name": artifact.name,
-                    "artifact_type": artifact.artifact_type,
-                    "tool_call_id": tool_call.id,
-                }),
-            )
-            .await?;
-        state
-            .append_audit_log(new_audit_log(
-                Some(input.session_id),
-                "tool",
-                Some(tool_call.id),
-                "artifact.created",
-                "artifact",
-                Some(artifact.id),
-                json!({
-                    "name": artifact.name,
-                    "artifact_type": artifact.artifact_type,
-                    "source": "ontology_action_proposal",
-                }),
-            ))
-            .await?;
-        state
-            .append_event(
-                "system",
-                Some(artifact.id),
-                input.session_id,
-                "ontology_action.proposal_created",
-                details.clone(),
-            )
-            .await?;
-        state
-            .append_audit_log(new_audit_log(
-                Some(input.session_id),
-                "tool",
-                Some(tool_call.id),
-                "ontology_action.proposal_created",
-                "artifact",
-                Some(artifact.id),
-                details,
-            ))
-            .await?;
-        Ok(result)
-    }
-
-    pub(crate) async fn execute_approved(
-        self,
-        state: &AppState,
-        input: &ExecuteTool,
-        tool_call: &ToolCall,
-        job: &crate::execution_queue::ExecutionJob,
-        approval_id: Uuid,
-    ) -> Result<(), AppError> {
-        let PreparedOntologyActionProposal {
-            artifact,
-            details,
-            mut result,
-        } = self.prepare(input, tool_call);
-        result["approval"] = json!("approved");
-        state
-            .commit_approved_ontology_action_proposal(job, approval_id, artifact, details, result)
-            .await
-    }
-}
-
-#[async_trait]
-impl ToolExecutor for OntologyActionExecuteTool {
-    fn descriptor(&self) -> ToolDescriptor {
-        ToolDescriptor {
-            name: "ontology.action.execute",
-            risk: "medium",
-            description: "Validate a pinned ontology action contract and create an auditable proposal",
-        }
-    }
-
-    async fn execute(
-        &self,
-        state: &AppState,
-        input: &ExecuteTool,
-        tool_call: &ToolCall,
-    ) -> Result<Value, AppError> {
-        validate_ontology_action_proposal(state, input)
-            .await?
-            .execute(state, input, tool_call)
-            .await
-    }
-}
-
-pub(crate) fn validate_ontology_action_parameters(
-    input_schema: &Value,
-    parameters: &Value,
-) -> Result<(), AppError> {
-    let parameters = parameters
-        .as_object()
-        .ok_or_else(|| AppError::bad_request("ontology action parameters must be a JSON object"))?;
-    if input_schema
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|value_type| value_type.eq_ignore_ascii_case("object"))
-        || (input_schema.get("type").is_none() && input_schema.get("properties").is_some())
-    {
-        let properties = input_schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                AppError::bad_request("ontology action object input_schema must declare properties")
-            })?;
-        for name in parameters.keys() {
-            if !properties.contains_key(name) {
-                return Err(AppError::bad_request(format!(
-                    "ontology action parameter {name} is not declared by the published contract"
-                )));
-            }
-        }
-        return validate_ontology_action_schema_value(
-            &Value::Object(parameters.clone()),
-            input_schema,
-            "parameters",
-        );
-    }
-    let declarations = input_schema.as_object().ok_or_else(|| {
-        AppError::bad_request("ontology action input_schema must be a JSON object")
-    })?;
-    for name in parameters.keys() {
-        if !declarations.contains_key(name) {
-            return Err(AppError::bad_request(format!(
-                "ontology action parameter {name} is not declared by the published contract"
-            )));
-        }
-    }
-    for (name, declaration) in declarations {
-        let required = declaration
-            .get("required")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let Some(value) = parameters.get(name) else {
-            if required {
-                return Err(AppError::bad_request(format!(
-                    "ontology action missing required parameter {name}"
-                )));
-            }
-            continue;
-        };
-        validate_ontology_action_schema_value(value, declaration, name)?;
-    }
-    Ok(())
-}
-
-fn validate_ontology_action_schema_value(
-    value: &Value,
-    schema: &Value,
-    field: &str,
-) -> Result<(), AppError> {
-    let (declaration, expected_type) = match schema {
-        Value::String(expected_type) => (None, Some(expected_type.as_str())),
-        Value::Object(declaration) => {
-            let expected_type = declaration
-                .get("type")
-                .and_then(Value::as_str)
-                .or_else(|| declaration.get("properties").map(|_| "object"));
-            (Some(declaration), expected_type)
-        }
-        _ => (None, None),
-    };
-    if let Some(expected_type) = expected_type {
-        if !ontology_action_schema_type_supported(expected_type) {
-            return Err(AppError::bad_request(format!(
-                "ontology action parameter {field} has unsupported type {expected_type}"
-            )));
-        }
-        if !ontology_action_schema_value_matches_type(value, expected_type) {
-            return Err(AppError::bad_request(format!(
-                "ontology action parameter {field} must be {expected_type}"
-            )));
-        }
-    } else if declaration.and_then(|value| value.get("enum")).is_none() {
-        return Err(AppError::bad_request(format!(
-            "ontology action parameter {field} has no supported type declaration"
-        )));
-    }
-    if let Some(allowed_values) = declaration.and_then(|value| value.get("enum")) {
-        let allowed_values = allowed_values.as_array().ok_or_else(|| {
-            AppError::bad_request(format!(
-                "ontology action parameter {field} enum must be an array"
-            ))
-        })?;
-        if !json_schema_enum_contains(allowed_values, value) {
-            return Err(AppError::bad_request(format!(
-                "ontology action parameter {field} is not an allowed enum value"
-            )));
-        }
-    }
-    match expected_type.map(|value| value.trim().to_ascii_lowercase()) {
-        Some(value_type) if value_type == "object" => {
-            let value = value.as_object().expect("object type checked above");
-            let Some(properties) = declaration
-                .and_then(|value| value.get("properties"))
-                .and_then(Value::as_object)
-            else {
-                return Ok(());
-            };
-            for name in value.keys() {
-                if !properties.contains_key(name) {
-                    return Err(AppError::bad_request(format!(
-                        "ontology action parameter {field}.{name} is not declared by the published contract"
-                    )));
-                }
-            }
-            if let Some(required) = declaration
-                .and_then(|value| value.get("required"))
-                .and_then(Value::as_array)
-            {
-                for name in required.iter().filter_map(Value::as_str) {
-                    if !value.contains_key(name) {
-                        return Err(AppError::bad_request(format!(
-                            "ontology action missing required field {name}"
-                        )));
-                    }
-                }
-            }
-            for (name, property_schema) in properties {
-                if let Some(property_value) = value.get(name) {
-                    validate_ontology_action_schema_value(
-                        property_value,
-                        property_schema,
-                        &format!("{field}.{name}"),
-                    )?;
-                }
-            }
-        }
-        Some(value_type) if value_type == "array" => {
-            if let Some(items) = declaration.and_then(|value| value.get("items")) {
-                for (index, item) in value
-                    .as_array()
-                    .expect("array type checked above")
-                    .iter()
-                    .enumerate()
-                {
-                    validate_ontology_action_schema_value(
-                        item,
-                        items,
-                        &format!("{field}[{index}]"),
-                    )?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 pub(crate) async fn context_packet_for_tool_invocation(
     state: &AppState,
     input: &ExecuteTool,
@@ -3029,7 +2390,7 @@ pub(crate) async fn context_packet_and_grant_for_tool_invocation(
     let context_packet_id = uuid_tool_arg(
         &input.args,
         &["context_packet_id"],
-        "ontology tools require context_packet_id",
+        "semantic tools require context_packet_id",
     )?;
     let packet = state.get_context_packet(context_packet_id).await?;
     if packet.session_id != input.session_id {
@@ -3048,7 +2409,7 @@ pub(crate) async fn context_packet_and_grant_for_tool_invocation(
             }
             None => {
                 return Err(AppError::forbidden(
-                    "ontology tools require a TaskGrant-bound context_packet_id",
+                    "semantic tools require a TaskGrant-bound context_packet_id",
                 ));
             }
         }
@@ -3071,60 +2432,12 @@ pub(crate) fn uuid_tool_arg(
     Err(AppError::bad_request(missing_message))
 }
 
-pub(crate) async fn record_ontology_type_lookup(
-    state: &AppState,
-    packet: &ContextPacket,
-    result: &Value,
-) -> Result<(), AppError> {
-    let details = json!({
-        "context_packet_id": packet.id,
-        "context_packet_version": packet.version,
-        "registry_version": result.get("registry_version").cloned().unwrap_or(Value::Null),
-        "registry_scope": result.get("registry_scope").cloned().unwrap_or(Value::Null),
-        "requested_name": result.get("requested_name").cloned().unwrap_or(Value::Null),
-        "kind": result.get("kind").cloned().unwrap_or(Value::Null),
-        "object_type_count": result
-            .get("object_types")
-            .and_then(Value::as_array)
-            .map(|values| values.len())
-            .unwrap_or(0),
-        "relation_type_count": result
-            .get("relation_types")
-            .and_then(Value::as_array)
-            .map(|values| values.len())
-            .unwrap_or(0),
-    });
-    state
-        .append_event(
-            "tool",
-            Some(packet.id),
-            packet.session_id,
-            "ontology_type.looked_up",
-            details.clone(),
-        )
-        .await?;
-    state
-        .append_audit_log(new_audit_log(
-            Some(packet.session_id),
-            "tool",
-            Some(packet.id),
-            "ontology_type.looked_up",
-            "context_packet",
-            Some(packet.id),
-            details,
-        ))
-        .await?;
-    Ok(())
-}
-
 pub(crate) fn tool_registry() -> HashMap<&'static str, Box<dyn ToolExecutor>> {
     let tools: Vec<Box<dyn ToolExecutor>> = vec![
         Box::new(ArtifactCreateTool),
         Box::new(ApprovalRequestTool),
         Box::new(FileReadTool),
         Box::new(McpCallTool),
-        Box::new(OntologyActionExecuteTool),
-        Box::new(OntologyTypeLookupTool),
         Box::new(SemanticLinkExpandTool),
         Box::new(SemanticObjectFetchTool),
         Box::new(SemanticObjectSearchTool),

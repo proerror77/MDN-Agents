@@ -13,8 +13,6 @@ Required onboarding outputs:
 - `connector-account`: tenant, workspace, shop, seller, TOP session auth type,
   and secret reference names. Raw secret values must be stored by the runtime
   secret store, not in the pack profile.
-- `ontology-seed`: ecommerce/Tmall object types, relation types, and retrieval
-  defaults used to seed Context OS semantics for the tenant.
 - `risk-policy`: tenant-specific examples of critical, high, medium, and low
   cases.
 - `output-style`: buyer-facing tone, review-reply tone, internal-note tone, and

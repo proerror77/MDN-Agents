@@ -27,8 +27,7 @@ steps:
   - agent: platform-analyzer
     handoff_intent: classify-connector-readiness
     task: classify missing credentials, region, marketplace binding, permission scopes, and sample-read evidence
-    required_profiles: [store, connector-account, ontology-seed]
-    required_schemas: [ontology-seed]
+    required_profiles: [store, connector-account]
     skills: [amazon-connector-readiness]
     observability:
       step_key: step-2-platform-analyzer

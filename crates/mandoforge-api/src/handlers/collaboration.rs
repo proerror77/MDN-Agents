@@ -478,7 +478,7 @@ async fn get_capability_discovery(
             {
                 "target_view": "semantic",
                 "title": "整理领域记忆",
-                "prompt": "请扫描这个 domain 的冲突、过期记忆与 ontology 缺口，建立需要复审的队列。",
+                "prompt": "请扫描这个 domain 的冲突与过期记忆，建立需要复审的队列。",
                 "action": "open_semantic_workbench"
             },
             {

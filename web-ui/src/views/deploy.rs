@@ -24,8 +24,8 @@ pub(crate) fn DeployView(props: &DeployProps) -> Html {
                 <p class="eyebrow">{ props.lang.text("System Ops / 系统运维", "系统运维 / System Ops") }</p>
                 <h2>{ props.lang.text("Prove the platform can run safely; do not configure customer business workflows here.", "这里检查平台自身是否能上线，不承载客户业务流程配置。") }</h2>
                 <p>{ props.lang.text(
-                    "System Ops gathers deployment version, desktop and connector security, audit evidence, usage, finance, and enterprise readiness. Business actions are defined by Ontology and Capabilities, then executed by Managed Agents.",
-                    "System Ops 汇总部署版本、桌面端/连接器安全、审计证据、使用量、成本和企业级 readiness。业务动作仍由 Ontology 与 Capabilities 定义，再由 Managed Agents 执行。"
+                    "System Ops gathers deployment version, desktop and connector security, audit evidence, usage, finance, and enterprise readiness. Business actions are defined by Workflow Packs and external MCP/Tool contracts, then executed by Managed Agents.",
+                    "System Ops 汇总部署版本、桌面端/连接器安全、审计证据、使用量、成本和企业级 readiness。业务动作由能力包与外部 MCP/Tool 契约定义，再由托管智能体受控执行。"
                 ) }</p>
             </section>
             <div class="page-grid">

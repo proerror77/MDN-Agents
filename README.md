@@ -36,10 +36,10 @@ Managed Runtime Layer
   Session / Event Log / Tool Router / Policy
   Approval / Audit / Artifact / Eval
         |
-Semantic Layer / Ontology Service
-  Business Objects / Metrics / Relations
-  Actions / Permissions / Tool Bindings
-  Retrieval Context / Data Contracts
+Semantic & Memory Layer
+  Semantic Sources / Objects / Links
+  Context Packets / Memory Governance
+  External Domain Ontologies via MCP & Tools
         |
 Enterprise Data Foundation
   Warehouse / Lakehouse / Postgres / Vector
@@ -200,8 +200,7 @@ Current managed-agent baseline:
 - `Environment(type=remote_computer)` now owns automatic Remote Computer assignment: approved execution jobs only auto-claim leases or warm-pool resources that match the session environment contract, and remote environments fail closed when the Remote Computer execution transport is not enabled.
 - The UI start form loads environments and binds new sessions to the selected environment.
 - The UI run view is organized around the managed-session objects first: Agent, Environment, Event Stream, Blocking Actions, Artifacts, and Threads. Raw worker, Remote Computer, provider, secret, MCP, and tenant infrastructure remain in system and advanced panels.
-- Semantic Ontology Builder is proposal-only: `POST /api/semantic-ontology/builder` accepts operator/AI first-draft context, normalizes object and relation candidates, records source refs and review gates, and creates an `ontology_expansion` semantic object for review. It does not directly mutate the ontology registry or durable organizational memory.
-- Enterprise Ontology Fast-Onboarding is now exposed through the Semantic console and `/api/ontology/onboarding/*`: seed packs, demo runs, schema understanding, review graph, proposal review, materialization, calibration, and compiled tool specs. The operator workflow is documented in [Ontology Builder Usage](docs/ontology-builder-usage.md).
+- Semantic & Memory Workbench exposes scoped semantic objects, links, memory writeback governance, and bounded Context Packet rendering; domain ontologies live in external customer systems connected through governed MCP and Tool adapters.
 
 Runtime alignment is tracked in
 [Claude Managed Agents Alignment](docs/claude-managed-agents-alignment.md) and
@@ -279,17 +278,6 @@ Static UI smoke:
 ```bash
 ./scripts/verify-static-ui-actionbook.sh
 ```
-
-Ontology Builder fast-onboarding gate:
-
-```bash
-BASE_URL=http://127.0.0.1:8787 \
-./scripts/verify-enterprise-ontology-fast-onboarding.sh
-```
-
-See [Ontology Builder Usage](docs/ontology-builder-usage.md) for the Semantic
-console flow, API examples, proposal review boundary, and extension pattern for
-new industries.
 
 ## Optional Runtime Modes
 
@@ -496,7 +484,6 @@ Governance and operations:
 - `GET /api/enterprise-product/readiness`
 - `GET /api/enterprise-security/admin-readiness`
 - `GET /api/native-connectors/production-readiness`
-- `GET /api/ontology/engine-readiness`
 - `GET /api/providers/policy-gate`
 - `GET /api/vault/readiness`
 - `GET /api/execution-jobs/worker-readiness`

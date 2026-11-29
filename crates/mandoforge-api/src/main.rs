@@ -73,17 +73,6 @@ mod mcp_gateway;
 mod native_connectors;
 mod observability;
 mod observability_runtime;
-mod ontology_action_profile;
-mod ontology_dataset_profile;
-mod ontology_engine;
-mod ontology_onboarding_engine;
-mod ontology_review;
-mod ontology_review_graph_helpers;
-mod ontology_sdk_catalog;
-mod ontology_sdk_consumer_runtime;
-mod ontology_sdk_typescript;
-mod ontology_seed_builders;
-mod ontology_source_adapters;
 mod policy;
 mod policy_rollout_runtime;
 mod policy_runtime;
@@ -133,10 +122,6 @@ mod store_github_bindings;
 mod store_governance;
 mod store_manager_plans;
 mod store_memory_writeback;
-mod store_ontology_onboarding;
-mod store_ontology_release_workflow_triggers;
-mod store_ontology_releases;
-mod store_ontology_sdk_applications;
 mod store_policy_revisions;
 mod store_releases;
 mod store_remote_computers;
@@ -228,31 +213,6 @@ use observability::{
     TelemetryExporter,
 };
 pub(crate) use observability_runtime::*;
-pub(crate) use ontology_action_profile::{
-    ontology_action_executor_is_cross_system, ontology_action_has_effects,
-    ontology_default_action_transaction_profile,
-};
-pub(crate) use ontology_dataset_profile::{ontology_is_pii_field, ontology_profile_demo_datasets};
-pub(crate) use ontology_engine::*;
-pub(crate) use ontology_onboarding_engine::*;
-pub(crate) use ontology_review::normalize_ontology_review_decision;
-pub(crate) use ontology_review_graph_helpers::{
-    ontology_graph_action_id, ontology_graph_dataset_id, ontology_graph_logic_id,
-    ontology_graph_merge_candidate_id, ontology_graph_metric_id,
-    ontology_graph_node_id_for_subgraph_member, ontology_graph_object_id,
-    ontology_graph_subgraph_id, ontology_graph_tool_id, ontology_proposal_risk,
-};
-pub(crate) use ontology_sdk_catalog::*;
-pub(crate) use ontology_sdk_consumer_runtime::{
-    OntologySdkConsumerActionRequest, OntologySdkConsumerReadQuery, authorize_consumer_read,
-    consumer_object_by_id, consumer_objects, consumer_relations, propose_consumer_action,
-    task_grant_for_consumer_read,
-};
-pub(crate) use ontology_sdk_typescript::generate_typescript_sdk;
-pub(crate) use ontology_seed_builders::{
-    ontology_demo_dataset, ontology_seed_action, ontology_seed_metric, ontology_seed_object,
-    ontology_seed_relation,
-};
 #[cfg(test)]
 use policy::ensure_read_only_sql;
 use policy::{PolicyConfig, ensure_read_only_sql_with_policy, load_policy_config};
@@ -437,40 +397,6 @@ pub(crate) use types::observability::{
     ObservabilityRemediationSupervisionReadiness, ObservabilitySummary,
     ObservabilityTelemetryStatus,
 };
-pub(crate) use types::ontology::{
-    BuildSemanticOntologyRequest, ConfidenceCalibrationBucket, ConfidenceCalibrationRecord,
-    ConfidenceCalibrationResponse, CreateOntologyOnboardingRunRequest,
-    CreateOntologyReleaseCandidateRequest, CuratedDatasetDraft, EntityResolutionCandidate,
-    EntityResolutionDecisionDraft, EntityResolutionRequest, EntityResolutionResponse,
-    EntityResolutionRetrievalHit, ExpandSemanticOntologyRequest, ONTOLOGY_RELEASE_STATUS_ACTIVE,
-    ONTOLOGY_RELEASE_STATUS_ACTIVE_TRIGGER_FAILED, ONTOLOGY_RELEASE_WORKFLOW_TRIGGER_STATUS_FAILED,
-    ONTOLOGY_RELEASE_WORKFLOW_TRIGGER_STATUS_PENDING,
-    ONTOLOGY_RELEASE_WORKFLOW_TRIGGER_STATUS_SKIPPED,
-    ONTOLOGY_RELEASE_WORKFLOW_TRIGGER_STATUS_TRIGGERED, OntologyActionTransactionProfile,
-    OntologyBuilderDag, OntologyBuilderEdge, OntologyBuilderExecutionLevel, OntologyBuilderNode,
-    OntologyDatasetProfile, OntologyEngineReadiness, OntologyEngineReadinessCheck,
-    OntologyForeignKeyCandidate, OntologyObjectType, OntologyOnboardingDataset,
-    OntologyOnboardingField, OntologyOnboardingMaterializationResult,
-    OntologyOnboardingProposalDraft, OntologyOnboardingRun, OntologyOnboardingRunRecord,
-    OntologyOnboardingToolSpec, OntologyOnboardingToolSpecResponse, OntologyPromptPacket,
-    OntologyRegistry, OntologyRelationType, OntologyRelease, OntologyReleaseListQuery,
-    OntologyReleaseWorkflowTrigger, OntologyReleaseWorkflowTriggerDrain, OntologyReviewGraph,
-    OntologyReviewGraphEdge, OntologyReviewGraphNode, OntologySeedActionMapping,
-    OntologySeedMetricMapping, OntologySeedObjectMapping, OntologySeedPack,
-    OntologySeedPackSummary, OntologySeedRelationMapping, OntologySourceBundle,
-    PropertyUnderstandingCandidate, ReviewOntologyCuratedDatasetRequest,
-    ReviewOntologyOnboardingProposalRequest, ReviewOntologyProposalRequest,
-    SchemaUnderstandingCandidate, SchemaUnderstandingRequest, SchemaUnderstandingResponse,
-    SubgraphProposalDraft, SubgraphProposalMember, SubgraphProposalRequest,
-    SubgraphProposalResponse, TaxonomyLayerCandidate, ontology_release_current_status,
-    ontology_release_workflow_trigger_status_allowed,
-};
-pub(crate) use types::ontology_sdk::{
-    CreateOntologySdkApplicationRequest, ONTOLOGY_RELEASE_CATALOG_SCHEMA,
-    ONTOLOGY_SDK_APPLICATION_STATUS_ACTIVE, OntologyReleaseCatalogV1, OntologySdkApplication,
-    OntologySdkApplicationManifest, OntologySdkCatalogAction, OntologySdkCatalogObject,
-    OntologySdkCatalogProperty, OntologySdkCatalogRelation, OntologySdkSubsetManifest,
-};
 pub(crate) use types::policy::{
     CreatePolicyRevision, PolicyActivationWindow, PolicyDiffChange, PolicyGateCaseInput,
     PolicyGateCaseResult, PolicyRevision, PolicyRevisionDiff, PolicyRevisionGate,
@@ -546,9 +472,8 @@ pub(crate) use types::tenant::{
 pub(crate) use types::tool_call::ToolCall;
 use types::tools::{
     ApprovalRequestTool, ArtifactCreateTool, ExecuteTool, FileReadTool, McpCallTool,
-    OntologyActionExecuteTool, OntologyTypeLookupTool, SemanticLinkExpandTool,
-    SemanticObjectFetchTool, SemanticObjectSearchTool, ShellExecTool, SqlQueryTool, SqlSchemaTool,
-    ToolDescriptor,
+    SemanticLinkExpandTool, SemanticObjectFetchTool, SemanticObjectSearchTool, ShellExecTool,
+    SqlQueryTool, SqlSchemaTool, ToolDescriptor,
 };
 pub(crate) use types::usage::{
     AcknowledgeCostAlertRequest, CostAlert, CostAlertAcknowledgement, CostAlertDelivery,
@@ -594,7 +519,7 @@ pub(crate) use types::workflow_pack::{
     WorkflowPackConnectorQualityResult, WorkflowPackConnectorSecretRefStatus,
     WorkflowPackConnectorTenantBindingInput, WorkflowPackInstallation,
     WorkflowPackOnboardingAssessment, WorkflowPackOnboardingAssessmentRequest,
-    WorkflowPackOnboardingProfileInput, WorkflowPackOntologyProjection, WorkflowPackProfileAsset,
+    WorkflowPackOnboardingProfileInput, WorkflowPackProfileAsset,
     WorkflowPackProfileAssetSaveRequest, WorkflowPackReleaseRequest, WorkflowPackRollbackRequest,
     WorkflowPackRuntimeObject, WorkflowPackStageRequest, WorkflowPackUpdateRequest,
     WorkflowPackWorkflowFile,
@@ -762,12 +687,6 @@ fn build_router(state: AppState) -> Router {
         .merge(handlers::agent_releases::router())
         .merge(handlers::agent_handoffs::router())
         .merge(handlers::semantic::router())
-        .merge(handlers::ontology_onboarding::router())
-        .merge(handlers::ontology_releases::router())
-        .merge(handlers::ontology_sdk_applications::router())
-        .merge(handlers::ontology_sdk_consumers::router())
-        .merge(handlers::ontology_intelligence::router())
-        .merge(handlers::ontology::router())
         .merge(handlers::memory_governance::router())
         .merge(handlers::sessions::router())
         .merge(handlers::manager_plans::router())

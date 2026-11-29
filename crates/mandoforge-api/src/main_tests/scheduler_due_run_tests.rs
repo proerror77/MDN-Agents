@@ -1255,7 +1255,6 @@ async fn scheduler_due_run_records_task_error_and_continues_remaining_tasks() {
     assert!(run.workflow_scheduled_steps.is_some());
     assert!(run.semantic_synthesis_schedules.is_some());
     assert!(run.semantic_aging_policies.is_some());
-    assert!(run.ontology_release_workflow_triggers.is_some());
     assert_eq!(run.remote_computer_reclaim.status, "noop");
     assert_eq!(run.usage_finance_export.status, "disabled");
 

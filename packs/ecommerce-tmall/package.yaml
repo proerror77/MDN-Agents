@@ -51,9 +51,6 @@ profiles:
   - id: connector-account
     path: profiles/connector_account.yaml
     required: true
-  - id: ontology-seed
-    path: profiles/ontology_seed.yaml
-    required: true
   - id: risk-policy
     path: profiles/risk_policy.yaml
     required: true
@@ -319,9 +316,6 @@ schemas:
   - id: connector-account
     path: schemas/connector_account.schema.json
     required: true
-  - id: ontology-seed
-    path: schemas/ontology_seed.schema.json
-    required: true
   - id: risk-policy
     path: schemas/risk_policy.schema.json
     required: true
@@ -435,7 +429,6 @@ onboarding:
     - approval-matrix
     - connector-map
     - connector-account
-    - ontology-seed
     - risk-policy
     - output-style
     - service-playbook
@@ -457,9 +450,6 @@ onboarding:
       required: true
     - id: connector-account
       path: schemas/connector_account.schema.json
-      required: true
-    - id: ontology-seed
-      path: schemas/ontology_seed.schema.json
       required: true
     - id: risk-policy
       path: schemas/risk_policy.schema.json

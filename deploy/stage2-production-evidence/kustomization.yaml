@@ -13,8 +13,6 @@ resources:
   - worker-remote-computer-evidence-job.yaml
   - remote-computer-production-state-job.yaml
   - live-connector-production-semantics-job.yaml
-  - ontology-engine-production-job.yaml
-  - ontology-release-workflow-trigger-job.yaml
   - provider-governance-evidence-job.yaml
   - tenant-isolation-evidence-job.yaml
   - vault-evidence-job.yaml

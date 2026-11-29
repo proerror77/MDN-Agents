@@ -80,12 +80,12 @@ async fn postgres_harness_test_session() -> (AppState, Session) {
     (state, session)
 }
 
-fn waiting_ontology_action_call(session_id: Uuid) -> ToolCall {
+fn waiting_approval_tool_call(session_id: Uuid) -> ToolCall {
     ToolCall {
         id: Uuid::new_v4(),
         session_id,
         event_id: None,
-        tool_name: "ontology.action.execute".to_string(),
+        tool_name: "file.write".to_string(),
         args: json!({}),
         task_grant_id: None,
         normalized_args_hash: None,
@@ -204,7 +204,7 @@ async fn persisted_harness_task_grant(state: &AppState, session: &Session) -> Ta
     grant.workflow_run_id = run.id;
     let step_id = Uuid::new_v4();
     grant.workflow_step_run_id = Some(step_id);
-    grant.tool_scope = json!({"write": ["ontology.action.execute"]});
+    grant.tool_scope = json!({"write": ["file.write"]});
     let step = WorkflowStepRun {
         id: step_id,
         workflow_run_id: run.id,
@@ -242,35 +242,6 @@ async fn persisted_harness_task_grant(state: &AppState, session: &Session) -> Ta
         .await
         .expect("create provider harness step and TaskGrant")
         .1
-}
-
-async fn set_harness_task_grant_expiry(
-    state: &AppState,
-    grant_id: Uuid,
-    expires_at: Option<DateTime<Utc>>,
-) {
-    match &state.store {
-        StoreBackend::Memory(store) => {
-            let mut store = store.write().await;
-            let grant = store
-                .task_grants
-                .get_mut(&grant_id)
-                .expect("provider harness TaskGrant");
-            grant.expires_at = expires_at;
-            grant.updated_at = Utc::now();
-        }
-        StoreBackend::Postgres(pool) => {
-            sqlx::query(
-                "UPDATE task_grants SET expires_at = $1, updated_at = now() WHERE tenant_id = $2 AND id = $3",
-            )
-            .bind(expires_at)
-            .bind(state.tenant_id)
-            .bind(grant_id)
-            .execute(pool)
-            .await
-            .expect("update provider harness TaskGrant expiry");
-        }
-    }
 }
 
 async fn set_harness_workflow_run_status(state: &AppState, grant: &TaskGrant, status: &str) {
@@ -326,63 +297,6 @@ async fn set_harness_workflow_step_status(state: &AppState, grant: &TaskGrant, s
     }
 }
 
-async fn persisted_harness_ontology_release(state: &AppState) -> OntologyRelease {
-    let now = Utc::now();
-    state
-        .create_ontology_release(OntologyRelease {
-            id: Uuid::new_v4(),
-            version: "v1".to_string(),
-            domain_scope: format!("provider-harness-{}", Uuid::new_v4()),
-            source_run_id: None,
-            parent_release_id: None,
-            rollback_target_release_id: None,
-            status: ONTOLOGY_RELEASE_STATUS_ACTIVE.to_string(),
-            release_class: "repo_controlled".to_string(),
-            object_count: 0,
-            relation_count: 0,
-            action_count: 0,
-            migration_policy: empty_json_object(),
-            gate_result: json!({"status": "passed"}),
-            materialized_object_ids: json!([]),
-            materialized_link_ids: json!([]),
-            evidence_refs: json!([]),
-            promoted_by: Some("provider-harness-test".to_string()),
-            promoted_at: Some(now),
-            rolled_back_by: None,
-            rolled_back_at: None,
-            archived_at: None,
-            created_at: now,
-            updated_at: now,
-        })
-        .await
-        .expect("create provider harness ontology release")
-}
-
-async fn set_harness_ontology_release_status(state: &AppState, release_id: Uuid, status: &str) {
-    match &state.store {
-        StoreBackend::Memory(store) => {
-            let mut store = store.write().await;
-            let release = store
-                .ontology_releases
-                .get_mut(&release_id)
-                .expect("provider harness ontology release");
-            release.status = status.to_string();
-            release.updated_at = Utc::now();
-        }
-        StoreBackend::Postgres(pool) => {
-            sqlx::query(
-                "UPDATE ontology_releases SET status = $1, updated_at = now() WHERE tenant_id = $2 AND id = $3",
-            )
-            .bind(status)
-            .bind(state.tenant_id)
-            .bind(release_id)
-            .execute(pool)
-            .await
-            .expect("update provider harness ontology release status");
-        }
-    }
-}
-
 fn pending_tool_approval(tool_call: &ToolCall, expires_at: Option<DateTime<Utc>>) -> Approval {
     Approval {
         id: Uuid::new_v4(),
@@ -398,296 +312,6 @@ fn pending_tool_approval(tool_call: &ToolCall, expires_at: Option<DateTime<Utc>>
         created_at: Utc::now(),
         decided_at: None,
     }
-}
-
-async fn assert_approved_ontology_proposal_commits_as_one_record_set(
-    state: &AppState,
-    session: &Session,
-) {
-    let grant = persisted_harness_task_grant(state, session).await;
-    let release = persisted_harness_ontology_release(state).await;
-    let mut waiting_call = waiting_ontology_action_call(session.id);
-    waiting_call.task_grant_id = Some(grant.id);
-    let tool_call = state
-        .insert_tool_call(waiting_call)
-        .await
-        .expect("waiting ontology action");
-    let approval = state
-        .insert_approval(pending_tool_approval(&tool_call, None))
-        .await
-        .expect("pending ontology approval");
-    state
-        .decide_approval(approval.id, "approved")
-        .await
-        .expect("approve ontology action");
-    let queued = state
-        .execution_queue
-        .enqueue(ExecutionJobRequest {
-            session_id: session.id,
-            environment_id: None,
-            approval_id: approval.id,
-            tool_call_id: tool_call.id,
-            tool_name: tool_call.tool_name.clone(),
-            max_attempts: None,
-        })
-        .await
-        .expect("queue ontology action");
-    let running = state
-        .execution_queue
-        .start(queued.id, "ontology-proposal-worker")
-        .await
-        .expect("claim ontology action");
-    let executing = state
-        .execution_queue
-        .begin_executing_started(
-            running.id,
-            "ontology-proposal-worker",
-            running.claim_generation,
-        )
-        .await
-        .expect("begin ontology action commit");
-    let artifact = Artifact {
-        id: Uuid::new_v4(),
-        session_id: session.id,
-        artifact_type: "ontology_action_proposal".to_string(),
-        name: "atomic-proposal.json".to_string(),
-        path: None,
-        content: json!({
-            "status": "draft",
-            "ontology_release_id": release.id,
-        }),
-        created_at: Utc::now(),
-    };
-    let result = json!({
-        "status": "proposal_created",
-        "approval": "approved",
-        "artifact_id": artifact.id,
-    });
-    let proposal_details = json!({
-        "artifact_id": artifact.id,
-        "tool_call_id": tool_call.id,
-    });
-    set_harness_task_grant_expiry(
-        state,
-        grant.id,
-        Some(Utc::now() - chrono::Duration::seconds(1)),
-    )
-    .await;
-    let error = state
-        .commit_approved_ontology_action_proposal(
-            &executing,
-            approval.id,
-            artifact.clone(),
-            proposal_details.clone(),
-            result.clone(),
-        )
-        .await
-        .expect_err("expired TaskGrant must block proposal commit");
-    assert!(error.execution_outcome_known);
-    assert!(!error.execution_retry_safe);
-    assert!(
-        state
-            .list_artifacts(session.id)
-            .await
-            .expect("artifacts after denied proposal")
-            .iter()
-            .all(|stored| stored.id != artifact.id)
-    );
-    assert_eq!(
-        state
-            .get_tool_call(tool_call.id)
-            .await
-            .expect("waiting ontology action after denied proposal")
-            .status,
-        "waiting_approval"
-    );
-    set_harness_task_grant_expiry(state, grant.id, None).await;
-    set_harness_ontology_release_status(state, release.id, "rolled_back").await;
-    let error = state
-        .commit_approved_ontology_action_proposal(
-            &executing,
-            approval.id,
-            artifact.clone(),
-            proposal_details.clone(),
-            result.clone(),
-        )
-        .await
-        .expect_err("revoked ontology release must block proposal commit");
-    assert!(error.execution_outcome_known);
-    assert!(!error.execution_retry_safe);
-    assert!(error.message.contains("revoked"));
-    set_harness_ontology_release_status(state, release.id, ONTOLOGY_RELEASE_STATUS_ACTIVE).await;
-    set_harness_workflow_run_status(state, &grant, "canceled").await;
-    let error = state
-        .commit_approved_ontology_action_proposal(
-            &executing,
-            approval.id,
-            artifact.clone(),
-            proposal_details.clone(),
-            result.clone(),
-        )
-        .await
-        .expect_err("terminal workflow run must block proposal commit");
-    assert!(error.execution_outcome_known);
-    assert!(error.message.contains("workflow run is not active"));
-    set_harness_workflow_run_status(state, &grant, "running").await;
-    set_harness_workflow_step_status(state, &grant, "canceled").await;
-    let error = state
-        .commit_approved_ontology_action_proposal(
-            &executing,
-            approval.id,
-            artifact.clone(),
-            proposal_details.clone(),
-            result.clone(),
-        )
-        .await
-        .expect_err("terminal workflow step must block proposal commit");
-    assert!(error.execution_outcome_known);
-    assert!(error.message.contains("workflow step run is terminal"));
-    set_harness_workflow_step_status(state, &grant, "running").await;
-    assert!(
-        state
-            .list_artifacts(session.id)
-            .await
-            .expect("artifacts after terminal workflow denials")
-            .iter()
-            .all(|stored| stored.id != artifact.id)
-    );
-    assert_eq!(
-        state
-            .get_tool_call(tool_call.id)
-            .await
-            .expect("waiting ontology action after terminal workflow denials")
-            .status,
-        "waiting_approval"
-    );
-    if let StoreBackend::Postgres(pool) = &state.store {
-        let mut invocation_lock = pool.begin().await.expect("begin invocation lock");
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
-        )
-        .bind(state.tenant_id)
-        .bind(session.id)
-        .execute(&mut *invocation_lock)
-        .await
-        .expect("lock session in invocation order");
-        let commit_state = state.clone();
-        let commit_job = executing.clone();
-        let commit_artifact = artifact.clone();
-        let commit_details = proposal_details.clone();
-        let commit_result = result.clone();
-        let commit = tokio::spawn(async move {
-            commit_state
-                .commit_approved_ontology_action_proposal(
-                    &commit_job,
-                    approval.id,
-                    commit_artifact,
-                    commit_details,
-                    commit_result,
-                )
-                .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM task_grants WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(state.tenant_id)
-        .bind(grant.id)
-        .fetch_one(&mut *invocation_lock)
-        .await
-        .expect("session-first invocation lock order must not deadlock with proposal commit");
-        invocation_lock
-            .commit()
-            .await
-            .expect("release invocation locks");
-        tokio::time::timeout(std::time::Duration::from_secs(10), commit)
-            .await
-            .expect("proposal commit must not hang behind invocation locks")
-            .expect("proposal commit task")
-            .expect("commit approved ontology proposal");
-    } else {
-        state
-            .commit_approved_ontology_action_proposal(
-                &executing,
-                approval.id,
-                artifact.clone(),
-                proposal_details.clone(),
-                result.clone(),
-            )
-            .await
-            .expect("commit approved ontology proposal");
-    }
-
-    let completed = state
-        .get_tool_call(tool_call.id)
-        .await
-        .expect("completed ontology action");
-    assert_eq!(completed.status, "completed");
-    assert_eq!(completed.result, Some(result.clone()));
-    assert!(
-        state
-            .list_artifacts(session.id)
-            .await
-            .expect("ontology proposal artifacts")
-            .iter()
-            .any(|stored| stored.id == artifact.id)
-    );
-    let events = state
-        .list_events(session.id)
-        .await
-        .expect("proposal events");
-    assert!(events.iter().any(|event| {
-        event.event_type == "ontology_action.proposal_created"
-            && event.payload["artifact_id"] == json!(artifact.id)
-    }));
-    assert!(events.iter().any(|event| {
-        event.event_type == "tool.result"
-            && event.payload["execution_job_id"] == json!(executing.id)
-            && event.payload["content"]["approval"] == json!("approved")
-    }));
-    let audits = state
-        .list_audit_logs(Some(session.id))
-        .await
-        .expect("proposal audits");
-    assert!(audits.iter().any(|audit| {
-        audit.action == "tool.completed" && audit.details["approval_id"] == json!(approval.id)
-    }));
-
-    state
-        .execution_queue
-        .mark_outcome_unknown_started(
-            executing.id,
-            "ontology-proposal-worker",
-            executing.claim_generation,
-            "simulate lost claim before retry",
-        )
-        .await
-        .expect("move claim out of executing state");
-    let error = state
-        .commit_approved_ontology_action_proposal(
-            &executing,
-            approval.id,
-            artifact,
-            proposal_details,
-            result,
-        )
-        .await
-        .expect_err("lost pre-commit claim must not be ambiguous");
-    assert!(error.execution_retry_safe);
-    assert!(!error.execution_outcome_known);
-}
-
-#[tokio::test]
-async fn approved_ontology_proposal_commits_as_one_memory_record_set() {
-    let (state, session) = harness_test_session().await;
-    assert_approved_ontology_proposal_commits_as_one_record_set(&state, &session).await;
-}
-
-#[tokio::test]
-#[ignore = "requires MANDOFORGE_TEST_POSTGRES_URL"]
-async fn approved_ontology_proposal_commits_as_one_postgres_record_set() {
-    let (state, session) = postgres_harness_test_session().await;
-    assert_approved_ontology_proposal_commits_as_one_record_set(&state, &session).await;
 }
 
 async fn record_legacy_expiry_evidence(state: &AppState, approval: &Approval) {
@@ -1008,7 +632,7 @@ async fn complete_task_is_explicit_validated_and_terminal() {
 #[tokio::test]
 async fn complete_task_defers_while_durable_actions_are_unresolved() {
     let (state, session) = harness_test_session().await;
-    let tool_call = waiting_ontology_action_call(session.id);
+    let tool_call = waiting_approval_tool_call(session.id);
     let tool_call = state
         .insert_tool_call(tool_call)
         .await
@@ -1058,7 +682,7 @@ async fn complete_task_defers_while_durable_actions_are_unresolved() {
 async fn expired_approval_resolves_waiting_tool_before_completion() {
     let (state, session) = harness_test_session().await;
     let tool_call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .expect("waiting tool call");
     let approval = state
@@ -1103,7 +727,7 @@ async fn expired_approval_resolves_waiting_tool_before_completion() {
 async fn due_run_repairs_legacy_expiry_without_duplicate_evidence() {
     let (state, session) = harness_test_session().await;
     let tool_call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .expect("waiting tool call");
     let approval = state
@@ -1176,7 +800,7 @@ async fn completion_and_tool_invocation_start_are_session_atomic() {
         .await
         .expect("agent version");
     let grant = persisted_harness_task_grant(&state, &session).await;
-    let mut running_call = waiting_ontology_action_call(session.id);
+    let mut running_call = waiting_approval_tool_call(session.id);
     running_call.event_id = Some(Uuid::new_v4());
     running_call.tool_name = "file.read".to_string();
     running_call.task_grant_id = Some(grant.id);
@@ -1248,7 +872,7 @@ async fn assert_terminal_workflow_blocks_tool_invocation_start(
         .expect("agent version");
     let grant = persisted_harness_task_grant(state, session).await;
     let candidate = || {
-        let mut tool_call = waiting_ontology_action_call(session.id);
+        let mut tool_call = waiting_approval_tool_call(session.id);
         tool_call.event_id = Some(Uuid::new_v4());
         tool_call.task_grant_id = Some(grant.id);
         tool_call.status = "running".to_string();
@@ -1380,7 +1004,7 @@ async fn deferred_context_refresh_survives_consumed_user_message() {
 }
 
 async fn assert_tool_result_publishes_after_terminal_status(state: &AppState, session: &Session) {
-    let mut running_call = waiting_ontology_action_call(session.id);
+    let mut running_call = waiting_approval_tool_call(session.id);
     running_call.status = "running".to_string();
     running_call.started_at = Some(Utc::now());
     let tool_call = state
@@ -1428,7 +1052,7 @@ async fn assert_tool_result_publishes_after_terminal_status(state: &AppState, se
 
 async fn assert_decline_publishes_after_resolved_state(state: &AppState, session: &Session) {
     let tool_call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .expect("waiting tool call");
     let approval = state
@@ -1479,7 +1103,7 @@ async fn assert_decline_publishes_after_resolved_state(state: &AppState, session
 
 async fn assert_concurrent_approval_decision_has_one_winner(state: &AppState, session: &Session) {
     let tool_call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .expect("waiting tool call");
     let approval = state
@@ -1522,7 +1146,7 @@ async fn assert_concurrent_approval_decision_has_one_winner(state: &AppState, se
 }
 
 async fn assert_approval_modification_is_atomic_with_decision(state: &AppState, session: &Session) {
-    let mut tool_call = waiting_ontology_action_call(session.id);
+    let mut tool_call = waiting_approval_tool_call(session.id);
     tool_call.tool_name = "file.write".to_string();
     tool_call.args = json!({"path": "before.md", "content": "before"});
     let tool_call = state
@@ -1569,7 +1193,7 @@ async fn assert_approval_modification_is_atomic_with_decision(state: &AppState, 
 
 async fn assert_expiry_losing_a_decision_race_is_a_noop(state: &AppState, session: &Session) {
     let tool_call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .expect("waiting tool call");
     let approval = state
@@ -1612,7 +1236,7 @@ async fn atomic_runtime_transitions_publish_only_after_commit() {
 async fn idempotent_decline_replay_does_not_publish_again() {
     let (state, session) = harness_test_session().await;
     let tool_call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .expect("waiting tool call");
     let approval = state
@@ -1651,7 +1275,7 @@ async fn postgres_completion_and_tool_invocation_start_are_session_atomic() {
         .agent_version_for_session(session.id)
         .await
         .expect("agent version");
-    let mut running_call = waiting_ontology_action_call(session.id);
+    let mut running_call = waiting_approval_tool_call(session.id);
     running_call.event_id = Some(Uuid::new_v4());
     running_call.tool_name = "file.read".to_string();
     running_call.status = "running".to_string();
@@ -1738,7 +1362,7 @@ async fn postgres_runtime_transitions_publish_only_after_commit() {
 async fn postgres_due_run_repairs_legacy_expiry_without_duplicate_evidence() {
     let (state, session) = postgres_harness_test_session().await;
     let tool_call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .expect("waiting tool call");
     let approval = state
@@ -1922,7 +1546,7 @@ async fn assert_context_reads_are_session_scoped(state: &AppState, session: &Ses
     let mut job_ids = Vec::new();
     for target in [session, &other] {
         let call = state
-            .insert_tool_call(waiting_ontology_action_call(target.id))
+            .insert_tool_call(waiting_approval_tool_call(target.id))
             .await
             .unwrap();
         let approval = state
@@ -2847,7 +2471,7 @@ async fn assert_pending_approval_preserves_the_queued_model_window(
     session: &Session,
 ) {
     let call = state
-        .insert_tool_call(waiting_ontology_action_call(session.id))
+        .insert_tool_call(waiting_approval_tool_call(session.id))
         .await
         .unwrap();
     let approval = state

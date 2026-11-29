@@ -1788,10 +1788,10 @@ artifact_issue() {
         and ((.evidence_archive.uri // "") | test("(^|[./:_-])(whiskey|pilot|mock|example|sample|demo|local|localhost|sandbox-only)([./:_-]|$)") | not)
         and ((.evidence_archive.digest // "") | test("^(sha256:)?[A-Fa-f0-9]{64}$"))
         and ((.evidence_archive.retention_policy // "") | length > 0)
-        and ((.lane_count // 0) == 9)
+        and ((.lane_count // 0) == 8)
         and ((.ready_lane_count // 0) == (.lane_count // -1))
         and ((.blocked_lane_count // 1) == 0)
-        and ((.lanes // []) | length == 9)
+        and ((.lanes // []) | length == 8)
         and all(.lanes[]?; (.status // "") == "ready" and (.current_evidence_class // "") == "customer_grade")
       ' "$path" >/dev/null || {
         printf '%s does not prove enterprise product completion readiness' "$relative_path"
@@ -1811,9 +1811,9 @@ artifact_issue() {
         and ((.evidence_archive.uri // "") | test("(^|[./:_-])(whiskey|pilot|mock|example|sample|demo|local|localhost|sandbox-only)([./:_-]|$)") | not)
         and ((.evidence_archive.digest // "") | test("^(sha256:)?[A-Fa-f0-9]{64}$"))
         and ((.evidence_archive.retention_policy // "") | length > 0)
-        and ((.required_lanes // []) | length == 9)
-        and ((.ready_lanes // []) | length == 9)
-        and ((.lane_results // []) | length == 10)
+        and ((.required_lanes // []) | length == 8)
+        and ((.ready_lanes // []) | length == 8)
+        and ((.lane_results // []) | length == 8)
         and ((.blocked_lanes // []) | length == 0)
         and (def lane_ready($lane; $source):
           any(.lane_results[]?;
@@ -1827,8 +1827,6 @@ artifact_issue() {
           and lane_ready("runtime-production"; "runtime-production-readiness-gate")
           and lane_ready("remote-computer-multinode"; "remote-computer-production-state-gate")
           and lane_ready("live-connector-production"; "live-connector-production-semantics-gate")
-          and lane_ready("ontology-engine"; "ontology-engine-production-gate")
-          and lane_ready("ontology-release-workflow-trigger"; "ontology-release-workflow-trigger-gate")
           and lane_ready("workflowpack-enterprise-lifecycle"; "workflowpack-enterprise-lifecycle-gate")
           and lane_ready("enterprise-security-admin"; "enterprise-security-production-controls-gate")
           and lane_ready("observability-ops"; "observability-ops-production-gate")
@@ -1871,41 +1869,6 @@ artifact_issue() {
         printf '%s rejected by runtime production readiness gate: %s' "$relative_path" "$(printf '%s' "$gate_output" | tr '\n' ' ' | cut -c1-500)"
         return 0
       fi
-      ;;
-    ontology-engine-production/summary.json)
-      local gate_output
-      if ! gate_output="$(env EVIDENCE_DIR="$root/.ontology-engine-production-gate" ONTOLOGY_ENGINE_PRODUCTION_EVIDENCE_FILE="$path" scripts/ontology-engine-production-gate.sh 2>&1)"; then
-        printf '%s rejected by ontology engine production gate: %s' "$relative_path" "$(printf '%s' "$gate_output" | tr '\n' ' ' | cut -c1-500)"
-        return 0
-      fi
-      ;;
-    ontology-release-workflow-trigger/summary.json)
-      jq -e '
-        .status == "ready"
-        and (.evidence_class // .required_evidence_class // "") == "customer_grade"
-        and ((.target.environment // "") == "production")
-        and ((.target.id // .target.deployment_id // .target.cluster_id // "") | length > 0)
-        and ((.audit_id // .audit_log_id // .trace_id // .run_id // "") | length > 0)
-        and ((.checked_at // .validated_at // .completed_at // .timestamp // "") | length > 0)
-        and ((.support_owner // .workflow_owner // .oncall_owner // "") | length > 0)
-        and ((.evidence_archive.immutable // .archive.immutable // false) == true)
-        and ((.evidence_archive.uri // .archive.uri // "") | length > 0)
-        and ((.evidence_archive.digest // .archive.digest // "") | length > 0)
-        and ((.evidence_archive.retention_policy // .archive.retention_policy // "") | length > 0)
-        and ((.domain_scope // "") | length > 0)
-        and ((.workflow_definition_id // "") | length > 0)
-        and ((.workflow_run_id // "") | length > 0)
-        and ((.ontology_release_id // "") | length > 0)
-        and (.checks.release_promoted == true)
-        and (.checks.workflow_trigger_reported == true)
-        and (.checks.workflow_run_queued == true)
-        and (.checks.audit_log_recorded == true)
-        and (.checks.scheduler_drain_exposed == true)
-        and (.checks.readiness_reflected == true)
-      ' "$path" >/dev/null || {
-        printf '%s is incomplete' "$relative_path"
-        return 0
-      }
       ;;
   esac
 }
@@ -2267,8 +2230,6 @@ verify_semantic_artifacts() {
     live-connector-production-semantics/lark-native/summary.json
     live-connector-production-semantics/feishu-native/summary.json
     runtime-production-recovery-evidence.json
-    ontology-engine-production/summary.json
-    ontology-release-workflow-trigger/summary.json
     api-enterprise-product-readiness.json
     enterprise-product-readiness-gate/api-enterprise-product-readiness.json
     enterprise-product-completion-contract-gate/checklist.json
@@ -3449,7 +3410,7 @@ JSON
   "status": "ready",
   "evidence_class": "customer_grade",
   "required_evidence_class": "customer_grade",
-  "source": "ontology-release-workflow-trigger-gate",
+  "source": "product-surfaces-production-gate",
   "blocked_count": 0,
   "target": {
     "id": "product-surfaces-prod-1",
@@ -3496,8 +3457,8 @@ JSON
       "live_api_readback": true,
       "authorization_boundaries_checked": true,
       "no_fake_completion_state": true,
-      "features": ["workflow_packs", "ontology_builder", "connector_mapping", "eval_gates", "release_gates"],
-      "routes": [{"method": "GET", "path": "/api/ontology/engine-readiness", "status": 200, "schema_checked": true}]
+      "features": ["workflow_packs", "connector_mapping", "eval_gates", "release_gates"],
+      "routes": [{"method": "GET", "path": "/api/semantic-graph", "status": 200, "schema_checked": true}]
     },
     {
       "id": "ops-console",
@@ -3608,110 +3569,11 @@ JSON
   },
   "correlation": {"status": "ready", "fields": ["tenant_id", "session_id", "workflow_run_id", "tool_call_id", "worker_id", "connector_id", "provider_id"]},
   "alerts": {"status": "ready", "delivery_tested": true, "coverage": ["failed_jobs", "stale_leases", "delivery_failures", "connector_degradation", "provider_degradation", "budget_breach", "queue_backlog"]},
-  "versions": {"status": "ready", "visible": ["deployment", "migration", "workflow_pack", "ontology", "connector"]},
+  "versions": {"status": "ready", "visible": ["deployment", "migration", "workflow_pack", "connector"]},
   "incident_timeline": {"status": "ready", "audit_captured": true},
   "manual_repair": {"status": "ready", "actions_audited": true, "replay_tested": true},
   "slos": {"status": "ready", "coverage": ["runtime", "connector", "worker", "approval", "remote_computer"]},
   "runbooks": {"status": "ready", "rehearsed": true, "owner_acknowledged": true}
-}
-JSON
-  mkdir -p "$tmpdir/evidence/ontology-release-workflow-trigger"
-  mkdir -p "$tmpdir/evidence/ontology-engine-production"
-  cat >"$tmpdir/evidence/ontology-engine-production/summary.json" <<'JSON'
-{
-  "status": "ready",
-  "evidence_class": "customer_grade",
-  "target": {
-    "id": "ontology-engine-prod-1",
-    "kind": "production_ontology_engine",
-    "environment": "production"
-  },
-  "registry_version": "ontology-registry-2026.06.29",
-  "registry": {
-    "status": "ready",
-    "version": "ontology-registry-2026.06.29",
-    "core_version": "core-2026.06.29",
-    "domain_versions": ["commerce-2026.06.29"]
-  },
-  "audit_id": "ontology-engine-audit-1",
-  "checked_at": "1970-01-01T00:00:00Z",
-  "support_owner": "ontology-oncall",
-  "evidence_archive": {
-    "uri": "s3://mandoforge-prod-evidence/ontology-engine",
-    "immutable": true,
-    "digest": "sha256:ontology-engine",
-    "retention_policy": "seven-years"
-  },
-  "migrations": {
-    "status": "ready",
-    "promote_tested": true,
-    "rollback_tested": true,
-    "forward_migration_tested": true,
-    "migration_policy_present": true
-  },
-  "relation_constraints": {
-    "status": "ready",
-    "enforced_before_policy": true,
-    "coverage": ["object_type", "link_type", "cardinality", "domain_scope"]
-  },
-  "conflict_trust": {
-    "status": "ready",
-    "conflict_policy_tested": true,
-    "contradiction_blocks_high_risk": true,
-    "stale_fact_blocks_high_risk": true,
-    "trust_downgrade_blocks_high_risk": true
-  },
-  "builder_approvals": {
-    "status": "ready",
-    "reviewable_proposals": true,
-    "approved_changes_audited": true
-  },
-  "context_packets": {
-    "status": "ready",
-    "source_refs_rendered": true,
-    "ontology_version_rendered": true,
-    "relation_expansion_rendered": true,
-    "trust_freshness_gates_enforced": true
-  },
-  "runtime_enforcement": {
-    "status": "ready",
-    "policy_precheck_uses_constraints": true
-  }
-}
-JSON
-  cat >"$tmpdir/evidence/ontology-release-workflow-trigger/summary.json" <<'JSON'
-{
-  "status": "ready",
-  "evidence_class": "customer_grade",
-  "required_evidence_class": "customer_grade",
-  "source": "ontology-release-workflow-trigger-gate",
-  "blocked_count": 0,
-  "target": {
-    "id": "ontology-trigger-prod-1",
-    "kind": "production_ontology_workflow_trigger",
-    "environment": "production"
-  },
-  "audit_id": "ontology-trigger-audit-1",
-  "checked_at": "1970-01-01T00:00:00Z",
-  "support_owner": "ontology-oncall",
-  "evidence_archive": {
-    "uri": "s3://mandoforge-prod-evidence/ontology-trigger",
-    "immutable": true,
-    "digest": "sha256:ontology-trigger",
-    "retention_policy": "seven-years"
-  },
-  "domain_scope": "commerce",
-  "workflow_definition_id": "workflow-definition-prod-1",
-  "workflow_run_id": "workflow-run-prod-1",
-  "ontology_release_id": "ontology-release-prod-1",
-  "checks": {
-    "release_promoted": true,
-    "workflow_trigger_reported": true,
-    "workflow_run_queued": true,
-    "audit_log_recorded": true,
-    "scheduler_drain_exposed": true,
-    "readiness_reflected": true
-  }
 }
 JSON
   mkdir -p "$tmpdir/evidence/enterprise-product-completion-contract-gate" "$tmpdir/evidence/enterprise-product-readiness-gate"
@@ -3720,7 +3582,6 @@ JSON
     "$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/runtime-production" \
     "$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/remote-computer-multinode" \
     "$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/live-connector-production" \
-    "$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/ontology-engine" \
     "$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle" \
     "$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/enterprise-security-admin" \
     "$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/observability-ops" \
@@ -3736,9 +3597,6 @@ JSON
 JSON
   cat >"$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/live-connector-production/summary.json" <<'JSON'
 {"source":"live-connector-production-semantics-gate","required_evidence_class":"customer_grade","status":"ready","blocked_count":0,"connector_count":11,"source_evidence_dir":"live-connector-production-semantics"}
-JSON
-  cat >"$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/ontology-engine/summary.json" <<'JSON'
-{"source":"ontology-engine-production-gate","required_evidence_class":"customer_grade","status":"ready","blocked_count":0,"ontology_engine_evidence_file":"ontology-engine-production/summary.json"}
 JSON
   cat >"$tmpdir/evidence/enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/summary.json" <<'JSON'
 {"source":"workflowpack-enterprise-lifecycle-gate","required_evidence_class":"customer_grade","status":"ready","blocked_count":0,"workflowpack_enterprise_lifecycle_evidence_file":"workflowpack-enterprise-lifecycle/summary.json"}
@@ -3764,15 +3622,14 @@ JSON
     "retention_policy": "p1y",
     "immutable": true
   },
-  "lane_count": 9,
-  "ready_lane_count": 9,
+  "lane_count": 8,
+  "ready_lane_count": 8,
   "blocked_lane_count": 0,
   "lanes": [
     {"id": "production-deployment-safety", "status": "ready", "current_evidence_class": "customer_grade"},
     {"id": "runtime-production", "status": "ready", "current_evidence_class": "customer_grade"},
     {"id": "remote-computer-multinode", "status": "ready", "current_evidence_class": "customer_grade"},
     {"id": "live-connector-production", "status": "ready", "current_evidence_class": "customer_grade"},
-    {"id": "ontology-engine", "status": "ready", "current_evidence_class": "customer_grade"},
     {"id": "workflowpack-enterprise-lifecycle", "status": "ready", "current_evidence_class": "customer_grade"},
     {"id": "enterprise-security-admin", "status": "ready", "current_evidence_class": "customer_grade"},
     {"id": "observability-ops", "status": "ready", "current_evidence_class": "customer_grade"},
@@ -3792,7 +3649,6 @@ JSON
     "runtime-production",
     "remote-computer-multinode",
     "live-connector-production",
-    "ontology-engine",
     "workflowpack-enterprise-lifecycle",
     "enterprise-security-admin",
     "observability-ops",
@@ -3803,7 +3659,6 @@ JSON
     "runtime-production",
     "remote-computer-multinode",
     "live-connector-production",
-    "ontology-engine",
     "workflowpack-enterprise-lifecycle",
     "enterprise-security-admin",
     "observability-ops",
@@ -3815,8 +3670,6 @@ JSON
     {"lane": "runtime-production", "expected_source": "runtime-production-readiness-gate", "status": "ready", "summary_path": "enterprise-product-completion-contract-gate/lane-gates/runtime-production/summary.json", "issue": null},
     {"lane": "remote-computer-multinode", "expected_source": "remote-computer-production-state-gate", "status": "ready", "summary_path": "enterprise-product-completion-contract-gate/lane-gates/remote-computer-multinode/summary.json", "issue": null},
     {"lane": "live-connector-production", "expected_source": "live-connector-production-semantics-gate", "status": "ready", "summary_path": "enterprise-product-completion-contract-gate/lane-gates/live-connector-production/summary.json", "issue": null},
-    {"lane": "ontology-engine", "expected_source": "ontology-engine-production-gate", "status": "ready", "summary_path": "enterprise-product-completion-contract-gate/lane-gates/ontology-engine/summary.json", "issue": null},
-    {"lane": "ontology-release-workflow-trigger", "expected_source": "ontology-release-workflow-trigger-gate", "status": "ready", "summary_path": "ontology-release-workflow-trigger/summary.json", "issue": null},
     {"lane": "workflowpack-enterprise-lifecycle", "expected_source": "workflowpack-enterprise-lifecycle-gate", "status": "ready", "summary_path": "enterprise-product-completion-contract-gate/lane-gates/workflowpack-enterprise-lifecycle/summary.json", "issue": null},
     {"lane": "enterprise-security-admin", "expected_source": "enterprise-security-production-controls-gate", "status": "ready", "summary_path": "enterprise-product-completion-contract-gate/lane-gates/enterprise-security-admin/summary.json", "issue": null},
     {"lane": "observability-ops", "expected_source": "observability-ops-production-gate", "status": "ready", "summary_path": "enterprise-product-completion-contract-gate/lane-gates/observability-ops/summary.json", "issue": null},

@@ -81,7 +81,7 @@ pub(crate) struct RenderedExecutionContext {
     pub(crate) context_packet_version: i64,
     pub(crate) task: Value,
     pub(crate) context_layers: Value,
-    pub(crate) ontology_scope: Value,
+    pub(crate) semantic_scope: Value,
     pub(crate) role: String,
     pub(crate) must_follow: Vec<String>,
     pub(crate) relevant_objects: Vec<RenderedSemanticObject>,
