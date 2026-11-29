@@ -73,6 +73,7 @@ mod mcp_gateway;
 mod native_connectors;
 mod observability;
 mod observability_runtime;
+mod pi_rpc_adapter;
 mod policy;
 mod policy_rollout_runtime;
 mod policy_runtime;
