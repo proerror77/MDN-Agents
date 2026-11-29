@@ -1,11 +1,13 @@
 use crate::api::{
-    EvalComparisonMatrix, EvalEvolveProposalInfo, RuntimeAdapterInfo, WorkflowDefinition,
-    WorkflowRun, WorkflowRunDelegationReadback, api_post, create_workflow_task_body,
+    EvalComparisonMatrix, EvalDatasetInfo, EvalEvolveProposalInfo, EvalRunInfo, RuntimeAdapterInfo,
+    WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_post,
+    create_workflow_task_body,
 };
 use crate::components::{ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows};
 use crate::state::{ConsoleData, UiLang};
 use crate::{board_column, is_active_status, label_or, short_id, status_tone};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
@@ -512,36 +514,107 @@ fn task_status_label(status: &str, lang: UiLang) -> &str {
     }
 }
 
+fn is_admin_auth_error(error: Option<&str>) -> bool {
+    error.is_some_and(|message| {
+        let trimmed = message.trim_start();
+        trimmed.starts_with("401:") || trimmed.starts_with("403:")
+    })
+}
+
+fn resolve_selected_option(selected: &str, options: &[String]) -> String {
+    if !selected.is_empty() && options.iter().any(|item| item == selected) {
+        selected.to_string()
+    } else {
+        options.first().cloned().unwrap_or_default()
+    }
+}
+
+fn resolve_preferred_option(
+    selected: &str,
+    preferred: &str,
+    fallback_index: usize,
+    options: &[String],
+) -> String {
+    if !selected.is_empty() && options.iter().any(|item| item == selected) {
+        selected.to_string()
+    } else if !preferred.is_empty() && options.iter().any(|item| item == preferred) {
+        preferred.to_string()
+    } else {
+        options
+            .get(fallback_index)
+            .or_else(|| options.first())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn proposal_can_verify(status: &str) -> bool {
+    matches!(status, "draft" | "rejected_by_gate")
+}
+
+fn proposal_can_reject(status: &str) -> bool {
+    status != "rejected"
+}
+
+fn eligible_candidate_runs<'a>(
+    runs: &'a [EvalRunInfo],
+    proposal: &EvalEvolveProposalInfo,
+) -> Vec<&'a EvalRunInfo> {
+    runs.iter()
+        .filter(|run| {
+            run.dataset_id == proposal.dataset_id
+                && run.agent_id == proposal.agent_id
+                && run.id != proposal.baseline_eval_run_id
+        })
+        .take(12)
+        .collect()
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct TaskEvalCaptureControlProps {
+    workflow_run_id: String,
+    lang: UiLang,
+}
+
 #[component]
-fn TaskResult(props: &TaskResultProps) -> Html {
-    let steps = crate::use_polling_dynamic::<Vec<Value>>(
-        "/api/workflow-runs/{id}/steps".replace("{id}", &props.run.id),
-        1_800,
-        true,
-    );
-    let delegation = crate::use_polling_dynamic::<WorkflowRunDelegationReadback>(
-        "/api/workflow-runs/{id}/delegation".replace("{id}", &props.run.id),
-        1_800,
-        true,
-    );
-    let cancelling = use_state(|| false);
-    let cancel_pending = use_mut_ref(|| false);
-    let cancel_feedback = use_state(String::new);
+fn TaskEvalCaptureControl(props: &TaskEvalCaptureControlProps) -> Html {
+    let lang = props.lang;
+    let polling_enabled = use_state(|| true);
+    let eval_datasets =
+        crate::use_polling::<Vec<EvalDatasetInfo>>("/api/eval/datasets", 10_000, *polling_enabled);
+    let admin_denied = is_admin_auth_error(eval_datasets.error.as_deref());
+    {
+        let polling_enabled = polling_enabled.clone();
+        use_effect_with(
+            (admin_denied, eval_datasets.updated_at_ms.to_bits()),
+            move |(denied, _)| {
+                if *denied {
+                    polling_enabled.set(false);
+                }
+                || ()
+            },
+        );
+    }
+
     let capture_dataset_id = use_state(String::new);
     let capturing = use_state(|| false);
     let capture_pending = use_mut_ref(|| false);
     let capture_feedback = use_state(String::new);
-    let effective_capture_dataset = if capture_dataset_id.is_empty() {
-        props
-            .data
-            .eval_datasets
-            .data
-            .first()
-            .map(|dataset| dataset.id.clone())
-            .unwrap_or_default()
-    } else {
-        (*capture_dataset_id).clone()
-    };
+    {
+        let capture_feedback = capture_feedback.clone();
+        use_effect_with(props.workflow_run_id.clone(), move |_| {
+            capture_feedback.set(String::new());
+            || ()
+        });
+    }
+
+    let dataset_options: Vec<String> = eval_datasets
+        .data
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let effective_capture_dataset = resolve_selected_option(&capture_dataset_id, &dataset_options);
+
     let on_capture_dataset = {
         let capture_dataset_id = capture_dataset_id.clone();
         Callback::from(move |event: Event| {
@@ -549,9 +622,8 @@ fn TaskResult(props: &TaskResultProps) -> Html {
         })
     };
     let on_capture_eval = {
-        let run_id = props.run.id.clone();
+        let run_id = props.workflow_run_id.clone();
         let dataset_id = effective_capture_dataset.clone();
-        let lang = props.lang;
         let capturing = capturing.clone();
         let capture_pending = capture_pending.clone();
         let capture_feedback = capture_feedback.clone();
@@ -592,6 +664,90 @@ fn TaskResult(props: &TaskResultProps) -> Html {
                 capturing.set(false);
             });
         })
+    };
+
+    if admin_denied {
+        let retry = {
+            let polling_enabled = polling_enabled.clone();
+            Callback::from(move |_| polling_enabled.set(true))
+        };
+        return html! {
+            <div class="row-actions">
+                <p role="status">
+                    { lang.text(
+                        "Admin permission is required to capture workflow trajectories into Eval datasets.",
+                        "将运行轨迹沉淀为评测数据集用例需要管理员（Admin）权限。",
+                    ) }
+                </p>
+                <button class="secondary" onclick={retry}>
+                    { lang.text("Retry", "重试") }
+                </button>
+            </div>
+        };
+    }
+
+    html! {
+        <div class="row-actions">
+            if let Some(error) = eval_datasets.error.as_ref() {
+                <p role="alert">{ error }</p>
+            }
+            <select
+                aria-label={lang.text("Eval dataset", "评测数据集")}
+                value={effective_capture_dataset.clone()}
+                onchange={on_capture_dataset}
+                disabled={*capturing || dataset_options.is_empty()}
+            >
+                if dataset_options.is_empty() {
+                    <option value="">{ lang.text("No eval datasets available", "暂无评测数据集") }</option>
+                } else {
+                    { for eval_datasets.data.iter().map(|dataset| html! {
+                        <option
+                            key={dataset.id.clone()}
+                            value={dataset.id.clone()}
+                            selected={dataset.id == effective_capture_dataset}
+                        >
+                            { label_or(&dataset.name, &dataset.id) }
+                        </option>
+                    }) }
+                }
+            </select>
+            <button
+                class="secondary"
+                disabled={*capturing || effective_capture_dataset.is_empty()}
+                onclick={on_capture_eval}
+            >
+                { if *capturing {
+                    lang.text("Capturing…", "采集中…")
+                } else {
+                    lang.text("Capture to Eval", "沉淀为评测用例")
+                } }
+            </button>
+            if !capture_feedback.is_empty() {
+                <p role="status" aria-live="polite">{ &*capture_feedback }</p>
+            }
+        </div>
+    }
+}
+
+#[component]
+fn TaskResult(props: &TaskResultProps) -> Html {
+    let steps = crate::use_polling_dynamic::<Vec<Value>>(
+        "/api/workflow-runs/{id}/steps".replace("{id}", &props.run.id),
+        1_800,
+        true,
+    );
+    let delegation = crate::use_polling_dynamic::<WorkflowRunDelegationReadback>(
+        "/api/workflow-runs/{id}/delegation".replace("{id}", &props.run.id),
+        1_800,
+        true,
+    );
+    let cancelling = use_state(|| false);
+    let cancel_pending = use_mut_ref(|| false);
+    let cancel_feedback = use_state(String::new);
+    let capture_open = use_state(|| false);
+    let toggle_capture = {
+        let capture_open = capture_open.clone();
+        Callback::from(move |_| capture_open.set(!*capture_open))
     };
 
     let run_terminal_or_cancelling = matches!(
@@ -774,41 +930,22 @@ fn TaskResult(props: &TaskResultProps) -> Html {
                         } }
                     </button>
                 }
-                if !props.data.eval_datasets.data.is_empty() {
-                    <select
-                        aria-label={props.lang.text("Eval dataset", "评测数据集")}
-                        value={effective_capture_dataset.clone()}
-                        onchange={on_capture_dataset}
-                        disabled={*capturing}
-                    >
-                        { for props.data.eval_datasets.data.iter().map(|dataset| html! {
-                            <option
-                                key={dataset.id.clone()}
-                                value={dataset.id.clone()}
-                                selected={dataset.id == effective_capture_dataset}
-                            >
-                                { label_or(&dataset.name, &dataset.id) }
-                            </option>
-                        }) }
-                    </select>
-                    <button
-                        class="secondary"
-                        disabled={*capturing || effective_capture_dataset.is_empty()}
-                        onclick={on_capture_eval}
-                    >
-                        { if *capturing {
-                            props.lang.text("Capturing…", "采集中…")
-                        } else {
-                            props.lang.text("Capture to Eval", "沉淀为评测用例")
-                        } }
-                    </button>
-                }
+                <button class="secondary" onclick={toggle_capture}>
+                    { if *capture_open {
+                        props.lang.text("Hide Eval Capture", "收起评测采集")
+                    } else {
+                        props.lang.text("Capture to Eval (Admin)", "沉淀为评测用例（管理员）")
+                    } }
+                </button>
             </div>
+            if *capture_open {
+                <TaskEvalCaptureControl
+                    workflow_run_id={props.run.id.clone()}
+                    lang={props.lang}
+                />
+            }
             if !cancel_feedback.is_empty() {
                 <p role="status" aria-live="polite">{ &*cancel_feedback }</p>
-            }
-            if !capture_feedback.is_empty() {
-                <p role="status" aria-live="polite">{ &*capture_feedback }</p>
             }
             if let Some(error) = steps.error.as_ref().or(delegation.error.as_ref()) {
                 <p role="alert">{ error }</p>
@@ -1076,66 +1213,87 @@ fn WorkflowTemplatesPanel(props: &RunsTasksDataProps) -> Html {
 #[component]
 fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
     let lang = props.lang;
+    let polling_enabled = use_state(|| true);
+    let eval_datasets =
+        crate::use_polling::<Vec<EvalDatasetInfo>>("/api/eval/datasets", 5_000, *polling_enabled);
+    let eval_runs =
+        crate::use_polling::<Vec<EvalRunInfo>>("/api/eval/runs", 5_000, *polling_enabled);
+    let eval_evolve_proposals = crate::use_polling::<Vec<EvalEvolveProposalInfo>>(
+        "/api/eval/evolve-proposals",
+        5_000,
+        *polling_enabled,
+    );
+    let admin_denied = is_admin_auth_error(eval_datasets.error.as_deref())
+        || is_admin_auth_error(eval_runs.error.as_deref())
+        || is_admin_auth_error(eval_evolve_proposals.error.as_deref());
+    {
+        let polling_enabled = polling_enabled.clone();
+        use_effect_with(
+            (
+                admin_denied,
+                eval_datasets.updated_at_ms.to_bits(),
+                eval_runs.updated_at_ms.to_bits(),
+                eval_evolve_proposals.updated_at_ms.to_bits(),
+            ),
+            move |(denied, _, _, _)| {
+                if *denied {
+                    polling_enabled.set(false);
+                }
+                || ()
+            },
+        );
+    }
+
     let dataset_id = use_state(String::new);
     let agent_id = use_state(String::new);
-    let adapter_a = use_state(|| "gemini".to_string());
-    let adapter_b = use_state(|| "pi".to_string());
+    let adapter_a = use_state(String::new);
+    let adapter_b = use_state(String::new);
     let comparing = use_state(|| false);
     let compare_pending = use_mut_ref(|| false);
     let compare_feedback = use_state(String::new);
     let comparison = use_state(|| None::<EvalComparisonMatrix>);
     let baseline_run_id = use_state(String::new);
-    let candidate_run_id = use_state(String::new);
+    let selected_candidates = use_state(BTreeMap::<String, String>::new);
     let proposal_busy = use_state(|| false);
     let proposal_pending = use_mut_ref(|| false);
     let proposal_feedback = use_state(String::new);
 
-    let effective_dataset = if dataset_id.is_empty() {
-        props
-            .data
-            .eval_datasets
-            .data
-            .first()
-            .map(|item| item.id.clone())
-            .unwrap_or_default()
-    } else {
-        (*dataset_id).clone()
-    };
-    let effective_agent = if agent_id.is_empty() {
-        props
-            .data
-            .agents
-            .data
-            .first()
-            .map(|item| item.id.clone())
-            .unwrap_or_default()
-    } else {
-        (*agent_id).clone()
-    };
-    let effective_baseline_run = if baseline_run_id.is_empty() {
-        props
-            .data
-            .eval_runs
-            .data
-            .first()
-            .map(|item| item.id.clone())
-            .unwrap_or_default()
-    } else {
-        (*baseline_run_id).clone()
-    };
-    let effective_candidate_run = if candidate_run_id.is_empty() {
-        props
-            .data
-            .eval_runs
-            .data
-            .iter()
-            .find(|item| item.id != effective_baseline_run)
-            .map(|item| item.id.clone())
-            .unwrap_or_default()
-    } else {
-        (*candidate_run_id).clone()
-    };
+    if admin_denied {
+        let retry = {
+            let polling_enabled = polling_enabled.clone();
+            Callback::from(move |_| polling_enabled.set(true))
+        };
+        return html! {
+            <div class="page-stack">
+                <Panel title={lang.text("Eval & Evolve (Admin Required)", "评测与演进（需要管理员权限）")}>
+                    <p role="status">
+                        { lang.text(
+                            "Admin permission is required to view and manage Eval datasets, multi-harness comparisons, and gate-verified Evolve proposals.",
+                            "查看与管理评测数据集、多 Harness 横向对比以及门禁验证 Evolve 提案需要管理员（Admin）权限。",
+                        ) }
+                    </p>
+                    <div>
+                        <button class="secondary" onclick={retry}>
+                            { lang.text("Retry", "重试") }
+                        </button>
+                    </div>
+                </Panel>
+            </div>
+        };
+    }
 
+    let dataset_options: Vec<String> = eval_datasets
+        .data
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let agent_options: Vec<String> = props
+        .data
+        .agents
+        .data
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
     let delegatable_adapters: Vec<String> = props
         .data
         .runtime_adapters
@@ -1144,12 +1302,25 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         .filter(|adapter| adapter.workflow_delegation_allowed)
         .map(|adapter| adapter.name.clone())
         .collect();
+    let visible_eval_runs: Vec<&EvalRunInfo> = eval_runs.data.iter().take(12).collect();
+    let baseline_run_options: Vec<String> = visible_eval_runs
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+
+    let effective_dataset = resolve_selected_option(&dataset_id, &dataset_options);
+    let effective_agent = resolve_selected_option(&agent_id, &agent_options);
+    let effective_adapter_a =
+        resolve_preferred_option(&adapter_a, "gemini", 0, &delegatable_adapters);
+    let effective_adapter_b =
+        resolve_preferred_option(&adapter_b, "pi", 1, &delegatable_adapters);
+    let effective_baseline_run = resolve_selected_option(&baseline_run_id, &baseline_run_options);
 
     let on_compare = {
         let effective_dataset = effective_dataset.clone();
         let effective_agent = effective_agent.clone();
-        let adapter_a = (*adapter_a).clone();
-        let adapter_b = (*adapter_b).clone();
+        let effective_adapter_a = effective_adapter_a.clone();
+        let effective_adapter_b = effective_adapter_b.clone();
         let comparing = comparing.clone();
         let compare_pending = compare_pending.clone();
         let compare_feedback = compare_feedback.clone();
@@ -1159,6 +1330,8 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
             if *compare_pending.borrow()
                 || effective_dataset.is_empty()
                 || effective_agent.is_empty()
+                || effective_adapter_a.is_empty()
+                || effective_adapter_b.is_empty()
             {
                 return;
             }
@@ -1173,13 +1346,13 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                 "candidates": [
                     {
                         "agent_id": effective_agent,
-                        "runtime_adapter": adapter_a,
-                        "label": format!("baseline:{adapter_a}"),
+                        "runtime_adapter": effective_adapter_a,
+                        "label": format!("baseline:{effective_adapter_a}"),
                     },
                     {
                         "agent_id": effective_agent,
-                        "runtime_adapter": adapter_b,
-                        "label": format!("candidate:{adapter_b}"),
+                        "runtime_adapter": effective_adapter_b,
+                        "label": format!("candidate:{effective_adapter_b}"),
                     }
                 ],
                 "min_score": 1.0
@@ -1197,9 +1370,10 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             .map(short_id)
                             .unwrap_or_else(|| "none (gate blocked)".to_string());
                         compare_feedback.set(format!(
-                            "{} {} · recommended={rec}",
+                            "{} {} · ds:{} · recommended={rec}",
                             lang.text("Comparison confirmed:", "API 已确认对比结果："),
-                            matrix.entries.len()
+                            matrix.entries.len(),
+                            short_id(&matrix.dataset_id),
                         ));
                         comparison.set(Some(matrix));
                     }
@@ -1256,12 +1430,8 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         })
     };
 
-    let eval_run_rows: Vec<(String, String, String)> = props
-        .data
-        .eval_runs
-        .data
+    let eval_run_rows: Vec<(String, String, String)> = visible_eval_runs
         .iter()
-        .take(12)
         .map(|run| {
             let adapter = run.details["runtime_adapter"]
                 .as_str()
@@ -1281,6 +1451,14 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         })
         .collect();
 
+    let comparison_dataset_label = comparison.as_ref().map(|matrix| {
+        eval_datasets
+            .data
+            .iter()
+            .find(|ds| ds.id == matrix.dataset_id)
+            .map(|ds| format!("{} ({})", label_or(&ds.name, &ds.id), short_id(&ds.id)))
+            .unwrap_or_else(|| short_id(&matrix.dataset_id))
+    });
     let matrix_rows: Vec<(String, String, String)> = comparison
         .as_ref()
         .map(|matrix| {
@@ -1305,11 +1483,17 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         })
         .unwrap_or_default();
 
+    let can_compare = !*comparing
+        && !effective_dataset.is_empty()
+        && !effective_agent.is_empty()
+        && !effective_adapter_a.is_empty()
+        && !effective_adapter_b.is_empty();
+
     html! {
         <div class="page-stack">
             <div class="page-grid">
                 <Panel title={lang.text("Multi-Harness Compare (AIP Evolve)", "多 Harness 横向对比（AIP Evolve）")}>
-                    if let Some(error) = props.data.eval_datasets.error.as_ref() {
+                    if let Some(error) = eval_datasets.error.as_ref() {
                         <p role="alert">{ error }</p>
                     }
                     <form class="form-stack" onsubmit={on_compare}>
@@ -1319,17 +1503,25 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             value={effective_dataset.clone()}
                             onchange={Callback::from({
                                 let dataset_id = dataset_id.clone();
+                                let comparison = comparison.clone();
+                                let compare_feedback = compare_feedback.clone();
                                 move |event: Event| {
                                     dataset_id.set(event.target_unchecked_into::<HtmlSelectElement>().value());
+                                    comparison.set(None);
+                                    compare_feedback.set(String::new());
                                 }
                             })}
-                            disabled={*comparing}
+                            disabled={*comparing || dataset_options.is_empty()}
                         >
-                            { for props.data.eval_datasets.data.iter().map(|ds| html! {
-                                <option key={ds.id.clone()} value={ds.id.clone()} selected={ds.id == effective_dataset}>
-                                    { label_or(&ds.name, &ds.id) }
-                                </option>
-                            }) }
+                            if dataset_options.is_empty() {
+                                <option value="">{ lang.text("No eval datasets", "暂无评测数据集") }</option>
+                            } else {
+                                { for eval_datasets.data.iter().map(|ds| html! {
+                                    <option key={ds.id.clone()} value={ds.id.clone()} selected={ds.id == effective_dataset}>
+                                        { label_or(&ds.name, &ds.id) }
+                                    </option>
+                                }) }
+                            }
                         </select>
                         <label for="eval-compare-agent">{ lang.text("Agent", "智能体") }</label>
                         <select
@@ -1337,55 +1529,76 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             value={effective_agent.clone()}
                             onchange={Callback::from({
                                 let agent_id = agent_id.clone();
+                                let comparison = comparison.clone();
+                                let compare_feedback = compare_feedback.clone();
                                 move |event: Event| {
                                     agent_id.set(event.target_unchecked_into::<HtmlSelectElement>().value());
+                                    comparison.set(None);
+                                    compare_feedback.set(String::new());
                                 }
                             })}
-                            disabled={*comparing}
+                            disabled={*comparing || agent_options.is_empty()}
                         >
-                            { for props.data.agents.data.iter().map(|agent| html! {
-                                <option key={agent.id.clone()} value={agent.id.clone()} selected={agent.id == effective_agent}>
-                                    { label_or(&agent.name, &agent.id) }
-                                </option>
-                            }) }
+                            if agent_options.is_empty() {
+                                <option value="">{ lang.text("No agents", "暂无智能体") }</option>
+                            } else {
+                                { for props.data.agents.data.iter().map(|agent| html! {
+                                    <option key={agent.id.clone()} value={agent.id.clone()} selected={agent.id == effective_agent}>
+                                        { label_or(&agent.name, &agent.id) }
+                                    </option>
+                                }) }
+                            }
                         </select>
                         <label for="eval-compare-a">{ lang.text("Baseline adapter", "基线适配器") }</label>
                         <select
                             id="eval-compare-a"
-                            value={(*adapter_a).clone()}
+                            value={effective_adapter_a.clone()}
                             onchange={Callback::from({
                                 let adapter_a = adapter_a.clone();
+                                let comparison = comparison.clone();
+                                let compare_feedback = compare_feedback.clone();
                                 move |event: Event| {
                                     adapter_a.set(event.target_unchecked_into::<HtmlSelectElement>().value());
+                                    comparison.set(None);
+                                    compare_feedback.set(String::new());
                                 }
                             })}
-                            disabled={*comparing}
+                            disabled={*comparing || delegatable_adapters.is_empty()}
                         >
-                            { for delegatable_adapters.iter().map(|name| html! {
-                                <option key={name.clone()} value={name.clone()} selected={name == &*adapter_a}>{ name }</option>
-                            }) }
+                            if delegatable_adapters.is_empty() {
+                                <option value="">{ lang.text("No delegatable adapters", "暂无可委派适配器") }</option>
+                            } else {
+                                { for delegatable_adapters.iter().map(|name| html! {
+                                    <option key={name.clone()} value={name.clone()} selected={name == &effective_adapter_a}>{ name }</option>
+                                }) }
+                            }
                         </select>
                         <label for="eval-compare-b">{ lang.text("Candidate adapter", "候选适配器") }</label>
                         <select
                             id="eval-compare-b"
-                            value={(*adapter_b).clone()}
+                            value={effective_adapter_b.clone()}
                             onchange={Callback::from({
                                 let adapter_b = adapter_b.clone();
+                                let comparison = comparison.clone();
+                                let compare_feedback = compare_feedback.clone();
                                 move |event: Event| {
                                     adapter_b.set(event.target_unchecked_into::<HtmlSelectElement>().value());
+                                    comparison.set(None);
+                                    compare_feedback.set(String::new());
                                 }
                             })}
-                            disabled={*comparing}
+                            disabled={*comparing || delegatable_adapters.is_empty()}
                         >
-                            { for delegatable_adapters.iter().map(|name| html! {
-                                <option key={name.clone()} value={name.clone()} selected={name == &*adapter_b}>{ name }</option>
-                            }) }
+                            if delegatable_adapters.is_empty() {
+                                <option value="">{ lang.text("No delegatable adapters", "暂无可委派适配器") }</option>
+                            } else {
+                                { for delegatable_adapters.iter().map(|name| html! {
+                                    <option key={name.clone()} value={name.clone()} selected={name == &effective_adapter_b}>{ name }</option>
+                                }) }
+                            }
                         </select>
                         <div>
-                            <button
-                                type="submit"
-                                disabled={*comparing || effective_dataset.is_empty() || effective_agent.is_empty()}
-                            >
+                            <button type="submit" disabled={!can_compare}>
                                 { if *comparing {
                                     lang.text("Comparing…", "对比中…")
                                 } else {
@@ -1393,15 +1606,22 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 } }
                             </button>
                         </div>
-                        <p role="status" aria-live="polite">{ &*compare_feedback }</p>
+                        if !compare_feedback.is_empty() {
+                            <p role="status" aria-live="polite">{ &*compare_feedback }</p>
+                        }
                     </form>
                     if !matrix_rows.is_empty() {
+                        if let Some(ds_label) = comparison_dataset_label.as_ref() {
+                            <p class="row-action-note">
+                                { format!("{} {ds_label}", lang.text("Comparison dataset:", "对比数据集：")) }
+                            </p>
+                        }
                         <Rows empty={lang.text("No comparison rows.", "暂无对比结果。")} rows={matrix_rows} />
                     }
                 </Panel>
 
                 <Panel title={lang.text("Recent Eval Runs", "最近评测记录")}>
-                    if let Some(error) = props.data.eval_runs.error.as_ref() {
+                    if let Some(error) = eval_runs.error.as_ref() {
                         <p role="alert">{ error }</p>
                     }
                     <div class="row-actions">
@@ -1414,13 +1634,17 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                     baseline_run_id.set(event.target_unchecked_into::<HtmlSelectElement>().value());
                                 }
                             })}
-                            disabled={*proposal_busy}
+                            disabled={*proposal_busy || baseline_run_options.is_empty()}
                         >
-                            { for props.data.eval_runs.data.iter().take(12).map(|run| html! {
-                                <option key={run.id.clone()} value={run.id.clone()} selected={run.id == effective_baseline_run}>
-                                    { format!("{} · {:.2}", short_id(&run.id), run.score.unwrap_or(0.0)) }
-                                </option>
-                            }) }
+                            if baseline_run_options.is_empty() {
+                                <option value="">{ lang.text("No eval runs", "暂无评测记录") }</option>
+                            } else {
+                                { for visible_eval_runs.iter().map(|run| html! {
+                                    <option key={run.id.clone()} value={run.id.clone()} selected={run.id == effective_baseline_run}>
+                                        { format!("{} · {:.2}", short_id(&run.id), run.score.unwrap_or(0.0)) }
+                                    </option>
+                                }) }
+                            }
                         </select>
                         <button
                             class="secondary"
@@ -1438,47 +1662,45 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
             </div>
 
             <Panel title={lang.text("Evolve Proposals (Gate-Verified)", "Evolve 改进提案（门禁验证闭环）")}>
-                if let Some(error) = props.data.eval_evolve_proposals.error.as_ref() {
+                if let Some(error) = eval_evolve_proposals.error.as_ref() {
                     <p role="alert">{ error }</p>
                 }
                 if !proposal_feedback.is_empty() {
                     <p role="status" aria-live="polite">{ &*proposal_feedback }</p>
                 }
-                <div class="row-actions">
-                    <label for="eval-verify-candidate">{ lang.text("Candidate eval run for verification", "用于验证的候选评测记录") }</label>
-                    <select
-                        id="eval-verify-candidate"
-                        value={effective_candidate_run.clone()}
-                        onchange={Callback::from({
-                            let candidate_run_id = candidate_run_id.clone();
-                            move |event: Event| {
-                                candidate_run_id.set(event.target_unchecked_into::<HtmlSelectElement>().value());
-                            }
-                        })}
-                        disabled={*proposal_busy}
-                    >
-                        { for props.data.eval_runs.data.iter().take(12).map(|run| html! {
-                            <option key={run.id.clone()} value={run.id.clone()} selected={run.id == effective_candidate_run}>
-                                { format!(
-                                    "{} · {} · {:.2}",
-                                    short_id(&run.id),
-                                    run.details["runtime_adapter"].as_str().unwrap_or("native"),
-                                    run.score.unwrap_or(0.0)
-                                ) }
-                            </option>
-                        }) }
-                    </select>
-                </div>
                 <div class="rows">
-                    { for props.data.eval_evolve_proposals.data.iter().take(12).map(|proposal| {
+                    { for eval_evolve_proposals.data.iter().take(12).map(|proposal| {
                         let change_count = proposal
                             .proposed_changes
                             .as_array()
                             .map(Vec::len)
                             .unwrap_or(0);
+                        let eligible_runs = eligible_candidate_runs(&eval_runs.data, proposal);
+                        let eligible_ids: Vec<String> = eligible_runs
+                            .iter()
+                            .map(|run| run.id.clone())
+                            .collect();
+                        let stored_candidate = selected_candidates
+                            .get(&proposal.id)
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        let effective_candidate =
+                            resolve_selected_option(stored_candidate, &eligible_ids);
+
+                        let on_select_candidate = {
+                            let proposal_id = proposal.id.clone();
+                            let selected_candidates = selected_candidates.clone();
+                            Callback::from(move |event: Event| {
+                                let value = event.target_unchecked_into::<HtmlSelectElement>().value();
+                                let mut next = (*selected_candidates).clone();
+                                next.insert(proposal_id.clone(), value);
+                                selected_candidates.set(next);
+                            })
+                        };
+
                         let proposal_id_verify = proposal.id.clone();
                         let proposal_id_reject = proposal.id.clone();
-                        let candidate_for_verify = effective_candidate_run.clone();
+                        let candidate_for_verify = effective_candidate.clone();
                         let on_verify = {
                             let proposal_busy = proposal_busy.clone();
                             let proposal_pending = proposal_pending.clone();
@@ -1560,41 +1782,68 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 });
                             })
                         };
-                        let can_act = proposal.status != "rejected";
+                        let can_verify = proposal_can_verify(&proposal.status);
+                        let can_reject = proposal_can_reject(&proposal.status);
                         html! {
                             <article class="row" key={proposal.id.clone()}>
                                 <div>
                                     <strong>{ format!("{} · {}", label_or(&proposal.title, "proposal"), short_id(&proposal.id)) }</strong>
                                     <span>{ format!(
-                                        "baseline:{} · changes:{change_count} · {}",
+                                        "ds:{} · baseline:{} · changes:{change_count} · {}",
+                                        short_id(&proposal.dataset_id),
                                         short_id(&proposal.baseline_eval_run_id),
                                         proposal.decision_reason.as_deref().unwrap_or(&proposal.summary)
                                     ) }</span>
                                 </div>
                                 <small>{ proposal.status.clone() }</small>
-                                if can_act {
+                                if can_verify || can_reject {
                                     <div class="row-actions">
-                                        <button
-                                            class="action-success"
-                                            disabled={*proposal_busy || effective_candidate_run.is_empty()}
-                                            onclick={on_verify}
-                                        >
-                                            { lang.text("Verify", "验证") }
-                                        </button>
-                                        <button
-                                            class="action-danger"
-                                            disabled={*proposal_busy}
-                                            onclick={on_reject}
-                                        >
-                                            { lang.text("Reject", "拒绝") }
-                                        </button>
+                                        if can_verify {
+                                            <select
+                                                aria-label={lang.text("Candidate eval run", "候选评测记录")}
+                                                value={effective_candidate.clone()}
+                                                onchange={on_select_candidate}
+                                                disabled={*proposal_busy || eligible_runs.is_empty()}
+                                            >
+                                                if eligible_runs.is_empty() {
+                                                    <option value="">{ lang.text("No matching candidate run", "无匹配候选评测") }</option>
+                                                } else {
+                                                    { for eligible_runs.iter().map(|run| html! {
+                                                        <option key={run.id.clone()} value={run.id.clone()} selected={run.id == effective_candidate}>
+                                                            { format!(
+                                                                "{} · {} · {:.2}",
+                                                                short_id(&run.id),
+                                                                run.details["runtime_adapter"].as_str().unwrap_or("native"),
+                                                                run.score.unwrap_or(0.0)
+                                                            ) }
+                                                        </option>
+                                                    }) }
+                                                }
+                                            </select>
+                                            <button
+                                                class="action-success"
+                                                disabled={*proposal_busy || effective_candidate.is_empty()}
+                                                onclick={on_verify}
+                                            >
+                                                { lang.text("Verify", "验证") }
+                                            </button>
+                                        }
+                                        if can_reject {
+                                            <button
+                                                class="action-danger"
+                                                disabled={*proposal_busy}
+                                                onclick={on_reject}
+                                            >
+                                                { lang.text("Reject", "拒绝") }
+                                            </button>
+                                        }
                                     </div>
                                 }
                             </article>
                         }
                     }) }
                 </div>
-                if props.data.eval_evolve_proposals.data.is_empty() {
+                if eval_evolve_proposals.data.is_empty() {
                     <p class="empty">{ lang.text("No Evolve proposals yet.", "暂无 Evolve 改进提案。") }</p>
                 }
             </Panel>
@@ -1695,5 +1944,73 @@ mod workflow_view_tests {
             "2026-11-29T17:00:00.000Z",
             "2026-11-29T17:00:00Z"
         ));
+    }
+
+    #[test]
+    fn eval_evolve_option_and_proposal_helpers_enforce_membership_and_boundaries() {
+        let options = vec!["ds-1".to_string(), "ds-2".to_string()];
+        assert_eq!(resolve_selected_option("ds-2", &options), "ds-2");
+        assert_eq!(resolve_selected_option("stale-id", &options), "ds-1");
+        assert_eq!(resolve_selected_option("", &options), "ds-1");
+        assert_eq!(resolve_selected_option("ds-1", &[]), "");
+
+        let adapters = vec!["claude_code".to_string(), "pi".to_string()];
+        assert_eq!(resolve_preferred_option("", "gemini", 0, &adapters), "claude_code");
+        assert_eq!(resolve_preferred_option("", "pi", 1, &adapters), "pi");
+        assert_eq!(resolve_preferred_option("stale", "pi", 0, &adapters), "pi");
+        assert_eq!(resolve_preferred_option("gemini", "gemini", 0, &[]), "");
+
+        assert!(is_admin_auth_error(Some("403: forbidden")));
+        assert!(is_admin_auth_error(Some("401: unauthorized")));
+        assert!(!is_admin_auth_error(Some("500: server error")));
+        assert!(!is_admin_auth_error(None));
+
+        assert!(proposal_can_verify("draft"));
+        assert!(proposal_can_verify("rejected_by_gate"));
+        assert!(!proposal_can_verify("verified"));
+        assert!(!proposal_can_verify("rejected"));
+
+        assert!(proposal_can_reject("draft"));
+        assert!(proposal_can_reject("verified"));
+        assert!(proposal_can_reject("rejected_by_gate"));
+        assert!(!proposal_can_reject("rejected"));
+
+        let proposal = EvalEvolveProposalInfo {
+            id: "prop-1".to_string(),
+            dataset_id: "ds-1".to_string(),
+            baseline_eval_run_id: "run-base".to_string(),
+            agent_id: "agent-a".to_string(),
+            status: "draft".to_string(),
+            ..Default::default()
+        };
+        let runs = vec![
+            EvalRunInfo {
+                id: "run-base".to_string(),
+                dataset_id: "ds-1".to_string(),
+                agent_id: "agent-a".to_string(),
+                ..Default::default()
+            },
+            EvalRunInfo {
+                id: "run-other-ds".to_string(),
+                dataset_id: "ds-2".to_string(),
+                agent_id: "agent-a".to_string(),
+                ..Default::default()
+            },
+            EvalRunInfo {
+                id: "run-other-agent".to_string(),
+                dataset_id: "ds-1".to_string(),
+                agent_id: "agent-b".to_string(),
+                ..Default::default()
+            },
+            EvalRunInfo {
+                id: "run-valid".to_string(),
+                dataset_id: "ds-1".to_string(),
+                agent_id: "agent-a".to_string(),
+                ..Default::default()
+            },
+        ];
+        let eligible = eligible_candidate_runs(&runs, &proposal);
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].id, "run-valid");
     }
 }

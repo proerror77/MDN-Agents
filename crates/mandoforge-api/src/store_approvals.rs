@@ -318,6 +318,50 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn list_approvals_for_sessions(
+        &self,
+        session_ids: &[Uuid],
+    ) -> Result<Vec<Approval>, AppError> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let allowed: std::collections::HashSet<Uuid> =
+                    session_ids.iter().copied().collect();
+                let mut approvals: Vec<Approval> = inner
+                    .read()
+                    .await
+                    .approvals
+                    .values()
+                    .filter(|approval| allowed.contains(&approval.session_id))
+                    .cloned()
+                    .collect();
+                approvals.sort_by(|left, right| {
+                    right
+                        .created_at
+                        .cmp(&left.created_at)
+                        .then_with(|| right.id.cmp(&left.id))
+                });
+                Ok(approvals)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, tool_call_id, action, risk_level, reason, evidence, decision_payload, status, expires_at, created_at, decided_at
+                     FROM approvals
+                     WHERE tenant_id = $1
+                       AND session_id = ANY($2)
+                     ORDER BY created_at DESC, id DESC",
+                )
+                .bind(self.current_tenant_id())
+                .bind(session_ids)
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(approval_from_row).collect()
+            }
+        }
+    }
+
     pub(crate) async fn list_approvals_for_due_run(&self) -> Result<Vec<Approval>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {

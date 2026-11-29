@@ -80,21 +80,6 @@ fn App() -> Html {
                 View::Agents | View::Board | View::Workflows | View::Deploy
             ),
         ),
-        eval_datasets: use_polling::<Vec<EvalDatasetInfo>>(
-            "/api/eval/datasets",
-            5_000,
-            matches!(current_view, View::Workflows | View::Deploy),
-        ),
-        eval_runs: use_polling::<Vec<EvalRunInfo>>(
-            "/api/eval/runs",
-            5_000,
-            matches!(current_view, View::Workflows | View::Deploy),
-        ),
-        eval_evolve_proposals: use_polling::<Vec<EvalEvolveProposalInfo>>(
-            "/api/eval/evolve-proposals",
-            5_000,
-            matches!(current_view, View::Workflows | View::Deploy),
-        ),
         task_board: use_polling::<TaskBoardSnapshot>("/api/task-board", 1_500, poll_runs_tasks),
         work_items: use_polling::<Vec<WorkItem>>("/api/work-items", 3_000, poll_runs_detail),
         manager_plans: use_polling::<Vec<Value>>(
@@ -792,7 +777,7 @@ struct PollControl {
 }
 
 #[hook]
-fn use_polling<T>(path: &'static str, interval_ms: u32, enabled: bool) -> ApiState<T>
+pub(crate) fn use_polling<T>(path: &'static str, interval_ms: u32, enabled: bool) -> ApiState<T>
 where
     T: Clone + Default + PartialEq + for<'de> serde::Deserialize<'de> + 'static,
 {

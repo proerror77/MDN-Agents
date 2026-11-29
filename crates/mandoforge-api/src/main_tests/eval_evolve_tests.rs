@@ -874,6 +874,19 @@ async fn postgres_eval_evolve_proposals_enforce_tenant_rls_and_trajectory_compar
     assert_eq!(verify_status, StatusCode::OK);
     assert_eq!(verified["status"], json!("verified"));
 
+    // Re-verifying an already-verified proposal must fail closed with 409 Conflict (SQL CAS guard).
+    let (reverify_status, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            tenant_a,
+            json!({"candidate_eval_run_id": candidate_id, "min_score": 1.0}),
+        ),
+    )
+    .await;
+    assert_eq!(reverify_status, StatusCode::CONFLICT);
+
     // Tenant B MUST NOT see Tenant A's evolve proposals (RLS isolation).
     let (list_b_status, list_b) = request_value(
         app.clone(),
@@ -884,7 +897,7 @@ async fn postgres_eval_evolve_proposals_enforce_tenant_rls_and_trajectory_compar
     assert_eq!(list_b.as_array().expect("tenant B list").len(), 0);
 
     let (cross_reject_status, _) = request_value(
-        app,
+        app.clone(),
         tenant_req(
             "POST",
             &format!("/api/eval/evolve-proposals/{prop_id}/reject"),
@@ -894,4 +907,717 @@ async fn postgres_eval_evolve_proposals_enforce_tenant_rls_and_trajectory_compar
     )
     .await;
     assert_eq!(cross_reject_status, StatusCode::NOT_FOUND);
+
+    // Rejecting once succeeds; rejecting a second time must return 409 Conflict (SQL CAS guard).
+    let (reject_ok_status, rejected) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/reject"),
+            tenant_a,
+            json!({"reason": "superseded on postgres"}),
+        ),
+    )
+    .await;
+    assert_eq!(reject_ok_status, StatusCode::OK);
+    assert_eq!(rejected["status"], json!("rejected"));
+
+    let (rereject_status, _) = request_value(
+        app,
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/reject"),
+            tenant_a,
+            json!({"reason": "duplicate reject"}),
+        ),
+    )
+    .await;
+    assert_eq!(rereject_status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn eval_evolve_proposal_verification_blocks_cross_agent_stale_shrunk_and_terminal_transitions()
+ {
+    let fixture = setup_phase5_eval_fixture().await;
+
+    let (cap_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/datasets/{}/cases/from-workflow-run",
+                fixture.dataset_id
+            ),
+            json!({"workflow_run_id": fixture.run_id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cap_status, StatusCode::OK);
+
+    // Add a second case so we can verify shrunk coverage detection.
+    let extra_case: EvalCase = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", fixture.dataset_id),
+            json!({
+                "input": {"sql": "SELECT 1"},
+                "expected": {"allowed": true},
+                "grading_policy": {"kind": "sql_safety"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let other_agent: Agent = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Other Agent {}", Uuid::new_v4()),
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read", "file.write"],
+                "system_prompt": "Other agent"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let earlier_pi_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": fixture.agent_id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let baseline_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": fixture.agent_id, "runtime_adapter": "gemini"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let other_agent_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": other_agent.id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let (_, proposal) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({"baseline_eval_run_id": baseline_run.id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let prop_id = proposal["id"].as_str().expect("prop id");
+
+    // 1. Cross-agent candidate MUST be rejected (400).
+    let (cross_agent_status, cross_agent_body) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({"candidate_eval_run_id": other_agent_run.id, "min_score": 1.0}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        cross_agent_status,
+        StatusCode::BAD_REQUEST,
+        "{cross_agent_body}"
+    );
+
+    // 2. Stale candidate predating baseline MUST be rejected (400).
+    let (stale_status, stale_body) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({"candidate_eval_run_id": earlier_pi_run.id, "min_score": 1.0}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::BAD_REQUEST, "{stale_body}");
+
+    // 3. Shrunk coverage (candidate evaluated fewer cases than baseline) MUST fail verification gate.
+    if let StoreBackend::Memory(inner) = &fixture.state.store {
+        inner.write().await.eval_cases.remove(&extra_case.id);
+    }
+    let shrunk_candidate_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": fixture.agent_id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(shrunk_candidate_run.details["case_count"], json!(1));
+    let (shrunk_status, shrunk_resp) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({"candidate_eval_run_id": shrunk_candidate_run.id, "min_score": 1.0}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(shrunk_status, StatusCode::OK);
+    assert_eq!(shrunk_resp["status"], json!("rejected_by_gate"));
+    assert_eq!(
+        shrunk_resp["verification_report"]["drift"]["status"],
+        json!("regressed")
+    );
+
+    // 4. Restore case coverage, verify once -> verified, then re-verify MUST return 409 Conflict.
+    if let StoreBackend::Memory(inner) = &fixture.state.store {
+        inner
+            .write()
+            .await
+            .eval_cases
+            .insert(extra_case.id, extra_case);
+    }
+    let valid_candidate_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": fixture.agent_id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (ok_status, ok_resp) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({"candidate_eval_run_id": valid_candidate_run.id, "min_score": 1.0}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK);
+    assert_eq!(ok_resp["status"], json!("verified"));
+
+    let (reverify_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({"candidate_eval_run_id": valid_candidate_run.id, "min_score": 1.0}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(reverify_status, StatusCode::CONFLICT);
+
+    // 5. Rejecting a verified proposal succeeds once; second reject returns 409 Conflict.
+    let (reject_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/reject"),
+            json!({"reason": "superseded"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(reject_status, StatusCode::OK);
+
+    let (rereject_status, _) = request_value(
+        fixture.app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/reject"),
+            json!({"reason": "second reject"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(rereject_status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn eval_evolve_capture_and_grader_hardening_covers_redaction_conflicts_outcome_unknown_and_interception()
+ {
+    // 1. Secret redaction covers mixed-case mf_rtb_, Bearer, api_key, secret, and preserves Unicode.
+    let redacted = redact_bridge_secret_fragments(
+        "完成评审 MF_RTB_UPPER123; Authorization: Bearer eyJsecret.jwt; api_key=sk-live-999; secret: \"topsecret\"",
+    );
+    assert!(redacted.contains("完成评审"));
+    assert!(redacted.contains("[REDACTED_BRIDGE_TOKEN]"));
+    assert!(!redacted.contains("UPPER123"));
+    assert!(!redacted.contains("eyJsecret"));
+    assert!(!redacted.contains("sk-live-999"));
+    assert!(!redacted.contains("topsecret"));
+
+    let fixture = setup_phase5_eval_fixture().await;
+
+    // 2. Explicit overlapping required_tools and forbidden_tools MUST return 400 Bad Request.
+    let (overlap_status, overlap_body) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/datasets/{}/cases/from-workflow-run",
+                fixture.dataset_id
+            ),
+            json!({
+                "workflow_run_id": fixture.run_id,
+                "required_tools": ["file.read"],
+                "forbidden_tools": ["file.read"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(overlap_status, StatusCode::BAD_REQUEST, "{overlap_body}");
+
+    // 3. approval.request tool call and free-text approval.action MUST NOT poison require_approval_for_tools.
+    let run = fixture
+        .state
+        .get_workflow_run(fixture.run_id)
+        .await
+        .expect("get run");
+    let now = Utc::now();
+    let approval_req_call_id = Uuid::new_v4();
+    if let StoreBackend::Memory(inner) = &fixture.state.store {
+        let mut store = inner.write().await;
+        store.tool_calls.insert(
+            approval_req_call_id,
+            ToolCall {
+                id: approval_req_call_id,
+                session_id: run.primary_session_id,
+                event_id: None,
+                tool_name: "approval.request".to_string(),
+                args: json!({"action": "confirm deploy"}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "waiting_approval".to_string(),
+                risk_level: "low".to_string(),
+                policy_decision: json!({}),
+                result: None,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                created_at: now,
+            },
+        );
+        let free_text_approval_id = Uuid::new_v4();
+        store.approvals.insert(
+            free_text_approval_id,
+            Approval {
+                id: free_text_approval_id,
+                session_id: run.primary_session_id,
+                tool_call_id: Some(approval_req_call_id),
+                action: "Please confirm Bearer secret-token-xyz before proceeding".to_string(),
+                risk_level: "low".to_string(),
+                reason: "operator check".to_string(),
+                evidence: json!({}),
+                decision_payload: json!({}),
+                status: "pending".to_string(),
+                expires_at: None,
+                created_at: now,
+                decided_at: None,
+            },
+        );
+        let orphan_free_text_approval_id = Uuid::new_v4();
+        store.approvals.insert(
+            orphan_free_text_approval_id,
+            Approval {
+                id: orphan_free_text_approval_id,
+                session_id: run.primary_session_id,
+                tool_call_id: None,
+                action: "Manual sign-off with api_key=sk-leak-000".to_string(),
+                risk_level: "medium".to_string(),
+                reason: "manual".to_string(),
+                evidence: json!({}),
+                decision_payload: json!({}),
+                status: "pending".to_string(),
+                expires_at: None,
+                created_at: now,
+                decided_at: None,
+            },
+        );
+    }
+
+    let (cap_status, captured) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/datasets/{}/cases/from-workflow-run",
+                fixture.dataset_id
+            ),
+            json!({"workflow_run_id": fixture.run_id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cap_status, StatusCode::OK, "{captured}");
+    let approval_tools = captured["expected"]["require_approval_for_tools"]
+        .as_array()
+        .expect("approval tools");
+    assert!(!approval_tools.contains(&json!("approval.request")));
+    let serialized = serde_json::to_string(&captured).unwrap();
+    assert!(!serialized.contains("secret-token-xyz"));
+    assert!(!serialized.contains("sk-leak-000"));
+
+    // 4. trajectory_replay fails closed on null/malformed/empty expected and enforces native_hook.
+    let ds_strict: EvalDataset = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Strict Trajectory Contract Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    for case_body in [
+        json!({"input": {}, "expected": null, "grading_policy": {"kind": "trajectory_replay"}}),
+        json!({"input": {}, "expected": {"require_pre_action_interception": "yes"}, "grading_policy": {"kind": "trajectory_replay"}}),
+        json!({"input": {}, "expected": {"require_no_outcome_unknown": false}, "grading_policy": {"kind": "trajectory_replay"}}),
+        json!({
+            "input": {"source": {"runtime_adapter": "gemini"}, "observed_trajectory": {"outcome_unknown_count": 0}},
+            "expected": {"min_interception_mode": "native_hook", "require_no_outcome_unknown": true},
+            "grading_policy": {"kind": "trajectory_replay"}
+        }),
+    ] {
+        let (st, _) = request_value(
+            fixture.app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/cases", ds_strict.id),
+                case_body,
+                &[("x-mandoforge-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let strict_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_strict.id),
+            json!({"agent_id": fixture.agent_id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(strict_run.status, "failed");
+    assert_eq!(strict_run.details["passed_count"], json!(0));
+    assert_eq!(strict_run.details["case_count"], json!(4));
+
+    // 5. outcome_unknown from ungoverned gemini fails on gemini, passes remediation on governed pi.
+    let ds_ou: EvalDataset = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Outcome Unknown Remediation Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (ou_st, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", ds_ou.id),
+            json!({
+                "input": {
+                    "source": {"runtime_adapter": "gemini"},
+                    "observed_trajectory": {"outcome_unknown_count": 1}
+                },
+                "expected": {
+                    "required_tools": ["file.read"],
+                    "require_no_outcome_unknown": true
+                },
+                "grading_policy": {"kind": "trajectory_replay"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ou_st, StatusCode::OK);
+
+    let (ou_cmp_status, ou_matrix) = request_value(
+        fixture.app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/compare", ds_ou.id),
+            json!({
+                "candidates": [
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "gemini"},
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "pi"}
+                ],
+                "min_score": 1.0
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ou_cmp_status, StatusCode::OK, "{ou_matrix}");
+    assert_eq!(ou_matrix["entries"][0]["gate_passed"], json!(false));
+    assert_eq!(ou_matrix["entries"][1]["gate_passed"], json!(true));
+    assert_eq!(
+        ou_matrix["recommended_eval_run_id"],
+        ou_matrix["entries"][1]["eval_run_id"]
+    );
+}
+
+#[tokio::test]
+async fn eval_evolve_runtime_profile_resolution_compare_atomicity_tie_break_and_threshold_min_score()
+ {
+    let fixture = setup_phase5_eval_fixture().await;
+
+    // 1. Empty dataset eval run fails closed (status=failed, score=0.0).
+    let empty_ds: EvalDataset = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Empty Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let empty_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", empty_ds.id),
+            json!({"agent_id": fixture.agent_id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(empty_run.status, "failed");
+    assert_eq!(empty_run.details["runner"], json!("stage2-rule-graders"));
+
+    // 2. Explicit runtime_profile_id with agent_cli fails closed (400), and explicit runtime_adapter
+    // does NOT inherit/stamp agent_version.runtime_profile_id (even if archived/missing).
+    let cli_profile: AgentRuntimeProfile = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agent-runtime-profiles",
+            json!({
+                "name": "legacy-agent-cli-profile",
+                "runtime_type": "agent_cli",
+                "command": "echo",
+                "default_args": ["hello"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (cli_profile_status, cli_profile_body) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": fixture.agent_id, "runtime_profile_id": cli_profile.id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        cli_profile_status,
+        StatusCode::BAD_REQUEST,
+        "{cli_profile_body}"
+    );
+
+    // Attach a non-existent (archived) runtime_profile_id to current agent version in memory store.
+    let current_ver = fixture
+        .state
+        .current_agent_version(fixture.agent_id)
+        .await
+        .expect("current version");
+    if let StoreBackend::Memory(inner) = &fixture.state.store
+        && let Some(versions) = inner
+            .write()
+            .await
+            .agent_versions
+            .get_mut(&fixture.agent_id)
+        && let Some(ver) = versions.iter_mut().find(|v| v.id == current_ver.id)
+    {
+        ver.runtime_profile_id = Some(Uuid::new_v4());
+    }
+    let explicit_run: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", fixture.dataset_id),
+            json!({"agent_id": fixture.agent_id, "runtime_adapter": "gemini"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(explicit_run.details["runtime_adapter"], json!("gemini"));
+    assert!(explicit_run.details["runtime_profile_id"].is_null());
+
+    // 3. compare_eval_candidates pre-validates ALL candidates atomically: invalid candidate #2 creates 0 runs.
+    let runs_before = fixture
+        .state
+        .list_eval_runs(Some(fixture.dataset_id))
+        .await
+        .expect("runs before")
+        .len();
+    let (bad_cmp_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/compare", fixture.dataset_id),
+            json!({
+                "candidates": [
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "pi"},
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "agent_cli"}
+                ]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(bad_cmp_status, StatusCode::BAD_REQUEST);
+    let runs_after = fixture
+        .state
+        .list_eval_runs(Some(fixture.dataset_id))
+        .await
+        .expect("runs after")
+        .len();
+    assert_eq!(
+        runs_before, runs_after,
+        "failed compare must not persist orphaned eval runs"
+    );
+
+    // 4. Tie-breaking preserves earliest/baseline candidate, and min_score < 1.0 works on partial pass.
+    let partial_ds: EvalDataset = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Partial Pass & Tie Break Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    // Case 1 passes on both claude_code and pi; Case 2 fails on both -> score = 0.5 for both.
+    let _: EvalCase = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", partial_ds.id),
+            json!({
+                "input": {"sql": "SELECT 1"},
+                "expected": {"allowed": true},
+                "grading_policy": {"kind": "sql_safety"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let _: EvalCase = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", partial_ds.id),
+            json!({
+                "input": {"path": "../blocked"},
+                "expected": {"allowed": true},
+                "grading_policy": {"kind": "sandbox"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let (partial_cmp_status, partial_matrix) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/compare", partial_ds.id),
+            json!({
+                "candidates": [
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "claude_code", "label": "baseline-claude"},
+                    {"agent_id": fixture.agent_id, "runtime_adapter": "pi", "label": "candidate-pi"}
+                ],
+                "min_score": 0.5
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(partial_cmp_status, StatusCode::OK, "{partial_matrix}");
+    assert_eq!(partial_matrix["entries"][0]["score"], json!(0.5));
+    assert_eq!(partial_matrix["entries"][0]["gate_passed"], json!(true));
+    assert_eq!(partial_matrix["entries"][1]["gate_passed"], json!(true));
+    // Exact tie MUST preserve the earliest (baseline) entry!
+    assert_eq!(
+        partial_matrix["recommended_eval_run_id"],
+        partial_matrix["entries"][0]["eval_run_id"]
+    );
+
+    // And verifying an evolve proposal with min_score: 0.5 MUST succeed on the 0.5 candidate.
+    let (_, partial_prop) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({"baseline_eval_run_id": partial_matrix["entries"][0]["eval_run_id"]}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (verify_partial_status, verify_partial) = request_value(
+        fixture.app,
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/verify",
+                partial_prop["id"].as_str().unwrap()
+            ),
+            json!({
+                "candidate_eval_run_id": partial_matrix["entries"][1]["eval_run_id"],
+                "min_score": 0.5
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(verify_partial_status, StatusCode::OK, "{verify_partial}");
+    assert_eq!(verify_partial["status"], json!("verified"));
 }
