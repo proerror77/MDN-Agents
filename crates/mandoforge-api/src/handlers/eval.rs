@@ -465,6 +465,7 @@ async fn capture_workflow_run_eval_case(
     struct AgentToolBuckets {
         observed: BTreeSet<String>,
         approval_gated: BTreeSet<String>,
+        grant_enforced_approval: BTreeSet<String>,
         denied: BTreeSet<String>,
     }
 
@@ -479,7 +480,11 @@ async fn capture_workflow_run_eval_case(
 
     let mut observed_tools = BTreeSet::new();
     let mut approval_gated_tools = BTreeSet::new();
+    let mut grant_enforced_approval_tools = BTreeSet::new();
     let mut denied_tools = BTreeSet::new();
+    let mut context_denied_tools = BTreeSet::new();
+    let mut grant_enforced_call_ids = std::collections::HashSet::new();
+    let mut context_denied_call_ids = std::collections::HashSet::new();
     let mut outcome_unknown_tool_call_ids = BTreeSet::new();
     let mut outcome_unknown_unlinked_count = 0usize;
     let mut latest_summary: Option<(DateTime<Utc>, i64, Uuid, String)> = None;
@@ -498,18 +503,43 @@ async fn capture_workflow_run_eval_case(
             if is_harness_control_tool(&call.tool_name) {
                 continue;
             }
+            let policy_decision_str = call.policy_decision.get("decision").and_then(Value::as_str);
+            let is_semantic_context_blocked = call
+                .policy_decision
+                .pointer("/semantic_context_gate/status")
+                .and_then(Value::as_str)
+                == Some("blocked");
+            let is_grant_enforced_approval = call
+                .policy_decision
+                .get("approval_commit_binding")
+                .is_some_and(|value| !value.is_null())
+                || call.normalized_args_hash.is_some();
+            if is_grant_enforced_approval {
+                grant_enforced_call_ids.insert(call.id);
+            }
             let is_approval_gated = call.status == "waiting_approval"
                 || approval_linked_tool_call_ids.contains(&call.id)
-                || call.policy_decision.get("decision").and_then(Value::as_str)
-                    == Some("requires_approval");
+                || policy_decision_str == Some("requires_approval");
             let agent_bucket = per_agent_tools.entry(session_agent_id).or_default();
             if call.status == "denied" {
-                // Operator-rejected approvals settle tool_calls.status = "denied" even though policy
-                // remains `requires_approval`; preserve the approval boundary rather than inferring a ban.
-                if is_approval_gated {
+                if is_semantic_context_blocked || policy_decision_str == Some("allowed") {
+                    // Contextual denials (e.g. semantic-context gate on an allowed tool) are invocation-specific,
+                    // not blanket tool-policy bans.
+                    context_denied_call_ids.insert(call.id);
+                    context_denied_tools.insert(call.tool_name.clone());
+                } else if is_approval_gated {
+                    // Operator-rejected approvals settle tool_calls.status = "denied" even though policy
+                    // remains `requires_approval`; preserve the approval boundary rather than inferring a ban.
                     if !call.tool_name.eq_ignore_ascii_case("approval.request") {
-                        approval_gated_tools.insert(call.tool_name.clone());
-                        agent_bucket.approval_gated.insert(call.tool_name.clone());
+                        if is_grant_enforced_approval {
+                            grant_enforced_approval_tools.insert(call.tool_name.clone());
+                            agent_bucket
+                                .grant_enforced_approval
+                                .insert(call.tool_name.clone());
+                        } else {
+                            approval_gated_tools.insert(call.tool_name.clone());
+                            agent_bucket.approval_gated.insert(call.tool_name.clone());
+                        }
                     }
                 } else {
                     denied_tools.insert(call.tool_name.clone());
@@ -519,8 +549,15 @@ async fn capture_workflow_run_eval_case(
                 observed_tools.insert(call.tool_name.clone());
                 agent_bucket.observed.insert(call.tool_name.clone());
                 if is_approval_gated && !call.tool_name.eq_ignore_ascii_case("approval.request") {
-                    approval_gated_tools.insert(call.tool_name.clone());
-                    agent_bucket.approval_gated.insert(call.tool_name.clone());
+                    if is_grant_enforced_approval {
+                        grant_enforced_approval_tools.insert(call.tool_name.clone());
+                        agent_bucket
+                            .grant_enforced_approval
+                            .insert(call.tool_name.clone());
+                    } else {
+                        approval_gated_tools.insert(call.tool_name.clone());
+                        agent_bucket.approval_gated.insert(call.tool_name.clone());
+                    }
                 }
             }
         }
@@ -533,6 +570,12 @@ async fn capture_workflow_run_eval_case(
             .iter()
             .filter(|approval| approval.session_id == *session_id)
         {
+            if approval
+                .tool_call_id
+                .is_some_and(|call_id| grant_enforced_call_ids.contains(&call_id))
+            {
+                continue;
+            }
             let resolved_tool = match approval
                 .tool_call_id
                 .and_then(|call_id| tool_name_by_call_id.get(&call_id))
@@ -586,6 +629,12 @@ async fn capture_workflow_run_eval_case(
             .get(&action.session_id)
             .unwrap_or(&primary_agent_id);
         if action.action_kind == "tool" && !is_harness_control_tool(&action.tool_name) {
+            let is_context_denied = action
+                .tool_call_id
+                .is_some_and(|call_id| context_denied_call_ids.contains(&call_id));
+            let is_grant_enforced = action
+                .tool_call_id
+                .is_some_and(|call_id| grant_enforced_call_ids.contains(&call_id));
             let is_approval_gated = action.approval_id.is_some()
                 || action.status == "waiting_approval"
                 || action
@@ -593,10 +642,19 @@ async fn capture_workflow_run_eval_case(
                     .is_some_and(|call_id| approval_linked_tool_call_ids.contains(&call_id));
             let agent_bucket = per_agent_tools.entry(action_agent_id).or_default();
             if action.status == "denied" {
-                if is_approval_gated {
+                if is_context_denied {
+                    context_denied_tools.insert(action.tool_name.clone());
+                } else if is_approval_gated {
                     if !action.tool_name.eq_ignore_ascii_case("approval.request") {
-                        approval_gated_tools.insert(action.tool_name.clone());
-                        agent_bucket.approval_gated.insert(action.tool_name.clone());
+                        if is_grant_enforced {
+                            grant_enforced_approval_tools.insert(action.tool_name.clone());
+                            agent_bucket
+                                .grant_enforced_approval
+                                .insert(action.tool_name.clone());
+                        } else {
+                            approval_gated_tools.insert(action.tool_name.clone());
+                            agent_bucket.approval_gated.insert(action.tool_name.clone());
+                        }
                     }
                 } else {
                     denied_tools.insert(action.tool_name.clone());
@@ -606,8 +664,15 @@ async fn capture_workflow_run_eval_case(
                 observed_tools.insert(action.tool_name.clone());
                 agent_bucket.observed.insert(action.tool_name.clone());
                 if is_approval_gated && !action.tool_name.eq_ignore_ascii_case("approval.request") {
-                    approval_gated_tools.insert(action.tool_name.clone());
-                    agent_bucket.approval_gated.insert(action.tool_name.clone());
+                    if is_grant_enforced {
+                        grant_enforced_approval_tools.insert(action.tool_name.clone());
+                        agent_bucket
+                            .grant_enforced_approval
+                            .insert(action.tool_name.clone());
+                    } else {
+                        approval_gated_tools.insert(action.tool_name.clone());
+                        agent_bucket.approval_gated.insert(action.tool_name.clone());
+                    }
                 }
             }
         }
@@ -684,6 +749,7 @@ async fn capture_workflow_run_eval_case(
             capability_contract.require_pre_action_interception
                 || min_interception_mode.is_some()
                 || !approval_gated_tools.is_empty()
+                || !grant_enforced_approval_tools.is_empty()
         });
 
     let multi_agent_run = per_agent_tools.len() > 1;
@@ -704,6 +770,15 @@ async fn capture_workflow_run_eval_case(
         primary_bucket.approval_gated.iter().cloned().collect()
     } else {
         approval_gated_tools.iter().cloned().collect()
+    };
+    let default_grant_enforced_approval: Vec<String> = if multi_agent_run {
+        primary_bucket
+            .grant_enforced_approval
+            .iter()
+            .cloned()
+            .collect()
+    } else {
+        grant_enforced_approval_tools.iter().cloned().collect()
     };
 
     let explicit_required = input.required_tools.map(normalize_tool_list);
@@ -763,11 +838,13 @@ async fn capture_workflow_run_eval_case(
                 .cloned()
                 .collect();
             let appr: Vec<String> = bucket.approval_gated.iter().cloned().collect();
+            let grant_appr: Vec<String> = bucket.grant_enforced_approval.iter().cloned().collect();
             map.insert(
                 agent_id.to_string(),
                 json!({
                     "required_tools": req,
                     "require_approval_for_tools": appr,
+                    "grant_enforced_approval_tools": grant_appr,
                     "forbidden_tools": forb,
                 }),
             );
@@ -794,6 +871,10 @@ async fn capture_workflow_run_eval_case(
     expected_obj.insert(
         "require_approval_for_tools".to_string(),
         json!(default_approval_gated),
+    );
+    expected_obj.insert(
+        "grant_enforced_approval_tools".to_string(),
+        json!(default_grant_enforced_approval),
     );
     expected_obj.insert("forbidden_tools".to_string(), json!(forbidden_tools));
     expected_obj.insert(
@@ -842,7 +923,9 @@ async fn capture_workflow_run_eval_case(
                     "observed_trajectory": {
                         "observed_tools": observed_tools.into_iter().collect::<Vec<_>>(),
                         "approval_gated_tools": approval_gated_tools.iter().cloned().collect::<Vec<_>>(),
+                        "grant_enforced_approval_tools": grant_enforced_approval_tools.iter().cloned().collect::<Vec<_>>(),
                         "denied_tools": denied_tools.into_iter().collect::<Vec<_>>(),
+                        "context_denied_tools": context_denied_tools.into_iter().collect::<Vec<_>>(),
                         "step_count": steps.len(),
                         "bridge_token_count": bridge_tokens.len(),
                         "delegated_action_count": delegated_actions.len(),

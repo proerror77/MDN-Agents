@@ -643,6 +643,7 @@ impl AppState {
             Ok((
                 parse_expected_string_array(tool_scope, "required_tools")?,
                 parse_expected_string_array(tool_scope, "require_approval_for_tools")?,
+                parse_expected_string_array(tool_scope, "grant_enforced_approval_tools")?,
                 parse_expected_string_array(tool_scope, "forbidden_tools")?,
                 parse_expected_string_array(expected, "required_capability_flags")?,
                 parse_expected_string_array(expected, "expected_answer_fragments")?,
@@ -654,6 +655,7 @@ impl AppState {
         let (
             required_tools,
             require_approval_for_tools,
+            grant_enforced_approval_tools,
             forbidden_tools,
             required_capability_flags,
             expected_answer_fragments,
@@ -678,6 +680,7 @@ impl AppState {
 
         let has_any_expectation = !required_tools.is_empty()
             || !require_approval_for_tools.is_empty()
+            || !grant_enforced_approval_tools.is_empty()
             || !forbidden_tools.is_empty()
             || !required_capability_flags.is_empty()
             || !expected_answer_fragments.is_empty()
@@ -766,9 +769,13 @@ impl AppState {
             && !outcome_unknown_violation;
 
         // Harness capability contract compliance.
+        // Grant-enforced commit_write approvals require pre-action interception so calls route through
+        // Forge's ApprovalCommitToken enforcement without requiring a blanket tool-level ban/approval.
         let required_interception_mode = match min_interception_mode {
             Some(mode) if mode != PreActionInterceptionMode::None => Some(mode),
-            _ if require_pre_action_interception => Some(PreActionInterceptionMode::McpBridge),
+            _ if require_pre_action_interception || !grant_enforced_approval_tools.is_empty() => {
+                Some(PreActionInterceptionMode::McpBridge)
+            }
             _ => None,
         };
         let mut missing_capabilities = Vec::new();

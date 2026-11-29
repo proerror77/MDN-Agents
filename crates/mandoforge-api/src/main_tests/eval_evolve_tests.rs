@@ -2172,7 +2172,7 @@ async fn eval_evolve_distinguishes_rejected_approvals_and_preserves_multi_agent_
                 "kind": "manager",
                 "provider": "mock",
                 "model": "mock-1",
-                "tools": ["file.read", "file.write"],
+                "tools": ["file.read", "file.write", "sql.get_schema"],
                 "system_prompt": "Orchestrator without sql.query"
             }),
             &[("x-mandoforge-roles", "admin")],
@@ -2265,6 +2265,9 @@ async fn eval_evolve_distinguishes_rejected_approvals_and_preserves_multi_agent_
     let orch_read_id = Uuid::new_v4();
     let orch_rejected_write_id = Uuid::new_v4();
     let orch_policy_denied_id = Uuid::new_v4();
+    let orch_context_denied_id = Uuid::new_v4();
+    let orch_commit_write_id = Uuid::new_v4();
+    let commit_write_approval_id = Uuid::new_v4();
     let spec_sql_id = Uuid::new_v4();
     let rejected_approval_id = Uuid::new_v4();
 
@@ -2355,6 +2358,76 @@ async fn eval_evolve_distinguishes_rejected_approvals_and_preserves_multi_agent_
                 created_at: now,
             },
         );
+        // Contextual denial (semantic_context_gate blocked on an allowed tool) MUST NOT infer forbidden_tools.
+        store.tool_calls.insert(
+            orch_context_denied_id,
+            ToolCall {
+                id: orch_context_denied_id,
+                session_id: primary_session_id,
+                event_id: None,
+                tool_name: "sql.get_schema".to_string(),
+                args: json!({}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "denied".to_string(),
+                risk_level: "low".to_string(),
+                policy_decision: json!({
+                    "decision": "allowed",
+                    "semantic_context_gate": {"status": "blocked", "reason": "stale context"}
+                }),
+                result: None,
+                error: Some(json!({"reason": "semantic context blocked"})),
+                started_at: None,
+                completed_at: Some(now),
+                created_at: now,
+            },
+        );
+        // Grant-enforced commit_write approval upgrade on an otherwise-allowed tool MUST NOT require a blanket tool-level approval policy.
+        store.tool_calls.insert(
+            orch_commit_write_id,
+            ToolCall {
+                id: orch_commit_write_id,
+                session_id: primary_session_id,
+                event_id: None,
+                tool_name: "file.read".to_string(),
+                args: json!({"path": "commit.md"}),
+                task_grant_id: None,
+                normalized_args_hash: Some("sha256:abc123".to_string()),
+                target_binding: json!({"connector": "commit_write"}),
+                status: "waiting_approval".to_string(),
+                risk_level: "critical".to_string(),
+                policy_decision: json!({
+                    "decision": "requires_approval",
+                    "approval_commit_binding": {
+                        "normalized_args_hash": "sha256:abc123",
+                        "target_binding": {"connector": "commit_write"}
+                    }
+                }),
+                result: None,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                created_at: now,
+            },
+        );
+        store.approvals.insert(
+            commit_write_approval_id,
+            Approval {
+                id: commit_write_approval_id,
+                session_id: primary_session_id,
+                tool_call_id: Some(orch_commit_write_id),
+                action: "file.read".to_string(),
+                risk_level: "critical".to_string(),
+                reason: "commit_write approval binding".to_string(),
+                evidence: json!({}),
+                decision_payload: json!({}),
+                status: "pending".to_string(),
+                expires_at: None,
+                created_at: now,
+                decided_at: None,
+            },
+        );
         // Specialist-only tool call in isolated specialist session.
         store.tool_calls.insert(
             spec_sql_id,
@@ -2402,16 +2475,28 @@ async fn eval_evolve_distinguishes_rejected_approvals_and_preserves_multi_agent_
     .await;
     assert_eq!(cap_status, StatusCode::OK, "{captured}");
 
-    // Rejected approval on file.write MUST stay in require_approval_for_tools, NOT forbidden_tools!
+    // Rejected approval on file.write MUST stay in require_approval_for_tools, NOT forbidden_tools;
+    // contextual denial on sql.get_schema MUST stay in context_denied_tools, NOT forbidden_tools;
+    // grant-enforced commit_write approval on file.read MUST stay in grant_enforced_approval_tools, NOT require_approval_for_tools!
     let forbidden = captured["expected"]["forbidden_tools"]
         .as_array()
         .expect("forbidden_tools");
     assert!(!forbidden.contains(&json!("file.write")));
+    assert!(!forbidden.contains(&json!("sql.get_schema")));
     assert!(forbidden.contains(&json!("secret.read")));
+    let context_denied = captured["input"]["observed_trajectory"]["context_denied_tools"]
+        .as_array()
+        .expect("context_denied_tools");
+    assert!(context_denied.contains(&json!("sql.get_schema")));
     let approvals = captured["expected"]["require_approval_for_tools"]
         .as_array()
         .expect("require_approval_for_tools");
     assert!(approvals.contains(&json!("file.write")));
+    assert!(!approvals.contains(&json!("file.read")));
+    let grant_approvals = captured["expected"]["grant_enforced_approval_tools"]
+        .as_array()
+        .expect("grant_enforced_approval_tools");
+    assert!(grant_approvals.contains(&json!("file.read")));
 
     // Top-level required_tools scoped to orchestrator; specialist tools live under specialist's agent scope.
     let top_req = captured["expected"]["required_tools"]
