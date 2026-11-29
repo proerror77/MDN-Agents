@@ -83,6 +83,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0083_runtime_adapter_delegation_state.sql"));
     assert!(names.contains(&"0084_drop_legacy_ontology_engine.sql"));
     assert!(names.contains(&"0085_runtime_bridge_and_delegation_actions.sql"));
+    assert!(names.contains(&"0086_eval_evolve_proposals.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -139,6 +140,17 @@ fn runtime_bridge_migration_creates_rls_and_delegated_wakeup_guard() {
     assert!(migration.contains("status = 'outcome_unknown'"));
     assert!(migration.contains("AND claimed_by_worker IS NULL"));
     assert!(migration.contains("AND claim_owner_version = 0"));
+}
+
+#[test]
+fn eval_evolve_proposals_migration_enforces_rls_and_status_check() {
+    let migration = include_str!("../../../../db/migrations/0086_eval_evolve_proposals.sql");
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS eval_evolve_proposals"));
+    assert!(migration.contains(
+        "CHECK (\n        status IN ('draft', 'verified', 'rejected_by_gate', 'rejected')"
+    ));
+    assert!(migration.contains("tenant_isolation_eval_evolve_proposals"));
+    assert!(migration.contains("FORCE ROW LEVEL SECURITY"));
 }
 
 #[test]
@@ -1242,6 +1254,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0056_workflow_pack_runtime_objects.sql"),
         include_str!("../../../../db/migrations/0066_workflow_schedules.sql"),
         include_str!("../../../../db/migrations/0085_runtime_bridge_and_delegation_actions.sql"),
+        include_str!("../../../../db/migrations/0086_eval_evolve_proposals.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

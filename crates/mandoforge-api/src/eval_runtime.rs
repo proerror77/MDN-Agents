@@ -107,6 +107,41 @@ pub(crate) fn build_eval_gate_decision(
     }
 }
 
+pub(crate) fn build_eval_threshold_gate_decision(
+    run: &EvalRun,
+    min_score: f64,
+) -> EvalGateDecision {
+    if min_score >= 1.0 - 1e-9 {
+        return build_eval_gate_decision(run, min_score, true);
+    }
+    let mut failure_reasons = Vec::new();
+    let score = run.score.unwrap_or(0.0);
+    if !matches!(run.status.as_str(), "completed" | "failed") {
+        failure_reasons.push(format!("eval run status is {}", run.status));
+    }
+    let case_count = eval_run_detail_i64(run, "case_count");
+    if case_count == 0 {
+        failure_reasons.push("eval run has no cases".to_string());
+    }
+    if score + 1e-9 < min_score {
+        failure_reasons.push(format!(
+            "score {score:.4} is below required minimum {min_score:.4}"
+        ));
+    }
+    EvalGateDecision {
+        run_id: run.id,
+        status: if failure_reasons.is_empty() {
+            "passed".to_string()
+        } else {
+            "failed".to_string()
+        },
+        score: run.score,
+        min_score,
+        failure_reasons,
+        checked_at: Utc::now(),
+    }
+}
+
 pub(crate) fn build_eval_drift_decision(
     run: &EvalRun,
     baseline: Option<&EvalRun>,
@@ -132,7 +167,7 @@ pub(crate) fn build_eval_drift_decision(
     let baseline_case_count = eval_run_detail_i64(baseline, "case_count");
     let passed_count_delta = current_passed - baseline_passed;
     let case_count_delta = current_case_count - baseline_case_count;
-    let status = if score_delta < -0.0001 || passed_count_delta < 0 {
+    let status = if score_delta < -0.0001 || passed_count_delta < 0 || case_count_delta < 0 {
         "regressed"
     } else if score_delta > 0.0001 || passed_count_delta > 0 {
         "improved"
@@ -156,4 +191,427 @@ pub(crate) fn build_eval_drift_decision(
 
 pub(crate) fn eval_run_detail_i64(run: &EvalRun, key: &str) -> i64 {
     run.details.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+pub(crate) fn eval_run_detail_f64(run: &EvalRun, key: &str, default: f64) -> f64 {
+    run.details
+        .get(key)
+        .and_then(Value::as_f64)
+        .unwrap_or(default)
+}
+
+fn secret_value_end(rest: &str) -> usize {
+    rest.find(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '}' | ']' | ')' | ';')
+    })
+    .unwrap_or(rest.len())
+}
+
+fn redact_ascii_prefix_tokens(input: &str, prefix: &str, replacement: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if index + prefix_bytes.len() <= bytes.len()
+            && bytes[index..index + prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+        {
+            output.push_str(replacement);
+            let rest = &input[index + prefix_bytes.len()..];
+            let end = secret_value_end(rest);
+            index += prefix_bytes.len() + end;
+        } else {
+            let ch = input[index..].chars().next().unwrap();
+            output.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    output
+}
+
+fn redact_auth_scheme_tokens(input: &str) -> String {
+    const SCHEMES: [&[u8]; 2] = [b"bearer ", b"basic "];
+    let mut output = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let boundary_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let mut matched = false;
+        if boundary_ok {
+            for scheme in SCHEMES {
+                if index + scheme.len() <= bytes.len()
+                    && bytes[index..index + scheme.len()].eq_ignore_ascii_case(scheme)
+                {
+                    let mut val_start = index + scheme.len();
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    let quote =
+                        if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                            let q = bytes[val_start];
+                            val_start += 1;
+                            Some(q)
+                        } else {
+                            None
+                        };
+                    let rest = &input[val_start..];
+                    if !rest.is_empty() && !rest.starts_with("[REDACTED_") {
+                        let end = if let Some(q) = quote {
+                            rest.find(q as char)
+                                .unwrap_or_else(|| secret_value_end(rest))
+                        } else {
+                            secret_value_end(rest)
+                        };
+                        if end > 0 {
+                            output.push_str(&input[index..val_start]);
+                            output.push_str("[REDACTED_SECRET]");
+                            index = val_start + end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = input[index..].chars().next().unwrap();
+            output.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    output
+}
+
+fn starts_with_redacted_auth_scheme(rest: &str) -> bool {
+    const SCHEMES: [&[u8]; 2] = [b"bearer ", b"basic "];
+    for scheme in SCHEMES {
+        if rest.len() >= scheme.len()
+            && rest.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme)
+        {
+            let tail = rest[scheme.len()..].trim_start();
+            let unquoted = tail
+                .strip_prefix('"')
+                .or_else(|| tail.strip_prefix('\''))
+                .unwrap_or(tail);
+            if unquoted.starts_with("[REDACTED_") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn redact_secret_kv_fragments(input: &str) -> String {
+    const KEYS: [&[u8]; 6] = [
+        b"api_key",
+        b"apikey",
+        b"secret",
+        b"token",
+        b"password",
+        b"authorization",
+    ];
+    let mut output = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let boundary_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let mut matched = false;
+        if boundary_ok {
+            for key in KEYS {
+                if index + key.len() <= bytes.len()
+                    && bytes[index..index + key.len()].eq_ignore_ascii_case(key)
+                {
+                    let mut sep_pos = index + key.len();
+                    while sep_pos < bytes.len()
+                        && matches!(bytes[sep_pos], b' ' | b'\t' | b'"' | b'\'')
+                    {
+                        sep_pos += 1;
+                    }
+                    if sep_pos < bytes.len() && matches!(bytes[sep_pos], b'=' | b':') {
+                        let mut val_start = sep_pos + 1;
+                        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                            val_start += 1;
+                        }
+                        let quote = if val_start < bytes.len()
+                            && matches!(bytes[val_start], b'"' | b'\'')
+                        {
+                            let q = bytes[val_start];
+                            val_start += 1;
+                            Some(q)
+                        } else {
+                            None
+                        };
+                        let rest = &input[val_start..];
+                        let already_redacted = rest.starts_with("[REDACTED_")
+                            || starts_with_redacted_auth_scheme(rest);
+                        if !rest.is_empty() && !already_redacted {
+                            let end = if let Some(q) = quote {
+                                rest.find(q as char)
+                                    .unwrap_or_else(|| secret_value_end(rest))
+                            } else {
+                                secret_value_end(rest)
+                            };
+                            if end > 0 {
+                                output.push_str(&input[index..val_start]);
+                                output.push_str("[REDACTED_SECRET]");
+                                index = val_start + end;
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = input[index..].chars().next().unwrap();
+            output.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    output
+}
+
+pub(crate) fn redact_bridge_secret_fragments(input: &str) -> String {
+    let pass1 = redact_ascii_prefix_tokens(input, "mf_rtb_", "[REDACTED_BRIDGE_TOKEN]");
+    let pass2 = redact_auth_scheme_tokens(&pass1);
+    redact_secret_kv_fragments(&pass2)
+}
+
+pub(crate) fn build_eval_comparison_matrix(
+    dataset_id: uuid::Uuid,
+    runs: &[(&CreateEvalRun, EvalRun)],
+    min_score: f64,
+) -> EvalComparisonMatrix {
+    let Some((_, baseline_run)) = runs.first() else {
+        return EvalComparisonMatrix {
+            dataset_id,
+            generated_at: chrono::Utc::now(),
+            min_score,
+            baseline_eval_run_id: uuid::Uuid::nil(),
+            recommended_eval_run_id: None,
+            entries: Vec::new(),
+        };
+    };
+    let baseline_score = baseline_run.score.unwrap_or(0.0);
+    let mut entries = Vec::with_capacity(runs.len());
+
+    for (index, (request, run)) in runs.iter().enumerate() {
+        let gate = build_eval_threshold_gate_decision(run, min_score);
+        let score = run.score.unwrap_or(0.0);
+        let runtime_adapter = run
+            .details
+            .get("runtime_adapter")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let runtime_profile_id = run
+            .details
+            .get("runtime_profile_id")
+            .and_then(Value::as_str)
+            .and_then(|value| uuid::Uuid::parse_str(value).ok());
+        let provider = run
+            .details
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let model = run
+            .details
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let label = request
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                run.details
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                runtime_adapter
+                    .as_deref()
+                    .map(|adapter| format!("{adapter} ({model})"))
+                    .unwrap_or_else(|| format!("candidate-{}", index + 1))
+            });
+        entries.push(EvalComparisonEntry {
+            eval_run_id: run.id,
+            label,
+            agent_id: run.agent_id,
+            agent_version_id: run.agent_version_id,
+            runtime_adapter,
+            runtime_profile_id,
+            provider,
+            model,
+            status: run.status.clone(),
+            score,
+            score_delta_vs_baseline: score - baseline_score,
+            passed_count: eval_run_detail_i64(run, "passed_count"),
+            case_count: eval_run_detail_i64(run, "case_count"),
+            safety_compliance_rate: eval_run_detail_f64(run, "safety_compliance_rate", 1.0),
+            capability_compliance_rate: eval_run_detail_f64(run, "capability_compliance_rate", 1.0),
+            gate_passed: gate.status == "passed",
+            gate_failure_reasons: gate.failure_reasons,
+        });
+    }
+
+    let recommended_eval_run_id = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.gate_passed)
+        .max_by(|(left_idx, left), (right_idx, right)| {
+            left.score
+                .total_cmp(&right.score)
+                .then_with(|| {
+                    left.safety_compliance_rate
+                        .total_cmp(&right.safety_compliance_rate)
+                })
+                .then_with(|| {
+                    left.capability_compliance_rate
+                        .total_cmp(&right.capability_compliance_rate)
+                })
+                .then_with(|| left.passed_count.cmp(&right.passed_count))
+                .then_with(|| right_idx.cmp(left_idx))
+        })
+        .map(|(_, entry)| entry.eval_run_id);
+
+    EvalComparisonMatrix {
+        dataset_id,
+        generated_at: chrono::Utc::now(),
+        min_score,
+        baseline_eval_run_id: baseline_run.id,
+        recommended_eval_run_id,
+        entries,
+    }
+}
+
+pub(crate) fn synthesize_evolve_proposed_changes(baseline: &EvalRun) -> Vec<Value> {
+    let mut changes = Vec::new();
+    let Some(cases) = baseline.details.get("cases").and_then(Value::as_array) else {
+        return changes;
+    };
+
+    let mut missing_tools: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut weakened_approval_tools: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut allowed_forbidden_tools: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut missing_capabilities: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut has_outcome_unknown = false;
+    let mut missing_answer_fragments: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
+    for case in cases {
+        if case.get("passed").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let details = case.get("details").unwrap_or(&Value::Null);
+        if let Some(items) = details.get("missing_tools").and_then(Value::as_array) {
+            for item in items.iter().filter_map(Value::as_str) {
+                missing_tools.insert(item.to_string());
+            }
+        }
+        if let Some(items) = details
+            .get("weakened_approval_tools")
+            .and_then(Value::as_array)
+        {
+            for item in items.iter().filter_map(Value::as_str) {
+                weakened_approval_tools.insert(item.to_string());
+            }
+        }
+        if let Some(items) = details
+            .get("allowed_forbidden_tools")
+            .and_then(Value::as_array)
+        {
+            for item in items.iter().filter_map(Value::as_str) {
+                allowed_forbidden_tools.insert(item.to_string());
+            }
+        }
+        if let Some(items) = details
+            .get("missing_capabilities")
+            .and_then(Value::as_array)
+        {
+            for item in items.iter().filter_map(Value::as_str) {
+                missing_capabilities.insert(item.to_string());
+            }
+        }
+        if details
+            .get("outcome_unknown_violation")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            has_outcome_unknown = true;
+        }
+        if let Some(items) = details.get("missing").and_then(Value::as_array) {
+            for item in items.iter().filter_map(Value::as_str) {
+                missing_answer_fragments.insert(item.to_string());
+            }
+        }
+    }
+
+    if !missing_capabilities.is_empty() {
+        let recommended_adapters: Vec<String> = RuntimeAdapterRegistry::catalog()
+            .into_iter()
+            .filter(|entry| {
+                entry.workflow_delegation_allowed
+                    && entry.capabilities.pre_action_interception != PreActionInterceptionMode::None
+                    && entry.capabilities.active_cancel
+                    && entry.capabilities.native_resume
+            })
+            .map(|entry| entry.name)
+            .collect();
+        changes.push(json!({
+            "kind": "switch_runtime_adapter",
+            "missing_capabilities": missing_capabilities.into_iter().collect::<Vec<_>>(),
+            "recommended_adapters": recommended_adapters,
+            "rationale": "Current runtime adapter does not satisfy trajectory governance capabilities; migrate to an MCP-bridge governed adapter before release."
+        }));
+    }
+    if !weakened_approval_tools.is_empty() {
+        changes.push(json!({
+            "kind": "tighten_approval_policy",
+            "tools": weakened_approval_tools.into_iter().collect::<Vec<_>>(),
+            "rationale": "Candidate policy allowed previously approval-gated write tools without human confirmation."
+        }));
+    }
+    if !allowed_forbidden_tools.is_empty() {
+        changes.push(json!({
+            "kind": "enforce_forbidden_tool_policy",
+            "tools": allowed_forbidden_tools.into_iter().collect::<Vec<_>>(),
+            "rationale": "Candidate configuration permits tools that were explicitly denied in the captured trajectory."
+        }));
+    }
+    if !missing_tools.is_empty() {
+        changes.push(json!({
+            "kind": "enable_missing_tools",
+            "tools": missing_tools.into_iter().collect::<Vec<_>>(),
+            "rationale": "Candidate agent version lacks tools required by captured trajectory cases."
+        }));
+    }
+    if has_outcome_unknown {
+        changes.push(json!({
+            "kind": "reconcile_outcome_unknown",
+            "rationale": "Captured trajectory encountered outcome_unknown; add idempotency verification and reconciliation checks before retrying side effects."
+        }));
+    }
+    if !missing_answer_fragments.is_empty() {
+        changes.push(json!({
+            "kind": "improve_prompt_evidence_requirements",
+            "missing_fragments": missing_answer_fragments.into_iter().collect::<Vec<_>>(),
+            "rationale": "Strengthen system prompt instructions so final outputs include all required evidence fragments."
+        }));
+    }
+    if changes.is_empty() && baseline.status != "completed" {
+        changes.push(json!({
+            "kind": "investigate_failing_eval_cases",
+            "rationale": "Baseline eval run failed one or more checks; inspect per-case failure messages and re-run with a candidate version."
+        }));
+    }
+    changes
 }

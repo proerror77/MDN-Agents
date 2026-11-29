@@ -375,9 +375,11 @@ pub(crate) use types::deployment::{
     ProductionDeploymentVerifyRequest, Stage2CompletionReadiness, Stage2EvidenceRequirement,
 };
 pub(crate) use types::eval::{
-    BootstrapEvalSuite, CreateEvalCase, CreateEvalDataset, CreateEvalJudgeProfile, CreateEvalRun,
-    EvalCase, EvalDataset, EvalDriftDecision, EvalGateDecision, EvalGateRequest, EvalRun,
-    EvalSuiteBootstrap,
+    BootstrapEvalSuite, CaptureWorkflowRunEvalCase, CompareEvalCandidates, CreateEvalCase,
+    CreateEvalDataset, CreateEvalEvolveProposal, CreateEvalJudgeProfile, CreateEvalRun, EvalCase,
+    EvalComparisonEntry, EvalComparisonMatrix, EvalDataset, EvalDriftDecision, EvalEvolveProposal,
+    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, RejectEvalEvolveProposal,
+    VerifyEvalEvolveProposal,
 };
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{

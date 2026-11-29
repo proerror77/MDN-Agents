@@ -777,7 +777,7 @@ struct PollControl {
 }
 
 #[hook]
-fn use_polling<T>(path: &'static str, interval_ms: u32, enabled: bool) -> ApiState<T>
+pub(crate) fn use_polling<T>(path: &'static str, interval_ms: u32, enabled: bool) -> ApiState<T>
 where
     T: Clone + Default + PartialEq + for<'de> serde::Deserialize<'de> + 'static,
 {
@@ -1421,16 +1421,19 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
         | "completed"
         | "succeeded"
         | "active"
+        | "verified"
         | "promoted"
         | "released"
         | "enterprise_product_complete" => "good",
         "running" | "executing" | "finalizing" | "queued" | "claimed" | "in_progress"
-        | "resumable" | "submitted" | "installed" | "staged" => "info",
+        | "resumable" | "submitted" | "draft" | "installed" | "staged" => "info",
         "pending" | "requires_action" | "waiting_approval" | "cancel_requested" | "review"
         | "warning" | "attention" | "pilot_ready" => "warn",
         "active_trigger_failed" => "warn",
         "failed" | "outcome_unknown" | "blocked" | "critical" | "canceled" | "cancelled"
-        | "revoked" | "expired" | "denied" | "rolled_back" => "bad",
+        | "revoked" | "expired" | "denied" | "rejected" | "rejected_by_gate" | "rolled_back" => {
+            "bad"
+        }
         _ => "neutral",
     }
 }

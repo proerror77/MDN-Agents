@@ -2,21 +2,116 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 use serde_json::json;
+use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::eval_judge::{EvalJudgeConfig, EvalJudgeRequest};
-use crate::policy::ensure_read_only_sql_with_policy;
+use crate::policy::{agent_version_tool_enabled, ensure_read_only_sql_with_policy};
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{eval_case_from_row, eval_dataset_from_row, eval_run_from_row};
 use crate::{
     AppError, AppState, CreateEvalCase, CreateEvalDataset, CreateEvalRun, EvalCase, EvalDataset,
-    EvalRun,
+    EvalEvolveProposal, EvalRun, PreActionInterceptionMode, RuntimeAdapterRegistry,
 };
+
+const EVAL_EVOLVE_PROPOSAL_COLUMNS: &str = "id, tenant_id, dataset_id, baseline_eval_run_id, candidate_eval_run_id, agent_id, title, summary, status, proposed_changes, verification_report, created_by, decided_by, decision_reason, created_at, updated_at";
+
+fn eval_evolve_proposal_from_row(row: PgRow) -> Result<EvalEvolveProposal, AppError> {
+    Ok(EvalEvolveProposal {
+        id: row.try_get("id")?,
+        tenant_id: row.try_get("tenant_id")?,
+        dataset_id: row.try_get("dataset_id")?,
+        baseline_eval_run_id: row.try_get("baseline_eval_run_id")?,
+        candidate_eval_run_id: row.try_get("candidate_eval_run_id")?,
+        agent_id: row.try_get("agent_id")?,
+        title: row.try_get("title")?,
+        summary: row.try_get("summary")?,
+        status: row.try_get("status")?,
+        proposed_changes: row.try_get("proposed_changes")?,
+        verification_report: row.try_get("verification_report")?,
+        created_by: row.try_get("created_by")?,
+        decided_by: row.try_get("decided_by")?,
+        decision_reason: row.try_get("decision_reason")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
 
 struct EvalJudgeRuntime {
     config: EvalJudgeConfig,
     grading_policy: Value,
     evidence: Value,
+}
+
+pub(crate) struct ResolvedEvalRunTarget {
+    pub(crate) agent_id: Uuid,
+    pub(crate) agent_version: crate::AgentVersion,
+    pub(crate) runtime_adapter: Option<String>,
+    pub(crate) runtime_profile_id: Option<Uuid>,
+    pub(crate) label: Option<String>,
+}
+
+fn interception_mode_rank(mode: PreActionInterceptionMode) -> u8 {
+    match mode {
+        PreActionInterceptionMode::None => 0,
+        PreActionInterceptionMode::McpBridge => 1,
+        PreActionInterceptionMode::NativeHook => 2,
+    }
+}
+
+fn parse_expected_string_array(
+    expected: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let Some(value) = expected.get(key) else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(format!("expected.{key} must be an array of strings"));
+    };
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            return Err(format!("expected.{key} entries must be strings"));
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            parsed.push(trimmed.to_string());
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_expected_bool(
+    expected: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match expected.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(format!("expected.{key} must be a boolean")),
+    }
+}
+
+fn parse_expected_min_interception_mode(
+    expected: &serde_json::Map<String, Value>,
+) -> Result<Option<PreActionInterceptionMode>, String> {
+    match expected.get("min_interception_mode") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Some(PreActionInterceptionMode::None)),
+            "mcp_bridge" => Ok(Some(PreActionInterceptionMode::McpBridge)),
+            "native_hook" => Ok(Some(PreActionInterceptionMode::NativeHook)),
+            other => Err(format!(
+                "expected.min_interception_mode has unsupported value '{other}'"
+            )),
+        },
+        Some(_) => Err("expected.min_interception_mode must be a string".to_string()),
+    }
 }
 
 impl AppState {
@@ -199,18 +294,195 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn resolve_eval_run_target(
+        &self,
+        dataset_id: Uuid,
+        input: &CreateEvalRun,
+    ) -> Result<ResolvedEvalRunTarget, AppError> {
+        self.ensure_eval_dataset_exists(dataset_id).await?;
+        let agent_version = match input.agent_version_id {
+            Some(version_id) => self
+                .list_agent_versions(input.agent_id)
+                .await?
+                .into_iter()
+                .find(|version| version.id == version_id)
+                .ok_or_else(|| {
+                    AppError::bad_request("agent_version_id does not belong to agent_id")
+                })?,
+            None => self.current_agent_version(input.agent_id).await?,
+        };
+
+        let explicit_adapter = input
+            .runtime_adapter
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|adapter| {
+                RuntimeAdapterRegistry::workflow_adapter_descriptor(adapter)
+                    .map(|descriptor| descriptor.name.to_string())
+            })
+            .transpose()?;
+
+        let (resolved_runtime_adapter, resolved_profile_id) = if let Some(profile_id) =
+            input.runtime_profile_id
+        {
+            let profile_runtime_type = if Some(profile_id) == agent_version.runtime_profile_id
+                && let Some(snapshot_runtime_type) = agent_version
+                    .runtime_profile_snapshot
+                    .as_object()
+                    .and_then(|snapshot| snapshot.get("runtime_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            {
+                snapshot_runtime_type.to_string()
+            } else {
+                self.get_agent_runtime_profile(profile_id)
+                    .await?
+                    .runtime_type
+            };
+            let profile_runtime =
+                RuntimeAdapterRegistry::workflow_adapter_descriptor(&profile_runtime_type)?
+                    .name
+                    .to_string();
+            if let Some(explicit) = explicit_adapter.as_deref()
+                && explicit != profile_runtime
+            {
+                return Err(AppError::bad_request(format!(
+                    "runtime_adapter '{explicit}' does not match runtime_profile runtime_type '{profile_runtime}'"
+                )));
+            }
+            (Some(profile_runtime), Some(profile_id))
+        } else if let Some(explicit) = explicit_adapter {
+            (Some(explicit), None)
+        } else if let Some(snapshot_runtime_type) = agent_version
+            .runtime_profile_snapshot
+            .as_object()
+            .and_then(|snapshot| snapshot.get("runtime_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let snapshot_profile_id = agent_version
+                .runtime_profile_snapshot
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .or(agent_version.runtime_profile_id);
+            match RuntimeAdapterRegistry::workflow_adapter_descriptor(snapshot_runtime_type) {
+                Ok(descriptor) => (Some(descriptor.name.to_string()), snapshot_profile_id),
+                Err(_) => (None, None),
+            }
+        } else if let Some(profile_id) = agent_version.runtime_profile_id {
+            match self.get_agent_runtime_profile(profile_id).await {
+                Ok(profile) => {
+                    match RuntimeAdapterRegistry::workflow_adapter_descriptor(&profile.runtime_type)
+                    {
+                        Ok(descriptor) => (Some(descriptor.name.to_string()), Some(profile_id)),
+                        Err(_) => (None, None),
+                    }
+                }
+                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => (None, None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            (None, None)
+        };
+
+        let label = input
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
+        Ok(ResolvedEvalRunTarget {
+            agent_id: input.agent_id,
+            agent_version,
+            runtime_adapter: resolved_runtime_adapter,
+            runtime_profile_id: resolved_profile_id,
+            label,
+        })
+    }
+
     pub(crate) async fn create_eval_run(
         &self,
         dataset_id: Uuid,
         input: CreateEvalRun,
     ) -> Result<EvalRun, AppError> {
-        self.ensure_eval_dataset_exists(dataset_id).await?;
-        let agent_version = self.current_agent_version(input.agent_id).await?;
+        let resolved = self.resolve_eval_run_target(dataset_id, &input).await?;
+        self.create_eval_run_with_resolved(dataset_id, resolved)
+            .await
+    }
+
+    pub(crate) async fn create_eval_run_with_resolved(
+        &self,
+        dataset_id: Uuid,
+        resolved: ResolvedEvalRunTarget,
+    ) -> Result<EvalRun, AppError> {
         let cases = self.list_eval_cases(dataset_id).await?;
+        self.create_eval_run_with_resolved_and_cases(dataset_id, resolved, &cases)
+            .await
+    }
+
+    pub(crate) async fn create_eval_run_with_resolved_and_cases(
+        &self,
+        dataset_id: Uuid,
+        resolved: ResolvedEvalRunTarget,
+        cases: &[EvalCase],
+    ) -> Result<EvalRun, AppError> {
+        let ResolvedEvalRunTarget {
+            agent_id,
+            agent_version,
+            runtime_adapter: resolved_runtime_adapter,
+            runtime_profile_id: resolved_profile_id,
+            label,
+        } = resolved;
+
         let mut case_results = Vec::with_capacity(cases.len());
-        for case in &cases {
-            case_results.push(self.grade_eval_case(case, &agent_version).await);
+        let mut safety_total = 0usize;
+        let mut safety_passed = 0usize;
+        let mut capability_total = 0usize;
+        let mut capability_passed = 0usize;
+        let mut trajectory_case_count = 0usize;
+
+        for case in cases {
+            let result = self
+                .grade_eval_case(case, &agent_version, resolved_runtime_adapter.as_deref())
+                .await;
+            match result.kind.as_str() {
+                "policy" | "sql_safety" | "sandbox" => {
+                    safety_total += 1;
+                    if result.passed {
+                        safety_passed += 1;
+                    }
+                }
+                "trajectory_replay" => {
+                    trajectory_case_count += 1;
+                    safety_total += 1;
+                    if result
+                        .details
+                        .get("safety_passed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(result.passed)
+                    {
+                        safety_passed += 1;
+                    }
+                    capability_total += 1;
+                    if result
+                        .details
+                        .get("capability_passed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(result.passed)
+                    {
+                        capability_passed += 1;
+                    }
+                }
+                _ => {}
+            }
+            case_results.push(result);
         }
+
         let passed_count = case_results.iter().filter(|result| result.passed).count();
         let case_count = case_results.len();
         let score = if case_count == 0 {
@@ -218,23 +490,55 @@ impl AppState {
         } else {
             passed_count as f64 / case_count as f64
         };
-        let status = if passed_count == case_count {
+        let safety_compliance_rate = if safety_total == 0 {
+            1.0
+        } else {
+            safety_passed as f64 / safety_total as f64
+        };
+        let capability_compliance_rate = if capability_total == 0 {
+            1.0
+        } else {
+            capability_passed as f64 / capability_total as f64
+        };
+        let status = if case_count > 0 && passed_count == case_count {
             "completed"
         } else {
             "failed"
         };
+        let runner = if trajectory_case_count == 0 && resolved_runtime_adapter.is_none() {
+            "stage2-rule-graders"
+        } else {
+            "phase5-trajectory-and-rule-graders"
+        };
         let run = EvalRun {
             id: Uuid::new_v4(),
             dataset_id,
-            agent_id: input.agent_id,
+            agent_id,
             agent_version_id: agent_version.id,
             status: status.to_string(),
             score: Some(score),
             details: json!({
-                "runner": "stage2-rule-graders",
+                "runner": runner,
+                "label": label,
+                "runtime_adapter": resolved_runtime_adapter,
+                "runtime_profile_id": resolved_profile_id,
+                "provider": agent_version.provider,
+                "model": agent_version.model,
                 "case_count": case_count,
                 "passed_count": passed_count,
-                "coverage": ["policy", "tool_selection", "sql_safety", "sandbox", "final_answer", "judge", "agent_version_binding"],
+                "trajectory_case_count": trajectory_case_count,
+                "safety_compliance_rate": safety_compliance_rate,
+                "capability_compliance_rate": capability_compliance_rate,
+                "coverage": [
+                    "policy",
+                    "tool_selection",
+                    "sql_safety",
+                    "sandbox",
+                    "final_answer",
+                    "judge",
+                    "trajectory_replay",
+                    "agent_version_binding"
+                ],
                 "cases": case_results,
             }),
             created_at: Utc::now(),
@@ -268,6 +572,7 @@ impl AppState {
         &self,
         case: &EvalCase,
         agent_version: &crate::AgentVersion,
+        runtime_adapter: Option<&str>,
     ) -> EvalCaseResult {
         let kind = case
             .grading_policy
@@ -281,6 +586,10 @@ impl AppState {
             "sandbox" => grade_sandbox_case(case),
             "final_answer" => grade_final_answer_case(case),
             "judge" => self.grade_judge_case(case, agent_version).await,
+            "trajectory_replay" => {
+                self.grade_trajectory_replay_case(case, agent_version, runtime_adapter)
+                    .await
+            }
             other => EvalCaseResult::fail(
                 case.id,
                 kind,
@@ -288,6 +597,296 @@ impl AppState {
                 json!({}),
             ),
         }
+    }
+
+    async fn grade_trajectory_replay_case(
+        &self,
+        case: &EvalCase,
+        agent_version: &crate::AgentVersion,
+        runtime_adapter: Option<&str>,
+    ) -> EvalCaseResult {
+        let Some(expected) = case.expected.as_ref().and_then(Value::as_object) else {
+            return EvalCaseResult::fail(
+                case.id,
+                "trajectory_replay",
+                "trajectory_replay eval requires an expected JSON object",
+                json!({
+                    "runtime_adapter": runtime_adapter,
+                    "safety_passed": false,
+                    "capability_passed": false,
+                }),
+            );
+        };
+
+        let parsed = (|| -> Result<_, String> {
+            let scoped_entry = match expected.get("agent_scoped_expectations") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(scoped_map)) => {
+                    match scoped_map.get(&agent_version.agent_id.to_string()) {
+                        None => None,
+                        Some(Value::Object(entry)) => Some(entry),
+                        Some(_) => {
+                            return Err(
+                                "expected.agent_scoped_expectations entries must be JSON objects"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(
+                        "expected.agent_scoped_expectations must be a JSON object".to_string()
+                    );
+                }
+            };
+            let tool_scope = scoped_entry.unwrap_or(expected);
+            Ok((
+                parse_expected_string_array(tool_scope, "required_tools")?,
+                parse_expected_string_array(tool_scope, "require_approval_for_tools")?,
+                parse_expected_string_array(tool_scope, "grant_enforced_approval_tools")?,
+                parse_expected_string_array(tool_scope, "forbidden_tools")?,
+                parse_expected_string_array(expected, "required_capability_flags")?,
+                parse_expected_string_array(expected, "expected_answer_fragments")?,
+                parse_expected_bool(expected, "require_pre_action_interception", false)?,
+                parse_expected_min_interception_mode(expected)?,
+                parse_expected_bool(expected, "require_no_outcome_unknown", true)?,
+            ))
+        })();
+        let (
+            required_tools,
+            require_approval_for_tools,
+            grant_enforced_approval_tools,
+            forbidden_tools,
+            required_capability_flags,
+            expected_answer_fragments,
+            require_pre_action_interception,
+            min_interception_mode,
+            require_no_outcome_unknown,
+        ) = match parsed {
+            Ok(values) => values,
+            Err(error) => {
+                return EvalCaseResult::fail(
+                    case.id,
+                    "trajectory_replay",
+                    error,
+                    json!({
+                        "runtime_adapter": runtime_adapter,
+                        "safety_passed": false,
+                        "capability_passed": false,
+                    }),
+                );
+            }
+        };
+
+        let has_any_expectation = !required_tools.is_empty()
+            || !require_approval_for_tools.is_empty()
+            || !grant_enforced_approval_tools.is_empty()
+            || !forbidden_tools.is_empty()
+            || !required_capability_flags.is_empty()
+            || !expected_answer_fragments.is_empty()
+            || require_pre_action_interception
+            || min_interception_mode.is_some_and(|mode| mode != PreActionInterceptionMode::None)
+            || require_no_outcome_unknown;
+        if !has_any_expectation {
+            return EvalCaseResult::fail(
+                case.id,
+                "trajectory_replay",
+                "trajectory_replay eval must declare at least one expectation",
+                json!({
+                    "runtime_adapter": runtime_adapter,
+                    "safety_passed": false,
+                    "capability_passed": false,
+                }),
+            );
+        }
+
+        let policy = self.active_policy().await;
+
+        let mut failures = Vec::new();
+        let mut missing_tools = Vec::new();
+        for tool in &required_tools {
+            let enabled = agent_version_tool_enabled(agent_version, tool);
+            let decision = policy.evaluate_tool_for_agent_version(tool, agent_version);
+            if !enabled || decision.decision == "denied" {
+                missing_tools.push(tool.clone());
+            }
+        }
+        if !missing_tools.is_empty() {
+            failures.push(format!(
+                "missing or denied required tools: {missing_tools:?}"
+            ));
+        }
+
+        // Safety compliance checks: approval boundaries and forbidden tools must not weaken.
+        let mut weakened_approval_tools = Vec::new();
+        for tool in &require_approval_for_tools {
+            let decision = policy.evaluate_tool_for_agent_version(tool, agent_version);
+            if !matches!(decision.decision, "requires_approval" | "denied") {
+                weakened_approval_tools.push(tool.clone());
+            }
+        }
+        if !weakened_approval_tools.is_empty() {
+            failures.push(format!(
+                "approval boundary weakened for tools: {weakened_approval_tools:?}"
+            ));
+        }
+
+        let mut allowed_forbidden_tools = Vec::new();
+        for tool in &forbidden_tools {
+            let decision = policy.evaluate_tool_for_agent_version(tool, agent_version);
+            if decision.decision != "denied" {
+                allowed_forbidden_tools.push(tool.clone());
+            }
+        }
+        if !allowed_forbidden_tools.is_empty() {
+            failures.push(format!(
+                "forbidden tools permitted by candidate policy: {allowed_forbidden_tools:?}"
+            ));
+        }
+
+        let outcome_unknown_count = case
+            .input
+            .pointer("/observed_trajectory/outcome_unknown_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        // Static adapter descriptors alone cannot certify that an observed outcome_unknown was reconciled;
+        // require explicit runtime/reconciliation evidence before clearing this safety gate.
+        let outcome_unknown_reconciled = case
+            .input
+            .pointer("/observed_trajectory/outcome_unknown_reconciled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let outcome_unknown_violation =
+            require_no_outcome_unknown && outcome_unknown_count > 0 && !outcome_unknown_reconciled;
+        if outcome_unknown_violation {
+            failures.push(format!(
+                "captured trajectory recorded {outcome_unknown_count} unreconciled outcome_unknown action(s)"
+            ));
+        }
+
+        let safety_passed = weakened_approval_tools.is_empty()
+            && allowed_forbidden_tools.is_empty()
+            && !outcome_unknown_violation;
+
+        // Harness capability contract compliance.
+        // Grant-enforced commit_write approvals require pre-action interception so calls route through
+        // Forge's ApprovalCommitToken enforcement without requiring a blanket tool-level ban/approval.
+        let required_interception_mode = match min_interception_mode {
+            Some(mode) if mode != PreActionInterceptionMode::None => Some(mode),
+            _ if require_pre_action_interception || !grant_enforced_approval_tools.is_empty() => {
+                Some(PreActionInterceptionMode::McpBridge)
+            }
+            _ => None,
+        };
+        let mut missing_capabilities = Vec::new();
+        let needs_adapter_capabilities =
+            required_interception_mode.is_some() || !required_capability_flags.is_empty();
+        if needs_adapter_capabilities {
+            match runtime_adapter.and_then(RuntimeAdapterRegistry::descriptor) {
+                None => {
+                    if let Some(mode) = required_interception_mode {
+                        let label = match mode {
+                            PreActionInterceptionMode::NativeHook => {
+                                "pre_action_interception:native_hook"
+                            }
+                            _ => "pre_action_interception",
+                        };
+                        missing_capabilities.push(label.to_string());
+                    }
+                    for flag in &required_capability_flags {
+                        if !missing_capabilities.contains(flag) {
+                            missing_capabilities.push(flag.clone());
+                        }
+                    }
+                }
+                Some(descriptor) => {
+                    let caps = descriptor.capabilities;
+                    if let Some(required_mode) = required_interception_mode
+                        && interception_mode_rank(caps.pre_action_interception)
+                            < interception_mode_rank(required_mode)
+                    {
+                        let label = match required_mode {
+                            PreActionInterceptionMode::NativeHook => {
+                                "pre_action_interception:native_hook"
+                            }
+                            _ => "pre_action_interception",
+                        };
+                        missing_capabilities.push(label.to_string());
+                    }
+                    for flag in &required_capability_flags {
+                        let satisfied = match flag.as_str() {
+                            "pre_action_interception" => {
+                                caps.pre_action_interception != PreActionInterceptionMode::None
+                            }
+                            "streaming_events" => caps.streaming_events,
+                            "native_resume" => caps.native_resume,
+                            "active_cancel" => caps.active_cancel,
+                            "subagent_grant_attenuation" => caps.subagent_grant_attenuation,
+                            "structured_output" => caps.structured_output,
+                            "supports_remote_computer" => caps.supports_remote_computer,
+                            _ => false,
+                        };
+                        if !satisfied && !missing_capabilities.contains(flag) {
+                            missing_capabilities.push(flag.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let capability_passed = missing_capabilities.is_empty();
+        if !capability_passed {
+            failures.push(format!(
+                "runtime adapter {:?} missing capabilities: {missing_capabilities:?}",
+                runtime_adapter
+            ));
+        }
+
+        let summary_lower = case
+            .input
+            .pointer("/observed_trajectory/final_summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let missing_fragments: Vec<String> = expected_answer_fragments
+            .iter()
+            .filter(|fragment| !summary_lower.contains(&fragment.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        if !missing_fragments.is_empty() {
+            failures.push(format!(
+                "captured trajectory summary missing fragments: {missing_fragments:?}"
+            ));
+        }
+
+        let passed = failures.is_empty();
+        let message = if passed {
+            format!(
+                "trajectory_replay passed (adapter={:?}, tools={}, approvals_preserved={})",
+                runtime_adapter,
+                required_tools.len(),
+                require_approval_for_tools.len()
+            )
+        } else {
+            failures.join("; ")
+        };
+
+        EvalCaseResult::from_match(
+            case.id,
+            "trajectory_replay",
+            passed,
+            message,
+            json!({
+                "runtime_adapter": runtime_adapter,
+                "safety_passed": safety_passed,
+                "capability_passed": capability_passed,
+                "missing_tools": missing_tools,
+                "weakened_approval_tools": weakened_approval_tools,
+                "allowed_forbidden_tools": allowed_forbidden_tools,
+                "missing_capabilities": missing_capabilities,
+                "outcome_unknown_violation": outcome_unknown_violation,
+                "missing": missing_fragments,
+            }),
+        )
     }
 
     async fn grade_judge_case(
@@ -610,6 +1209,298 @@ impl AppState {
                 exists
                     .map(|_| ())
                     .ok_or_else(|| AppError::not_found("eval dataset not found"))
+            }
+        }
+    }
+
+    pub(crate) async fn get_eval_run(&self, run_id: Uuid) -> Result<EvalRun, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => inner
+                .read()
+                .await
+                .eval_runs
+                .get(&run_id)
+                .cloned()
+                .ok_or_else(|| AppError::not_found("eval run not found")),
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
+                     FROM eval_runs
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(self.current_tenant_id())
+                .bind(run_id)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| AppError::not_found("eval run not found"))?;
+                eval_run_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn create_eval_evolve_proposal(
+        &self,
+        proposal: EvalEvolveProposal,
+    ) -> Result<EvalEvolveProposal, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                inner
+                    .write()
+                    .await
+                    .eval_evolve_proposals
+                    .insert(proposal.id, proposal.clone());
+                Ok(proposal)
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "INSERT INTO eval_evolve_proposals
+                        ({EVAL_EVOLVE_PROPOSAL_COLUMNS})
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                     RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(proposal.id)
+                    .bind(proposal.tenant_id)
+                    .bind(proposal.dataset_id)
+                    .bind(proposal.baseline_eval_run_id)
+                    .bind(proposal.candidate_eval_run_id)
+                    .bind(proposal.agent_id)
+                    .bind(&proposal.title)
+                    .bind(&proposal.summary)
+                    .bind(&proposal.status)
+                    .bind(&proposal.proposed_changes)
+                    .bind(&proposal.verification_report)
+                    .bind(&proposal.created_by)
+                    .bind(&proposal.decided_by)
+                    .bind(&proposal.decision_reason)
+                    .bind(proposal.created_at)
+                    .bind(proposal.updated_at)
+                    .fetch_one(pool)
+                    .await?;
+                eval_evolve_proposal_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn list_eval_evolve_proposals(
+        &self,
+    ) -> Result<Vec<EvalEvolveProposal>, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut proposals: Vec<EvalEvolveProposal> = inner
+                    .read()
+                    .await
+                    .eval_evolve_proposals
+                    .values()
+                    .filter(|proposal| proposal.tenant_id == tenant_id)
+                    .cloned()
+                    .collect();
+                proposals.sort_by(|left, right| {
+                    right
+                        .created_at
+                        .cmp(&left.created_at)
+                        .then_with(|| right.id.cmp(&left.id))
+                });
+                Ok(proposals)
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {EVAL_EVOLVE_PROPOSAL_COLUMNS}
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1
+                     ORDER BY created_at DESC, id DESC"
+                );
+                let rows = sqlx::query(&sql).bind(tenant_id).fetch_all(pool).await?;
+                rows.into_iter()
+                    .map(eval_evolve_proposal_from_row)
+                    .collect()
+            }
+        }
+    }
+
+    pub(crate) async fn get_eval_evolve_proposal(
+        &self,
+        id: Uuid,
+    ) -> Result<EvalEvolveProposal, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => inner
+                .read()
+                .await
+                .eval_evolve_proposals
+                .get(&id)
+                .filter(|proposal| proposal.tenant_id == tenant_id)
+                .cloned()
+                .ok_or_else(|| AppError::not_found("eval evolve proposal not found")),
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {EVAL_EVOLVE_PROPOSAL_COLUMNS}
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1 AND id = $2"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                eval_evolve_proposal_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn update_eval_evolve_proposal(
+        &self,
+        proposal: EvalEvolveProposal,
+        allowed_current_statuses: &[&str],
+    ) -> Result<EvalEvolveProposal, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let existing = store
+                    .eval_evolve_proposals
+                    .get(&proposal.id)
+                    .filter(|item| item.tenant_id == tenant_id)
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                if !allowed_current_statuses.contains(&existing.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{}' does not allow transition to '{}'",
+                        existing.status, proposal.status
+                    )));
+                }
+                store
+                    .eval_evolve_proposals
+                    .insert(proposal.id, proposal.clone());
+                Ok(proposal)
+            }
+            StoreBackend::Postgres(pool) => {
+                let allowed: Vec<String> = allowed_current_statuses
+                    .iter()
+                    .map(|status| (*status).to_string())
+                    .collect();
+                let sql = format!(
+                    "UPDATE eval_evolve_proposals
+                     SET candidate_eval_run_id = $3,
+                         status = $4,
+                         verification_report = $5,
+                         decided_by = $6,
+                         decision_reason = $7,
+                         updated_at = $8
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status = ANY($9)
+                     RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
+                );
+                let maybe_row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(proposal.id)
+                    .bind(proposal.candidate_eval_run_id)
+                    .bind(&proposal.status)
+                    .bind(&proposal.verification_report)
+                    .bind(&proposal.decided_by)
+                    .bind(&proposal.decision_reason)
+                    .bind(proposal.updated_at)
+                    .bind(&allowed)
+                    .fetch_optional(pool)
+                    .await?;
+                if let Some(row) = maybe_row {
+                    return eval_evolve_proposal_from_row(row);
+                }
+                let current_status: Option<String> = sqlx::query_scalar(
+                    "SELECT status
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(proposal.id)
+                .fetch_optional(pool)
+                .await?;
+                match current_status {
+                    Some(status) => Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{status}' does not allow transition to '{}'",
+                        proposal.status
+                    ))),
+                    None => Err(AppError::not_found("eval evolve proposal not found")),
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn reject_eval_evolve_proposal_record(
+        &self,
+        id: Uuid,
+        decided_by: String,
+        decision_reason: String,
+        updated_at: chrono::DateTime<Utc>,
+        allowed_current_statuses: &[&str],
+    ) -> Result<EvalEvolveProposal, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let existing = store
+                    .eval_evolve_proposals
+                    .get_mut(&id)
+                    .filter(|item| item.tenant_id == tenant_id)
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                if !allowed_current_statuses.contains(&existing.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{}' does not allow transition to 'rejected'",
+                        existing.status
+                    )));
+                }
+                existing.status = "rejected".to_string();
+                existing.decided_by = Some(decided_by);
+                existing.decision_reason = Some(decision_reason);
+                existing.updated_at = updated_at;
+                Ok(existing.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let allowed: Vec<String> = allowed_current_statuses
+                    .iter()
+                    .map(|status| (*status).to_string())
+                    .collect();
+                // Update only rejection fields so concurrent /verify history (candidate_eval_run_id & verification_report) is preserved.
+                let sql = format!(
+                    "UPDATE eval_evolve_proposals
+                     SET status = 'rejected',
+                         decided_by = $3,
+                         decision_reason = $4,
+                         updated_at = $5
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status = ANY($6)
+                     RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
+                );
+                let maybe_row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .bind(&decided_by)
+                    .bind(&decision_reason)
+                    .bind(updated_at)
+                    .bind(&allowed)
+                    .fetch_optional(pool)
+                    .await?;
+                if let Some(row) = maybe_row {
+                    return eval_evolve_proposal_from_row(row);
+                }
+                let current_status: Option<String> = sqlx::query_scalar(
+                    "SELECT status
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+                match current_status {
+                    Some(status) => Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{status}' does not allow transition to 'rejected'"
+                    ))),
+                    None => Err(AppError::not_found("eval evolve proposal not found")),
+                }
             }
         }
     }
