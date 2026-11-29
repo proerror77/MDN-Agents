@@ -13,7 +13,7 @@ async fn delegated_runtime_capability_contract_fails_closed() {
     .await;
     let agent = agents.first().expect("seeded agent");
 
-    // 1. Pre-action interception must fail closed on adapters that do not implement it yet.
+    // 1. Pre-action interception must fail closed on adapters without bridge interception (gemini).
     let (status, body) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -24,7 +24,7 @@ async fn delegated_runtime_capability_contract_fails_closed() {
                 "entrypoint": "requires-pre-action",
                 "default_agent_id": agent.id,
                 "execution_strategy": "delegated_runtime",
-                "runtime_adapter": "claude_code",
+                "runtime_adapter": "gemini",
                 "runtime_capability_contract": {
                     "require_pre_action_interception": true
                 },
@@ -41,6 +41,36 @@ async fn delegated_runtime_capability_contract_fails_closed() {
             .unwrap_or_default()
             .contains("pre_action_interception"),
         "expected pre_action_interception error, got: {body}"
+    );
+
+    // 1b. Native hook requirement still fails closed on McpBridge adapters (claude_code).
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Requires native hook interception",
+                "entrypoint": "requires-native-hook",
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "claude_code",
+                "runtime_capability_contract": {
+                    "min_interception_mode": "native_hook"
+                },
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("min_interception_mode"),
+        "expected min_interception_mode error, got: {body}"
     );
 
     // 2. Native resume requirement must fail closed on adapters lacking native_resume (gemini).

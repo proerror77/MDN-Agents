@@ -988,6 +988,85 @@ pub(crate) async fn project_session_event_to_loop_from(
     event: &SessionEvent,
     pending_event_seq_start_floor: Option<i64>,
 ) -> Result<Option<SessionLoopJob>, AppError> {
+    if event.event_type == "tool.result"
+        && event.payload.get("origin").and_then(Value::as_str) == Some("delegated_bridge")
+    {
+        return Ok(None);
+    }
+
+    // Delegated Wakeup Guard: sessions actively owned or suspended by a delegated_runtime
+    // workflow step must never enqueue a native LLM SessionLoopJob. When all blocking
+    // approvals/tool calls/executions settle (and none are OutcomeUnknown), re-arm the
+    // suspended delegated step instead.
+    if let Some((delegated_run, delegated_step)) = state
+        .delegated_runtime_step_for_session(event.session_id)
+        .await?
+    {
+        if event.event_type == "execution.completed"
+            && !trusted_execution_completion_event(state, event).await?
+        {
+            return Ok(None);
+        }
+        if event.event_type == "execution.failed"
+            && !trusted_execution_failure_event(state, event).await?
+        {
+            return Ok(None);
+        }
+        if delegated_step.status == "waiting_approval"
+            && matches!(
+                event.event_type.as_str(),
+                "approval.approved"
+                    | "approval.rejected"
+                    | "approval.expired"
+                    | "execution.completed"
+                    | "execution.failed"
+            )
+            && let Some(rearmed_step) = state
+                .rearm_delegated_step_after_resolution(event.session_id)
+                .await?
+        {
+            let _ = set_managed_session_status(
+                state,
+                event.session_id,
+                SessionStatus::Idle,
+                "delegated runtime step re-armed after approval resolution",
+            )
+            .await;
+            let _ = state
+                .append_event(
+                    "system",
+                    Some(rearmed_step.id),
+                    event.session_id,
+                    "workflow.delegated_runtime.resumable",
+                    json!({
+                        "workflow_run_id": delegated_run.id,
+                        "workflow_step_run_id": rearmed_step.id,
+                        "external_run_ref": rearmed_step.external_run_ref,
+                        "resume_after_event_seq": rearmed_step.resume_after_event_seq,
+                        "trigger_event_type": event.event_type,
+                        "trigger_event_seq": event.seq,
+                    }),
+                )
+                .await;
+            let _ = state
+                .append_audit_log(new_audit_log(
+                    Some(event.session_id),
+                    "system",
+                    Some(rearmed_step.id),
+                    "workflow.delegated_runtime.resumable",
+                    "workflow_step_run",
+                    Some(rearmed_step.id),
+                    json!({
+                        "workflow_run_id": delegated_run.id,
+                        "trigger_event_type": event.event_type,
+                        "trigger_event_seq": event.seq,
+                    }),
+                ))
+                .await;
+        }
+        return Ok(None);
+    }
+
     let Some(reason) = session_loop_reason_for_event(&event.event_type) else {
         return Ok(None);
     };
