@@ -18,6 +18,7 @@ pub(crate) mod packs;
 pub(crate) mod policy;
 pub(crate) mod providers;
 pub(crate) mod remote_computers;
+pub(crate) mod runtime_bridge;
 pub(crate) mod scheduler;
 pub(crate) mod semantic;
 pub(crate) mod sessions;

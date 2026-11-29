@@ -337,6 +337,164 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         })
     }
 
+    async fn resume(
+        &self,
+        state: &AppState,
+        ctx: &AdapterExecutionContext,
+        req: AdapterResumeRequest,
+        sink: &dyn RuntimeEventSink,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<AdapterTurnOutcome, AppError> {
+        if *cancel_rx.borrow() {
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: req.external_run_ref,
+                cursor: req.resume_cursor,
+                reason: "delegated runtime cancelled before resume".to_string(),
+            });
+        }
+        let Some(existing_thread_id) = req
+            .external_run_ref
+            .as_deref()
+            .and_then(|value| value.split(':').next())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+        else {
+            if req.degraded_rehydrate {
+                let prompt = req
+                    .rehydrate_prompt
+                    .unwrap_or_else(|| format_resume_delta_prompt(&req.delta_events));
+                return self
+                    .start(
+                        state,
+                        ctx,
+                        AdapterStartRequest {
+                            profile: req.profile,
+                            prompt,
+                            extra_args: req.extra_args,
+                            timeout_seconds: req.timeout_seconds,
+                        },
+                        sink,
+                        cancel_rx,
+                    )
+                    .await;
+            }
+            return Err(AppError::bad_request(
+                "codex_app_server resume requires an external_run_ref with thread_id",
+            ));
+        };
+
+        let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        let config = codex_app_server_config(state)?;
+        let resume_message = req
+            .rehydrate_prompt
+            .unwrap_or_else(|| format_resume_delta_prompt(&req.delta_events));
+        let metadata = json!({
+            "source": "mandoforge_delegated_runtime_resume",
+            "workflow_run_id": ctx.workflow_run_id,
+            "workflow_step_run_id": ctx.workflow_step_run_id,
+            "attempt_id": ctx.attempt_id,
+            "runtime_mode": ctx.runtime_mode,
+            "worker_id": ctx.worker_id,
+            "delta_event_count": req.delta_events.len(),
+            "runtime_envelope": run.runtime_envelope
+        });
+        let turn_request = CodexTurnRequest {
+            message: resume_message,
+            metadata,
+        };
+        let turn = state
+            .codex_app_server_client
+            .create_turn(config, &existing_thread_id, turn_request.clone())
+            .await?;
+        let external_run_ref = format!("{existing_thread_id}:{}", turn.turn_id);
+        sink.record_progress(RuntimeAdapterStreamUpdate {
+            external_run_ref: Some(external_run_ref.clone()),
+            cursor: "turn.resumed".to_string(),
+        })
+        .await?;
+        let polled = tokio::select! {
+            biased;
+            _ = async {
+                loop {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    if cancel_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                return Ok(AdapterTurnOutcome::Cancelled {
+                    external_run_ref: Some(external_run_ref),
+                    cursor: Some("turn.cancelled".to_string()),
+                    reason: "delegated Codex App Server resumed turn cancelled".to_string(),
+                });
+            }
+            polled = state
+                .codex_app_server_client
+                .get_turn_status(config, &turn.turn_id) => polled?,
+        };
+        let status = polled.status.as_deref().unwrap_or("unknown");
+        let cursor = format!("turn.resume_poll:{status}");
+        sink.record_progress(RuntimeAdapterStreamUpdate {
+            external_run_ref: Some(external_run_ref.clone()),
+            cursor: cursor.clone(),
+        })
+        .await?;
+        let output_payload = json!({
+            "status": status,
+            "runtime_adapter": "codex_app_server",
+            "runtime_mode": ctx.runtime_mode,
+            "resumed": true,
+            "external_run_ref": external_run_ref,
+            "runtime_event_cursor": cursor,
+            "turn": turn,
+            "poll": polled
+        });
+        if matches!(status, "cancelled" | "canceled" | "interrupted") {
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                reason: format!("Codex App Server resumed turn returned {status}"),
+            });
+        }
+        if matches!(status, "failed" | "error") {
+            return Ok(AdapterTurnOutcome::Failed {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                reason: format!("Codex App Server resumed turn returned {status}"),
+                output_payload: Some(output_payload),
+            });
+        }
+        if delegated_runtime_status_is_nonterminal(status) {
+            if *cancel_rx.borrow() {
+                return Ok(AdapterTurnOutcome::Cancelled {
+                    external_run_ref: Some(external_run_ref),
+                    cursor: Some(cursor),
+                    reason: "delegated Codex App Server resumed turn cancelled".to_string(),
+                });
+            }
+            return Ok(AdapterTurnOutcome::Running {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                output_payload,
+            });
+        }
+        if delegated_runtime_status_is_terminal_success(status) {
+            return Ok(AdapterTurnOutcome::Completed {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                output_payload,
+            });
+        }
+        Ok(AdapterTurnOutcome::OutcomeUnknown {
+            external_run_ref: Some(external_run_ref),
+            cursor: Some(cursor),
+            reason: format!("Codex App Server resumed turn returned unknown status {status}"),
+            output_payload: Some(output_payload),
+        })
+    }
+
     async fn cancel(
         &self,
         state: &AppState,
@@ -369,6 +527,44 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
     }
 }
 
+fn bridge_env_vars_for_context(ctx: &AdapterExecutionContext) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(bridge) = ctx.bridge.as_ref() {
+        env.push((
+            "MANDOFORGE_BRIDGE_TOKEN".to_string(),
+            bridge.bearer_token.clone(),
+        ));
+        env.push((
+            "MANDOFORGE_BRIDGE_URL".to_string(),
+            bridge.bridge_url.clone(),
+        ));
+        env.push((
+            "MANDOFORGE_BRIDGE_MCP_URL".to_string(),
+            bridge.mcp_endpoint_url.clone(),
+        ));
+        env.push((
+            "MANDOFORGE_BRIDGE_SUBGRANT_URL".to_string(),
+            bridge.subgrant_endpoint_url.clone(),
+        ));
+        env.push((
+            "MANDOFORGE_BRIDGE_EVENTS_URL".to_string(),
+            bridge.events_endpoint_url.clone(),
+        ));
+        env.push((
+            "MANDOFORGE_BRIDGE_ATTEMPT_ID".to_string(),
+            ctx.attempt_id.to_string(),
+        ));
+    }
+    env
+}
+
+fn format_resume_delta_prompt(delta_events: &[InboundRuntimeEvent]) -> String {
+    let encoded = serde_json::to_string_pretty(delta_events).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "Resume delegated execution with the following durable Forge governance resolution events:\n{encoded}"
+    )
+}
+
 struct CliRuntimeAdapter {
     descriptor: &'static RuntimeAdapterDescriptor,
 }
@@ -391,6 +587,7 @@ impl RuntimeAdapter for CliRuntimeAdapter {
         sink: &dyn RuntimeEventSink,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<AdapterTurnOutcome, AppError> {
+        let extra_env = bridge_env_vars_for_context(ctx);
         let outcome = run_agent_cli_streaming(
             state,
             ctx.session_id,
@@ -404,6 +601,8 @@ impl RuntimeAdapter for CliRuntimeAdapter {
                 ingestion_policy: ctx.event_ingestion_policy,
                 event_sink: Some(sink),
                 cancel_rx: Some(cancel_rx),
+                extra_env,
+                strip_platform_secrets: true,
                 ..AgentCliExecutionOptions::default()
             },
         )
@@ -432,6 +631,87 @@ impl RuntimeAdapter for CliRuntimeAdapter {
             }) => Ok(AdapterTurnOutcome::Cancelled {
                 external_run_ref,
                 cursor,
+                reason,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn resume(
+        &self,
+        state: &AppState,
+        ctx: &AdapterExecutionContext,
+        req: AdapterResumeRequest,
+        sink: &dyn RuntimeEventSink,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<AdapterTurnOutcome, AppError> {
+        let mut extra_env = bridge_env_vars_for_context(ctx);
+        if let Some(ref ext_ref) = req.external_run_ref {
+            extra_env.push((
+                "MANDOFORGE_RESUME_EXTERNAL_REF".to_string(),
+                ext_ref.clone(),
+            ));
+        }
+        if let Some(ref cursor) = req.resume_cursor {
+            extra_env.push(("MANDOFORGE_RESUME_CURSOR".to_string(), cursor.clone()));
+        }
+        extra_env.push((
+            "MANDOFORGE_RESUME_DELTA_EVENTS".to_string(),
+            serde_json::to_string(&req.delta_events).unwrap_or_else(|_| "[]".to_string()),
+        ));
+        extra_env.push((
+            "MANDOFORGE_RESUME_DEGRADED_REHYDRATE".to_string(),
+            if req.degraded_rehydrate { "1" } else { "0" }.to_string(),
+        ));
+        let task_prompt = req
+            .rehydrate_prompt
+            .unwrap_or_else(|| format_resume_delta_prompt(&req.delta_events));
+        let outcome = run_agent_cli_streaming(
+            state,
+            ctx.session_id,
+            AgentCliRequest {
+                profile: req.profile,
+                task: task_prompt,
+                args: req.extra_args,
+                timeout_seconds: req.timeout_seconds,
+            },
+            AgentCliExecutionOptions {
+                ingestion_policy: ctx.event_ingestion_policy,
+                event_sink: Some(sink),
+                cancel_rx: Some(cancel_rx),
+                extra_env,
+                strip_platform_secrets: true,
+                ..AgentCliExecutionOptions::default()
+            },
+        )
+        .await;
+        match outcome {
+            Ok(AgentCliStreamingOutcome::Completed {
+                result,
+                external_run_ref,
+                cursor,
+            }) => Ok(AdapterTurnOutcome::Completed {
+                external_run_ref: external_run_ref.clone().or(req.external_run_ref),
+                cursor: cursor.clone().or(req.resume_cursor),
+                output_payload: json!({
+                    "status": "completed",
+                    "runtime_adapter": self.descriptor.name,
+                    "runtime_mode": ctx.runtime_mode,
+                    "resumed": true,
+                    "degraded_rehydrate": req.degraded_rehydrate,
+                    "delta_event_count": req.delta_events.len(),
+                    "external_run_ref": external_run_ref,
+                    "runtime_event_cursor": cursor,
+                    "agent_cli": result
+                }),
+            }),
+            Ok(AgentCliStreamingOutcome::Cancelled {
+                external_run_ref,
+                cursor,
+                reason,
+            }) => Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: external_run_ref.or(req.external_run_ref),
+                cursor: cursor.or(req.resume_cursor),
                 reason,
             }),
             Err(error) => Err(error),
@@ -824,15 +1104,58 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         }
     };
 
+    let is_resume = claim_step.resume_after_event_seq.is_some()
+        || run.delegation_status.as_deref() == Some("resumable");
+
+    // Revoke any stale bridge tokens from prior attempts before issuing a new attempt-fenced token.
+    let _ = state
+        .revoke_runtime_bridge_tokens_for_step(claim_step.id, "new_attempt_claimed")
+        .await;
+    let (bridge_base_url, _ephemeral_bridge_guard) =
+        resolve_or_spawn_bridge_base_url(state).await?;
+    let bridge_ttl_seconds = capability_contract
+        .timeout_seconds
+        .unwrap_or(600)
+        .max(lease_seconds as u64)
+        .saturating_add(60)
+        .min(86_400) as i64;
+    let (bridge_token_record, raw_bridge_token) = state
+        .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
+            workflow_run_id: run.id,
+            workflow_step_run_id: claim_step.id,
+            session_id,
+            task_grant_id: claim.task_grant.id,
+            context_packet_id: claim.context_packet.id,
+            parent_bridge_token_id: None,
+            attempt_id,
+            worker_id: worker_id.clone(),
+            adapter_name: adapter_name.to_string(),
+            allowed_surface: "mcp_bridge".to_string(),
+            ttl_seconds: bridge_ttl_seconds,
+        })
+        .await?;
+    let bridge_credentials = RuntimeBridgeCredentials {
+        token_id: bridge_token_record.id,
+        bearer_token: raw_bridge_token,
+        bridge_url: format!("{bridge_base_url}/api/runtime-bridge"),
+        mcp_endpoint_url: format!("{bridge_base_url}/api/runtime-bridge/mcp"),
+        subgrant_endpoint_url: format!("{bridge_base_url}/api/runtime-bridge/v1/subgrants"),
+        events_endpoint_url: format!("{bridge_base_url}/api/runtime-bridge/v1/events"),
+        expires_at: bridge_token_record.expires_at,
+    };
+
     let exec_ctx = AdapterExecutionContext {
         workflow_run_id: run.id,
         workflow_step_run_id: claim_step.id,
         session_id,
+        task_grant_id: claim.task_grant.id,
+        context_packet_id: claim.context_packet.id,
         attempt_id,
         worker_id: worker_id.clone(),
         runtime_mode: run.runtime_mode.clone(),
         capability_contract: capability_contract.clone(),
         event_ingestion_policy,
+        bridge: Some(bridge_credentials),
     };
     let sink = WorkflowDelegationEventSink {
         state: state.clone(),
@@ -844,6 +1167,9 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     let prompt = match delegated_runtime_turn_message(state, &run, &claim_step).await {
         Ok(prompt) => prompt,
         Err(error) => {
+            let _ = state
+                .revoke_runtime_bridge_tokens_for_step(claim_step.id, "prompt_build_failed")
+                .await;
             state
                 .update_workflow_run_delegation_state(
                     run.id,
@@ -868,14 +1194,112 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             .await;
         }
     };
-    let start_request = AdapterStartRequest {
-        profile: adapter_name.to_string(),
-        prompt,
-        extra_args: Vec::new(),
-        timeout_seconds: capability_contract.timeout_seconds,
-    };
+
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let execution = adapter_impl.start(state, &exec_ctx, start_request, &sink, cancel_rx);
+    let execution: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AdapterTurnOutcome, AppError>> + Send + '_>,
+    > = if is_resume {
+        let delta_events = collect_inbound_delta_events(
+            state,
+            session_id,
+            claim_step.resume_after_event_seq.unwrap_or(0),
+        )
+        .await?;
+        let native_resume = adapter_impl.capabilities().native_resume;
+        if !native_resume && !capability_contract.allow_degraded_resume_rehydrate {
+            let _ = state
+                .revoke_runtime_bridge_tokens_for_step(claim_step.id, "native_resume_unsupported")
+                .await;
+            state
+                .update_workflow_run_delegation_state(
+                    run.id,
+                    Some(DelegationStatus::Failed.as_str().to_string()),
+                    claim_step.external_run_ref.clone(),
+                    claim_step.runtime_event_cursor.clone(),
+                )
+                .await?;
+            return complete_delegated_runtime_requires_action(
+                state,
+                &run,
+                &claim_step,
+                claim.task_grant,
+                claim.context_packet,
+                running_job,
+                &worker_id,
+                session_id,
+                adapter_name,
+                format!(
+                    "runtime adapter '{adapter_name}' does not support native_resume and allow_degraded_resume_rehydrate is false"
+                ),
+                None,
+            )
+            .await;
+        }
+        let degraded_rehydrate = !native_resume;
+        let rehydrate_prompt = if degraded_rehydrate {
+            state
+                .append_event(
+                    "worker",
+                    Some(claim_step.id),
+                    session_id,
+                    "runtime.resume.degraded_rehydrate",
+                    json!({
+                        "workflow_run_id": run.id,
+                        "workflow_step_run_id": claim_step.id,
+                        "runtime_adapter": adapter_name,
+                        "resume_after_event_seq": claim_step.resume_after_event_seq,
+                        "delta_event_count": delta_events.len(),
+                    }),
+                )
+                .await?;
+            state
+                .append_audit_log(new_audit_log(
+                    Some(session_id),
+                    "worker",
+                    Some(claim_step.id),
+                    "runtime.resume.degraded_rehydrate",
+                    "workflow_step_run",
+                    Some(claim_step.id),
+                    json!({
+                        "workflow_run_id": run.id,
+                        "runtime_adapter": adapter_name,
+                        "delta_event_count": delta_events.len(),
+                    }),
+                ))
+                .await?;
+            Some(format!(
+                "{prompt}\n\n{}",
+                format_resume_delta_prompt(&delta_events)
+            ))
+        } else {
+            None
+        };
+        let resume_request = AdapterResumeRequest {
+            profile: adapter_name.to_string(),
+            external_run_ref: claim_step
+                .external_run_ref
+                .clone()
+                .or_else(|| run.external_run_ref.clone()),
+            resume_cursor: claim_step
+                .runtime_event_cursor
+                .clone()
+                .or_else(|| run.runtime_event_cursor.clone()),
+            delta_events,
+            degraded_rehydrate,
+            rehydrate_prompt,
+            extra_args: Vec::new(),
+            timeout_seconds: capability_contract.timeout_seconds,
+        };
+        Box::pin(adapter_impl.resume(state, &exec_ctx, resume_request, &sink, cancel_rx))
+    } else {
+        let start_request = AdapterStartRequest {
+            profile: adapter_name.to_string(),
+            prompt,
+            extra_args: Vec::new(),
+            timeout_seconds: capability_contract.timeout_seconds,
+        };
+        Box::pin(adapter_impl.start(state, &exec_ctx, start_request, &sink, cancel_rx))
+    };
     tokio::pin!(execution);
     let renew_interval =
         lease_renewal_interval(lease_seconds).min(lease_renewal_interval(WORKER_JOB_LEASE_SECONDS));
@@ -888,6 +1312,13 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         cancel_interval,
     );
     cancellation_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let approval_suspend_grace = std::env::var("MANDOFORGE_APPROVAL_SUSPEND_GRACE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(50, 15_000)))
+        .unwrap_or_else(|| Duration::from_millis(1_500));
+    let mut waiting_approval_seen_at: Option<tokio::time::Instant> = None;
+    let mut suspended_for_approval = false;
     let mut session_loop_lease_deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(WORKER_JOB_LEASE_SECONDS as u64);
     let mut workflow_step_lease_deadline =
@@ -929,18 +1360,158 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                             Some("cancel_requested" | "cancelled")
                         ))
                 {
+                    let _ = state
+                        .revoke_runtime_bridge_tokens_for_step(
+                            claim_step.id,
+                            "workflow_run_cancelled",
+                        )
+                        .await;
                     let _ = cancel_tx.send(true);
+                    continue;
+                }
+                if let Ok(current_step) = state.get_workflow_step_run(claim_step.id).await
+                    && current_step.status == "waiting_approval"
+                {
+                    let seen_at = *waiting_approval_seen_at
+                        .get_or_insert_with(tokio::time::Instant::now);
+                    if seen_at.elapsed() >= approval_suspend_grace {
+                        suspended_for_approval = true;
+                        let _ = state
+                            .revoke_runtime_bridge_tokens_for_step(
+                                claim_step.id,
+                                "step_waiting_approval_suspend",
+                            )
+                            .await;
+                        let _ = cancel_tx.send(true);
+                    }
                 }
             }
         }
     };
+
+    // Always revoke attempt-bound bridge tokens as soon as the delegated turn ends.
+    let _ = state
+        .revoke_runtime_bridge_tokens_for_step(claim_step.id, "attempt_finished")
+        .await;
 
     let latest_step = state
         .get_workflow_step_run(claim_step.id)
         .await
         .unwrap_or_else(|_| claim_step.clone());
 
+    let run_was_cancelled = state
+        .get_workflow_run(run.id)
+        .await
+        .is_ok_and(|latest_run| {
+            latest_run.status == "cancelled"
+                || matches!(
+                    latest_run.delegation_status.as_deref(),
+                    Some("cancel_requested" | "cancelled")
+                )
+        });
+    if !run_was_cancelled
+        && (latest_step.status == "waiting_approval"
+            || matches!(execution, Ok(AdapterTurnOutcome::WaitingApproval { .. })))
+    {
+        let (ext_ref, cursor, resume_seq, reason) = match execution {
+            Ok(AdapterTurnOutcome::WaitingApproval {
+                external_run_ref,
+                cursor,
+                resume_after_event_seq,
+                reason,
+                ..
+            }) => (
+                external_run_ref,
+                cursor,
+                Some(resume_after_event_seq),
+                reason,
+            ),
+            Ok(AdapterTurnOutcome::Completed {
+                external_run_ref,
+                cursor,
+                ..
+            })
+            | Ok(AdapterTurnOutcome::Running {
+                external_run_ref,
+                cursor,
+                ..
+            }) => (
+                external_run_ref,
+                cursor,
+                latest_step.resume_after_event_seq,
+                "delegated runtime suspended awaiting operator approval".to_string(),
+            ),
+            Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref,
+                cursor,
+                ..
+            }) if suspended_for_approval => (
+                external_run_ref,
+                cursor,
+                latest_step.resume_after_event_seq,
+                "delegated runtime suspended after approval grace period".to_string(),
+            ),
+            _ => (
+                latest_step.external_run_ref.clone(),
+                latest_step.runtime_event_cursor.clone(),
+                latest_step.resume_after_event_seq,
+                "delegated runtime suspended awaiting operator approval".to_string(),
+            ),
+        };
+        let resume_after_event_seq = match resume_seq {
+            Some(seq) => seq,
+            None => state
+                .list_events(session_id)
+                .await
+                .ok()
+                .and_then(|events| events.last().map(|event| event.seq))
+                .unwrap_or(0),
+        };
+        return complete_delegated_runtime_waiting_approval(
+            state,
+            &run,
+            &latest_step,
+            claim.task_grant,
+            claim.context_packet,
+            running_job,
+            &worker_id,
+            session_id,
+            adapter_name,
+            attempt_id,
+            resume_after_event_seq,
+            ext_ref.or_else(|| latest_step.external_run_ref.clone()),
+            cursor.or_else(|| latest_step.runtime_event_cursor.clone()),
+            reason,
+        )
+        .await;
+    }
+
     match execution {
+        Ok(AdapterTurnOutcome::WaitingApproval {
+            external_run_ref,
+            cursor,
+            resume_after_event_seq,
+            reason,
+            ..
+        }) => {
+            complete_delegated_runtime_waiting_approval(
+                state,
+                &run,
+                &latest_step,
+                claim.task_grant,
+                claim.context_packet,
+                running_job,
+                &worker_id,
+                session_id,
+                adapter_name,
+                attempt_id,
+                resume_after_event_seq,
+                external_run_ref,
+                cursor,
+                reason,
+            )
+            .await
+        }
         Ok(AdapterTurnOutcome::Running {
             external_run_ref,
             cursor,
@@ -1318,6 +1889,280 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             .await
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_delegated_runtime_waiting_approval(
+    state: &AppState,
+    run: &WorkflowRun,
+    step: &WorkflowStepRun,
+    task_grant: TaskGrant,
+    context_packet: ContextPacket,
+    running_job: SessionLoopJob,
+    worker_id: &str,
+    session_id: Uuid,
+    adapter: &str,
+    attempt_id: Uuid,
+    resume_after_event_seq: i64,
+    external_run_ref: Option<String>,
+    cursor: Option<String>,
+    reason: String,
+) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
+    let completed_job = state
+        .complete_session_loop_job(running_job.id, worker_id)
+        .await?;
+    let session = set_managed_session_status(
+        state,
+        session_id,
+        SessionStatus::RequiresAction,
+        "delegated runtime suspended awaiting approval",
+    )
+    .await?;
+    let previous_status = step.status.clone();
+    let output_payload = json!({
+        "delegated_runtime": {
+            "status": "waiting_approval",
+            "reason": reason,
+            "runtime_adapter": adapter,
+            "runtime_mode": run.runtime_mode,
+            "external_run_ref": external_run_ref,
+            "runtime_event_cursor": cursor,
+            "resume_after_event_seq": resume_after_event_seq,
+            "approval_ids": step.approval_ids,
+            "tool_call_ids": step.tool_call_ids,
+        },
+        "worker_id": worker_id,
+        "session_loop_job_id": completed_job.id,
+        "context_packet_id": step.context_packet_id,
+    });
+    let parked_step = state
+        .park_workflow_step_for_approval(
+            step.id,
+            worker_id,
+            attempt_id,
+            resume_after_event_seq,
+            external_run_ref,
+            cursor,
+            output_payload,
+        )
+        .await?;
+    record_workflow_step_run_updated(state, run, &parked_step, &previous_status).await?;
+    record_workflow_step_worker_completed(state, run, &parked_step, worker_id, &completed_job)
+        .await?;
+    state
+        .append_event(
+            "worker",
+            Some(parked_step.id),
+            session_id,
+            "workflow.delegated_runtime.waiting_approval",
+            json!({
+                "workflow_run_id": run.id,
+                "workflow_step_run_id": parked_step.id,
+                "worker_id": worker_id,
+                "runtime_adapter": adapter,
+                "external_run_ref": parked_step.external_run_ref,
+                "runtime_event_cursor": parked_step.runtime_event_cursor,
+                "resume_after_event_seq": parked_step.resume_after_event_seq,
+                "approval_ids": parked_step.approval_ids,
+                "tool_call_ids": parked_step.tool_call_ids,
+                "reason": reason,
+            }),
+        )
+        .await?;
+    state
+        .append_audit_log(new_audit_log(
+            Some(session_id),
+            "worker",
+            Some(parked_step.id),
+            "workflow.delegated_runtime.waiting_approval",
+            "workflow_step_run",
+            Some(parked_step.id),
+            json!({
+                "workflow_run_id": run.id,
+                "runtime_adapter": adapter,
+                "resume_after_event_seq": parked_step.resume_after_event_seq,
+                "approval_ids": parked_step.approval_ids,
+                "reason": reason,
+            }),
+        ))
+        .await?;
+    // Race-safe check: if all approvals/executions already settled while the harness was exiting,
+    // immediately re-arm the step so it never strands in waiting_approval.
+    let final_step = state
+        .rearm_delegated_step_after_resolution(session_id)
+        .await?
+        .unwrap_or(parked_step);
+    Ok(Json(RunWorkflowStepRunResponse {
+        step: final_step,
+        task_grant,
+        context_packet,
+        session,
+        session_loop_job: completed_job,
+    }))
+}
+
+struct EphemeralBridgeServerGuard {
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for EphemeralBridgeServerGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.handle.abort();
+    }
+}
+
+/// Resolve the configured Forge Governance Bridge base URL, or spawn an ephemeral
+/// loopback-only bridge listener (`127.0.0.1:0`) exposing ONLY `/api/runtime-bridge/*`
+/// scoped to the active step's tenant. This guarantees delegated local CLI harnesses in
+/// worker deployments (including Kubernetes workers whose NetworkPolicy intentionally
+/// restricts egress to Postgres, OTel, and DNS) always receive a live, reachable,
+/// bridge-only endpoint without exposing any platform `/api/*` routes.
+async fn resolve_or_spawn_bridge_base_url(
+    state: &AppState,
+) -> Result<(String, Option<EphemeralBridgeServerGuard>), AppError> {
+    if let Some(configured) = std::env::var("MANDOFORGE_BRIDGE_BASE_URL")
+        .ok()
+        .or_else(|| std::env::var("MANDOFORGE_PUBLIC_BASE_URL").ok())
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return Ok((configured, None));
+    }
+
+    let attempt_tenant_id = state.current_tenant_id();
+    let bridge_router = handlers::runtime_bridge::router()
+        .route_layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                crate::request_auth::scope_request_tenant_id(attempt_tenant_id, next.run(request))
+                    .await
+            },
+        ))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| {
+            AppError::bad_request(format!(
+                "failed to bind ephemeral loopback runtime bridge listener: {error}"
+            ))
+        })?;
+    let local_addr = listener.local_addr().map_err(|error| {
+        AppError::bad_request(format!(
+            "failed to read ephemeral runtime bridge address: {error}"
+        ))
+    })?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, bridge_router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    Ok((
+        format!("http://{local_addr}"),
+        Some(EphemeralBridgeServerGuard {
+            shutdown_tx: Some(shutdown_tx),
+            handle,
+        }),
+    ))
+}
+
+async fn collect_inbound_delta_events(
+    state: &AppState,
+    session_id: Uuid,
+    after_seq: i64,
+) -> Result<Vec<InboundRuntimeEvent>, AppError> {
+    let events = state.list_events(session_id).await?;
+    let mut delta = Vec::new();
+    for event in events.into_iter().filter(|event| event.seq > after_seq) {
+        match event.event_type.as_str() {
+            "approval.approved" | "approval.rejected" | "approval.expired" => {
+                let approval_id = event
+                    .payload
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .or(event.actor_id)
+                    .unwrap_or_else(Uuid::nil);
+                let tool_call_id = event
+                    .payload
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|value| Uuid::parse_str(value).ok());
+                let decision = event
+                    .payload
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        event
+                            .event_type
+                            .strip_prefix("approval.")
+                            .unwrap_or(&event.event_type)
+                            .to_string()
+                    });
+                delta.push(InboundRuntimeEvent::ApprovalDecision {
+                    event_seq: event.seq,
+                    approval_id,
+                    tool_call_id,
+                    decision,
+                });
+            }
+            "tool.result" => {
+                let tool_call_id = event
+                    .payload
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .or(event.actor_id)
+                    .unwrap_or_else(Uuid::nil);
+                let tool_name = event
+                    .payload
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let succeeded = event
+                    .payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(|status| !matches!(status, "failed" | "denied" | "expired" | "error"))
+                    .unwrap_or(true);
+                let content = event
+                    .payload
+                    .get("content")
+                    .cloned()
+                    .unwrap_or_else(|| event.payload.clone());
+                delta.push(InboundRuntimeEvent::ToolResult {
+                    event_seq: event.seq,
+                    tool_call_id,
+                    tool_name,
+                    succeeded,
+                    content,
+                });
+            }
+            "user.message" => {
+                delta.push(InboundRuntimeEvent::UserMessage {
+                    event_seq: event.seq,
+                    content: event.payload.clone(),
+                });
+            }
+            "execution.completed" | "execution.failed" => {
+                delta.push(InboundRuntimeEvent::BusinessEvent {
+                    event_seq: event.seq,
+                    event_type: event.event_type.clone(),
+                    payload: event.payload.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(delta)
 }
 
 #[allow(clippy::too_many_arguments)]

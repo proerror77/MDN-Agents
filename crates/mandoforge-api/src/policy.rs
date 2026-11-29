@@ -321,7 +321,7 @@ fn tool_risk_level(name: &str) -> &'static str {
     }
 }
 
-fn agent_version_tool_enabled(agent_version: &AgentVersion, name: &str) -> bool {
+pub(crate) fn agent_version_tool_enabled(agent_version: &AgentVersion, name: &str) -> bool {
     agent_version.tool_names.iter().any(|tool| tool == name)
         || agent_version.tools.iter().any(|tool| tool == name)
 }

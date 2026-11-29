@@ -1268,9 +1268,14 @@ async fn publish_execution_outcome_event(
     let pending_start = earliest_uncovered_pending_tool_result_seq(state, job.session_id)
         .await?
         .unwrap_or(event.seq);
+    let delegated_owned = state
+        .delegated_runtime_step_for_session(job.session_id)
+        .await?
+        .is_some();
     let projected =
         crate::project_session_event_to_loop_from(state, &event, Some(pending_start)).await?;
-    if projected.is_none()
+    if !delegated_owned
+        && projected.is_none()
         && !state
             .session_loop_projection_covers_range(job.session_id, pending_start, event.seq)
             .await?
@@ -4898,6 +4903,8 @@ pub(crate) struct AgentCliExecutionOptions<'a> {
     pub(crate) event_sink: Option<&'a dyn RuntimeEventSink>,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
     pub(crate) cancel_grace_period: Duration,
+    pub(crate) extra_env: Vec<(String, String)>,
+    pub(crate) strip_platform_secrets: bool,
 }
 
 impl Default for AgentCliExecutionOptions<'_> {
@@ -4907,6 +4914,8 @@ impl Default for AgentCliExecutionOptions<'_> {
             event_sink: None,
             cancel_rx: None,
             cancel_grace_period: agent_cli_cancel_grace_period(),
+            extra_env: Vec::new(),
+            strip_platform_secrets: true,
         }
     }
 }
@@ -5063,9 +5072,26 @@ async fn run_agent_cli_inner(
         command.arg(arg);
     }
     command.arg(&request.task);
+    if options.strip_platform_secrets {
+        for forbidden_env in [
+            "MANDOFORGE_WORKER_TOKEN",
+            "MANDOFORGE_DEV_ADMIN_TOKEN",
+            "DATABASE_URL",
+            "MANDOFORGE_MASTER_KEY",
+            "MANDOFORGE_SECRET_KEY",
+            "MANDOFORGE_VAULT_MASTER_KEY",
+            "MANDOFORGE_SMTP_PASSWORD",
+            "MANDOFORGE_APPROVAL_WEBHOOK_SECRET",
+        ] {
+            command.env_remove(forbidden_env);
+        }
+    }
     command.env("MANDOFORGE_AGENT_CLI_PROFILE", &profile);
     command.env("MANDOFORGE_AGENT_TASK", &request.task);
     for (key, value) in &config.env {
+        command.env(key, value);
+    }
+    for (key, value) in &options.extra_env {
         command.env(key, value);
     }
 
@@ -5721,7 +5747,7 @@ fn runtime_adapter_event_type(event: &Value) -> String {
         .to_string()
 }
 
-fn redact_runtime_adapter_event(value: Value) -> Value {
+pub(crate) fn redact_runtime_adapter_event(value: Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
             object
@@ -5742,6 +5768,7 @@ fn redact_runtime_adapter_event(value: Value) -> Value {
                 .map(redact_runtime_adapter_event)
                 .collect(),
         ),
+        Value::String(text) if text.contains("mf_rtb_") => Value::String("[REDACTED]".to_string()),
         value => value,
     }
 }

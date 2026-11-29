@@ -31,6 +31,13 @@ pub(crate) fn current_request_tenant_id(default_tenant_id: Uuid) -> Uuid {
         .unwrap_or(default_tenant_id)
 }
 
+pub(crate) async fn scope_request_tenant_id<F, T>(tenant_id: Uuid, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    REQUEST_TENANT_ID.scope(tenant_id, future).await
+}
+
 pub(crate) async fn tenant_context_middleware(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -477,6 +477,8 @@ pub(crate) fn tenant_isolation_tracked_tables() -> Vec<&'static str> {
         "context_packets",
         "memory_writeback_candidates",
         "workflow_schedules",
+        "runtime_bridge_tokens",
+        "runtime_delegated_actions",
     ]
 }
 

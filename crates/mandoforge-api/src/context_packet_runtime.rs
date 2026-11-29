@@ -18,31 +18,55 @@ pub(crate) fn merge_semantic_scopes(base: &Value, override_scopes: &Value) -> Va
     Value::Object(merged)
 }
 
+pub(crate) fn intersect_semantic_scopes(parent: &Value, child: &Value) -> Value {
+    let mut intersected = serde_json::Map::new();
+    if let (Some(parent_obj), Some(child_obj)) = (parent.as_object(), child.as_object()) {
+        for (key, child_value) in child_obj {
+            if parent_obj.get(key) == Some(child_value) {
+                intersected.insert(key.clone(), child_value.clone());
+            }
+        }
+    }
+    Value::Object(intersected)
+}
+
 pub(crate) async fn build_context_packet(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<ContextPacket, AppError> {
+    build_context_packet_for_task_grant(state, session_id, None, None).await
+}
+
+pub(crate) async fn build_context_packet_for_task_grant(
+    state: &AppState,
+    session_id: Uuid,
+    explicit_grant: Option<(WorkflowRun, TaskGrant)>,
+    parent_packet: Option<(&ContextPacket, bool)>,
+) -> Result<ContextPacket, AppError> {
     let session = state.get_session(session_id).await?;
     let mut context_workflow_run = None;
-    let context_task_grant =
-        if let Some((run, grant)) = active_task_grant_for_session(state, session_id).await? {
-            if grant.status != "active" {
-                record_task_grant_denied(
-                    state,
-                    session_id,
-                    Some(&grant),
-                    Some(run.id),
-                    "context_packet",
-                    "task grant is not active",
-                )
-                .await?;
-                return Err(AppError::forbidden("task grant is not active"));
-            }
-            context_workflow_run = Some(run);
-            Some(grant)
-        } else {
-            None
-        };
+    let resolved_grant = match explicit_grant {
+        Some(pair) => Some(pair),
+        None => active_task_grant_for_session(state, session_id).await?,
+    };
+    let context_task_grant = if let Some((run, grant)) = resolved_grant {
+        if grant.status != "active" {
+            record_task_grant_denied(
+                state,
+                session_id,
+                Some(&grant),
+                Some(run.id),
+                "context_packet",
+                "task grant is not active",
+            )
+            .await?;
+            return Err(AppError::forbidden("task grant is not active"));
+        }
+        context_workflow_run = Some(run);
+        Some(grant)
+    } else {
+        None
+    };
     let agent = state.get_agent(session.agent_id).await?;
     let agent_version = state.agent_version_for_session(session_id).await?;
     let mut context_agent_version = agent_version.clone();
@@ -57,10 +81,24 @@ pub(crate) async fn build_context_packet(
         .as_ref()
         .map(|assignment| assignment.semantic_scopes.clone())
         .unwrap_or_else(|| agent_version.semantic_scopes.clone());
-    let effective_semantic_scopes = context_task_grant
-        .as_ref()
-        .map(|grant| merge_semantic_scopes(&base_semantic_scopes, &grant.semantic_scopes))
-        .unwrap_or(base_semantic_scopes);
+    let effective_semantic_scopes = if let Some((parent, semantic_scopes_narrowed)) = parent_packet
+    {
+        if semantic_scopes_narrowed {
+            context_task_grant
+                .as_ref()
+                .map(|grant| {
+                    intersect_semantic_scopes(&parent.semantic_scopes, &grant.semantic_scopes)
+                })
+                .unwrap_or_else(|| parent.semantic_scopes.clone())
+        } else {
+            parent.semantic_scopes.clone()
+        }
+    } else {
+        context_task_grant
+            .as_ref()
+            .map(|grant| merge_semantic_scopes(&base_semantic_scopes, &grant.semantic_scopes))
+            .unwrap_or(base_semantic_scopes)
+    };
     let events = state.list_events(session_id).await?;
     let policy = state.policy_for_session(session_id).await;
     let (effective_runtime_profile_id, runtime_profile_source, runtime_profile_lookup) =
@@ -79,8 +117,18 @@ pub(crate) async fn build_context_packet(
         .as_ref()
         .and_then(|(profile_id, result)| result.as_ref().err().map(|error| (*profile_id, error)));
     let version = state.next_context_packet_version(session_id).await?;
-    let mut retrieved_objects =
-        retrieve_context_packet_semantic_objects(state, &effective_semantic_scopes).await?;
+    let mut retrieved_objects = if let Some((parent, _)) = parent_packet {
+        parent
+            .retrieved_objects
+            .iter()
+            .filter(|object| {
+                semantic_scopes_value_matches(&object.semantic_scopes, &effective_semantic_scopes)
+            })
+            .cloned()
+            .collect()
+    } else {
+        retrieve_context_packet_semantic_objects(state, &effective_semantic_scopes).await?
+    };
     if let Some(grant) = context_task_grant.as_ref() {
         retrieved_objects = apply_task_grant_memory_scope_to_context_objects(
             retrieved_objects,
@@ -880,7 +928,14 @@ pub(crate) fn semantic_object_matches_scope(
     object: &SemanticObject,
     semantic_scopes: &Value,
 ) -> bool {
-    let Some(object_scopes) = object.semantic_scopes.as_object() else {
+    semantic_scopes_value_matches(&object.semantic_scopes, semantic_scopes)
+}
+
+pub(crate) fn semantic_scopes_value_matches(
+    object_scopes_value: &Value,
+    semantic_scopes: &Value,
+) -> bool {
+    let Some(object_scopes) = object_scopes_value.as_object() else {
         return false;
     };
     let Some(agent_scopes) = semantic_scopes.as_object() else {
@@ -2503,10 +2558,27 @@ pub(crate) async fn authorize_tool_execution(
     state.authorizer.authorize(&principal, &request).await
 }
 
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let header = header_value(headers, "authorization")?.trim();
+    let (scheme, token) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 pub(crate) async fn principal_from_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Principal, AppError> {
+    if extract_bearer_token(headers)
+        .is_some_and(crate::store_runtime_bridge::is_runtime_bridge_token)
+    {
+        return Err(AppError::unauthorized(
+            "runtime bridge token cannot access platform API routes",
+        ));
+    }
     let tenant_id = resolve_request_tenant_id(state, headers)?;
     if worker_token_authenticated(headers) {
         return Ok(Principal {
@@ -2773,6 +2845,7 @@ pub(crate) fn parse_roles_header(value: &str) -> Result<Vec<Role>, AppError> {
 pub(crate) enum ToolInvocationOrigin {
     ManualRoute,
     SessionLoop,
+    DelegatedBridge,
 }
 
 pub(crate) fn task_grant_requires_approval_commit_token(
@@ -2938,6 +3011,16 @@ pub(crate) async fn execute_tool_invocation(
     input: ExecuteTool,
     origin: ToolInvocationOrigin,
 ) -> Result<Value, AppError> {
+    let (_, result) = execute_tool_invocation_with_id(state, name, input, origin).await?;
+    Ok(result)
+}
+
+pub(crate) async fn execute_tool_invocation_with_id(
+    state: &AppState,
+    name: &str,
+    input: ExecuteTool,
+    origin: ToolInvocationOrigin,
+) -> Result<(Uuid, Value), AppError> {
     let session = state.get_session(input.session_id).await?;
     if matches!(
         session.status,
@@ -3202,7 +3285,7 @@ pub(crate) async fn execute_tool_invocation(
             "tool approval required",
         )
         .await?;
-        return Ok(result);
+        return Ok((tool_call.id, result));
     }
 
     state
@@ -3281,6 +3364,7 @@ pub(crate) async fn execute_tool_invocation(
     let result_origin = match origin {
         ToolInvocationOrigin::ManualRoute => "manual",
         ToolInvocationOrigin::SessionLoop => "session_loop",
+        ToolInvocationOrigin::DelegatedBridge => "delegated_bridge",
     };
     let result_event = state
         .commit_tool_invocation_result(tool_call.id, status, result.clone(), result_origin)
@@ -3288,5 +3372,5 @@ pub(crate) async fn execute_tool_invocation(
     if status == "completed" && origin == ToolInvocationOrigin::ManualRoute {
         project_session_event_to_loop(state, &result_event).await?;
     }
-    Ok(result)
+    Ok((tool_call.id, result))
 }

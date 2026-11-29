@@ -126,6 +126,7 @@ mod store_policy_revisions;
 mod store_releases;
 mod store_remote_computers;
 mod store_rows;
+mod store_runtime_bridge;
 mod store_runtime_profiles;
 mod store_secret_records;
 mod store_seed;
@@ -498,14 +499,15 @@ pub(crate) use types::worker::{
     WorkerReadinessReport,
 };
 pub(crate) use types::workflow::{
-    AgentInboxEntry, AgentInboxSnapshot, CancelWorkflowRun, ClaimWorkflowStepRun,
-    ClaimWorkflowStepRunResponse, CreateTaskGrant, CreateWorkflowDefinition, CreateWorkflowRun,
-    CreateWorkflowStepRun, RunDueWorkflowSteps, RunWorkflowStepRun, RunWorkflowStepRunResponse,
-    SessionRuntimeRefs, TaskBoardItem, TaskBoardSnapshot, TaskGrant, UpdateWorkflowDefinition,
-    UpdateWorkflowStepRun, WorkflowDefinition, WorkflowGraphConditionEvaluation,
-    WorkflowGraphConsoleEdge, WorkflowGraphConsoleNode, WorkflowGraphFanInReadiness,
-    WorkflowGraphNumericComparator, WorkflowGraphReadyStep, WorkflowGraphRetryPolicy,
-    WorkflowGraphTimeComparator, WorkflowRun, WorkflowRunGraphConsole,
+    AgentInboxEntry, AgentInboxSnapshot, AuthenticatedRuntimeBridgeContext, CancelWorkflowRun,
+    ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse, CreateRuntimeBridgeTokenInput,
+    CreateTaskGrant, CreateWorkflowDefinition, CreateWorkflowRun, CreateWorkflowStepRun,
+    RunDueWorkflowSteps, RunWorkflowStepRun, RunWorkflowStepRunResponse, RuntimeBridgeToken,
+    RuntimeDelegatedAction, SessionRuntimeRefs, TaskBoardItem, TaskBoardSnapshot, TaskGrant,
+    UpdateWorkflowDefinition, UpdateWorkflowStepRun, WorkflowDefinition,
+    WorkflowGraphConditionEvaluation, WorkflowGraphConsoleEdge, WorkflowGraphConsoleNode,
+    WorkflowGraphFanInReadiness, WorkflowGraphNumericComparator, WorkflowGraphReadyStep,
+    WorkflowGraphRetryPolicy, WorkflowGraphTimeComparator, WorkflowRun, WorkflowRunGraphConsole,
     WorkflowScheduledStepActivationRun, WorkflowScheduledStepActivationSweep, WorkflowStepRun,
     WorkflowTransition, WorkflowTransitionFilter, WorkflowTransitionQuery,
 };
@@ -709,6 +711,7 @@ fn build_router(state: AppState) -> Router {
         .merge(handlers::approval_notifications::router())
         .merge(handlers::execution_jobs::router())
         .merge(handlers::remote_computers::router())
+        .merge(handlers::runtime_bridge::router())
         .merge(handlers::audit_logs::router())
         .fallback_service(ServeDir::new("web"))
         .route_layer(middleware::from_fn_with_state(

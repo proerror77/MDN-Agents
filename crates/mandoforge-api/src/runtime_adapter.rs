@@ -1,4 +1,7 @@
+use std::fmt;
+
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -210,10 +213,10 @@ const RUNTIME_ADAPTER_REGISTRY: &[RuntimeAdapterDescriptor] = &[
         supports_turn_metadata: true,
         capabilities: RuntimeCapabilitySet {
             streaming_events: true,
-            pre_action_interception: PreActionInterceptionMode::None,
+            pre_action_interception: PreActionInterceptionMode::McpBridge,
             native_resume: true,
             active_cancel: true,
-            subagent_grant_attenuation: false,
+            subagent_grant_attenuation: true,
             structured_output: true,
             supports_remote_computer: true,
         },
@@ -228,10 +231,10 @@ const RUNTIME_ADAPTER_REGISTRY: &[RuntimeAdapterDescriptor] = &[
         supports_turn_metadata: true,
         capabilities: RuntimeCapabilitySet {
             streaming_events: true,
-            pre_action_interception: PreActionInterceptionMode::None,
+            pre_action_interception: PreActionInterceptionMode::McpBridge,
             native_resume: true,
             active_cancel: true,
-            subagent_grant_attenuation: false,
+            subagent_grant_attenuation: true,
             structured_output: true,
             supports_remote_computer: true,
         },
@@ -441,17 +444,72 @@ impl DelegationStatus {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct RuntimeBridgeCredentials {
+    pub(crate) token_id: Uuid,
+    pub(crate) bearer_token: String,
+    pub(crate) bridge_url: String,
+    pub(crate) mcp_endpoint_url: String,
+    pub(crate) subgrant_endpoint_url: String,
+    pub(crate) events_endpoint_url: String,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for RuntimeBridgeCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeBridgeCredentials")
+            .field("token_id", &self.token_id)
+            .field("bearer_token", &"[REDACTED]")
+            .field("bridge_url", &self.bridge_url)
+            .field("mcp_endpoint_url", &self.mcp_endpoint_url)
+            .field("subgrant_endpoint_url", &self.subgrant_endpoint_url)
+            .field("events_endpoint_url", &self.events_endpoint_url)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub(crate) struct AdapterExecutionContext {
     pub(crate) workflow_run_id: Uuid,
     pub(crate) workflow_step_run_id: Uuid,
     pub(crate) session_id: Uuid,
+    pub(crate) task_grant_id: Uuid,
+    pub(crate) context_packet_id: Uuid,
     pub(crate) attempt_id: Uuid,
     pub(crate) worker_id: String,
     pub(crate) runtime_mode: Option<String>,
     pub(crate) capability_contract: RuntimeCapabilityContract,
     pub(crate) event_ingestion_policy: EventIngestionPolicy,
+    pub(crate) bridge: Option<RuntimeBridgeCredentials>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum InboundRuntimeEvent {
+    UserMessage {
+        event_seq: i64,
+        content: Value,
+    },
+    ApprovalDecision {
+        event_seq: i64,
+        approval_id: Uuid,
+        tool_call_id: Option<Uuid>,
+        decision: String,
+    },
+    ToolResult {
+        event_seq: i64,
+        tool_call_id: Uuid,
+        tool_name: String,
+        succeeded: bool,
+        content: Value,
+    },
+    BusinessEvent {
+        event_seq: i64,
+        event_type: String,
+        payload: Value,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -459,6 +517,19 @@ pub(crate) struct AdapterExecutionContext {
 pub(crate) struct AdapterStartRequest {
     pub(crate) profile: String,
     pub(crate) prompt: String,
+    pub(crate) extra_args: Vec<String>,
+    pub(crate) timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct AdapterResumeRequest {
+    pub(crate) profile: String,
+    pub(crate) external_run_ref: Option<String>,
+    pub(crate) resume_cursor: Option<String>,
+    pub(crate) delta_events: Vec<InboundRuntimeEvent>,
+    pub(crate) degraded_rehydrate: bool,
+    pub(crate) rehydrate_prompt: Option<String>,
     pub(crate) extra_args: Vec<String>,
     pub(crate) timeout_seconds: Option<u64>,
 }
@@ -483,6 +554,14 @@ pub(crate) enum AdapterTurnOutcome {
         external_run_ref: Option<String>,
         cursor: Option<String>,
         output_payload: Value,
+    },
+    WaitingApproval {
+        external_run_ref: Option<String>,
+        cursor: Option<String>,
+        approval_ids: Vec<Uuid>,
+        tool_call_ids: Vec<Uuid>,
+        resume_after_event_seq: i64,
+        reason: String,
     },
     Completed {
         external_run_ref: Option<String>,
@@ -530,6 +609,15 @@ pub(crate) trait RuntimeAdapter: Send + Sync {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<AdapterTurnOutcome, AppError>;
 
+    async fn resume(
+        &self,
+        state: &AppState,
+        ctx: &AdapterExecutionContext,
+        req: AdapterResumeRequest,
+        sink: &dyn RuntimeEventSink,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<AdapterTurnOutcome, AppError>;
+
     async fn cancel(
         &self,
         state: &AppState,
@@ -571,13 +659,29 @@ mod tests {
         assert!(err.message.contains("native_resume"));
 
         let pre_action_contract = RuntimeCapabilityContract::from_value(&json!({
-            "require_pre_action_interception": true
+            "require_pre_action_interception": true,
+            "require_subagent_grant_attenuation": true,
+            "min_interception_mode": "mcp_bridge"
         }))
         .expect("pre-action contract");
-        let err = pre_action_contract
+        pre_action_contract
             .validate_against(claude.name, &claude.capabilities)
-            .expect_err("pre-action interception must fail closed until bridge lands");
+            .expect(
+                "claude_code satisfies McpBridge pre-action interception & subgrant attenuation",
+            );
+        let err = pre_action_contract
+            .validate_against(gemini.name, &gemini.capabilities)
+            .expect_err("gemini lacks pre-action interception and subgrant attenuation");
         assert!(err.message.contains("pre_action_interception"));
+
+        let native_hook_contract = RuntimeCapabilityContract::from_value(&json!({
+            "min_interception_mode": "native_hook"
+        }))
+        .expect("native_hook contract");
+        let err = native_hook_contract
+            .validate_against(claude.name, &claude.capabilities)
+            .expect_err("claude_code uses mcp_bridge, not native_hook");
+        assert!(err.message.contains("min_interception_mode"));
     }
 
     #[test]
