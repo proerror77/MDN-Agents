@@ -698,3 +698,95 @@ pub(crate) struct AuthenticatedRuntimeBridgeContext {
     pub(crate) task_grant: TaskGrant,
     pub(crate) context_packet: ContextPacket,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkflowDelegationStepView {
+    pub(crate) id: Uuid,
+    pub(crate) step_key: String,
+    pub(crate) step_type: String,
+    pub(crate) status: String,
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) task_grant_id: Option<Uuid>,
+    pub(crate) context_packet_id: Option<Uuid>,
+    pub(crate) claimed_by_worker: Option<String>,
+    pub(crate) active_attempt_id: Option<Uuid>,
+    pub(crate) external_run_ref: Option<String>,
+    pub(crate) runtime_event_cursor: Option<String>,
+    pub(crate) resume_after_event_seq: Option<i64>,
+    pub(crate) lease_expires_at: Option<DateTime<Utc>>,
+    pub(crate) started_at: Option<DateTime<Utc>>,
+    pub(crate) completed_at: Option<DateTime<Utc>>,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+/// Strictly sanitized metadata-only view of a runtime bridge credential.
+/// Never carries raw `mf_rtb_*` secrets or `token_hash`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SanitizedRuntimeBridgeTokenView {
+    pub(crate) id: Uuid,
+    pub(crate) workflow_run_id: Uuid,
+    pub(crate) workflow_step_run_id: Uuid,
+    pub(crate) session_id: Uuid,
+    pub(crate) task_grant_id: Uuid,
+    pub(crate) context_packet_id: Uuid,
+    pub(crate) parent_bridge_token_id: Option<Uuid>,
+    pub(crate) attempt_id: Uuid,
+    pub(crate) worker_id: String,
+    pub(crate) adapter_name: String,
+    pub(crate) allowed_surface: String,
+    pub(crate) active: bool,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) revoked_at: Option<DateTime<Utc>>,
+    pub(crate) revoked_reason: Option<String>,
+    pub(crate) last_used_at: Option<DateTime<Utc>>,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+/// Compact, secret-free ledger entry for durable delegated actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkflowDelegatedActionView {
+    pub(crate) id: Uuid,
+    pub(crate) workflow_step_run_id: Uuid,
+    pub(crate) session_id: Uuid,
+    pub(crate) attempt_id: Uuid,
+    pub(crate) idempotency_key: String,
+    pub(crate) action_kind: String,
+    pub(crate) tool_name: String,
+    pub(crate) tool_call_id: Option<Uuid>,
+    pub(crate) approval_id: Option<Uuid>,
+    pub(crate) status: String,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkflowDelegationSummary {
+    pub(crate) step_count: usize,
+    pub(crate) active_bridge_token_count: usize,
+    pub(crate) revoked_bridge_token_count: usize,
+    pub(crate) expired_bridge_token_count: usize,
+    pub(crate) delegated_action_count: usize,
+    pub(crate) waiting_approval_action_count: usize,
+    pub(crate) outcome_unknown_action_count: usize,
+    pub(crate) cancel_allowed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkflowRunDelegationReadback {
+    pub(crate) workflow_run_id: Uuid,
+    pub(crate) primary_session_id: Uuid,
+    pub(crate) status: String,
+    pub(crate) execution_strategy: String,
+    pub(crate) runtime_adapter: Option<String>,
+    pub(crate) runtime_mode: Option<String>,
+    pub(crate) delegation_status: Option<String>,
+    pub(crate) external_run_ref: Option<String>,
+    pub(crate) runtime_event_cursor: Option<String>,
+    pub(crate) event_ingestion_policy: crate::EventIngestionPolicy,
+    pub(crate) runtime_capability_contract: Value,
+    pub(crate) adapter_capabilities: Option<crate::RuntimeCapabilitySet>,
+    pub(crate) summary: WorkflowDelegationSummary,
+    pub(crate) steps: Vec<WorkflowDelegationStepView>,
+    pub(crate) bridge_tokens: Vec<SanitizedRuntimeBridgeTokenView>,
+    pub(crate) delegated_actions: Vec<WorkflowDelegatedActionView>,
+}

@@ -72,6 +72,14 @@ fn App() -> Html {
             3_000,
             poll_runs_detail,
         ),
+        runtime_adapters: use_polling::<Vec<RuntimeAdapterInfo>>(
+            "/api/runtime-adapters",
+            5_000,
+            matches!(
+                current_view,
+                View::Agents | View::Board | View::Workflows | View::Deploy
+            ),
+        ),
         task_board: use_polling::<TaskBoardSnapshot>("/api/task-board", 1_500, poll_runs_tasks),
         work_items: use_polling::<Vec<WorkItem>>("/api/work-items", 3_000, poll_runs_detail),
         manager_plans: use_polling::<Vec<Value>>(
@@ -723,27 +731,57 @@ fn url_component(value: &str) -> String {
         .unwrap_or_default()
 }
 
+pub enum PollAction<T> {
+    Reset,
+    Start,
+    Ready(T, f64),
+    Error(String, f64),
+}
+
+impl<T: Clone + Default> Reducible for ApiState<T> {
+    type Action = PollAction<T>;
+
+    fn reduce(self: std::rc::Rc<Self>, action: Self::Action) -> std::rc::Rc<Self> {
+        match action {
+            PollAction::Reset => std::rc::Rc::new(ApiState::default()),
+            PollAction::Start => std::rc::Rc::new(ApiState {
+                data: self.data.clone(),
+                status: LoadStatus::Loading,
+                error: None,
+                updated_at_ms: self.updated_at_ms,
+                in_flight: true,
+            }),
+            PollAction::Ready(data, updated_at_ms) => std::rc::Rc::new(ApiState {
+                data,
+                status: LoadStatus::Ready,
+                error: None,
+                updated_at_ms,
+                in_flight: false,
+            }),
+            PollAction::Error(error, updated_at_ms) => std::rc::Rc::new(ApiState {
+                data: self.data.clone(),
+                status: LoadStatus::Error,
+                error: Some(error),
+                updated_at_ms,
+                in_flight: false,
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PollControl {
+    in_flight: bool,
+    generation: u64,
+    last_path: Option<String>,
+}
+
 #[hook]
 fn use_polling<T>(path: &'static str, interval_ms: u32, enabled: bool) -> ApiState<T>
 where
     T: Clone + Default + PartialEq + for<'de> serde::Deserialize<'de> + 'static,
 {
-    let state = use_state(ApiState::<T>::default);
-    {
-        let state = state.clone();
-        use_effect_with(enabled, move |enabled| {
-            let interval = if *enabled {
-                fetch_into_state(path.to_string(), state.clone());
-                Some(Interval::new(interval_ms, move || {
-                    fetch_into_state(path.to_string(), state.clone())
-                }))
-            } else {
-                None
-            };
-            move || drop(interval)
-        });
-    }
-    (*state).clone()
+    use_polling_dynamic(path.to_string(), interval_ms, enabled)
 }
 
 #[hook]
@@ -751,55 +789,71 @@ fn use_polling_dynamic<T>(path: String, interval_ms: u32, enabled: bool) -> ApiS
 where
     T: Clone + Default + PartialEq + for<'de> serde::Deserialize<'de> + 'static,
 {
-    let state = use_state(ApiState::<T>::default);
+    let state = use_reducer(ApiState::<T>::default);
+    let control = use_mut_ref(PollControl::default);
     {
         let state = state.clone();
+        let control = control.clone();
         use_effect_with((path, enabled), move |(path, enabled)| {
+            {
+                let mut ctrl = control.borrow_mut();
+                if ctrl.last_path.as_deref() != Some(path.as_str()) {
+                    ctrl.last_path = Some(path.clone());
+                    ctrl.generation = ctrl.generation.wrapping_add(1);
+                    ctrl.in_flight = false;
+                    state.dispatch(PollAction::Reset);
+                }
+            }
             let interval = if *enabled {
-                fetch_into_state(path.clone(), state.clone());
+                fetch_into_reducer(path.clone(), state.clone(), control.clone());
                 let path = path.clone();
+                let state = state.clone();
+                let control = control.clone();
                 Some(Interval::new(interval_ms, move || {
-                    fetch_into_state(path.clone(), state.clone())
+                    fetch_into_reducer(path.clone(), state.clone(), control.clone())
                 }))
             } else {
                 None
             };
-            move || drop(interval)
+            move || {
+                drop(interval);
+                let mut ctrl = control.borrow_mut();
+                ctrl.generation = ctrl.generation.wrapping_add(1);
+                ctrl.in_flight = false;
+            }
         });
     }
     (*state).clone()
 }
 
-fn fetch_into_state<T>(path: String, state: UseStateHandle<ApiState<T>>)
-where
+fn fetch_into_reducer<T>(
+    path: String,
+    state: UseReducerHandle<ApiState<T>>,
+    control: std::rc::Rc<std::cell::RefCell<PollControl>>,
+) where
     T: Clone + Default + PartialEq + for<'de> serde::Deserialize<'de> + 'static,
 {
-    if (*state).in_flight {
-        return;
-    }
-    state.set(ApiState {
-        data: (*state).data.clone(),
-        status: LoadStatus::Loading,
-        error: None,
-        updated_at_ms: (*state).updated_at_ms,
-        in_flight: true,
-    });
+    let request_gen = {
+        let mut ctrl = control.borrow_mut();
+        if ctrl.in_flight {
+            return;
+        }
+        ctrl.in_flight = true;
+        ctrl.generation
+    };
+    state.dispatch(PollAction::Start);
     spawn_local(async move {
-        match api_get::<T>(&path).await {
-            Ok(data) => state.set(ApiState {
-                data,
-                status: LoadStatus::Ready,
-                error: None,
-                updated_at_ms: now_ms(),
-                in_flight: false,
-            }),
-            Err(error) => state.set(ApiState {
-                data: (*state).data.clone(),
-                status: LoadStatus::Error,
-                error: Some(error),
-                updated_at_ms: now_ms(),
-                in_flight: false,
-            }),
+        let result = api_get::<T>(&path).await;
+        {
+            let mut ctrl = control.borrow_mut();
+            if ctrl.generation != request_gen {
+                return;
+            }
+            ctrl.in_flight = false;
+        }
+        match result {
+            Ok(data) => state.dispatch(PollAction::Ready(data, now_ms())),
+            Err(error) => state.dispatch(PollAction::Error(error, now_ms())),
         }
     });
 }
@@ -1339,6 +1393,9 @@ pub(crate) fn is_active_status(status: &str) -> bool {
             | "executing"
             | "finalizing"
             | "cancel_requested"
+            | "waiting_approval"
+            | "resumable"
+            | "submitted"
             | "queued"
             | "claimed"
             | "in_progress"
@@ -1348,10 +1405,10 @@ pub(crate) fn is_active_status(status: &str) -> bool {
 
 pub(crate) fn board_column(status: &str) -> &'static str {
     match status {
-        "ready" | "queued" | "claimable" => "ready",
+        "ready" | "queued" | "claimable" | "resumable" | "submitted" => "ready",
         "running" | "executing" | "finalizing" | "claimed" | "in_progress" => "running",
         "review" | "requires_review" | "requires_action" | "pending_approval"
-        | "cancel_requested" => "review",
+        | "waiting_approval" | "cancel_requested" => "review",
         "blocked" | "failed" | "outcome_unknown" | "canceled" | "cancelled" => "blocked",
         "completed" | "done" | "succeeded" => "done",
         _ => "backlog",
@@ -1368,12 +1425,12 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
         | "released"
         | "enterprise_product_complete" => "good",
         "running" | "executing" | "finalizing" | "queued" | "claimed" | "in_progress"
-        | "installed" | "staged" => "info",
-        "pending" | "requires_action" | "cancel_requested" | "review" | "warning" | "attention"
-        | "pilot_ready" => "warn",
+        | "resumable" | "submitted" | "installed" | "staged" => "info",
+        "pending" | "requires_action" | "waiting_approval" | "cancel_requested" | "review"
+        | "warning" | "attention" | "pilot_ready" => "warn",
         "active_trigger_failed" => "warn",
         "failed" | "outcome_unknown" | "blocked" | "critical" | "canceled" | "cancelled"
-        | "rolled_back" => "bad",
+        | "revoked" | "expired" | "denied" | "rolled_back" => "bad",
         _ => "neutral",
     }
 }

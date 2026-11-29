@@ -138,6 +138,18 @@ pub struct WorkflowRun {
     #[serde(default)]
     pub workflow_definition_id: Option<String>,
     #[serde(default)]
+    pub execution_strategy: String,
+    #[serde(default)]
+    pub runtime_adapter: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: Option<String>,
+    #[serde(default)]
+    pub delegation_status: Option<String>,
+    #[serde(default)]
+    pub external_run_ref: Option<String>,
+    #[serde(default)]
+    pub runtime_event_cursor: Option<String>,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -154,6 +166,174 @@ pub struct WorkflowDefinition {
     pub default_environment_id: Option<String>,
     #[serde(default)]
     pub execution_strategy: String,
+    #[serde(default)]
+    pub runtime_adapter: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RuntimeAdapterCapabilities {
+    #[serde(default)]
+    pub streaming_events: bool,
+    #[serde(default)]
+    pub pre_action_interception: String,
+    #[serde(default)]
+    pub native_resume: bool,
+    #[serde(default)]
+    pub active_cancel: bool,
+    #[serde(default)]
+    pub subagent_grant_attenuation: bool,
+    #[serde(default)]
+    pub structured_output: bool,
+    #[serde(default)]
+    pub supports_remote_computer: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RuntimeAdapterInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub workflow_delegation_allowed: bool,
+    #[serde(default)]
+    pub cli_executable: bool,
+    #[serde(default)]
+    pub requires_managed_gate: bool,
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    #[serde(default)]
+    pub log_mode: String,
+    #[serde(default)]
+    pub supports_turn_metadata: bool,
+    #[serde(default)]
+    pub capabilities: RuntimeAdapterCapabilities,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct WorkflowDelegationStepView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub step_key: String,
+    #[serde(default)]
+    pub step_type: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub claimed_by_worker: Option<String>,
+    #[serde(default)]
+    pub active_attempt_id: Option<String>,
+    #[serde(default)]
+    pub external_run_ref: Option<String>,
+    #[serde(default)]
+    pub runtime_event_cursor: Option<String>,
+    #[serde(default)]
+    pub resume_after_event_seq: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct SanitizedRuntimeBridgeTokenView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub workflow_step_run_id: String,
+    #[serde(default)]
+    pub parent_bridge_token_id: Option<String>,
+    #[serde(default)]
+    pub worker_id: String,
+    #[serde(default)]
+    pub adapter_name: String,
+    #[serde(default)]
+    pub allowed_surface: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+    #[serde(default)]
+    pub revoked_reason: Option<String>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct WorkflowDelegatedActionView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub workflow_step_run_id: String,
+    #[serde(default)]
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub action_kind: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct WorkflowDelegationSummary {
+    #[serde(default)]
+    pub step_count: usize,
+    #[serde(default)]
+    pub active_bridge_token_count: usize,
+    #[serde(default)]
+    pub revoked_bridge_token_count: usize,
+    #[serde(default)]
+    pub expired_bridge_token_count: usize,
+    #[serde(default)]
+    pub delegated_action_count: usize,
+    #[serde(default)]
+    pub waiting_approval_action_count: usize,
+    #[serde(default)]
+    pub outcome_unknown_action_count: usize,
+    #[serde(default)]
+    pub cancel_allowed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct WorkflowRunDelegationReadback {
+    #[serde(default)]
+    pub workflow_run_id: String,
+    #[serde(default)]
+    pub primary_session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub execution_strategy: String,
+    #[serde(default)]
+    pub runtime_adapter: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: Option<String>,
+    #[serde(default)]
+    pub delegation_status: Option<String>,
+    #[serde(default)]
+    pub external_run_ref: Option<String>,
+    #[serde(default)]
+    pub runtime_event_cursor: Option<String>,
+    #[serde(default)]
+    pub event_ingestion_policy: String,
+    #[serde(default)]
+    pub runtime_capability_contract: Value,
+    #[serde(default)]
+    pub adapter_capabilities: Option<RuntimeAdapterCapabilities>,
+    #[serde(default)]
+    pub summary: WorkflowDelegationSummary,
+    #[serde(default)]
+    pub steps: Vec<WorkflowDelegationStepView>,
+    #[serde(default)]
+    pub bridge_tokens: Vec<SanitizedRuntimeBridgeTokenView>,
+    #[serde(default)]
+    pub delegated_actions: Vec<WorkflowDelegatedActionView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -782,5 +962,79 @@ mod task_flow_tests {
         let definition: WorkflowDefinition = serde_json::from_value(json!({"id": "definition-1", "release_state": "released", "default_environment_id": "env-1"})).unwrap();
         assert_eq!(definition.release_state, "released");
         assert_eq!(definition.default_environment_id.as_deref(), Some("env-1"));
+    }
+
+    #[test]
+    fn runtime_adapter_and_delegation_readback_contracts_deserialize() {
+        let adapter: RuntimeAdapterInfo = serde_json::from_value(json!({
+            "name": "pi",
+            "workflow_delegation_allowed": true,
+            "cli_executable": true,
+            "requires_managed_gate": true,
+            "allowed_commands": ["pi", "pi-coding-agent"],
+            "log_mode": "pi_rpc_jsonl",
+            "supports_turn_metadata": true,
+            "capabilities": {
+                "streaming_events": true,
+                "pre_action_interception": "mcp_bridge",
+                "native_resume": true,
+                "active_cancel": true,
+                "subagent_grant_attenuation": true,
+                "structured_output": true,
+                "supports_remote_computer": true
+            }
+        }))
+        .unwrap();
+        assert_eq!(adapter.name, "pi");
+        assert_eq!(adapter.capabilities.pre_action_interception, "mcp_bridge");
+        assert!(adapter.capabilities.active_cancel);
+
+        let readback: WorkflowRunDelegationReadback = serde_json::from_value(json!({
+            "workflow_run_id": "run-1",
+            "primary_session_id": "session-1",
+            "status": "running",
+            "execution_strategy": "delegated_runtime",
+            "runtime_adapter": "pi",
+            "delegation_status": "waiting_approval",
+            "external_run_ref": "pi-session-42",
+            "runtime_event_cursor": "seq:12",
+            "event_ingestion_policy": "normalized",
+            "summary": {
+                "step_count": 1,
+                "active_bridge_token_count": 1,
+                "revoked_bridge_token_count": 0,
+                "expired_bridge_token_count": 0,
+                "delegated_action_count": 1,
+                "waiting_approval_action_count": 1,
+                "outcome_unknown_action_count": 0,
+                "cancel_allowed": true
+            },
+            "steps": [],
+            "bridge_tokens": [{
+                "id": "tok-1",
+                "workflow_step_run_id": "step-1",
+                "worker_id": "worker-1",
+                "adapter_name": "pi",
+                "allowed_surface": "mcp_bridge",
+                "active": true,
+                "expires_at": "2026-11-29T18:00:00Z"
+            }],
+            "delegated_actions": [{
+                "id": "act-1",
+                "workflow_step_run_id": "step-1",
+                "idempotency_key": "idem-1",
+                "action_kind": "tool",
+                "tool_name": "shopify_refund",
+                "approval_id": "appr-1",
+                "status": "waiting_approval",
+                "updated_at": "2026-11-29T17:00:00Z"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(readback.runtime_adapter.as_deref(), Some("pi"));
+        assert!(readback.summary.cancel_allowed);
+        assert_eq!(readback.summary.waiting_approval_action_count, 1);
+        assert_eq!(readback.bridge_tokens.len(), 1);
+        assert_eq!(readback.delegated_actions.len(), 1);
     }
 }
