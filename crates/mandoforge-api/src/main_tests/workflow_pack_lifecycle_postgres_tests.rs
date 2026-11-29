@@ -259,7 +259,13 @@ async fn postgres_shared_workflow_pack_release_survives_until_last_rollback() {
         .await
         .expect("create postgres eval case");
     let eval_run = state
-        .create_eval_run(dataset.id, CreateEvalRun { agent_id: agent.id })
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
         .await
         .expect("create postgres eval run");
     assert_eq!(eval_run.status, "completed");

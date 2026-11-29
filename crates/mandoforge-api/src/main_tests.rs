@@ -64,6 +64,8 @@ mod approval_notification_controller_tests;
 mod codex_app_server_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
+#[path = "main_tests/eval_evolve_tests.rs"]
+mod eval_evolve_tests;
 #[path = "main_tests/execution_queue_tests.rs"]
 mod execution_queue_tests;
 #[path = "main_tests/finance_controller_tests.rs"]
@@ -5185,7 +5187,13 @@ async fn agent_registry_state_tracks_configured_release_environment() {
         .await
         .expect("create eval case");
     let run = state
-        .create_eval_run(dataset.id, CreateEvalRun { agent_id: agent.id })
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
         .await
         .expect("create eval run");
     assert_eq!(run.status, "completed");
@@ -21865,7 +21873,13 @@ async fn agent_release_required_controller_skips_auto_promotion_when_missing() {
         .await
         .expect("create eval case");
     let run = state
-        .create_eval_run(dataset.id, CreateEvalRun { agent_id: agent.id })
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
         .await
         .expect("create eval run");
     let release = state
@@ -41068,7 +41082,13 @@ async fn eval_judge_case_uses_configured_client_and_agent_version() {
         .expect("create judge case");
 
     let run = state
-        .create_eval_run(dataset.id, CreateEvalRun { agent_id: agent.id })
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
         .await
         .expect("create eval run");
     assert_eq!(run.status, "completed");
@@ -41142,7 +41162,13 @@ async fn eval_judge_case_uses_persisted_profile_and_augments_policy() {
         .expect("create judge case");
 
     let run = state
-        .create_eval_run(dataset.id, CreateEvalRun { agent_id: agent.id })
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
         .await
         .expect("create eval run");
     assert_eq!(run.status, "completed");
@@ -41354,7 +41380,13 @@ async fn eval_judge_case_fails_closed_when_unconfigured() {
         .expect("create judge case");
 
     let run = state
-        .create_eval_run(dataset.id, CreateEvalRun { agent_id: agent.id })
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
         .await
         .expect("create eval run");
     assert_eq!(run.status, "failed");
