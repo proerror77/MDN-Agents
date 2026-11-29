@@ -6442,13 +6442,28 @@ fn runtime_adapter_status(adapter_event_type: &str, event: &Value) -> Option<Str
             } else if matches!(adapter_event_type, "agent_end" | "turn_end") {
                 let stop_reason = string_value_at(event, &["message", "stopReason"])
                     .or_else(|| string_value_at(event, &["stopReason"]));
-                let has_error = event
+                let has_singular_error = event
                     .get("message")
                     .and_then(|msg| msg.get("errorMessage"))
                     .and_then(Value::as_str)
                     .is_some_and(|msg| !msg.trim().is_empty())
                     || stop_reason.as_deref() == Some("error");
-                if has_error {
+                let has_messages_error = event
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|messages| {
+                        messages.iter().rev().find(|msg| {
+                            msg.get("role").and_then(Value::as_str) == Some("assistant")
+                        })
+                    })
+                    .is_some_and(|assistant| {
+                        assistant.get("stopReason").and_then(Value::as_str) == Some("error")
+                            || assistant
+                                .get("errorMessage")
+                                .and_then(Value::as_str)
+                                .is_some_and(|msg| !msg.trim().is_empty())
+                    });
+                if has_singular_error || has_messages_error {
                     Some("failed".to_string())
                 } else {
                     Some("completed".to_string())

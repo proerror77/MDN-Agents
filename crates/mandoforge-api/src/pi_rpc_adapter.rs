@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -6,6 +7,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::{
     AppError, AppState,
@@ -17,6 +19,7 @@ use crate::{
         redact_runtime_adapter_event, runtime_adapter_event_limit, runtime_adapter_event_type,
         runtime_adapter_external_run_ref, strip_platform_secrets_from_command, truncate_output,
     },
+    handlers::runtime_bridge::scoped_bridge_tools_for_session_grant,
     process_control::{configure_process_group, signal_process_group_term},
     runtime_adapter::{
         AdapterCancelOutcome, AdapterExecutionContext, AdapterResumeRequest, AdapterStartRequest,
@@ -57,6 +60,161 @@ struct PiRpcRunRequest {
 fn args_specify_mode_flag(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "--mode" || arg.starts_with("--mode="))
+}
+
+fn args_specify_flag(args: &[String], long_flag: &str, short_flag: &str) -> bool {
+    args.iter().any(|arg| arg == long_flag || arg == short_flag)
+}
+
+/// Fail closed if profile or request arguments attempt to re-enable Pi's built-in tools
+/// (`read`, `write`, `edit`, `bash`) or load unvetted extensions outside the Forge Governance Bridge.
+fn validate_pi_governed_args(args: &[String]) -> Result<(), AppError> {
+    for arg in args {
+        let lower = arg.trim().to_ascii_lowercase();
+        let forbidden_tool_override = lower == "--tools"
+            || lower == "-t"
+            || lower.starts_with("--tools=")
+            || lower == "--allow-builtin-tools";
+        let forbidden_extension_override =
+            lower == "--extension" || lower == "-e" || lower.starts_with("--extension=");
+        if forbidden_tool_override || forbidden_extension_override {
+            return Err(AppError::bad_request(format!(
+                "pi governed runtime forbids argument '{arg}' overriding --no-tools/--no-extensions governance boundary"
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct EphemeralPiBridgeExtensionGuard {
+    dir: PathBuf,
+    extension_path: PathBuf,
+}
+
+impl Drop for EphemeralPiBridgeExtensionGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Render and persist a per-attempt Pi extension mounting ONLY the dynamically scoped
+/// `AgentVersion ∩ TaskGrant` Forge Governance Bridge tools and installing a fail-closed
+/// `tool_call` allowlist guard. Contains ZERO raw bridge tokens or platform secrets;
+/// credentials are read from `MANDOFORGE_BRIDGE_TOKEN` / `MANDOFORGE_BRIDGE_MCP_URL` at runtime.
+fn write_ephemeral_pi_bridge_extension(
+    attempt_id: Uuid,
+    scoped_tools: &[Value],
+) -> Result<EphemeralPiBridgeExtensionGuard, AppError> {
+    let dir = std::env::temp_dir().join(format!(
+        "mandoforge-pi-bridge-ext-{attempt_id}-{}",
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let extension_path = dir.join("mandoforge-bridge-extension.mjs");
+    let tools_json = serde_json::to_string_pretty(scoped_tools).map_err(|error| {
+        AppError::internal(format!(
+            "failed to serialize scoped Pi bridge tools: {error}"
+        ))
+    })?;
+    let source = format!(
+        r#"// Auto-generated per-attempt MandoForge Governance Bridge extension for Pi (--mode rpc).
+// Contains zero credentials; reads MANDOFORGE_BRIDGE_MCP_URL & MANDOFORGE_BRIDGE_TOKEN from env.
+const SCOPED_TOOLS = {tools_json};
+const ALLOWED_TOOL_NAMES = new Set(SCOPED_TOOLS.map((t) => t.name));
+
+async function invokeForgeBridge(toolName, toolCallId, params) {{
+  const mcpUrl = process.env.MANDOFORGE_BRIDGE_MCP_URL;
+  const token = process.env.MANDOFORGE_BRIDGE_TOKEN;
+  if (!mcpUrl || !token) {{
+    return {{
+      content: [{{ type: "text", text: "MandoForge bridge credentials unavailable" }}],
+      isError: true,
+    }};
+  }}
+  const payload = {{
+    jsonrpc: "2.0",
+    id: toolCallId || `pi-${{Date.now()}}`,
+    method: "tools/call",
+    params: {{
+      name: toolName,
+      arguments: params && typeof params === "object" ? params : {{}},
+      _meta: {{ idempotency_key: toolCallId || `pi-${{toolName}}-${{Date.now()}}` }},
+    }},
+  }};
+  const response = await fetch(mcpUrl, {{
+    method: "POST",
+    headers: {{
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${{token}}`,
+    }},
+    body: JSON.stringify(payload),
+  }});
+  const text = await response.text();
+  if (!response.ok) {{
+    return {{
+      content: [{{ type: "text", text: `Forge bridge HTTP ${{response.status}}: ${{text}}` }}],
+      isError: true,
+    }};
+  }}
+  const parsed = JSON.parse(text);
+  if (parsed.error) {{
+    return {{
+      content: [{{ type: "text", text: JSON.stringify(parsed.error) }}],
+      isError: true,
+    }};
+  }}
+  const result = parsed.result || {{}};
+  return {{
+    content: Array.isArray(result.content)
+      ? result.content
+      : [{{ type: "text", text: JSON.stringify(result.structuredContent ?? result) }}],
+    details: result.structuredContent,
+    isError: Boolean(result.isError),
+  }};
+}}
+
+export default function mandoforgeGovernanceBridgeExtension(pi) {{
+  // Defense-in-depth: block any tool call outside the scoped Forge TaskGrant manifest.
+  if (typeof pi.on === "function") {{
+    pi.on("tool_call", async (event) => {{
+      if (!ALLOWED_TOOL_NAMES.has(event?.toolName)) {{
+        return {{
+          block: true,
+          reason: `Tool '${{event?.toolName ?? "unknown"}}' is blocked by MandoForge TaskGrant governance boundary`,
+        }};
+      }}
+      return undefined;
+    }});
+  }}
+  for (const tool of SCOPED_TOOLS) {{
+    pi.registerTool({{
+      name: tool.name,
+      label: tool.name,
+      description: tool.description || `MandoForge governed tool ${{tool.name}}`,
+      parameters: tool.inputSchema || {{ type: "object", properties: {{}}, additionalProperties: true }},
+      async execute(toolCallId, params) {{
+        return invokeForgeBridge(tool.name, toolCallId, params);
+      }},
+    }});
+  }}
+}}
+"#
+    );
+    std::fs::write(&extension_path, source)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&extension_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(EphemeralPiBridgeExtensionGuard {
+        dir,
+        extension_path,
+    })
 }
 
 async fn write_pi_rpc_command(stdin: &mut ChildStdin, frame: &Value) -> Result<(), std::io::Error> {
@@ -139,6 +297,20 @@ async fn run_pi_rpc_turn(
             "agent runtime profile requires Remote Computer execution: {profile}"
         )));
     }
+    if ctx.bridge.is_none() {
+        return Err(AppError::bad_request(
+            "pi runtime adapter requires Forge Governance Bridge credentials before launch",
+        ));
+    }
+    let mut effective_args = config.args.clone();
+    effective_args.extend(req.extra_args.iter().cloned());
+    validate_pi_governed_args(&effective_args)?;
+
+    let task_grant = state.get_task_grant(ctx.task_grant_id).await?;
+    let scoped_tools =
+        scoped_bridge_tools_for_session_grant(state, ctx.session_id, &task_grant).await?;
+    let pi_bridge_extension = write_ephemeral_pi_bridge_extension(ctx.attempt_id, &scoped_tools)?;
+
     let workspace = state.workspace_root.join(ctx.session_id.to_string());
     tokio::fs::create_dir_all(&workspace).await?;
 
@@ -153,6 +325,8 @@ async fn run_pi_rpc_turn(
                 "runtime_type": runtime_type,
                 "protocol": "pi_rpc",
                 "resumed": req.is_resume,
+                "governed_tool_count": scoped_tools.len(),
+                "native_tools_disabled": true,
                 "task": &req.prompt,
                 "workspace": workspace,
                 "runner": "pi-rpc"
@@ -169,17 +343,29 @@ async fn run_pi_rpc_turn(
         .stderr(Stdio::piped());
     command.current_dir(&workspace);
 
-    let mut effective_args = config.args.clone();
-    effective_args.extend(req.extra_args.iter().cloned());
     if !args_specify_mode_flag(&effective_args) {
         command.arg("--mode").arg("rpc");
     }
+    // Physically disable Pi's built-in tools (read/write/edit/bash) and auto-discovered extensions,
+    // mounting ONLY the dynamically generated Forge Governance Bridge extension.
+    if !args_specify_flag(&effective_args, "--no-tools", "-nt") {
+        command.arg("--no-tools");
+    }
+    if !args_specify_flag(&effective_args, "--no-extensions", "-ne") {
+        command.arg("--no-extensions");
+    }
+    command
+        .arg("--extension")
+        .arg(&pi_bridge_extension.extension_path);
     for arg in &effective_args {
         command.arg(arg);
     }
 
     command.env("MANDOFORGE_AGENT_CLI_PROFILE", &profile);
-    command.env("MANDOFORGE_AGENT_TASK", &req.prompt);
+    command.env(
+        "MANDOFORGE_AGENT_TASK",
+        truncate_output(&req.prompt, 32 * 1024).text,
+    );
     command.env("MANDOFORGE_RUNTIME_PROTOCOL", "pi_rpc");
     for (key, value) in &config.env {
         command.env(key, value);
@@ -500,37 +686,56 @@ async fn run_pi_rpc_turn(
         }
     }
 
-    if !cancelled
-        && !timed_out
-        && rpc_error.is_none()
-        && matches!(
-            phase,
-            PiRpcPhase::AwaitingSwitchSession | PiRpcPhase::AwaitingGetState
-        )
-    {
-        rpc_error = Some(format!(
-            "pi RPC subprocess exited before completing {phase:?} handshake"
-        ));
+    if !cancelled && !timed_out && rpc_error.is_none() {
+        match phase {
+            PiRpcPhase::AwaitingSwitchSession | PiRpcPhase::AwaitingGetState => {
+                rpc_error = Some(format!(
+                    "pi RPC subprocess exited before completing {phase:?} handshake"
+                ));
+            }
+            PiRpcPhase::AwaitingPromptCompletion => {
+                let suspended_for_approval = state
+                    .get_workflow_step_run(ctx.workflow_step_run_id)
+                    .await
+                    .ok()
+                    .is_some_and(|step| step.status == "waiting_approval");
+                if !suspended_for_approval {
+                    rpc_error = Some(
+                        "pi RPC subprocess exited before emitting agent_end completion event"
+                            .to_string(),
+                    );
+                }
+            }
+            PiRpcPhase::Done => {}
+        }
     }
 
     if cancelled {
+        let abort_grace = (cancel_grace_period / 2).max(Duration::from_millis(50));
         let mut abort_sent = false;
         if stdin_open && let Some(mut stdin) = stdin_holder.take() {
             let abort_cmd = json!({
                 "id": PI_RPC_ABORT_CMD_ID,
                 "type": "abort"
             });
-            if write_pi_rpc_command(&mut stdin, &abort_cmd).await.is_ok() {
+            // Bound the abort write so a subprocess with a full stdin pipe cannot stall cancellation.
+            if tokio::time::timeout(abort_grace, write_pi_rpc_command(&mut stdin, &abort_cmd))
+                .await
+                .is_ok_and(|res| res.is_ok())
+            {
                 abort_sent = true;
             }
             drop(stdin);
         }
 
-        // First allow Pi to settle cleanly after protocol-level `abort`, then escalate to SIGTERM -> SIGKILL.
-        let abort_grace = (cancel_grace_period / 2).max(Duration::from_millis(50));
-        let exited_on_abort = tokio::time::timeout(abort_grace, child.wait())
-            .await
-            .is_ok();
+        // Allow Pi to settle cleanly after protocol-level `abort` (when sent), then escalate to SIGTERM -> SIGKILL.
+        let exited_on_abort = if abort_sent {
+            tokio::time::timeout(abort_grace, child.wait())
+                .await
+                .is_ok()
+        } else {
+            false
+        };
         if !exited_on_abort {
             if let Some(pgid) = process_group_id {
                 signal_process_group_term(pgid);

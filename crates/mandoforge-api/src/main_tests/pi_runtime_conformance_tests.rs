@@ -222,8 +222,20 @@ def run_turn_2_resumed_actions(prompt_text):
     )
 
 if ADAPTER == "pi":
-    # Verify genuine --mode rpc invocation!
+    # Verify genuine --mode rpc + Forge-governed tool lockdown flags!
     assert "--mode" in sys.argv and "rpc" in sys.argv, f"pi adapter must pass --mode rpc, got {{sys.argv}}"
+    assert "--no-tools" in sys.argv, f"pi adapter must pass --no-tools to disable native tools, got {{sys.argv}}"
+    assert "--no-extensions" in sys.argv, f"pi adapter must pass --no-extensions, got {{sys.argv}}"
+    assert "--extension" in sys.argv, f"pi adapter must mount ephemeral Forge bridge extension, got {{sys.argv}}"
+    ext_idx = sys.argv.index("--extension")
+    ext_path = sys.argv[ext_idx + 1]
+    assert os.path.isfile(ext_path), f"mounted Forge bridge extension missing: {{ext_path}}"
+    with open(ext_path, "r", encoding="utf-8") as ext_fh:
+        ext_source = ext_fh.read()
+    assert "mf_rtb_" not in ext_source, "raw bridge token must NEVER be written into Pi extension file"
+    assert '"forge_tool_file_write"' in ext_source, "scoped TaskGrant tool must be registered in Pi extension"
+    assert '"forge_tool_shell_exec"' not in ext_source, "out-of-grant shell.exec must NOT be registered in Pi extension"
+    assert 'pi.on("tool_call"' in ext_source, "Pi extension must install tool_call allowlist guard"
     session_file = os.path.join(os.getcwd(), "pi-session-conformance.jsonl")
     session_id = "pi-conformance-sess-1"
     received_commands = []
@@ -298,7 +310,7 @@ if ADAPTER == "pi":
     if os.path.exists(RPC_TRACE):
         with open(RPC_TRACE, "r", encoding="utf-8") as fh:
             existing = json.load(fh)
-    existing.append({{"turn": "resume" if IS_RESUME else "start", "commands": received_commands}})
+    existing.append({{"turn": "resume" if IS_RESUME else "start", "extension_path": ext_path, "commands": received_commands}})
     with open(RPC_TRACE, "w", encoding="utf-8") as fh:
         json.dump(existing, fh)
 else:
@@ -645,6 +657,15 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
             json!(saved_external_ref),
             "Pi resume must pass persisted external_run_ref to switch_session"
         );
+        for entry in &trace {
+            let ext_path = entry["extension_path"]
+                .as_str()
+                .expect("recorded Pi extension path");
+            assert!(
+                !Path::new(ext_path).exists(),
+                "ephemeral Pi bridge extension must be cleaned up after attempt ends: {ext_path}"
+            );
+        }
     }
 
     // Verify deliverable side effect happened ONCE and idempotent retry produced ZERO duplicates!
@@ -1536,6 +1557,7 @@ async fn pi_runtime_rpc_adapter_fails_closed_on_protocol_and_agent_end_errors() 
         ("prompt_rpc_error", "rpc_error"),
         ("agent_end_stop_reason_error", "agent_end_error"),
         ("premature_exit_zero_before_handshake", "exit_zero"),
+        ("premature_exit_zero_after_prompt_ack", "exit_after_prompt"),
     ] {
         let dir =
             test_workspace_root().join(format!("pi-fail-closed-{case_name}-{}", Uuid::new_v4()));
@@ -1565,6 +1587,9 @@ for raw in sys.stdin:
     elif cmd.get("type") == "prompt":
         if MODE == "rpc_error":
             emit({{"id": cmd.get("id"), "type": "response", "command": "prompt", "success": False, "error": "provider quota exceeded"}})
+        elif MODE == "exit_after_prompt":
+            emit({{"id": cmd.get("id"), "type": "response", "command": "prompt", "success": True}})
+            sys.exit(0)
         else:
             emit({{"id": cmd.get("id"), "type": "response", "command": "prompt", "success": True}})
             emit({{"type": "agent_start"}})
@@ -1639,6 +1664,8 @@ for raw in sys.stdin:
         )
         .await;
         let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+        let session_id =
+            Uuid::parse_str(run["primary_session_id"].as_str().expect("session id")).expect("uuid");
         let steps: Vec<Value> = request_json(
             app.clone(),
             Request::builder()
@@ -1675,7 +1702,330 @@ for raw in sys.stdin:
             Some("failed"),
             "[{case_name}] workflow run delegation_status must be failed"
         );
+        if error_mode == "agent_end_error" {
+            let events = state.list_events(session_id).await.expect("list events");
+            let turn_completed = events
+                .iter()
+                .find(|e| e.event_type == "runtime.turn.completed")
+                .expect("agent_end_error must still record normalized runtime.turn.completed");
+            assert_eq!(
+                turn_completed.payload["status"],
+                json!("failed"),
+                "agent_end messages[].stopReason=error must normalize runtime.turn.completed status to failed: {turn_completed:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test]
+async fn pi_runtime_forbids_native_tool_and_extension_override_args() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _unset_bridge = EnvVarGuard::remove("MANDOFORGE_BRIDGE_BASE_URL");
+    let _unset_public = EnvVarGuard::remove("MANDOFORGE_PUBLIC_BASE_URL");
+
+    for (case_name, forbidden_args) in [
+        ("re_enable_builtin_tools", "--tools bash,write"),
+        (
+            "inject_external_extension",
+            "--extension /tmp/untrusted.mjs",
+        ),
+    ] {
+        let dir =
+            test_workspace_root().join(format!("pi-forbid-args-{case_name}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create forbid-args dir");
+        let launched_marker = dir.join("must_not_launch.txt");
+        let script_path = dir.join("mock-pi-never-run.py");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/usr/bin/env python3\nwith open({marker:?}, 'w') as fh:\n    fh.write('launched')\n",
+                marker = launched_marker.to_string_lossy()
+            ),
+        )
+        .expect("write marker script");
+        #[cfg(unix)]
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod marker script");
+
+        let _allow = EnvVarGuard::set("MANDOFORGE_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+        let _profiles = EnvVarGuard::set("MANDOFORGE_AGENT_CLI_ALLOWED_PROFILES", "pi");
+        let _cmd = EnvVarGuard::set(
+            "MANDOFORGE_AGENT_CLI_PI_COMMAND",
+            script_path.to_str().expect("utf8 path"),
+        );
+        let _args = EnvVarGuard::set("MANDOFORGE_AGENT_CLI_PI_ARGS", forbidden_args);
+
+        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+        state.seed_demo_agent().await.expect("seed demo agent");
+        let app = build_router(state.clone());
+        let agent: Agent = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/agents",
+                json!({
+                    "name": format!("Pi Arg Lockdown Agent {case_name}"),
+                    "kind": "worker",
+                    "provider": "mock",
+                    "model": "mock-1",
+                    "tools": ["file.read"],
+                    "system_prompt": "Arg lockdown test"
+                }),
+                &[("x-mandoforge-roles", "admin")],
+            ),
+        )
+        .await;
+        let definition: Value = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/workflow-definitions",
+                json!({
+                    "name": format!("Pi Arg Lockdown {case_name}"),
+                    "entrypoint": format!("pi-lockdown-{case_name}-{}", Uuid::new_v4()),
+                    "default_agent_id": agent.id,
+                    "execution_strategy": "delegated_runtime",
+                    "runtime_adapter": "pi",
+                    "handoff_rules": {
+                        "root_task_grant": {
+                            "tool_scope": {"read": ["file.read"], "write": [], "external_write": []}
+                        }
+                    },
+                    "release_state": "released"
+                }),
+                &[("x-mandoforge-roles", "admin")],
+            ),
+        )
+        .await;
+        let run: Value = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/workflow-runs",
+                json!({"workflow_definition_id": definition["id"], "input_payload": {}}),
+                &[("x-mandoforge-roles", "operator")],
+            ),
+        )
+        .await;
+        let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+        let steps: Vec<Value> = request_json(
+            app.clone(),
+            Request::builder()
+                .uri(format!("/api/workflow-runs/{run_id}/steps"))
+                .header("x-mandoforge-roles", "admin")
+                .body(Body::empty())
+                .expect("valid request"),
+        )
+        .await;
+        let step_id = steps[0]["id"].as_str().expect("step id");
+
+        let resp: Value = request_json(
+            app,
+            json_request_with_headers(
+                "POST",
+                &format!("/api/workflow-step-runs/{step_id}/run"),
+                json!({
+                    "agent_id": agent.id,
+                    "worker_id": "pi-lockdown-worker",
+                    "lease_seconds": 600
+                }),
+                &[("x-mandoforge-roles", "operator")],
+            ),
+        )
+        .await;
+        assert_eq!(resp["step"]["status"], json!("requires_action"));
+        assert!(
+            !launched_marker.exists(),
+            "[{case_name}] Pi subprocess must NEVER launch when forbidden args are configured"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn pi_runtime_cancel_terminates_stalled_stdin_subprocess_within_grace_period() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _unset_bridge = EnvVarGuard::remove("MANDOFORGE_BRIDGE_BASE_URL");
+    let _unset_public = EnvVarGuard::remove("MANDOFORGE_PUBLIC_BASE_URL");
+    let _poll_ms = EnvVarGuard::set("MANDOFORGE_DELEGATED_CANCEL_POLL_MS", "50");
+    let _grace_ms = EnvVarGuard::set("MANDOFORGE_ADAPTER_CANCEL_GRACE_MS", "300");
+
+    let dir = test_workspace_root().join(format!("pi-stalled-stdin-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create stalled-stdin dir");
+    let ready_file = dir.join("ready.json");
+    let script_path = dir.join("mock-pi-stalled-stdin.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json
+import os
+import signal
+import sys
+import time
+
+READY_FILE = {ready:?}
+# Ignore SIGTERM too so we prove SIGKILL escalation completes within grace period.
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+line = sys.stdin.readline()
+cmd = json.loads(line)
+assert cmd["type"] == "get_state"
+sys.stdout.write(json.dumps({{
+    "id": cmd["id"],
+    "type": "response",
+    "command": "get_state",
+    "success": True,
+    "data": {{"sessionId": "pi-stalled-1", "sessionFile": "/tmp/pi-stalled-1.jsonl"}},
+}}) + "\n")
+sys.stdout.flush()
+
+# Stop reading stdin completely so the large prompt fills the OS pipe buffer!
+tmp = READY_FILE + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump({{"pid": os.getpid()}}, fh)
+    fh.flush()
+os.replace(tmp, READY_FILE)
+
+time.sleep(60)
+"#,
+        ready = ready_file.to_string_lossy(),
+    );
+    fs::write(&script_path, script).expect("write stalled stdin script");
+    #[cfg(unix)]
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+        .expect("chmod stalled stdin script");
+
+    let _allow = EnvVarGuard::set("MANDOFORGE_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+    let _profiles = EnvVarGuard::set("MANDOFORGE_AGENT_CLI_ALLOWED_PROFILES", "pi");
+    let _cmd = EnvVarGuard::set(
+        "MANDOFORGE_AGENT_CLI_PI_COMMAND",
+        script_path.to_str().expect("utf8 path"),
+    );
+    let _args = EnvVarGuard::remove("MANDOFORGE_AGENT_CLI_PI_ARGS");
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Pi Stalled Stdin Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read"],
+                "system_prompt": "Stalled stdin cancel test"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Pi Stalled Stdin Workflow",
+                "entrypoint": format!("pi-stalled-{}", Uuid::new_v4()),
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "pi",
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "tool_scope": {"read": ["file.read"], "write": [], "external_write": []}
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    // Large 192KB payload exceeds the OS pipe buffer (64KB Linux / 16-64KB macOS) so the prompt write blocks.
+    let huge_payload = "X".repeat(192 * 1024);
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({
+                "workflow_definition_id": definition["id"],
+                "input_payload": {"blob": huge_payload}
+            }),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = steps[0]["id"].as_str().expect("step id").to_string();
+
+    let run_app = app.clone();
+    let step_task = tokio::spawn(async move {
+        request_json::<Value>(
+            run_app,
+            json_request_with_headers(
+                "POST",
+                &format!("/api/workflow-step-runs/{step_id}/run"),
+                json!({
+                    "agent_id": agent.id,
+                    "worker_id": "pi-stalled-worker",
+                    "lease_seconds": 600
+                }),
+                &[("x-mandoforge-roles", "operator")],
+            ),
+        )
+        .await
+    });
+
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !ready_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "timed out waiting for stalled Pi harness readiness"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Give prompt write a brief moment to fill the pipe buffer, then cancel!
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancel_started = tokio::time::Instant::now();
+    let cancelled_run: Value = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-runs/{run_id}/cancel"),
+            json!({"reason": "cancel stalled stdin runtime"}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(cancelled_run["status"], json!("cancelled"));
+
+    let step_result = tokio::time::timeout(Duration::from_secs(5), step_task)
+        .await
+        .expect("bounded abort write + SIGKILL must cancel stalled Pi subprocess promptly")
+        .expect("step task join");
+    assert_eq!(step_result["step"]["status"], json!("cancelled"));
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(5),
+        "cancellation took too long: {:?}",
+        cancel_started.elapsed()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
