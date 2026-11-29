@@ -743,3 +743,351 @@ async fn cancelling_poll_pending_codex_app_server_run_interrupts_remote_turn() {
     .await;
     assert_eq!(updated_steps[0]["status"], json!("cancelled"));
 }
+
+#[derive(Default)]
+struct GatedPollCodexAppServerClient {
+    calls: tokio::sync::Mutex<Vec<String>>,
+    poll_entered: tokio::sync::Notify,
+    release_poll: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl CodexAppServerClient for GatedPollCodexAppServerClient {
+    async fn health_check(&self, _config: &CodexAppServerConfig) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn create_thread(
+        &self,
+        _config: &CodexAppServerConfig,
+        request: CodexThreadRequest,
+    ) -> Result<CodexThreadResponse, AppError> {
+        self.calls.lock().await.push("thread".to_string());
+        Ok(CodexThreadResponse {
+            thread_id: "thread-gated".to_string(),
+            status: Some("created".to_string()),
+            metadata: request.metadata,
+        })
+    }
+
+    async fn create_turn(
+        &self,
+        _config: &CodexAppServerConfig,
+        thread_id: &str,
+        request: CodexTurnRequest,
+    ) -> Result<CodexTurnResponse, AppError> {
+        self.calls.lock().await.push(format!("turn:{thread_id}"));
+        Ok(CodexTurnResponse {
+            turn_id: "turn-gated".to_string(),
+            thread_id: Some(thread_id.to_string()),
+            status: Some("running".to_string()),
+            result: json!({"message": request.message}),
+        })
+    }
+
+    async fn get_turn_status(
+        &self,
+        _config: &CodexAppServerConfig,
+        turn_id: &str,
+    ) -> Result<CodexTurnResponse, AppError> {
+        self.calls.lock().await.push(format!("poll:{turn_id}"));
+        self.poll_entered.notify_waiters();
+        self.release_poll.notified().await;
+        Ok(CodexTurnResponse {
+            turn_id: turn_id.to_string(),
+            thread_id: Some("thread-gated".to_string()),
+            status: Some("running".to_string()),
+            result: json!({"message": "running"}),
+        })
+    }
+
+    async fn interrupt_turn(
+        &self,
+        _config: &CodexAppServerConfig,
+        turn_id: &str,
+    ) -> Result<CodexInterruptResponse, AppError> {
+        self.calls.lock().await.push(format!("interrupt:{turn_id}"));
+        Ok(CodexInterruptResponse {
+            turn_id: turn_id.to_string(),
+            status: Some("interrupted".to_string()),
+        })
+    }
+
+    async fn execute_command(
+        &self,
+        _config: &CodexAppServerConfig,
+        turn_id: &str,
+        request: CodexCommandRequest,
+    ) -> Result<CodexCommandResponse, AppError> {
+        self.calls.lock().await.push(format!("command:{turn_id}"));
+        Ok(CodexCommandResponse {
+            command_id: "command-gated".to_string(),
+            status: Some("completed".to_string()),
+            result: json!({"command": request.command, "args": request.args}),
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_codex_app_server_poll_interrupts_remote_turn_and_settles_cancelled() {
+    let codex_client = Arc::new(GatedPollCodexAppServerClient::default());
+    let app = test_app_with_codex_app_server(codex_client.clone()).await;
+
+    let run = create_delegated_runtime_test_run(
+        app.clone(),
+        "codex_app_server",
+        "Honor cancellation received during status poll.",
+    )
+    .await;
+    let run_id = run["id"].as_str().expect("run id").to_string();
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = steps[0]["id"].as_str().expect("step id").to_string();
+    let agent_id = steps[0]["agent_id"].as_str().expect("agent id").to_string();
+
+    let poll_entered = codex_client.poll_entered.notified();
+    let run_app = app.clone();
+    let run_step_id = step_id.clone();
+    let run_task = tokio::spawn(async move {
+        request_json::<Value>(
+            run_app,
+            json_request_with_headers(
+                "POST",
+                &format!("/api/workflow-step-runs/{run_step_id}/run"),
+                json!({
+                    "agent_id": agent_id,
+                    "worker_id": "codex-inflight-cancel-worker",
+                    "lease_seconds": 600
+                }),
+                &[("x-mandoforge-roles", "operator")],
+            ),
+        )
+        .await
+    });
+
+    poll_entered.await;
+
+    let cancel_resp: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-runs/{run_id}/cancel"),
+            json!({"reason": "cancel while polling"}),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(cancel_resp["status"], json!("cancelled"));
+    assert_eq!(cancel_resp["delegation_status"], json!("cancel_requested"));
+
+    // Release poll immediately so both the in-flight cancel watcher AND post-poll
+    // settlement race are exercised cleanly.
+    codex_client.release_poll.notify_waiters();
+
+    let run_response = tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("delegated step settles promptly after cancel")
+        .expect("join delegated step task");
+    assert_eq!(run_response["step"]["status"], json!("cancelled"));
+    assert_eq!(
+        run_response["step"]["external_run_ref"],
+        json!("thread-gated:turn-gated")
+    );
+
+    let updated_run: Value = request_json(
+        app,
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    assert_eq!(updated_run["status"], json!("cancelled"));
+    assert_eq!(updated_run["delegation_status"], json!("cancelled"));
+
+    let calls = codex_client.calls.lock().await.clone();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "interrupt:turn-gated")
+            .count(),
+        1,
+        "expected exactly one remote interrupt_turn call for turn-gated, got: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_agent_cli_preserves_lossy_decoding_for_non_utf8_output() {
+    let _guard = env_lock().lock().expect("env lock");
+    let dir = test_workspace_root().join(format!("nonutf8-cli-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let shim_path = dir.join("nonutf8-cli.sh");
+    fs::write(
+        &shim_path,
+        "#!/bin/sh\nprintf '\\377\\376non-utf8-banner\\n'\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"thread-nonutf8-1\"}\\n'\nexit 0\n",
+    )
+    .expect("write non-utf8 shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&shim_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&shim_path, perms).expect("chmod");
+    }
+
+    let _allow = EnvVarGuard::set("MANDOFORGE_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+    let _profiles = EnvVarGuard::set("MANDOFORGE_AGENT_CLI_ALLOWED_PROFILES", "codex_cli");
+    let _cmd = EnvVarGuard::set(
+        "MANDOFORGE_AGENT_CLI_CODEX_CLI_COMMAND",
+        shim_path.to_str().expect("utf8 path"),
+    );
+    let _args = EnvVarGuard::remove("MANDOFORGE_AGENT_CLI_CODEX_CLI_ARGS");
+
+    let app = test_app().await;
+    let run = create_delegated_runtime_test_run(
+        app.clone(),
+        "codex_cli",
+        "Verify lossy UTF-8 streaming output.",
+    )
+    .await;
+    let run_id = run["id"].as_str().expect("run id");
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = steps[0]["id"].as_str().expect("step id");
+    let agent_id = steps[0]["agent_id"].as_str().expect("agent id");
+
+    let run_response: Value = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/run"),
+            json!({
+                "agent_id": agent_id,
+                "worker_id": "nonutf8-worker",
+                "lease_seconds": 600
+            }),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(run_response["step"]["status"], json!("completed"));
+    assert_eq!(
+        run_response["step"]["external_run_ref"],
+        json!("thread-nonutf8-1")
+    );
+    let stdout = run_response["step"]["output_payload"]["delegated_runtime"]["agent_cli"]["stdout"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        stdout.contains('\u{FFFD}') && stdout.contains("non-utf8-banner"),
+        "expected lossy-decoded non-UTF-8 output, got: {stdout:?}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn delegated_cli_error_preserves_streamed_step_handle_and_cursor() {
+    let _guard = env_lock().lock().expect("env lock");
+    let dir = test_workspace_root().join(format!("err-handle-cli-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let shim_path = dir.join("err-handle-cli.sh");
+    fs::write(
+        &shim_path,
+        "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"thread-err-preserve-1\"}\\n'\nprintf 'boom\\n' >&2\nexit 1\n",
+    )
+    .expect("write err handle shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&shim_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&shim_path, perms).expect("chmod");
+    }
+
+    let _allow = EnvVarGuard::set("MANDOFORGE_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+    let _profiles = EnvVarGuard::set("MANDOFORGE_AGENT_CLI_ALLOWED_PROFILES", "codex_cli");
+    let _cmd = EnvVarGuard::set(
+        "MANDOFORGE_AGENT_CLI_CODEX_CLI_COMMAND",
+        shim_path.to_str().expect("utf8 path"),
+    );
+    let _args = EnvVarGuard::remove("MANDOFORGE_AGENT_CLI_CODEX_CLI_ARGS");
+
+    let app = test_app().await;
+    let run = create_delegated_runtime_test_run(
+        app.clone(),
+        "codex_cli",
+        "Preserve streamed handle on nonzero exit.",
+    )
+    .await;
+    let run_id = run["id"].as_str().expect("run id");
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = steps[0]["id"].as_str().expect("step id");
+    let agent_id = steps[0]["agent_id"].as_str().expect("agent id");
+
+    let run_response: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/run"),
+            json!({
+                "agent_id": agent_id,
+                "worker_id": "err-handle-worker",
+                "lease_seconds": 600
+            }),
+            &[("x-mandoforge-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(run_response["step"]["status"], json!("requires_action"));
+    assert_eq!(
+        run_response["step"]["external_run_ref"],
+        json!("thread-err-preserve-1")
+    );
+    assert_eq!(
+        run_response["step"]["runtime_event_cursor"],
+        json!("event:1")
+    );
+    assert_eq!(
+        run_response["step"]["output_payload"]["delegated_runtime"]["external_run_ref"],
+        json!("thread-err-preserve-1")
+    );
+
+    let updated_run: Value = request_json(
+        app,
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    assert_eq!(
+        updated_run["external_run_ref"],
+        json!("thread-err-preserve-1")
+    );
+    assert_eq!(updated_run["runtime_event_cursor"], json!("event:1"));
+    let _ = fs::remove_dir_all(dir);
+}

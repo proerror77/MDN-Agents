@@ -5140,7 +5140,8 @@ async fn run_agent_cli_inner(
     let mode = runtime_adapter_log_mode(&runtime_type);
     let event_limit = runtime_adapter_event_limit();
     let parse_limit = event_limit.saturating_add(1);
-    let mut stdout_lines = BufReader::new(stdout_pipe).lines();
+    let mut stdout_reader = BufReader::new(stdout_pipe);
+    let mut raw_line = Vec::new();
     let mut stdout_full = String::new();
     let mut adapter_events = Vec::new();
     let mut parsed_event_count = 0usize;
@@ -5155,7 +5156,8 @@ async fn run_agent_cli_inner(
     let mut timed_out = false;
 
     while !cancelled {
-        let line_result = tokio::select! {
+        raw_line.clear();
+        let read_result = tokio::select! {
             biased;
             _ = async {
                 match options.cancel_rx.as_mut() {
@@ -5179,17 +5181,18 @@ async fn run_agent_cli_inner(
                 timed_out = true;
                 break;
             }
-            line = stdout_lines.next_line() => line,
+            bytes = stdout_reader.read_until(b'\n', &mut raw_line) => bytes,
         };
 
-        let line = match line_result {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
+        let bytes_read = match read_result {
+            Ok(0) => break,
+            Ok(n) => n,
             Err(error) => return Err(error.into()),
         };
+        let _ = bytes_read;
 
+        let line = String::from_utf8_lossy(&raw_line);
         stdout_full.push_str(&line);
-        stdout_full.push('\n');
 
         if mode == RuntimeAdapterLogMode::Stdout {
             continue;

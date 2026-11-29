@@ -74,7 +74,7 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         ctx: &AdapterExecutionContext,
         req: AdapterStartRequest,
         sink: &dyn RuntimeEventSink,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<AdapterTurnOutcome, AppError> {
         if *cancel_rx.borrow() {
             return Ok(AdapterTurnOutcome::Cancelled {
@@ -111,6 +111,15 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 serde_json::to_value(&thread)?,
             )
             .await?;
+
+        if *cancel_rx.borrow() {
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: None,
+                cursor: Some("thread.cancelled".to_string()),
+                reason: "delegated Codex App Server thread cancelled before turn creation"
+                    .to_string(),
+            });
+        }
 
         let turn_request = CodexTurnRequest {
             message: req.prompt,
@@ -162,14 +171,6 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         }
 
         if *cancel_rx.borrow() {
-            let _ = self
-                .cancel(
-                    state,
-                    ctx,
-                    Some(external_run_ref.as_str()),
-                    "workflow run cancelled",
-                )
-                .await;
             return Ok(AdapterTurnOutcome::Cancelled {
                 external_run_ref: Some(external_run_ref),
                 cursor: Some("turn.cancelled".to_string()),
@@ -177,10 +178,28 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             });
         }
 
-        let polled = state
-            .codex_app_server_client
-            .get_turn_status(config, &turn.turn_id)
-            .await?;
+        let polled = tokio::select! {
+            biased;
+            _ = async {
+                loop {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    if cancel_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                return Ok(AdapterTurnOutcome::Cancelled {
+                    external_run_ref: Some(external_run_ref),
+                    cursor: Some("turn.cancelled".to_string()),
+                    reason: "delegated Codex App Server turn cancelled while polling".to_string(),
+                });
+            }
+            polled = state
+                .codex_app_server_client
+                .get_turn_status(config, &turn.turn_id) => polled?,
+        };
         state
             .record_codex_app_server_run(
                 "delegated_runtime.turn.poll",
@@ -289,6 +308,14 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             });
         }
         if delegated_runtime_status_is_nonterminal(status) {
+            if *cancel_rx.borrow() {
+                return Ok(AdapterTurnOutcome::Cancelled {
+                    external_run_ref: Some(external_run_ref),
+                    cursor: Some(cursor),
+                    reason: "delegated Codex App Server turn cancelled during status poll"
+                        .to_string(),
+                });
+            }
             return Ok(AdapterTurnOutcome::Running {
                 external_run_ref: Some(external_run_ref),
                 cursor: Some(cursor),
@@ -908,12 +935,59 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         }
     };
 
+    let latest_step = state
+        .get_workflow_step_run(claim_step.id)
+        .await
+        .unwrap_or_else(|_| claim_step.clone());
+
     match execution {
         Ok(AdapterTurnOutcome::Running {
             external_run_ref,
             cursor,
             output_payload,
         }) => {
+            let cancellation_requested = *cancel_tx.borrow()
+                || state
+                    .get_workflow_run(run.id)
+                    .await
+                    .is_ok_and(|latest_run| {
+                        latest_run.status == "cancelled"
+                            || matches!(
+                                latest_run.delegation_status.as_deref(),
+                                Some("cancel_requested" | "cancelled")
+                            )
+                    });
+            if cancellation_requested {
+                let effective_ref = external_run_ref
+                    .clone()
+                    .or_else(|| latest_step.external_run_ref.clone());
+                let cancel_outcome = adapter_impl
+                    .cancel(
+                        state,
+                        &exec_ctx,
+                        effective_ref.as_deref(),
+                        "workflow run cancelled during delegated turn poll",
+                    )
+                    .await
+                    .ok();
+                return complete_delegated_runtime_cancelled(
+                    state,
+                    &run,
+                    &latest_step,
+                    claim.task_grant,
+                    claim.context_packet,
+                    running_job,
+                    &worker_id,
+                    session_id,
+                    adapter_name,
+                    attempt_id,
+                    effective_ref,
+                    cursor,
+                    "workflow run cancelled during delegated turn poll".to_string(),
+                    cancel_outcome,
+                )
+                .await;
+            }
             let delegated_status = delegated_runtime_output_status(&output_payload);
             state
                 .update_workflow_run_delegation_state(
@@ -933,9 +1007,9 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 "delegated runtime is still running",
             )
             .await?;
-            let previous_status = claim_step.status.clone();
+            let previous_status = latest_step.status.clone();
             let now = Utc::now();
-            let mut pending_step = claim_step.clone();
+            let mut pending_step = latest_step.clone();
             pending_step.status = "running".to_string();
             pending_step.external_run_ref = external_run_ref.or(pending_step.external_run_ref);
             pending_step.runtime_event_cursor = cursor.or(pending_step.runtime_event_cursor);
@@ -992,9 +1066,12 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             cursor,
             reason,
         }) => {
+            let effective_ref = external_run_ref
+                .clone()
+                .or_else(|| latest_step.external_run_ref.clone());
             let cancel_outcome = if *cancel_tx.borrow() {
                 adapter_impl
-                    .cancel(state, &exec_ctx, external_run_ref.as_deref(), &reason)
+                    .cancel(state, &exec_ctx, effective_ref.as_deref(), &reason)
                     .await
                     .ok()
             } else {
@@ -1003,7 +1080,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             complete_delegated_runtime_cancelled(
                 state,
                 &run,
-                &claim_step,
+                &latest_step,
                 claim.task_grant,
                 claim.context_packet,
                 running_job,
@@ -1011,7 +1088,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 session_id,
                 adapter_name,
                 attempt_id,
-                external_run_ref,
+                effective_ref,
                 cursor,
                 reason,
                 cancel_outcome,
@@ -1033,7 +1110,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 return complete_delegated_runtime_cancelled(
                     state,
                     &run,
-                    &claim_step,
+                    &latest_step,
                     claim.task_grant,
                     claim.context_packet,
                     running_job,
@@ -1085,9 +1162,9 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                     cursor.clone(),
                 )
                 .await?;
-            let previous_status = claim_step.status.clone();
+            let previous_status = latest_step.status.clone();
             let now = Utc::now();
-            let mut completed_step = claim_step.clone();
+            let mut completed_step = latest_step.clone();
             completed_step.status = "completed".to_string();
             completed_step.artifact_ids = vec![artifact.id];
             completed_step.external_run_ref = external_run_ref.or(completed_step.external_run_ref);
@@ -1149,18 +1226,22 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             reason,
             output_payload,
         }) => {
+            let mut settled_step = latest_step.clone();
+            settled_step.external_run_ref = external_run_ref.or(settled_step.external_run_ref);
+            settled_step.runtime_event_cursor = cursor.or(settled_step.runtime_event_cursor);
+            settled_step.active_attempt_id = Some(attempt_id);
             state
                 .update_workflow_run_delegation_state(
                     run.id,
                     Some(DelegationStatus::Failed.as_str().to_string()),
-                    external_run_ref,
-                    cursor,
+                    settled_step.external_run_ref.clone(),
+                    settled_step.runtime_event_cursor.clone(),
                 )
                 .await?;
             complete_delegated_runtime_requires_action(
                 state,
                 &run,
-                &claim_step,
+                &settled_step,
                 claim.task_grant,
                 claim.context_packet,
                 running_job,
@@ -1178,18 +1259,22 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             reason,
             output_payload,
         }) => {
+            let mut settled_step = latest_step.clone();
+            settled_step.external_run_ref = external_run_ref.or(settled_step.external_run_ref);
+            settled_step.runtime_event_cursor = cursor.or(settled_step.runtime_event_cursor);
+            settled_step.active_attempt_id = Some(attempt_id);
             state
                 .update_workflow_run_delegation_state(
                     run.id,
                     Some(DelegationStatus::OutcomeUnknown.as_str().to_string()),
-                    external_run_ref,
-                    cursor,
+                    settled_step.external_run_ref.clone(),
+                    settled_step.runtime_event_cursor.clone(),
                 )
                 .await?;
             complete_delegated_runtime_requires_action(
                 state,
                 &run,
-                &claim_step,
+                &settled_step,
                 claim.task_grant,
                 claim.context_packet,
                 running_job,
@@ -1207,18 +1292,20 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             } else {
                 DelegationStatus::OutcomeUnknown
             };
+            let mut settled_step = latest_step.clone();
+            settled_step.active_attempt_id = Some(attempt_id);
             state
                 .update_workflow_run_delegation_state(
                     run.id,
                     Some(next_status.as_str().to_string()),
-                    None,
-                    None,
+                    settled_step.external_run_ref.clone(),
+                    settled_step.runtime_event_cursor.clone(),
                 )
                 .await?;
             complete_delegated_runtime_requires_action(
                 state,
                 &run,
-                &claim_step,
+                &settled_step,
                 claim.task_grant,
                 claim.context_packet,
                 running_job,
@@ -1375,6 +1462,8 @@ pub(crate) async fn complete_delegated_runtime_requires_action(
             "reason": reason,
             "runtime_adapter": adapter,
             "runtime_mode": run.runtime_mode,
+            "external_run_ref": blocked_step.external_run_ref,
+            "runtime_event_cursor": blocked_step.runtime_event_cursor,
             "runtime_envelope": run.runtime_envelope,
             "output": output_payload
         },
@@ -1401,6 +1490,8 @@ pub(crate) async fn complete_delegated_runtime_requires_action(
                 "workflow_step_run_id": blocked_step.id,
                 "worker_id": worker_id,
                 "runtime_adapter": adapter,
+                "external_run_ref": blocked_step.external_run_ref,
+                "runtime_event_cursor": blocked_step.runtime_event_cursor,
                 "reason": reason
             }),
         )
