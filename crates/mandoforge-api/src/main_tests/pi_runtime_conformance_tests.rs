@@ -1535,6 +1535,7 @@ async fn pi_runtime_rpc_adapter_fails_closed_on_protocol_and_agent_end_errors() 
     for (case_name, error_mode) in [
         ("prompt_rpc_error", "rpc_error"),
         ("agent_end_stop_reason_error", "agent_end_error"),
+        ("premature_exit_zero_before_handshake", "exit_zero"),
     ] {
         let dir =
             test_workspace_root().join(format!("pi-fail-closed-{case_name}-{}", Uuid::new_v4()));
@@ -1550,6 +1551,9 @@ MODE = {mode:?}
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+
+if MODE == "exit_zero":
+    sys.exit(0)
 
 for raw in sys.stdin:
     raw = raw.strip()

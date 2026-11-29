@@ -178,7 +178,6 @@ async fn run_pi_rpc_turn(
         command.arg(arg);
     }
 
-    strip_platform_secrets_from_command(&mut command);
     command.env("MANDOFORGE_AGENT_CLI_PROFILE", &profile);
     command.env("MANDOFORGE_AGENT_TASK", &req.prompt);
     command.env("MANDOFORGE_RUNTIME_PROTOCOL", "pi_rpc");
@@ -188,6 +187,8 @@ async fn run_pi_rpc_turn(
     for (key, value) in &req.extra_env {
         command.env(key, value);
     }
+    // Strip platform secrets last so neither host env nor profile env can leak them.
+    strip_platform_secrets_from_command(&mut command);
 
     let timeout_seconds = req
         .timeout_seconds
@@ -250,28 +251,50 @@ async fn run_pi_rpc_turn(
                 "type": "switch_session",
                 "sessionPath": session_ref
             });
-            if write_pi_rpc_command(&mut stdin_pipe, &switch_cmd)
-                .await
-                .is_err()
-            {
-                pipe_broken = true;
-                PiRpcPhase::Done
-            } else {
-                PiRpcPhase::AwaitingSwitchSession
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    cancelled = true;
+                    PiRpcPhase::Done
+                }
+                _ = &mut deadline => {
+                    timed_out = true;
+                    PiRpcPhase::Done
+                }
+                res = write_pi_rpc_command(&mut stdin_pipe, &switch_cmd) => {
+                    if res.is_err() {
+                        pipe_broken = true;
+                        rpc_error = Some("pi RPC stdin closed while sending switch_session".to_string());
+                        PiRpcPhase::Done
+                    } else {
+                        PiRpcPhase::AwaitingSwitchSession
+                    }
+                }
             }
         } else {
             let get_state_cmd = json!({
                 "id": PI_RPC_GET_STATE_CMD_ID,
                 "type": "get_state"
             });
-            if write_pi_rpc_command(&mut stdin_pipe, &get_state_cmd)
-                .await
-                .is_err()
-            {
-                pipe_broken = true;
-                PiRpcPhase::Done
-            } else {
-                PiRpcPhase::AwaitingGetState
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    cancelled = true;
+                    PiRpcPhase::Done
+                }
+                _ = &mut deadline => {
+                    timed_out = true;
+                    PiRpcPhase::Done
+                }
+                res = write_pi_rpc_command(&mut stdin_pipe, &get_state_cmd) => {
+                    if res.is_err() {
+                        pipe_broken = true;
+                        rpc_error = Some("pi RPC stdin closed while sending get_state".to_string());
+                        PiRpcPhase::Done
+                    } else {
+                        PiRpcPhase::AwaitingGetState
+                    }
+                }
             }
         }
     } else {
@@ -387,16 +410,38 @@ async fn run_pi_rpc_turn(
                     if let Some(err_msg) = rpc_response_error_message(&event) {
                         rpc_error = Some(err_msg);
                         phase = PiRpcPhase::Done;
+                    } else if event
+                        .get("data")
+                        .and_then(|d| d.get("cancelled"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        rpc_error = Some("pi RPC switch_session was cancelled".to_string());
+                        phase = PiRpcPhase::Done;
                     } else if let Some(stdin) = stdin_holder.as_mut() {
                         let get_state_cmd = json!({
                             "id": PI_RPC_GET_STATE_CMD_ID,
                             "type": "get_state"
                         });
-                        if write_pi_rpc_command(stdin, &get_state_cmd).await.is_err() {
-                            pipe_broken = true;
-                            phase = PiRpcPhase::Done;
-                        } else {
-                            phase = PiRpcPhase::AwaitingGetState;
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_cancel(&mut cancel_rx) => {
+                                cancelled = true;
+                                phase = PiRpcPhase::Done;
+                            }
+                            _ = &mut deadline => {
+                                timed_out = true;
+                                phase = PiRpcPhase::Done;
+                            }
+                            res = write_pi_rpc_command(stdin, &get_state_cmd) => {
+                                if res.is_err() {
+                                    pipe_broken = true;
+                                    rpc_error = Some("pi RPC stdin closed while sending get_state".to_string());
+                                    phase = PiRpcPhase::Done;
+                                } else {
+                                    phase = PiRpcPhase::AwaitingGetState;
+                                }
+                            }
                         }
                     }
                 }
@@ -412,11 +457,25 @@ async fn run_pi_rpc_turn(
                             "type": "prompt",
                             "message": &req.prompt
                         });
-                        if write_pi_rpc_command(stdin, &prompt_cmd).await.is_err() {
-                            pipe_broken = true;
-                            phase = PiRpcPhase::Done;
-                        } else {
-                            phase = PiRpcPhase::AwaitingPromptCompletion;
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_cancel(&mut cancel_rx) => {
+                                cancelled = true;
+                                phase = PiRpcPhase::Done;
+                            }
+                            _ = &mut deadline => {
+                                timed_out = true;
+                                phase = PiRpcPhase::Done;
+                            }
+                            res = write_pi_rpc_command(stdin, &prompt_cmd) => {
+                                if res.is_err() {
+                                    pipe_broken = true;
+                                    rpc_error = Some("pi RPC stdin closed while sending prompt".to_string());
+                                    phase = PiRpcPhase::Done;
+                                } else {
+                                    phase = PiRpcPhase::AwaitingPromptCompletion;
+                                }
+                            }
                         }
                     }
                 }
