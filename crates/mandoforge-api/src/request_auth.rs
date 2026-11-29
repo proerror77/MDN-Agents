@@ -59,9 +59,6 @@ pub(crate) async fn authorize_request(
     enforce_resource_scope(state, &principal, &request).await
 }
 
-/// Authorize an already-authenticated principal for a resource-scoped request.
-///
-/// HTTP handlers normally use [`authorize_request`] so the principal is derived
 pub(crate) async fn authorize_collection_request(
     state: &AppState,
     headers: &HeaderMap,
