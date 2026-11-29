@@ -560,11 +560,17 @@ fn eligible_candidate_runs<'a>(
     runs: &'a [EvalRunInfo],
     proposal: &EvalEvolveProposalInfo,
 ) -> Vec<&'a EvalRunInfo> {
+    let baseline_created_at = runs
+        .iter()
+        .find(|run| run.id == proposal.baseline_eval_run_id)
+        .map(|run| run.created_at.as_str())
+        .unwrap_or("");
     runs.iter()
         .filter(|run| {
             run.dataset_id == proposal.dataset_id
                 && run.agent_id == proposal.agent_id
                 && run.id != proposal.baseline_eval_run_id
+                && is_timestamp_at_least(&run.created_at, baseline_created_at)
         })
         .take(12)
         .collect()
@@ -1985,27 +1991,38 @@ mod workflow_view_tests {
         };
         let runs = vec![
             EvalRunInfo {
+                id: "run-stale".to_string(),
+                dataset_id: "ds-1".to_string(),
+                agent_id: "agent-a".to_string(),
+                created_at: "2026-11-29T16:59:59Z".to_string(),
+                ..Default::default()
+            },
+            EvalRunInfo {
                 id: "run-base".to_string(),
                 dataset_id: "ds-1".to_string(),
                 agent_id: "agent-a".to_string(),
+                created_at: "2026-11-29T17:00:00Z".to_string(),
                 ..Default::default()
             },
             EvalRunInfo {
                 id: "run-other-ds".to_string(),
                 dataset_id: "ds-2".to_string(),
                 agent_id: "agent-a".to_string(),
+                created_at: "2026-11-29T17:01:00Z".to_string(),
                 ..Default::default()
             },
             EvalRunInfo {
                 id: "run-other-agent".to_string(),
                 dataset_id: "ds-1".to_string(),
                 agent_id: "agent-b".to_string(),
+                created_at: "2026-11-29T17:01:00Z".to_string(),
                 ..Default::default()
             },
             EvalRunInfo {
                 id: "run-valid".to_string(),
                 dataset_id: "ds-1".to_string(),
                 agent_id: "agent-a".to_string(),
+                created_at: "2026-11-29T17:01:00Z".to_string(),
                 ..Default::default()
             },
         ];

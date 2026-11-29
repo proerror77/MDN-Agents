@@ -229,37 +229,76 @@ fn redact_ascii_prefix_tokens(input: &str, prefix: &str, replacement: &str) -> S
     output
 }
 
-fn redact_bearer_tokens(input: &str) -> String {
-    const PREFIX: &[u8] = b"bearer ";
+fn redact_auth_scheme_tokens(input: &str) -> String {
+    const SCHEMES: [&[u8]; 2] = [b"bearer ", b"basic "];
     let mut output = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
         let boundary_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
-        if boundary_ok
-            && index + PREFIX.len() <= bytes.len()
-            && bytes[index..index + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-        {
-            let mut val_start = index + PREFIX.len();
-            while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
-                val_start += 1;
-            }
-            let rest = &input[val_start..];
-            if !rest.is_empty() && !rest.starts_with("[REDACTED_") {
-                let end = secret_value_end(rest);
-                if end > 0 {
-                    output.push_str(&input[index..val_start]);
-                    output.push_str("[REDACTED_SECRET]");
-                    index = val_start + end;
-                    continue;
+        let mut matched = false;
+        if boundary_ok {
+            for scheme in SCHEMES {
+                if index + scheme.len() <= bytes.len()
+                    && bytes[index..index + scheme.len()].eq_ignore_ascii_case(scheme)
+                {
+                    let mut val_start = index + scheme.len();
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    let quote =
+                        if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                            let q = bytes[val_start];
+                            val_start += 1;
+                            Some(q)
+                        } else {
+                            None
+                        };
+                    let rest = &input[val_start..];
+                    if !rest.is_empty() && !rest.starts_with("[REDACTED_") {
+                        let end = if let Some(q) = quote {
+                            rest.find(q as char)
+                                .unwrap_or_else(|| secret_value_end(rest))
+                        } else {
+                            secret_value_end(rest)
+                        };
+                        if end > 0 {
+                            output.push_str(&input[index..val_start]);
+                            output.push_str("[REDACTED_SECRET]");
+                            index = val_start + end;
+                            matched = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        let ch = input[index..].chars().next().unwrap();
-        output.push(ch);
-        index += ch.len_utf8();
+        if !matched {
+            let ch = input[index..].chars().next().unwrap();
+            output.push(ch);
+            index += ch.len_utf8();
+        }
     }
     output
+}
+
+fn starts_with_redacted_auth_scheme(rest: &str) -> bool {
+    const SCHEMES: [&[u8]; 2] = [b"bearer ", b"basic "];
+    for scheme in SCHEMES {
+        if rest.len() >= scheme.len()
+            && rest.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme)
+        {
+            let tail = rest[scheme.len()..].trim_start();
+            let unquoted = tail
+                .strip_prefix('"')
+                .or_else(|| tail.strip_prefix('\''))
+                .unwrap_or(tail);
+            if unquoted.starts_with("[REDACTED_") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn redact_secret_kv_fragments(input: &str) -> String {
@@ -304,9 +343,7 @@ fn redact_secret_kv_fragments(input: &str) -> String {
                         };
                         let rest = &input[val_start..];
                         let already_redacted = rest.starts_with("[REDACTED_")
-                            || (rest.len() >= 7
-                                && rest.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ")
-                                && rest[7..].trim_start().starts_with("[REDACTED_"));
+                            || starts_with_redacted_auth_scheme(rest);
                         if !rest.is_empty() && !already_redacted {
                             let end = if let Some(q) = quote {
                                 rest.find(q as char)
@@ -337,7 +374,7 @@ fn redact_secret_kv_fragments(input: &str) -> String {
 
 pub(crate) fn redact_bridge_secret_fragments(input: &str) -> String {
     let pass1 = redact_ascii_prefix_tokens(input, "mf_rtb_", "[REDACTED_BRIDGE_TOKEN]");
-    let pass2 = redact_bearer_tokens(&pass1);
+    let pass2 = redact_auth_scheme_tokens(&pass1);
     redact_secret_kv_fragments(&pass2)
 }
 

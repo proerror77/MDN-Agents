@@ -447,15 +447,17 @@ async fn capture_workflow_run_eval_case(
             .iter()
             .filter(|approval| approval.session_id == *session_id)
         {
-            let resolved_tool = approval
+            let resolved_tool = match approval
                 .tool_call_id
                 .and_then(|call_id| tool_name_by_call_id.get(&call_id))
-                .filter(|name| !name.eq_ignore_ascii_case("approval.request"))
-                .cloned()
-                .or_else(|| {
+            {
+                Some(name) if name.eq_ignore_ascii_case("approval.request") => None,
+                Some(name) => Some(name.clone()),
+                None => {
                     let trimmed = approval.action.trim();
                     is_valid_tool_identifier(trimmed).then(|| trimmed.to_string())
-                });
+                }
+            };
             if let Some(tool_name) = resolved_tool {
                 approval_gated_tools.insert(tool_name);
             }

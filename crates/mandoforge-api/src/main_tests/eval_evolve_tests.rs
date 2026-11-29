@@ -1170,14 +1170,16 @@ async fn eval_evolve_proposal_verification_blocks_cross_agent_stale_shrunk_and_t
 #[tokio::test]
 async fn eval_evolve_capture_and_grader_hardening_covers_redaction_conflicts_outcome_unknown_and_interception()
  {
-    // 1. Secret redaction covers mixed-case mf_rtb_, Bearer, api_key, secret, and preserves Unicode.
+    // 1. Secret redaction covers mixed-case mf_rtb_, quoted Bearer, Basic, api_key, secret, and preserves Unicode.
     let redacted = redact_bridge_secret_fragments(
-        "完成评审 MF_RTB_UPPER123; Authorization: Bearer eyJsecret.jwt; api_key=sk-live-999; secret: \"topsecret\"",
+        "完成评审 MF_RTB_UPPER123; Authorization: Bearer eyJsecret.jwt; Authorization: Bearer \"quoted-secret\"; Authorization: Basic dXNlcjpwYXNz; api_key=sk-live-999; secret: \"topsecret\"",
     );
     assert!(redacted.contains("完成评审"));
     assert!(redacted.contains("[REDACTED_BRIDGE_TOKEN]"));
     assert!(!redacted.contains("UPPER123"));
     assert!(!redacted.contains("eyJsecret"));
+    assert!(!redacted.contains("quoted-secret"));
+    assert!(!redacted.contains("dXNlcjpwYXNz"));
     assert!(!redacted.contains("sk-live-999"));
     assert!(!redacted.contains("topsecret"));
 
@@ -1252,6 +1254,42 @@ async fn eval_evolve_capture_and_grader_hardening_covers_redaction_conflicts_out
                 decided_at: None,
             },
         );
+        let manual_approval_id = Uuid::new_v4();
+        store.approvals.insert(
+            manual_approval_id,
+            Approval {
+                id: manual_approval_id,
+                session_id: run.primary_session_id,
+                tool_call_id: Some(approval_req_call_id),
+                action: "manual.approval".to_string(),
+                risk_level: "low".to_string(),
+                reason: "operator check".to_string(),
+                evidence: json!({}),
+                decision_payload: json!({}),
+                status: "pending".to_string(),
+                expires_at: None,
+                created_at: now,
+                decided_at: None,
+            },
+        );
+        let allowed_action_approval_id = Uuid::new_v4();
+        store.approvals.insert(
+            allowed_action_approval_id,
+            Approval {
+                id: allowed_action_approval_id,
+                session_id: run.primary_session_id,
+                tool_call_id: Some(approval_req_call_id),
+                action: "file.read".to_string(),
+                risk_level: "low".to_string(),
+                reason: "operator check".to_string(),
+                evidence: json!({}),
+                decision_payload: json!({}),
+                status: "pending".to_string(),
+                expires_at: None,
+                created_at: now,
+                decided_at: None,
+            },
+        );
         let orphan_free_text_approval_id = Uuid::new_v4();
         store.approvals.insert(
             orphan_free_text_approval_id,
@@ -1290,6 +1328,8 @@ async fn eval_evolve_capture_and_grader_hardening_covers_redaction_conflicts_out
         .as_array()
         .expect("approval tools");
     assert!(!approval_tools.contains(&json!("approval.request")));
+    assert!(!approval_tools.contains(&json!("manual.approval")));
+    assert!(!approval_tools.contains(&json!("file.read")));
     let serialized = serde_json::to_string(&captured).unwrap();
     assert!(!serialized.contains("secret-token-xyz"));
     assert!(!serialized.contains("sk-leak-000"));
