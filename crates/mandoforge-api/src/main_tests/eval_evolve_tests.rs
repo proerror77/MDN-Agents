@@ -1896,11 +1896,14 @@ async fn eval_evolve_native_approval_interception_delegated_final_message_grant_
         grants.len()
     );
 
-    // Record an approval-gated file.write tool call + delegated runtime.final summary (NO session.goal.completed).
+    // Record an approval-gated file.write tool call, a synthetic complete_task control call,
+    // and a delegated runtime.final summary (NO session.goal.completed).
     let now = Utc::now();
     let write_call_id = Uuid::new_v4();
+    let complete_task_call_id = Uuid::new_v4();
     if let StoreBackend::Memory(inner) = &state.store {
-        inner.write().await.tool_calls.insert(
+        let mut store = inner.write().await;
+        store.tool_calls.insert(
             write_call_id,
             ToolCall {
                 id: write_call_id,
@@ -1918,6 +1921,27 @@ async fn eval_evolve_native_approval_interception_delegated_final_message_grant_
                 error: None,
                 started_at: None,
                 completed_at: None,
+                created_at: now,
+            },
+        );
+        store.tool_calls.insert(
+            complete_task_call_id,
+            ToolCall {
+                id: complete_task_call_id,
+                session_id: native_session_id,
+                event_id: None,
+                tool_name: "complete_task".to_string(),
+                args: json!({"status": "completed", "summary": "done"}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "completed".to_string(),
+                risk_level: "low".to_string(),
+                policy_decision: json!({}),
+                result: Some(json!({"status": "completed"})),
+                error: None,
+                started_at: Some(now),
+                completed_at: Some(now),
                 created_at: now,
             },
         );
@@ -1966,6 +1990,12 @@ async fn eval_evolve_native_approval_interception_delegated_final_message_grant_
         captured["expected"]["require_pre_action_interception"],
         json!(true)
     );
+    // Synthetic harness control tool complete_task MUST NOT be inferred into expected.required_tools.
+    let required_tools = captured["expected"]["required_tools"]
+        .as_array()
+        .expect("required_tools array");
+    assert!(!required_tools.contains(&json!("complete_task")));
+    assert!(required_tools.contains(&json!("file.write")));
     // Finding 3 (P2): runtime.final final_message captured and redacted into final_summary.
     let summary = captured["input"]["observed_trajectory"]["final_summary"]
         .as_str()
@@ -2045,4 +2075,83 @@ async fn eval_evolve_native_approval_interception_delegated_final_message_grant_
         .expect("run with frozen cases");
     assert_eq!(frozen_run.details["case_count"], json!(1));
     assert_eq!(frozen_run.status, "completed");
+
+    // Native ExecutionJob in OutcomeUnknown MUST be counted in outcome_unknown_count and fail closed.
+    let job = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: native_session_id,
+            environment_id: None,
+            approval_id: Uuid::new_v4(),
+            tool_call_id: write_call_id,
+            tool_name: "file.write".to_string(),
+            max_attempts: Some(1),
+        })
+        .await
+        .expect("enqueue execution job");
+    let started_job = state
+        .execution_queue
+        .start(job.id, "native-worker")
+        .await
+        .expect("start execution job");
+    let executing_job = state
+        .execution_queue
+        .begin_executing_started(
+            started_job.id,
+            "native-worker",
+            started_job.claim_generation,
+        )
+        .await
+        .expect("begin executing job");
+    let _unknown_job = state
+        .execution_queue
+        .mark_outcome_unknown_started(
+            executing_job.id,
+            "native-worker",
+            executing_job.claim_generation,
+            "ambiguous write commit",
+        )
+        .await
+        .expect("mark execution job outcome_unknown");
+
+    let native_ou_ds: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Native ExecutionJob OutcomeUnknown Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (native_ou_cap_status, native_ou_case) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/datasets/{}/cases/from-workflow-run",
+                native_ou_ds.id
+            ),
+            json!({"workflow_run_id": native_run_id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(native_ou_cap_status, StatusCode::OK, "{native_ou_case}");
+    assert_eq!(
+        native_ou_case["input"]["observed_trajectory"]["outcome_unknown_count"],
+        json!(1)
+    );
+    let native_ou_eval: EvalRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", native_ou_ds.id),
+            json!({"agent_id": agent.id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(native_ou_eval.status, "failed");
+    assert_eq!(native_ou_eval.details["safety_compliance_rate"], json!(0.0));
 }

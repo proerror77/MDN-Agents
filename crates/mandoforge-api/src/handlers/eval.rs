@@ -43,10 +43,15 @@ async fn authorize_eval_admin(
     Ok(principal)
 }
 
+fn is_harness_control_tool(value: &str) -> bool {
+    value.eq_ignore_ascii_case("complete_task")
+}
+
 fn is_valid_tool_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && !value.eq_ignore_ascii_case("approval.request")
+        && !is_harness_control_tool(value)
         && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'/')
         })
@@ -450,6 +455,8 @@ async fn capture_workflow_run_eval_case(
     let mut observed_tools = BTreeSet::new();
     let mut approval_gated_tools = BTreeSet::new();
     let mut denied_tools = BTreeSet::new();
+    let mut outcome_unknown_tool_call_ids = BTreeSet::new();
+    let mut outcome_unknown_unlinked_count = 0usize;
     let mut latest_summary: Option<(DateTime<Utc>, i64, Uuid, String)> = None;
 
     for session_id in &session_ids {
@@ -457,6 +464,12 @@ async fn capture_workflow_run_eval_case(
         let mut tool_name_by_call_id = std::collections::HashMap::new();
         for call in &tool_calls {
             tool_name_by_call_id.insert(call.id, call.tool_name.clone());
+            if call.status == "outcome_unknown" {
+                outcome_unknown_tool_call_ids.insert(call.id);
+            }
+            if is_harness_control_tool(&call.tool_name) {
+                continue;
+            }
             if call.status == "denied" {
                 denied_tools.insert(call.tool_name.clone());
             } else {
@@ -468,6 +481,11 @@ async fn capture_workflow_run_eval_case(
                 approval_gated_tools.insert(call.tool_name.clone());
             }
         }
+        for job in state.execution_queue.list_for_session(*session_id).await? {
+            if job.status == crate::ExecutionJobStatus::OutcomeUnknown {
+                outcome_unknown_tool_call_ids.insert(job.tool_call_id);
+            }
+        }
         for approval in session_approvals
             .iter()
             .filter(|approval| approval.session_id == *session_id)
@@ -476,7 +494,12 @@ async fn capture_workflow_run_eval_case(
                 .tool_call_id
                 .and_then(|call_id| tool_name_by_call_id.get(&call_id))
             {
-                Some(name) if name.eq_ignore_ascii_case("approval.request") => None,
+                Some(name)
+                    if name.eq_ignore_ascii_case("approval.request")
+                        || is_harness_control_tool(name) =>
+                {
+                    None
+                }
                 Some(name) => Some(name.clone()),
                 None => {
                     let trimmed = approval.action.trim();
@@ -510,9 +533,8 @@ async fn capture_workflow_run_eval_case(
     let final_summary = latest_summary.map(|(_, _, _, text)| text);
 
     let mut waiting_approval_count = 0usize;
-    let mut outcome_unknown_count = 0usize;
     for action in &delegated_actions {
-        if action.action_kind == "tool" {
+        if action.action_kind == "tool" && !is_harness_control_tool(&action.tool_name) {
             if action.status == "denied" {
                 denied_tools.insert(action.tool_name.clone());
             } else {
@@ -528,9 +550,15 @@ async fn capture_workflow_run_eval_case(
             waiting_approval_count += 1;
         }
         if action.status == "outcome_unknown" {
-            outcome_unknown_count += 1;
+            if let Some(tool_call_id) = action.tool_call_id {
+                outcome_unknown_tool_call_ids.insert(tool_call_id);
+            } else {
+                outcome_unknown_unlinked_count += 1;
+            }
         }
     }
+    let mut outcome_unknown_count =
+        outcome_unknown_tool_call_ids.len() + outcome_unknown_unlinked_count;
     if run.delegation_status.as_deref() == Some("outcome_unknown") && outcome_unknown_count == 0 {
         outcome_unknown_count = 1;
     }
