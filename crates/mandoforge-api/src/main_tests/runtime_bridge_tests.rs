@@ -2333,3 +2333,449 @@ print(json.dumps({{"type": "result", "subtype": "success", "session_id": "epheme
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+#[ignore = "requires MANDOFORGE_TEST_POSTGRES_URL"]
+async fn postgres_delegated_wakeup_guard_rearms_after_approval_without_native_loop_or_outcome_unknown_rearm()
+ {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _insecure_auth = EnvVarGuard::set("MANDOFORGE_INSECURE_DEV_AUTH", "1");
+    let database_url = std::env::var("MANDOFORGE_TEST_POSTGRES_URL")
+        .expect("MANDOFORGE_TEST_POSTGRES_URL is required");
+    let bootstrap_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect bootstrap postgres");
+    run_migrations(&bootstrap_pool)
+        .await
+        .expect("run migrations");
+
+    let tenant_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind("Delegated Wakeup Guard Tenant")
+        .bind(format!("deleg-wakeup-{}", tenant_id.simple()))
+        .execute(&bootstrap_pool)
+        .await
+        .expect("insert test tenant");
+    drop(bootstrap_pool);
+
+    let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_id}'");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |connection, _| {
+            let tenant_setting = tenant_setting.clone();
+            Box::pin(async move {
+                connection.execute(tenant_setting.as_str()).await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |connection, _| {
+            Box::pin(async move {
+                let active_tenant = current_request_tenant_id(tenant_id);
+                connection
+                    .execute(format!("SET mandoforge.tenant_id = '{active_tenant}'").as_str())
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect tenant-routed postgres");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = ProcessRole::Api;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_id);
+    state.tenant_id = tenant_id;
+    state.tenant_runtime_mode = TenantRuntimeMode::TenantRouted;
+    let app = build_router(state.clone());
+
+    let tenant_req = |method: &str, uri: &str, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-mandoforge-subject", "pg-wakeup-admin")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-tenant-id", tenant_id.to_string())
+            .body(Body::from(body.to_string()))
+            .expect("valid tenant request")
+    };
+
+    let agent: Agent = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "PG Wakeup Guard Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.write"],
+                "system_prompt": "PG wakeup guard test"
+            }),
+        ),
+    )
+    .await;
+    let definition: Value = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "PG Wakeup Guard Workflow",
+                "entrypoint": format!("pg-wakeup-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "pi",
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "tool_scope": {"read": [], "write": ["file.write"], "external_write": []},
+                        "max_tool_calls": 10,
+                        "max_turns": 8
+                    }
+                },
+                "release_state": "released"
+            }),
+        ),
+    )
+    .await;
+
+    let spawn_parked_run = |idempotency_key: &'static str, filename: &'static str| {
+        let app = app.clone();
+        let state = state.clone();
+        let definition_id = definition["id"].clone();
+        let agent_id = agent.id;
+        async move {
+            let run: Value = request_json(
+                app.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workflow-runs")
+                    .header("content-type", "application/json")
+                    .header("x-mandoforge-subject", "pg-wakeup-admin")
+                    .header("x-mandoforge-roles", "admin")
+                    .header("x-mandoforge-tenant-id", tenant_id.to_string())
+                    .body(Body::from(
+                        json!({
+                            "workflow_definition_id": definition_id,
+                            "input_payload": {"goal": idempotency_key}
+                        })
+                        .to_string(),
+                    ))
+                    .expect("valid request"),
+            )
+            .await;
+            let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+            let session_id =
+                Uuid::parse_str(run["primary_session_id"].as_str().expect("sid")).expect("uuid");
+            let steps: Vec<Value> = request_json(
+                app.clone(),
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/workflow-runs/{run_id}/steps"))
+                    .header("x-mandoforge-subject", "pg-wakeup-admin")
+                    .header("x-mandoforge-roles", "admin")
+                    .header("x-mandoforge-tenant-id", tenant_id.to_string())
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await;
+            let step_id = Uuid::parse_str(steps[0]["id"].as_str().expect("step id")).expect("uuid");
+            let claimed: Value = request_json(
+                app.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/workflow-step-runs/{step_id}/claim"))
+                    .header("content-type", "application/json")
+                    .header("x-mandoforge-subject", "pg-wakeup-admin")
+                    .header("x-mandoforge-roles", "admin")
+                    .header("x-mandoforge-tenant-id", tenant_id.to_string())
+                    .body(Body::from(
+                        json!({
+                            "agent_id": agent_id,
+                            "worker_id": "pg-wakeup-worker",
+                            "lease_seconds": 600
+                        })
+                        .to_string(),
+                    ))
+                    .expect("valid request"),
+            )
+            .await;
+            let task_grant_id =
+                Uuid::parse_str(claimed["task_grant"]["id"].as_str().expect("grant")).expect("u");
+            let context_packet_id =
+                Uuid::parse_str(claimed["context_packet"]["id"].as_str().expect("pkt")).expect("u");
+            let owner = claimed["step"]["claimed_by_worker"]
+                .as_str()
+                .expect("owner")
+                .to_string();
+            let attempt_id = Uuid::new_v4();
+
+            let raw_token = scope_request_tenant_id(tenant_id, async {
+                state
+                    .update_workflow_step_delegation_state(
+                        step_id,
+                        &owner,
+                        Some(attempt_id),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("bind attempt");
+                state
+                    .update_workflow_run_delegation_state(
+                        run_id,
+                        Some("running".to_string()),
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("mark running");
+                let (_tok, raw) = state
+                    .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
+                        workflow_run_id: run_id,
+                        workflow_step_run_id: step_id,
+                        session_id,
+                        task_grant_id,
+                        context_packet_id,
+                        parent_bridge_token_id: None,
+                        attempt_id,
+                        worker_id: owner.clone(),
+                        adapter_name: "pi".to_string(),
+                        allowed_surface: "mcp_bridge".to_string(),
+                        ttl_seconds: 600,
+                    })
+                    .await
+                    .expect("create token");
+                raw
+            })
+            .await;
+
+            let (mcp_status, write_resp) = request_value(
+                app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runtime-bridge/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {raw_token}"))
+                    .header("x-mandoforge-tenant-id", tenant_id.to_string())
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": idempotency_key,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "forge_tool_file_write",
+                                "arguments": {
+                                    "path": filename,
+                                    "content": "pg wakeup guard payload",
+                                    "idempotency_key": idempotency_key
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("valid bridge request"),
+            )
+            .await;
+            assert_eq!(
+                mcp_status,
+                StatusCode::OK,
+                "bridge write failed: {write_resp}"
+            );
+            let approval_id = Uuid::parse_str(
+                write_resp["result"]["structuredContent"]["approval_id"]
+                    .as_str()
+                    .expect("approval_id"),
+            )
+            .expect("uuid");
+            let tool_call_id = Uuid::parse_str(
+                write_resp["result"]["structuredContent"]["tool_call_id"]
+                    .as_str()
+                    .expect("tool_call_id"),
+            )
+            .expect("uuid");
+
+            scope_request_tenant_id(tenant_id, async {
+                state
+                    .park_workflow_step_for_approval(
+                        step_id,
+                        &owner,
+                        attempt_id,
+                        1,
+                        Some("pi-pg-ref".to_string()),
+                        Some("seq:1".to_string()),
+                        json!({"status": "waiting_approval"}),
+                    )
+                    .await
+                    .expect("park step for approval");
+            })
+            .await;
+
+            (run_id, step_id, session_id, approval_id, tool_call_id)
+        }
+    };
+
+    // Sub-case A: Delegated bridge tool.result and approval settlement re-arm step cleanly
+    // in PostgreSQL without ever enqueueing a native session_loop_job.
+    let (run_a, step_a, session_a, approval_a, _tool_call_a) =
+        spawn_parked_run("pg-wakeup-approve-1", "pg-approved.txt").await;
+
+    scope_request_tenant_id(tenant_id, async {
+        state
+            .append_event(
+                "tool",
+                None,
+                session_a,
+                "tool.result",
+                json!({"origin": "delegated_bridge", "status": "ok"}),
+            )
+            .await
+            .expect("append delegated_bridge tool.result");
+    })
+    .await;
+
+    let (approve_status, approve_body) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/approvals/{approval_a}/approve"),
+            json!({"reason": "approved in live Postgres wakeup guard test"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        approve_status,
+        StatusCode::OK,
+        "approve failed: {approve_body}"
+    );
+
+    let loop_jobs_rows: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, status, reason, trigger_event_id FROM session_loop_jobs WHERE tenant_id = $1 AND session_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(session_a)
+    .fetch_all(&pool)
+    .await
+    .expect("list session_loop_jobs A");
+    let event_rows: Vec<(i64, String, Value)> = sqlx::query_as(
+        "SELECT seq, event_type, payload FROM session_events WHERE tenant_id = $1 AND session_id = $2 ORDER BY seq",
+    )
+    .bind(tenant_id)
+    .bind(session_a)
+    .fetch_all(&pool)
+    .await
+    .expect("list session_events A");
+    assert_eq!(
+        loop_jobs_rows.len(),
+        0,
+        "Delegated Wakeup Guard SQL trigger must suppress native session_loop_jobs; jobs={loop_jobs_rows:?}, events={event_rows:?}"
+    );
+
+    let step_status_a: String = sqlx::query_scalar(
+        "SELECT status FROM workflow_step_runs WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(step_a)
+    .fetch_one(&pool)
+    .await
+    .expect("step A status");
+    assert_eq!(
+        step_status_a, "queued",
+        "SQL trigger must re-arm parked waiting_approval step back to queued"
+    );
+
+    let delegation_status_a: Option<String> = sqlx::query_scalar(
+        "SELECT delegation_status FROM workflow_runs WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(run_a)
+    .fetch_one(&pool)
+    .await
+    .expect("run A delegation_status");
+    assert_eq!(
+        delegation_status_a.as_deref(),
+        Some("resumable"),
+        "SQL trigger must mark workflow run delegation_status='resumable'"
+    );
+
+    // Sub-case B: ExecutionJob entering outcome_unknown transitions delegation_status='outcome_unknown'
+    // and MUST NEVER re-arm the parked step or wake the native session loop.
+    let (run_b, step_b, session_b, approval_b, tool_call_b) =
+        spawn_parked_run("pg-wakeup-unknown-1", "pg-unknown.txt").await;
+
+    scope_request_tenant_id(tenant_id, async {
+        let job_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO execution_jobs
+                (id, tenant_id, session_id, approval_id, tool_call_id, tool_name, environment_id, status, attempt_count, max_attempts)
+             VALUES ($1, $2, $3, $4, $5, 'file.write', NULL, 'outcome_unknown', 1, 1)",
+        )
+        .bind(job_id)
+        .bind(tenant_id)
+        .bind(session_b)
+        .bind(approval_b)
+        .bind(tool_call_b)
+        .execute(&pool)
+        .await
+        .expect("insert outcome_unknown execution_job");
+
+        state
+            .append_event(
+                "user",
+                Some(approval_b),
+                session_b,
+                "approval.rejected",
+                json!({"approval_id": approval_b, "status": "rejected"}),
+            )
+            .await
+            .expect("append approval.rejected while outcome_unknown exists");
+    })
+    .await;
+
+    let loop_jobs_b: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_loop_jobs WHERE tenant_id = $1 AND session_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(session_b)
+    .fetch_one(&pool)
+    .await
+    .expect("count session_loop_jobs B");
+    assert_eq!(
+        loop_jobs_b, 0,
+        "outcome_unknown session must never wake native session_loop_jobs"
+    );
+
+    let step_status_b: String = sqlx::query_scalar(
+        "SELECT status FROM workflow_step_runs WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(step_b)
+    .fetch_one(&pool)
+    .await
+    .expect("step B status");
+    assert_eq!(
+        step_status_b, "waiting_approval",
+        "outcome_unknown must never auto re-arm parked step to queued"
+    );
+
+    let delegation_status_b: Option<String> = sqlx::query_scalar(
+        "SELECT delegation_status FROM workflow_runs WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(run_b)
+    .fetch_one(&pool)
+    .await
+    .expect("run B delegation_status");
+    assert_eq!(
+        delegation_status_b.as_deref(),
+        Some("outcome_unknown"),
+        "SQL trigger must mark workflow run delegation_status='outcome_unknown'"
+    );
+}

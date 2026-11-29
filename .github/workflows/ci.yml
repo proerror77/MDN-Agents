@@ -143,3 +143,42 @@ jobs:
           done
           cat "$LOG_FILE" >&2
           exit 1
+
+  postgres:
+    name: Postgres tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mandoforge
+          POSTGRES_PASSWORD: mandoforge
+          POSTGRES_DB: mandoforge
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U mandoforge -d mandoforge"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/mandoforge-api/Cargo.toml') }}
+          restore-keys: |
+            cargo-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-pg-${{ runner.os }}-
+      - run: cargo fetch --locked
+      - name: Run live Postgres integration suite
+        env:
+          MANDOFORGE_TEST_POSTGRES_URL: postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge
+        run: cargo test -p mandoforge-api --bin mandoforge-api --locked -- --ignored --test-threads=1

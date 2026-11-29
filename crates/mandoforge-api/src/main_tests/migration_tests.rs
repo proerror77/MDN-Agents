@@ -1054,6 +1054,13 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
             .bind(tenant_id)
             .execute(&mut *transaction)
             .await?;
+        // Replaying 0078 overwrote project_session_event_to_loop_job(); restore the latest
+        // idempotent trigger definition from 0085 so subsequent tests see the current schema.
+        sqlx::raw_sql(include_str!(
+            "../../../../db/migrations/0085_runtime_bridge_and_delegation_actions.sql"
+        ))
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(())
     }
