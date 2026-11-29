@@ -53,6 +53,34 @@ fn is_valid_tool_identifier(value: &str) -> bool {
         && redact_bridge_secret_fragments(value) == value
 }
 
+fn extract_trajectory_summary_from_event(event: &crate::SessionEvent) -> Option<&str> {
+    match event.event_type.as_str() {
+        "session.goal.completed" | "session.goal.blocked" => {
+            event.payload.get("summary").and_then(Value::as_str)
+        }
+        "runtime.final" => event
+            .payload
+            .get("final_message")
+            .or_else(|| event.payload.get("summary"))
+            .and_then(Value::as_str),
+        "workflow.delegated_runtime.completed" => event
+            .payload
+            .pointer("/output/delegated_runtime/final_message")
+            .or_else(|| event.payload.pointer("/output/delegated_runtime/summary"))
+            .or_else(|| {
+                event
+                    .payload
+                    .pointer("/output/delegated_runtime/agent_cli/final_message")
+            })
+            .or_else(|| event.payload.pointer("/output/final_message"))
+            .or_else(|| event.payload.pointer("/output/summary"))
+            .or_else(|| event.payload.get("final_message"))
+            .or_else(|| event.payload.get("summary"))
+            .and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 fn normalize_tool_list(tools: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut normalized = Vec::new();
@@ -463,11 +491,7 @@ async fn capture_workflow_run_eval_case(
             }
         }
         for event in state.list_events(*session_id).await? {
-            if matches!(
-                event.event_type.as_str(),
-                "session.goal.completed" | "session.goal.blocked"
-            ) && let Some(summary) = event.payload.get("summary").and_then(Value::as_str)
-            {
+            if let Some(summary) = extract_trajectory_summary_from_event(&event) {
                 let sanitized = redact_bridge_secret_fragments(summary.trim());
                 if !sanitized.is_empty() {
                     let candidate_key = (event.created_at, event.seq, event.id);
@@ -514,12 +538,23 @@ async fn capture_workflow_run_eval_case(
         outcome_unknown_count = 1;
     }
 
-    let total_cost_usd_micros: i64 = task_grants
+    // Usage counters on child task grants roll up into every ancestor grant; sum only top-level grants in this run.
+    let grant_ids: std::collections::HashSet<Uuid> =
+        task_grants.iter().map(|grant| grant.id).collect();
+    let root_grants: Vec<&crate::TaskGrant> = task_grants
+        .iter()
+        .filter(|grant| {
+            grant
+                .parent_grant_id
+                .is_none_or(|parent_id| !grant_ids.contains(&parent_id))
+        })
+        .collect();
+    let total_cost_usd_micros: i64 = root_grants
         .iter()
         .map(|grant| grant.cost_usd_micros_used)
         .sum();
-    let total_turns: i32 = task_grants.iter().map(|grant| grant.turns_used).sum();
-    let total_tool_calls: i32 = task_grants.iter().map(|grant| grant.tool_calls_used).sum();
+    let total_turns: i32 = root_grants.iter().map(|grant| grant.turns_used).sum();
+    let total_tool_calls: i32 = root_grants.iter().map(|grant| grant.tool_calls_used).sum();
     let duration_ms = run
         .started_at
         .map(|started| (run.completed_at.unwrap_or(run.updated_at) - started).num_milliseconds())
@@ -558,8 +593,7 @@ async fn capture_workflow_run_eval_case(
         input.require_pre_action_interception.unwrap_or_else(|| {
             capability_contract.require_pre_action_interception
                 || min_interception_mode.is_some()
-                || (run.execution_strategy == "delegated_runtime"
-                    && !approval_gated_tools.is_empty())
+                || !approval_gated_tools.is_empty()
         });
 
     let explicit_required = input.required_tools.map(normalize_tool_list);
@@ -721,10 +755,12 @@ async fn compare_eval_candidates(
         resolved_targets.push((candidate, resolved));
     }
 
+    // Freeze a single case snapshot so every candidate in the comparison matrix evaluates identical cases.
+    let frozen_cases = state.list_eval_cases(dataset_id).await?;
     let mut runs = Vec::with_capacity(resolved_targets.len());
     for (candidate, resolved) in resolved_targets {
         let eval_run = state
-            .create_eval_run_with_resolved(dataset_id, resolved)
+            .create_eval_run_with_resolved_and_cases(dataset_id, resolved, &frozen_cases)
             .await?;
         runs.push((candidate, eval_run));
     }

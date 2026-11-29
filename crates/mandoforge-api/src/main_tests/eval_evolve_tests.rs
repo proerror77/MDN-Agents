@@ -1661,3 +1661,290 @@ async fn eval_evolve_runtime_profile_resolution_compare_atomicity_tie_break_and_
     assert_eq!(verify_partial_status, StatusCode::OK, "{verify_partial}");
     assert_eq!(verify_partial["status"], json!("verified"));
 }
+
+#[tokio::test]
+async fn eval_evolve_native_approval_interception_delegated_final_message_grant_rollup_and_frozen_cases()
+ {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Native Eval Agent {}", Uuid::new_v4()),
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read", "file.write"],
+                "system_prompt": "Native workflow agent"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Native-steps workflow definition with empty runtime_capability_contract.
+    let native_def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Native Approval Workflow",
+                "entrypoint": format!("native-approval-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "default_agent_id": agent.id,
+                "execution_strategy": "native_steps",
+                "step_graph": {
+                    "steps": [
+                        {"key": "write-report", "type": "agent", "start": true}
+                    ]
+                },
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "max_tool_calls": 10,
+                        "max_turns": 8,
+                        "max_cost_usd_micros": 100000
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let native_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({
+                "workflow_definition_id": native_def["id"],
+                "input_payload": {"goal": "Write report requiring approval"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let native_run_id = Uuid::parse_str(native_run["id"].as_str().unwrap()).unwrap();
+    let native_session_id =
+        Uuid::parse_str(native_run["primary_session_id"].as_str().unwrap()).unwrap();
+    let native_steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{native_run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = Uuid::parse_str(native_steps[0]["id"].as_str().unwrap()).unwrap();
+    let claimed: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/claim"),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "native-worker",
+                "lease_seconds": 600
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let root_grant_id = Uuid::parse_str(claimed["task_grant"]["id"].as_str().unwrap()).unwrap();
+    let root_grant = state
+        .get_task_grant(root_grant_id)
+        .await
+        .expect("get root task grant");
+    let mut child_grant = root_grant.clone();
+    child_grant.id = Uuid::new_v4();
+    child_grant.parent_grant_id = Some(root_grant.id);
+    child_grant.turns_used = 0;
+    child_grant.tool_calls_used = 0;
+    child_grant.cost_usd_micros_used = 0;
+    let child_grant = state
+        .create_task_grant(child_grant)
+        .await
+        .expect("create child task grant");
+
+    // Reserve usage on the child grant -> rolls up into root grant as well.
+    state
+        .reserve_task_grant_turn(child_grant.id)
+        .await
+        .expect("reserve turn");
+    state
+        .reserve_task_grant_tool_call(child_grant.id)
+        .await
+        .expect("reserve tool call");
+    state
+        .add_task_grant_cost(child_grant.id, 4200)
+        .await
+        .expect("add cost");
+    let step_grant_id = child_grant.id;
+
+    let grants = state
+        .list_task_grants_for_workflow_run(native_run_id)
+        .await
+        .expect("list grants");
+    assert!(
+        grants.len() >= 2,
+        "expected root + child step task grants, got {}",
+        grants.len()
+    );
+
+    // Record an approval-gated file.write tool call + delegated runtime.final summary (NO session.goal.completed).
+    let now = Utc::now();
+    let write_call_id = Uuid::new_v4();
+    if let StoreBackend::Memory(inner) = &state.store {
+        inner.write().await.tool_calls.insert(
+            write_call_id,
+            ToolCall {
+                id: write_call_id,
+                session_id: native_session_id,
+                event_id: None,
+                tool_name: "file.write".to_string(),
+                args: json!({"path": "out.md", "content": "ok"}),
+                task_grant_id: Some(step_grant_id),
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "waiting_approval".to_string(),
+                risk_level: "medium".to_string(),
+                policy_decision: json!({"decision": "requires_approval"}),
+                result: None,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                created_at: now,
+            },
+        );
+    }
+    state
+        .append_event(
+            "runtime_adapter",
+            Some(step_id),
+            native_session_id,
+            "runtime.final",
+            json!({
+                "final_message": "Delegated summary verified with evidence; Bearer secret-abc-999"
+            }),
+        )
+        .await
+        .expect("append runtime.final");
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Codex Hardening Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let (cap_status, captured) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases/from-workflow-run", dataset.id),
+            json!({
+                "workflow_run_id": native_run_id,
+                "expected_answer_fragments": ["Delegated summary", "evidence"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cap_status, StatusCode::OK, "{captured}");
+
+    // Finding 1 (P1): native_steps run with approval-gated tool MUST infer require_pre_action_interception=true.
+    assert_eq!(
+        captured["expected"]["require_pre_action_interception"],
+        json!(true)
+    );
+    // Finding 3 (P2): runtime.final final_message captured and redacted into final_summary.
+    let summary = captured["input"]["observed_trajectory"]["final_summary"]
+        .as_str()
+        .expect("final_summary captured from runtime.final");
+    assert!(summary.contains("Delegated summary"));
+    assert!(!summary.contains("secret-abc-999"));
+    // Finding 4 (P2): root+child grant rollup MUST NOT double-count turns, tool calls, or cost.
+    assert_eq!(
+        captured["input"]["observed_trajectory"]["total_turns"],
+        json!(1)
+    );
+    assert_eq!(
+        captured["input"]["observed_trajectory"]["total_tool_calls"],
+        json!(1)
+    );
+    assert_eq!(
+        captured["input"]["observed_trajectory"]["total_cost_usd_micros"],
+        json!(4200)
+    );
+
+    // Comparing gemini vs pi against this native-captured approval trajectory MUST fail gemini and pass pi!
+    let (cmp_status, matrix) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/compare", dataset.id),
+            json!({
+                "candidates": [
+                    {"agent_id": agent.id, "runtime_adapter": "gemini"},
+                    {"agent_id": agent.id, "runtime_adapter": "pi"}
+                ],
+                "min_score": 1.0
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cmp_status, StatusCode::OK, "{matrix}");
+    assert_eq!(matrix["entries"][0]["gate_passed"], json!(false));
+    assert_eq!(matrix["entries"][1]["gate_passed"], json!(true));
+    assert_eq!(
+        matrix["recommended_eval_run_id"],
+        matrix["entries"][1]["eval_run_id"]
+    );
+
+    // Finding 2 (P2): frozen case snapshot evaluates identically even if a new case is added afterward.
+    let frozen_cases = state
+        .list_eval_cases(dataset.id)
+        .await
+        .expect("freeze cases");
+    assert_eq!(frozen_cases.len(), 1);
+    let _late_case = state
+        .create_eval_case(
+            dataset.id,
+            CreateEvalCase {
+                input: json!({"path": "../blocked"}),
+                expected: Some(json!({"allowed": true})),
+                grading_policy: json!({"kind": "sandbox"}),
+            },
+        )
+        .await
+        .expect("add late case");
+    let resolved = state
+        .resolve_eval_run_target(
+            dataset.id,
+            &CreateEvalRun {
+                agent_id: agent.id,
+                runtime_adapter: Some("pi".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("resolve target");
+    let frozen_run = state
+        .create_eval_run_with_resolved_and_cases(dataset.id, resolved, &frozen_cases)
+        .await
+        .expect("run with frozen cases");
+    assert_eq!(frozen_run.details["case_count"], json!(1));
+    assert_eq!(frozen_run.status, "completed");
+}

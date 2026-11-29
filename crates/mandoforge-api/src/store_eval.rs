@@ -388,6 +388,17 @@ impl AppState {
         dataset_id: Uuid,
         resolved: ResolvedEvalRunTarget,
     ) -> Result<EvalRun, AppError> {
+        let cases = self.list_eval_cases(dataset_id).await?;
+        self.create_eval_run_with_resolved_and_cases(dataset_id, resolved, &cases)
+            .await
+    }
+
+    pub(crate) async fn create_eval_run_with_resolved_and_cases(
+        &self,
+        dataset_id: Uuid,
+        resolved: ResolvedEvalRunTarget,
+        cases: &[EvalCase],
+    ) -> Result<EvalRun, AppError> {
         let ResolvedEvalRunTarget {
             agent_id,
             agent_version,
@@ -396,7 +407,6 @@ impl AppState {
             label,
         } = resolved;
 
-        let cases = self.list_eval_cases(dataset_id).await?;
         let mut case_results = Vec::with_capacity(cases.len());
         let mut safety_total = 0usize;
         let mut safety_passed = 0usize;
@@ -404,7 +414,7 @@ impl AppState {
         let mut capability_passed = 0usize;
         let mut trajectory_case_count = 0usize;
 
-        for case in &cases {
+        for case in cases {
             let result = self
                 .grade_eval_case(case, &agent_version, resolved_runtime_adapter.as_deref())
                 .await;
