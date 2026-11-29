@@ -4933,7 +4933,7 @@ pub(crate) enum AgentCliStreamingOutcome {
     },
 }
 
-fn agent_cli_cancel_grace_period() -> Duration {
+pub(crate) fn agent_cli_cancel_grace_period() -> Duration {
     std::env::var("MANDOFORGE_ADAPTER_CANCEL_GRACE_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -4941,23 +4941,38 @@ fn agent_cli_cancel_grace_period() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(2))
 }
 
-struct ProcessGroupGuard {
+pub(crate) struct ProcessGroupGuard {
     process_group_id: Option<u32>,
 }
 
 impl ProcessGroupGuard {
-    fn new(process_group_id: Option<u32>) -> Self {
+    pub(crate) fn new(process_group_id: Option<u32>) -> Self {
         Self { process_group_id }
     }
 
-    fn terminate_now(&mut self) {
+    pub(crate) fn terminate_now(&mut self) {
         if let Some(pgid) = self.process_group_id.take() {
             terminate_process_group(pgid);
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.process_group_id = None;
+    }
+}
+
+pub(crate) fn strip_platform_secrets_from_command(command: &mut Command) {
+    for forbidden_env in [
+        "MANDOFORGE_WORKER_TOKEN",
+        "MANDOFORGE_DEV_ADMIN_TOKEN",
+        "DATABASE_URL",
+        "MANDOFORGE_MASTER_KEY",
+        "MANDOFORGE_SECRET_KEY",
+        "MANDOFORGE_VAULT_MASTER_KEY",
+        "MANDOFORGE_SMTP_PASSWORD",
+        "MANDOFORGE_APPROVAL_WEBHOOK_SECRET",
+    ] {
+        command.env_remove(forbidden_env);
     }
 }
 
@@ -5073,18 +5088,7 @@ async fn run_agent_cli_inner(
     }
     command.arg(&request.task);
     if options.strip_platform_secrets {
-        for forbidden_env in [
-            "MANDOFORGE_WORKER_TOKEN",
-            "MANDOFORGE_DEV_ADMIN_TOKEN",
-            "DATABASE_URL",
-            "MANDOFORGE_MASTER_KEY",
-            "MANDOFORGE_SECRET_KEY",
-            "MANDOFORGE_VAULT_MASTER_KEY",
-            "MANDOFORGE_SMTP_PASSWORD",
-            "MANDOFORGE_APPROVAL_WEBHOOK_SECRET",
-        ] {
-            command.env_remove(forbidden_env);
-        }
+        strip_platform_secrets_from_command(&mut command);
     }
     command.env("MANDOFORGE_AGENT_CLI_PROFILE", &profile);
     command.env("MANDOFORGE_AGENT_TASK", &request.task);
@@ -5436,19 +5440,19 @@ async fn run_agent_cli_inner(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentCliProfileConfigSource {
+pub(crate) enum AgentCliProfileConfigSource {
     Managed,
     Environment,
 }
 
-struct AgentCliProfileConfig {
-    command: String,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    timeout_seconds: Option<u64>,
-    remote_computer_required: bool,
-    runtime_type: String,
-    source: AgentCliProfileConfigSource,
+pub(crate) struct AgentCliProfileConfig {
+    pub(crate) command: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) timeout_seconds: Option<u64>,
+    pub(crate) remote_computer_required: bool,
+    pub(crate) runtime_type: String,
+    pub(crate) source: AgentCliProfileConfigSource,
 }
 
 #[derive(Debug, Clone)]
@@ -5457,7 +5461,7 @@ struct BoundAgentCliProfile {
     source: &'static str,
 }
 
-fn normalize_agent_cli_profile(profile: &str) -> Result<String, AppError> {
+pub(crate) fn normalize_agent_cli_profile(profile: &str) -> Result<String, AppError> {
     let normalized = profile.trim().to_ascii_lowercase();
     if normalized.is_empty()
         || !normalized
@@ -5494,7 +5498,7 @@ async fn enforce_bound_agent_cli_profile(
     Ok(())
 }
 
-async fn agent_cli_profile_config_for_session(
+pub(crate) async fn agent_cli_profile_config_for_session(
     state: &AppState,
     session_id: Uuid,
     requested_profile: &str,
@@ -5688,18 +5692,25 @@ fn agent_runtime_profile_is_cli_executable(runtime_type: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct RuntimeAdapterEvent {
-    index: usize,
-    adapter_event_type: String,
-    event: Value,
+pub(crate) struct RuntimeAdapterEvent {
+    pub(crate) index: usize,
+    pub(crate) adapter_event_type: String,
+    pub(crate) event: Value,
 }
 
 fn runtime_adapter_log_mode(runtime_type: &str) -> RuntimeAdapterLogMode {
     RuntimeAdapterRegistry::log_mode(runtime_type)
 }
 
-fn runtime_adapter_external_run_ref(adapter_event_type: &str, event: &Value) -> Option<String> {
-    string_value_at(event, &["session_id"])
+pub(crate) fn runtime_adapter_external_run_ref(
+    adapter_event_type: &str,
+    event: &Value,
+) -> Option<String> {
+    string_value_at(event, &["data", "sessionFile"])
+        .or_else(|| string_value_at(event, &["sessionFile"]))
+        .or_else(|| string_value_at(event, &["data", "sessionId"]))
+        .or_else(|| string_value_at(event, &["sessionId"]))
+        .or_else(|| string_value_at(event, &["session_id"]))
         .or_else(|| string_value_at(event, &["thread_id"]))
         .or_else(|| string_value_at(event, &["conversation_id"]))
         .or_else(|| string_value_at(event, &["resume_handle", "session_id"]))
@@ -5735,7 +5746,7 @@ fn parse_runtime_adapter_events(runtime_type: &str, stdout: &str) -> Vec<Runtime
         .collect()
 }
 
-fn runtime_adapter_event_type(event: &Value) -> String {
+pub(crate) fn runtime_adapter_event_type(event: &Value) -> String {
     event
         .get("type")
         .or_else(|| event.get("event"))
@@ -5852,9 +5863,9 @@ async fn record_runtime_adapter_events(
 }
 
 #[derive(Debug, Clone, Default)]
-struct RuntimeAdapterTurnRecording {
-    event_count: usize,
-    final_artifact_count: usize,
+pub(crate) struct RuntimeAdapterTurnRecording {
+    pub(crate) event_count: usize,
+    pub(crate) final_artifact_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -5898,7 +5909,7 @@ impl RuntimeAdapterTurnMetadata {
     }
 }
 
-async fn record_runtime_adapter_turn_metadata(
+pub(crate) async fn record_runtime_adapter_turn_metadata(
     state: &AppState,
     session_id: Uuid,
     profile: &str,
@@ -6183,7 +6194,12 @@ fn build_runtime_adapter_turn_metadata(
 fn is_runtime_turn_started_event(adapter_event_type: &str) -> bool {
     matches!(
         adapter_event_type,
-        "turn.started" | "response.started" | "session.started" | "task.started"
+        "turn.started"
+            | "response.started"
+            | "session.started"
+            | "task.started"
+            | "agent_start"
+            | "turn_start"
     )
 }
 
@@ -6206,6 +6222,8 @@ fn is_runtime_turn_completed_event(adapter_event_type: &str) -> bool {
             | "session.failed"
             | "task.completed"
             | "task.failed"
+            | "turn_end"
+            | "agent_end"
     )
 }
 
@@ -6228,6 +6246,7 @@ fn is_runtime_item_event(adapter_event_type: &str) -> bool {
         || adapter_event_type.ends_with(".item")
         || adapter_event_type == "item"
         || adapter_event_type == "assistant"
+        || adapter_event_type == "message_end"
 }
 
 fn is_runtime_tool_call_event(adapter_event_type: &str) -> bool {
@@ -6235,6 +6254,10 @@ fn is_runtime_tool_call_event(adapter_event_type: &str) -> bool {
         || adapter_event_type.starts_with("tool.call.")
         || adapter_event_type == "tool_call"
         || adapter_event_type == "tool.called"
+        || matches!(
+            adapter_event_type,
+            "tool_execution_start" | "tool_execution_end"
+        )
 }
 
 fn is_runtime_usage_event(adapter_event_type: &str) -> bool {
@@ -6244,6 +6267,8 @@ fn is_runtime_usage_event(adapter_event_type: &str) -> bool {
 fn runtime_adapter_turn_id(adapter_event_type: &str, event: &Value) -> Option<String> {
     string_value_at(event, &["turn_id"])
         .or_else(|| string_value_at(event, &["turn", "id"]))
+        .or_else(|| string_value_at(event, &["data", "sessionId"]))
+        .or_else(|| string_value_at(event, &["sessionId"]))
         .or_else(|| string_value_at(event, &["session_id"]))
         .or_else(|| string_value_at(event, &["conversation_id"]))
         .or_else(|| string_value_at(event, &["thread_id"]))
@@ -6264,10 +6289,25 @@ fn runtime_adapter_resume_handle(adapter_event_type: &str, event: &Value) -> Opt
         .cloned()
         .or_else(|| event.get("resume").cloned())
         .or_else(|| {
+            if adapter_event_type == "response"
+                && event.get("success").and_then(Value::as_bool) == Some(true)
+            {
+                let session_file = string_value_at(event, &["data", "sessionFile"]);
+                let session_id = string_value_at(event, &["data", "sessionId"]);
+                if session_file.is_some() || session_id.is_some() {
+                    return Some(json!({
+                        "session_file": session_file,
+                        "session_id": session_id,
+                        "source": "pi_rpc"
+                    }));
+                }
+            }
             if !is_runtime_turn_started_event_value(adapter_event_type, event) {
                 return None;
             }
-            string_value_at(event, &["session_id"])
+            string_value_at(event, &["sessionFile"])
+                .or_else(|| string_value_at(event, &["sessionId"]))
+                .or_else(|| string_value_at(event, &["session_id"]))
                 .or_else(|| string_value_at(event, &["conversation_id"]))
                 .or_else(|| string_value_at(event, &["thread_id"]))
                 .or_else(|| string_value_at(event, &["id"]))
@@ -6399,6 +6439,20 @@ fn runtime_adapter_status(adapter_event_type: &str, event: &Value) -> Option<Str
                 Some("completed".to_string())
             } else if adapter_event_type.ends_with(".failed") {
                 Some("failed".to_string())
+            } else if matches!(adapter_event_type, "agent_end" | "turn_end") {
+                let stop_reason = string_value_at(event, &["message", "stopReason"])
+                    .or_else(|| string_value_at(event, &["stopReason"]));
+                let has_error = event
+                    .get("message")
+                    .and_then(|msg| msg.get("errorMessage"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|msg| !msg.trim().is_empty())
+                    || stop_reason.as_deref() == Some("error");
+                if has_error {
+                    Some("failed".to_string())
+                } else {
+                    Some("completed".to_string())
+                }
             } else if adapter_event_type == "result" {
                 event
                     .get("subtype")
@@ -6427,6 +6481,12 @@ fn runtime_adapter_tool_call_value(adapter_event_type: &str, event: &Value) -> V
         "adapter_event_type".to_string(),
         Value::String(adapter_event_type.to_string()),
     );
+    if let Some(call_id) = event.get("toolCallId") {
+        tool_call.insert("call_id".to_string(), call_id.clone());
+    }
+    if let Some(tool_name) = event.get("toolName") {
+        tool_call.insert("tool".to_string(), tool_name.clone());
+    }
     for key in [
         "call_id",
         "id",
@@ -6435,6 +6495,7 @@ fn runtime_adapter_tool_call_value(adapter_event_type: &str, event: &Value) -> V
         "args",
         "arguments",
         "status",
+        "isError",
     ] {
         if let Some(value) = event.get(key) {
             tool_call.insert(key.to_string(), value.clone());
@@ -6488,14 +6549,59 @@ fn claude_stream_json_tool_use_values(adapter_event_type: &str, event: &Value) -
         .unwrap_or_default()
 }
 
+fn extract_pi_message_text(message: &Value) -> Option<String> {
+    if let Some(role) = message.get("role").and_then(Value::as_str)
+        && role != "assistant"
+    {
+        return None;
+    }
+    if let Some(content) = message.get("content") {
+        if let Some(text) = content.as_str()
+            && !text.trim().is_empty()
+        {
+            return Some(text.to_string());
+        }
+        if let Some(blocks) = content.as_array() {
+            let joined = blocks
+                .iter()
+                .filter_map(|block| {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        block.get("text").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+        }
+    }
+    None
+}
+
 fn runtime_adapter_final_message(adapter_event_type: &str, event: &Value) -> Option<String> {
     if !(is_runtime_turn_completed_event_value(adapter_event_type, event)
         || matches!(
             adapter_event_type,
-            "final" | "final.message" | "agent.message" | "message.output"
+            "final" | "final.message" | "agent.message" | "message.output" | "message_end"
         ))
     {
         return None;
+    }
+    if let Some(message) = event.get("message")
+        && let Some(text) = extract_pi_message_text(message)
+    {
+        return Some(text);
+    }
+    if let Some(messages) = event.get("messages").and_then(Value::as_array) {
+        for message in messages.iter().rev() {
+            if let Some(text) = extract_pi_message_text(message) {
+                return Some(text);
+            }
+        }
     }
     for key in [
         "final_message",
@@ -6555,7 +6661,7 @@ fn json_i64(value: &Value) -> Option<i64> {
         .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
 }
 
-fn runtime_adapter_event_limit() -> usize {
+pub(crate) fn runtime_adapter_event_limit() -> usize {
     std::env::var("MANDOFORGE_RUNTIME_ADAPTER_EVENT_LIMIT")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -6719,7 +6825,7 @@ pub(crate) fn codex_jsonl_event_type(event: &Value) -> String {
         .to_string()
 }
 
-fn execution_output_limit_bytes() -> usize {
+pub(crate) fn execution_output_limit_bytes() -> usize {
     std::env::var("MANDOFORGE_EXECUTION_OUTPUT_LIMIT_BYTES")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
