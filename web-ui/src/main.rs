@@ -80,6 +80,21 @@ fn App() -> Html {
                 View::Agents | View::Board | View::Workflows | View::Deploy
             ),
         ),
+        eval_datasets: use_polling::<Vec<EvalDatasetInfo>>(
+            "/api/eval/datasets",
+            5_000,
+            matches!(current_view, View::Workflows | View::Deploy),
+        ),
+        eval_runs: use_polling::<Vec<EvalRunInfo>>(
+            "/api/eval/runs",
+            5_000,
+            matches!(current_view, View::Workflows | View::Deploy),
+        ),
+        eval_evolve_proposals: use_polling::<Vec<EvalEvolveProposalInfo>>(
+            "/api/eval/evolve-proposals",
+            5_000,
+            matches!(current_view, View::Workflows | View::Deploy),
+        ),
         task_board: use_polling::<TaskBoardSnapshot>("/api/task-board", 1_500, poll_runs_tasks),
         work_items: use_polling::<Vec<WorkItem>>("/api/work-items", 3_000, poll_runs_detail),
         manager_plans: use_polling::<Vec<Value>>(
@@ -1421,16 +1436,19 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
         | "completed"
         | "succeeded"
         | "active"
+        | "verified"
         | "promoted"
         | "released"
         | "enterprise_product_complete" => "good",
         "running" | "executing" | "finalizing" | "queued" | "claimed" | "in_progress"
-        | "resumable" | "submitted" | "installed" | "staged" => "info",
+        | "resumable" | "submitted" | "draft" | "installed" | "staged" => "info",
         "pending" | "requires_action" | "waiting_approval" | "cancel_requested" | "review"
         | "warning" | "attention" | "pilot_ready" => "warn",
         "active_trigger_failed" => "warn",
         "failed" | "outcome_unknown" | "blocked" | "critical" | "canceled" | "cancelled"
-        | "revoked" | "expired" | "denied" | "rolled_back" => "bad",
+        | "revoked" | "expired" | "denied" | "rejected" | "rejected_by_gate" | "rolled_back" => {
+            "bad"
+        }
         _ => "neutral",
     }
 }

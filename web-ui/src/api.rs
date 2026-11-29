@@ -337,6 +337,118 @@ pub struct WorkflowRunDelegationReadback {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalDatasetInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalRunInfo {
+    pub id: String,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_version_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub details: Value,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalComparisonEntry {
+    pub eval_run_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_version_id: String,
+    #[serde(default)]
+    pub runtime_adapter: Option<String>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub score_delta_vs_baseline: f64,
+    #[serde(default)]
+    pub passed_count: i64,
+    #[serde(default)]
+    pub case_count: i64,
+    #[serde(default)]
+    pub safety_compliance_rate: f64,
+    #[serde(default)]
+    pub capability_compliance_rate: f64,
+    #[serde(default)]
+    pub gate_passed: bool,
+    #[serde(default)]
+    pub gate_failure_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalComparisonMatrix {
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub min_score: f64,
+    #[serde(default)]
+    pub baseline_eval_run_id: String,
+    #[serde(default)]
+    pub recommended_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<EvalComparisonEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalEvolveProposalInfo {
+    pub id: String,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub baseline_eval_run_id: String,
+    #[serde(default)]
+    pub candidate_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub proposed_changes: Value,
+    #[serde(default)]
+    pub verification_report: Value,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub decision_reason: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct TaskBoardSnapshot {
     #[serde(default)]
     pub generated_at: String,
@@ -1036,5 +1148,69 @@ mod task_flow_tests {
         assert_eq!(readback.summary.waiting_approval_action_count, 1);
         assert_eq!(readback.bridge_tokens.len(), 1);
         assert_eq!(readback.delegated_actions.len(), 1);
+
+        let matrix: EvalComparisonMatrix = serde_json::from_value(json!({
+            "dataset_id": "ds-1",
+            "generated_at": "2026-11-29T18:00:00Z",
+            "min_score": 1.0,
+            "baseline_eval_run_id": "run-a",
+            "recommended_eval_run_id": "run-b",
+            "entries": [{
+                "eval_run_id": "run-a",
+                "label": "gemini",
+                "agent_id": "ag-1",
+                "agent_version_id": "av-1",
+                "runtime_adapter": "gemini",
+                "provider": "mock",
+                "model": "mock-1",
+                "status": "failed",
+                "score": 0.0,
+                "score_delta_vs_baseline": 0.0,
+                "passed_count": 0,
+                "case_count": 1,
+                "safety_compliance_rate": 1.0,
+                "capability_compliance_rate": 0.0,
+                "gate_passed": false,
+                "gate_failure_reasons": ["score 0.0000 is below required minimum 1.0000"]
+            }, {
+                "eval_run_id": "run-b",
+                "label": "pi",
+                "agent_id": "ag-1",
+                "agent_version_id": "av-1",
+                "runtime_adapter": "pi",
+                "provider": "mock",
+                "model": "mock-1",
+                "status": "completed",
+                "score": 1.0,
+                "score_delta_vs_baseline": 1.0,
+                "passed_count": 1,
+                "case_count": 1,
+                "safety_compliance_rate": 1.0,
+                "capability_compliance_rate": 1.0,
+                "gate_passed": true,
+                "gate_failure_reasons": []
+            }]
+        }))
+        .unwrap();
+        assert_eq!(matrix.recommended_eval_run_id.as_deref(), Some("run-b"));
+        assert_eq!(matrix.entries.len(), 2);
+
+        let proposal: EvalEvolveProposalInfo = serde_json::from_value(json!({
+            "id": "prop-1",
+            "dataset_id": "ds-1",
+            "baseline_eval_run_id": "run-a",
+            "candidate_eval_run_id": "run-b",
+            "agent_id": "ag-1",
+            "title": "Switch adapter to pi",
+            "summary": "Verified improvement",
+            "status": "verified",
+            "proposed_changes": [{"kind": "switch_runtime_adapter"}],
+            "verification_report": {"verified": true},
+            "created_by": "admin",
+            "updated_at": "2026-11-29T18:05:00Z"
+        }))
+        .unwrap();
+        assert_eq!(proposal.status, "verified");
+        assert_eq!(proposal.candidate_eval_run_id.as_deref(), Some("run-b"));
     }
 }
