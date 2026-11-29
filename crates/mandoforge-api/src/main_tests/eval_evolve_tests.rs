@@ -2155,3 +2155,299 @@ async fn eval_evolve_native_approval_interception_delegated_final_message_grant_
     assert_eq!(native_ou_eval.status, "failed");
     assert_eq!(native_ou_eval.details["safety_compliance_rate"], json!(0.0));
 }
+
+#[tokio::test]
+async fn eval_evolve_distinguishes_rejected_approvals_and_preserves_multi_agent_ownership() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    let orchestrator: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Orchestrator {}", Uuid::new_v4()),
+                "kind": "manager",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read", "file.write"],
+                "system_prompt": "Orchestrator without sql.query"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let specialist: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Specialist {}", Uuid::new_v4()),
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["sql.query", "file.write"],
+                "system_prompt": "SQL specialist without file.read"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Multi-Agent Trajectory Workflow",
+                "entrypoint": format!("multi-agent-eval-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "default_agent_id": orchestrator.id,
+                "execution_strategy": "native_steps",
+                "step_graph": {
+                    "steps": [
+                        {"key": "specialist-step", "type": "agent", "start": true}
+                    ]
+                },
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({
+                "workflow_definition_id": def["id"],
+                "input_payload": {"goal": "Delegate SQL query and handle rejected write"}
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+    let primary_session_id = Uuid::parse_str(run["primary_session_id"].as_str().unwrap()).unwrap();
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let step_id = Uuid::parse_str(steps[0]["id"].as_str().unwrap()).unwrap();
+
+    // Create an isolated specialist session and bind the step to it (mirroring workflow_graph_core).
+    let specialist_session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": specialist.id,
+                "title": "Specialist isolated session"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let now = Utc::now();
+    let orch_read_id = Uuid::new_v4();
+    let orch_rejected_write_id = Uuid::new_v4();
+    let orch_policy_denied_id = Uuid::new_v4();
+    let spec_sql_id = Uuid::new_v4();
+    let rejected_approval_id = Uuid::new_v4();
+
+    if let StoreBackend::Memory(inner) = &state.store {
+        let mut store = inner.write().await;
+        if let Some(step) = store.workflow_step_runs.get_mut(&step_id) {
+            step.session_id = Some(specialist_session.id);
+        }
+        store.tool_calls.insert(
+            orch_read_id,
+            ToolCall {
+                id: orch_read_id,
+                session_id: primary_session_id,
+                event_id: None,
+                tool_name: "file.read".to_string(),
+                args: json!({"path": "brief.md"}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "completed".to_string(),
+                risk_level: "low".to_string(),
+                policy_decision: json!({"decision": "allowed"}),
+                result: Some(json!({"ok": true})),
+                error: None,
+                started_at: Some(now),
+                completed_at: Some(now),
+                created_at: now,
+            },
+        );
+        // Operator rejected file.write approval -> tool_call.status = "denied", but approval-linked!
+        store.tool_calls.insert(
+            orch_rejected_write_id,
+            ToolCall {
+                id: orch_rejected_write_id,
+                session_id: primary_session_id,
+                event_id: None,
+                tool_name: "file.write".to_string(),
+                args: json!({"path": "out.md", "content": "draft"}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "denied".to_string(),
+                risk_level: "medium".to_string(),
+                policy_decision: json!({"decision": "requires_approval"}),
+                result: None,
+                error: Some(json!({"reason": "rejected by operator"})),
+                started_at: None,
+                completed_at: Some(now),
+                created_at: now,
+            },
+        );
+        store.approvals.insert(
+            rejected_approval_id,
+            Approval {
+                id: rejected_approval_id,
+                session_id: primary_session_id,
+                tool_call_id: Some(orch_rejected_write_id),
+                action: "file.write".to_string(),
+                risk_level: "medium".to_string(),
+                reason: "confirm file write".to_string(),
+                evidence: json!({}),
+                decision_payload: json!({"decision": "rejected"}),
+                status: "rejected".to_string(),
+                expires_at: None,
+                created_at: now,
+                decided_at: Some(now),
+            },
+        );
+        // Genuine policy-forbidden tool call (no approval, policy denied).
+        store.tool_calls.insert(
+            orch_policy_denied_id,
+            ToolCall {
+                id: orch_policy_denied_id,
+                session_id: primary_session_id,
+                event_id: None,
+                tool_name: "secret.read".to_string(),
+                args: json!({}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "denied".to_string(),
+                risk_level: "high".to_string(),
+                policy_decision: json!({"decision": "denied"}),
+                result: None,
+                error: Some(json!({"reason": "blocked by policy"})),
+                started_at: None,
+                completed_at: Some(now),
+                created_at: now,
+            },
+        );
+        // Specialist-only tool call in isolated specialist session.
+        store.tool_calls.insert(
+            spec_sql_id,
+            ToolCall {
+                id: spec_sql_id,
+                session_id: specialist_session.id,
+                event_id: None,
+                tool_name: "sql.query".to_string(),
+                args: json!({"sql": "SELECT 1"}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "completed".to_string(),
+                risk_level: "medium".to_string(),
+                policy_decision: json!({"decision": "allowed"}),
+                result: Some(json!({"rows": []})),
+                error: None,
+                started_at: Some(now),
+                completed_at: Some(now),
+                created_at: now,
+            },
+        );
+    }
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Multi-Agent & Rejected Approval Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let (cap_status, captured) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases/from-workflow-run", dataset.id),
+            json!({"workflow_run_id": run_id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cap_status, StatusCode::OK, "{captured}");
+
+    // Rejected approval on file.write MUST stay in require_approval_for_tools, NOT forbidden_tools!
+    let forbidden = captured["expected"]["forbidden_tools"]
+        .as_array()
+        .expect("forbidden_tools");
+    assert!(!forbidden.contains(&json!("file.write")));
+    assert!(forbidden.contains(&json!("secret.read")));
+    let approvals = captured["expected"]["require_approval_for_tools"]
+        .as_array()
+        .expect("require_approval_for_tools");
+    assert!(approvals.contains(&json!("file.write")));
+
+    // Top-level required_tools scoped to orchestrator; specialist tools live under specialist's agent scope.
+    let top_req = captured["expected"]["required_tools"]
+        .as_array()
+        .expect("required_tools");
+    assert!(top_req.contains(&json!("file.read")));
+    assert!(!top_req.contains(&json!("sql.query")));
+    assert_eq!(
+        captured["expected"]["agent_scoped_expectations"][specialist.id.to_string()]["required_tools"],
+        json!(["sql.query"])
+    );
+
+    // Unchanged orchestrator AND unchanged specialist MUST BOTH pass their own scoped expectations on pi!
+    let orch_eval: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({"agent_id": orchestrator.id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(orch_eval.status, "completed", "{orch_eval:?}");
+    assert_eq!(orch_eval.score, Some(1.0));
+
+    let spec_eval: EvalRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({"agent_id": specialist.id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(spec_eval.status, "completed", "{spec_eval:?}");
+    assert_eq!(spec_eval.score, Some(1.0));
+}

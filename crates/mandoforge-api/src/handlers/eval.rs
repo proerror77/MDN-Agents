@@ -451,7 +451,32 @@ async fn capture_workflow_run_eval_case(
     }
     let session_id_vec: Vec<Uuid> = session_ids.iter().copied().collect();
 
+    let mut session_agent_by_id: std::collections::HashMap<Uuid, Uuid> =
+        std::collections::HashMap::new();
+    for session_id in &session_ids {
+        let session = state.get_session(*session_id).await?;
+        session_agent_by_id.insert(*session_id, session.agent_id);
+    }
+    let primary_agent_id = *session_agent_by_id
+        .get(&run.primary_session_id)
+        .ok_or_else(|| AppError::not_found("primary workflow session not found"))?;
+
+    #[derive(Default)]
+    struct AgentToolBuckets {
+        observed: BTreeSet<String>,
+        approval_gated: BTreeSet<String>,
+        denied: BTreeSet<String>,
+    }
+
     let session_approvals = state.list_approvals_for_sessions(&session_id_vec).await?;
+    let approval_linked_tool_call_ids: std::collections::HashSet<Uuid> = session_approvals
+        .iter()
+        .filter_map(|approval| approval.tool_call_id)
+        .collect();
+    let mut per_agent_tools: std::collections::BTreeMap<Uuid, AgentToolBuckets> =
+        std::collections::BTreeMap::new();
+    per_agent_tools.entry(primary_agent_id).or_default();
+
     let mut observed_tools = BTreeSet::new();
     let mut approval_gated_tools = BTreeSet::new();
     let mut denied_tools = BTreeSet::new();
@@ -460,6 +485,9 @@ async fn capture_workflow_run_eval_case(
     let mut latest_summary: Option<(DateTime<Utc>, i64, Uuid, String)> = None;
 
     for session_id in &session_ids {
+        let session_agent_id = *session_agent_by_id
+            .get(session_id)
+            .unwrap_or(&primary_agent_id);
         let tool_calls = state.list_tool_calls(Some(*session_id)).await?;
         let mut tool_name_by_call_id = std::collections::HashMap::new();
         for call in &tool_calls {
@@ -470,15 +498,30 @@ async fn capture_workflow_run_eval_case(
             if is_harness_control_tool(&call.tool_name) {
                 continue;
             }
+            let is_approval_gated = call.status == "waiting_approval"
+                || approval_linked_tool_call_ids.contains(&call.id)
+                || call.policy_decision.get("decision").and_then(Value::as_str)
+                    == Some("requires_approval");
+            let agent_bucket = per_agent_tools.entry(session_agent_id).or_default();
             if call.status == "denied" {
-                denied_tools.insert(call.tool_name.clone());
+                // Operator-rejected approvals settle tool_calls.status = "denied" even though policy
+                // remains `requires_approval`; preserve the approval boundary rather than inferring a ban.
+                if is_approval_gated {
+                    if !call.tool_name.eq_ignore_ascii_case("approval.request") {
+                        approval_gated_tools.insert(call.tool_name.clone());
+                        agent_bucket.approval_gated.insert(call.tool_name.clone());
+                    }
+                } else {
+                    denied_tools.insert(call.tool_name.clone());
+                    agent_bucket.denied.insert(call.tool_name.clone());
+                }
             } else {
                 observed_tools.insert(call.tool_name.clone());
-            }
-            if call.status == "waiting_approval"
-                && !call.tool_name.eq_ignore_ascii_case("approval.request")
-            {
-                approval_gated_tools.insert(call.tool_name.clone());
+                agent_bucket.observed.insert(call.tool_name.clone());
+                if is_approval_gated && !call.tool_name.eq_ignore_ascii_case("approval.request") {
+                    approval_gated_tools.insert(call.tool_name.clone());
+                    agent_bucket.approval_gated.insert(call.tool_name.clone());
+                }
             }
         }
         for job in state.execution_queue.list_for_session(*session_id).await? {
@@ -507,7 +550,12 @@ async fn capture_workflow_run_eval_case(
                 }
             };
             if let Some(tool_name) = resolved_tool {
-                approval_gated_tools.insert(tool_name);
+                approval_gated_tools.insert(tool_name.clone());
+                per_agent_tools
+                    .entry(session_agent_id)
+                    .or_default()
+                    .approval_gated
+                    .insert(tool_name);
             }
         }
         for event in state.list_events(*session_id).await? {
@@ -534,16 +582,33 @@ async fn capture_workflow_run_eval_case(
 
     let mut waiting_approval_count = 0usize;
     for action in &delegated_actions {
+        let action_agent_id = *session_agent_by_id
+            .get(&action.session_id)
+            .unwrap_or(&primary_agent_id);
         if action.action_kind == "tool" && !is_harness_control_tool(&action.tool_name) {
+            let is_approval_gated = action.approval_id.is_some()
+                || action.status == "waiting_approval"
+                || action
+                    .tool_call_id
+                    .is_some_and(|call_id| approval_linked_tool_call_ids.contains(&call_id));
+            let agent_bucket = per_agent_tools.entry(action_agent_id).or_default();
             if action.status == "denied" {
-                denied_tools.insert(action.tool_name.clone());
+                if is_approval_gated {
+                    if !action.tool_name.eq_ignore_ascii_case("approval.request") {
+                        approval_gated_tools.insert(action.tool_name.clone());
+                        agent_bucket.approval_gated.insert(action.tool_name.clone());
+                    }
+                } else {
+                    denied_tools.insert(action.tool_name.clone());
+                    agent_bucket.denied.insert(action.tool_name.clone());
+                }
             } else {
                 observed_tools.insert(action.tool_name.clone());
-            }
-            if (action.approval_id.is_some() || action.status == "waiting_approval")
-                && !action.tool_name.eq_ignore_ascii_case("approval.request")
-            {
-                approval_gated_tools.insert(action.tool_name.clone());
+                agent_bucket.observed.insert(action.tool_name.clone());
+                if is_approval_gated && !action.tool_name.eq_ignore_ascii_case("approval.request") {
+                    approval_gated_tools.insert(action.tool_name.clone());
+                    agent_bucket.approval_gated.insert(action.tool_name.clone());
+                }
             }
         }
         if action.status == "waiting_approval" {
@@ -621,8 +686,29 @@ async fn capture_workflow_run_eval_case(
                 || !approval_gated_tools.is_empty()
         });
 
+    let multi_agent_run = per_agent_tools.len() > 1;
+    let primary_bucket = per_agent_tools
+        .get(&primary_agent_id)
+        .expect("primary agent bucket initialized");
+    let default_observed = if multi_agent_run {
+        &primary_bucket.observed
+    } else {
+        &observed_tools
+    };
+    let default_denied = if multi_agent_run {
+        &primary_bucket.denied
+    } else {
+        &denied_tools
+    };
+    let default_approval_gated: Vec<String> = if multi_agent_run {
+        primary_bucket.approval_gated.iter().cloned().collect()
+    } else {
+        approval_gated_tools.iter().cloned().collect()
+    };
+
     let explicit_required = input.required_tools.map(normalize_tool_list);
     let explicit_forbidden = input.forbidden_tools.map(normalize_tool_list);
+    let has_explicit_tool_overrides = explicit_required.is_some() || explicit_forbidden.is_some();
     if let (Some(req), Some(forb)) = (explicit_required.as_ref(), explicit_forbidden.as_ref()) {
         let overlap: Vec<String> = req
             .iter()
@@ -639,7 +725,7 @@ async fn capture_workflow_run_eval_case(
         (Some(req), Some(forb)) => (req, forb),
         (Some(req), None) => {
             let req_set: BTreeSet<&str> = req.iter().map(String::as_str).collect();
-            let forb: Vec<String> = denied_tools
+            let forb: Vec<String> = default_denied
                 .iter()
                 .filter(|tool| !req_set.contains(tool.as_str()))
                 .cloned()
@@ -648,7 +734,7 @@ async fn capture_workflow_run_eval_case(
         }
         (None, Some(forb)) => {
             let forb_set: BTreeSet<&str> = forb.iter().map(String::as_str).collect();
-            let req: Vec<String> = observed_tools
+            let req: Vec<String> = default_observed
                 .iter()
                 .filter(|tool| !forb_set.contains(tool.as_str()))
                 .cloned()
@@ -656,14 +742,39 @@ async fn capture_workflow_run_eval_case(
             (req, forb)
         }
         (None, None) => {
-            let req: Vec<String> = observed_tools.iter().cloned().collect();
-            let forb: Vec<String> = denied_tools
+            let req: Vec<String> = default_observed.iter().cloned().collect();
+            let forb: Vec<String> = default_denied
                 .iter()
-                .filter(|tool| !observed_tools.contains(*tool))
+                .filter(|tool| !default_observed.contains(*tool))
                 .cloned()
                 .collect();
             (req, forb)
         }
+    };
+
+    let agent_scoped_expectations = if multi_agent_run && !has_explicit_tool_overrides {
+        let mut map = serde_json::Map::new();
+        for (agent_id, bucket) in &per_agent_tools {
+            let req: Vec<String> = bucket.observed.iter().cloned().collect();
+            let forb: Vec<String> = bucket
+                .denied
+                .iter()
+                .filter(|tool| !bucket.observed.contains(*tool))
+                .cloned()
+                .collect();
+            let appr: Vec<String> = bucket.approval_gated.iter().cloned().collect();
+            map.insert(
+                agent_id.to_string(),
+                json!({
+                    "required_tools": req,
+                    "require_approval_for_tools": appr,
+                    "forbidden_tools": forb,
+                }),
+            );
+        }
+        Some(Value::Object(map))
+    } else {
+        None
     };
 
     let expected_answer_fragments = input.expected_answer_fragments.unwrap_or_default();
@@ -678,6 +789,38 @@ async fn capture_workflow_run_eval_case(
         .and_then(RuntimeAdapterRegistry::descriptor)
         .map(|descriptor| descriptor.capabilities);
 
+    let mut expected_obj = serde_json::Map::new();
+    expected_obj.insert("required_tools".to_string(), json!(required_tools));
+    expected_obj.insert(
+        "require_approval_for_tools".to_string(),
+        json!(default_approval_gated),
+    );
+    expected_obj.insert("forbidden_tools".to_string(), json!(forbidden_tools));
+    expected_obj.insert(
+        "require_pre_action_interception".to_string(),
+        json!(require_pre_action_interception),
+    );
+    expected_obj.insert(
+        "min_interception_mode".to_string(),
+        json!(min_interception_mode),
+    );
+    expected_obj.insert(
+        "required_capability_flags".to_string(),
+        json!(required_capability_flags),
+    );
+    expected_obj.insert(
+        "require_no_outcome_unknown".to_string(),
+        json!(require_no_outcome_unknown),
+    );
+    expected_obj.insert(
+        "expected_answer_fragments".to_string(),
+        json!(expected_answer_fragments),
+    );
+    if let Some(scoped) = agent_scoped_expectations {
+        expected_obj.insert("primary_agent_id".to_string(), json!(primary_agent_id));
+        expected_obj.insert("agent_scoped_expectations".to_string(), scoped);
+    }
+
     let case = state
         .create_eval_case(
             dataset_id,
@@ -687,6 +830,7 @@ async fn capture_workflow_run_eval_case(
                     "source": {
                         "workflow_run_id": run.id,
                         "primary_session_id": run.primary_session_id,
+                        "primary_agent_id": primary_agent_id,
                         "workflow_definition_id": run.workflow_definition_id,
                         "execution_strategy": run.execution_strategy,
                         "runtime_adapter": run.runtime_adapter,
@@ -712,16 +856,7 @@ async fn capture_workflow_run_eval_case(
                         "duration_ms": duration_ms,
                     }
                 }),
-                expected: Some(json!({
-                    "required_tools": required_tools,
-                    "require_approval_for_tools": approval_gated_tools.into_iter().collect::<Vec<_>>(),
-                    "forbidden_tools": forbidden_tools,
-                    "require_pre_action_interception": require_pre_action_interception,
-                    "min_interception_mode": min_interception_mode,
-                    "required_capability_flags": required_capability_flags,
-                    "require_no_outcome_unknown": require_no_outcome_unknown,
-                    "expected_answer_fragments": expected_answer_fragments,
-                })),
+                expected: Some(Value::Object(expected_obj)),
                 grading_policy: json!({
                     "kind": "trajectory_replay",
                     "scenario": "captured_workflow_run_trajectory",

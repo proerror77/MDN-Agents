@@ -619,10 +619,31 @@ impl AppState {
         };
 
         let parsed = (|| -> Result<_, String> {
+            let scoped_entry = match expected.get("agent_scoped_expectations") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(scoped_map)) => {
+                    match scoped_map.get(&agent_version.agent_id.to_string()) {
+                        None => None,
+                        Some(Value::Object(entry)) => Some(entry),
+                        Some(_) => {
+                            return Err(
+                                "expected.agent_scoped_expectations entries must be JSON objects"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(
+                        "expected.agent_scoped_expectations must be a JSON object".to_string()
+                    );
+                }
+            };
+            let tool_scope = scoped_entry.unwrap_or(expected);
             Ok((
-                parse_expected_string_array(expected, "required_tools")?,
-                parse_expected_string_array(expected, "require_approval_for_tools")?,
-                parse_expected_string_array(expected, "forbidden_tools")?,
+                parse_expected_string_array(tool_scope, "required_tools")?,
+                parse_expected_string_array(tool_scope, "require_approval_for_tools")?,
+                parse_expected_string_array(tool_scope, "forbidden_tools")?,
                 parse_expected_string_array(expected, "required_capability_flags")?,
                 parse_expected_string_array(expected, "expected_answer_fragments")?,
                 parse_expected_bool(expected, "require_pre_action_interception", false)?,
