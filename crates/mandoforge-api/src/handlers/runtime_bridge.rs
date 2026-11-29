@@ -370,10 +370,16 @@ async fn scoped_bridge_tools_for_context(
     state: &AppState,
     auth: &AuthenticatedRuntimeBridgeContext,
 ) -> Result<Vec<Value>, AppError> {
-    let agent_version = state
-        .agent_version_for_session(auth.token.session_id)
-        .await?;
-    let policy = state.policy_for_session(auth.token.session_id).await;
+    scoped_bridge_tools_for_session_grant(state, auth.token.session_id, &auth.task_grant).await
+}
+
+pub(crate) async fn scoped_bridge_tools_for_session_grant(
+    state: &AppState,
+    session_id: Uuid,
+    task_grant: &TaskGrant,
+) -> Result<Vec<Value>, AppError> {
+    let agent_version = state.agent_version_for_session(session_id).await?;
+    let policy = state.policy_for_session(session_id).await;
 
     let mut tools = vec![json!({
         "name": "forge_context_read",
@@ -396,7 +402,7 @@ async fn scoped_bridge_tools_for_context(
         if !agent_version_tool_enabled(&agent_version, underlying_tool) {
             continue;
         }
-        if !task_grant_allows_tool(&auth.task_grant, underlying_tool) {
+        if !task_grant_allows_tool(task_grant, underlying_tool) {
             continue;
         }
         let policy_eval = policy.evaluate_tool_for_agent_version_with_args(
@@ -421,7 +427,7 @@ async fn scoped_bridge_tools_for_context(
         }));
     }
 
-    if auth.task_grant.status == "active" {
+    if task_grant.status == "active" {
         tools.push(json!({
             "name": "forge_subtask_request_grant",
             "description": "Request a narrowed child TaskGrant and derived RuntimeBridgeToken within parent grant bounds",

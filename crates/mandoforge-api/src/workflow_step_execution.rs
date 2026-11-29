@@ -527,7 +527,7 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
     }
 }
 
-fn bridge_env_vars_for_context(ctx: &AdapterExecutionContext) -> Vec<(String, String)> {
+pub(crate) fn bridge_env_vars_for_context(ctx: &AdapterExecutionContext) -> Vec<(String, String)> {
     let mut env = Vec::new();
     if let Some(bridge) = ctx.bridge.as_ref() {
         env.push((
@@ -558,7 +558,7 @@ fn bridge_env_vars_for_context(ctx: &AdapterExecutionContext) -> Vec<(String, St
     env
 }
 
-fn format_resume_delta_prompt(delta_events: &[InboundRuntimeEvent]) -> String {
+pub(crate) fn format_resume_delta_prompt(delta_events: &[InboundRuntimeEvent]) -> String {
     let encoded = serde_json::to_string_pretty(delta_events).unwrap_or_else(|_| "[]".to_string());
     format!(
         "Resume delegated execution with the following durable Forge governance resolution events:\n{encoded}"
@@ -735,6 +735,7 @@ impl RuntimeAdapter for CliRuntimeAdapter {
 fn resolve_delegated_runtime_adapter(adapter: &str) -> Result<Box<dyn RuntimeAdapter>, AppError> {
     match adapter {
         "codex_app_server" => Ok(Box::new(CodexAppServerRuntimeAdapter)),
+        "pi" => Ok(Box::new(crate::pi_rpc_adapter::PiRpcRuntimeAdapter)),
         name => match RuntimeAdapterRegistry::descriptor(name) {
             Some(descriptor)
                 if descriptor.workflow_delegation_allowed && descriptor.cli_executable =>

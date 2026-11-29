@@ -24,6 +24,7 @@ pub(crate) enum PreActionInterceptionMode {
 pub(crate) enum RuntimeAdapterLogMode {
     CodexJsonl,
     ClaudeStreamJson,
+    PiRpcJsonl,
     GenericJsonl,
     Stdout,
 }
@@ -33,6 +34,7 @@ impl RuntimeAdapterLogMode {
         match self {
             Self::CodexJsonl => "codex_jsonl",
             Self::ClaudeStreamJson => "claude_stream_json",
+            Self::PiRpcJsonl => "pi_rpc_jsonl",
             Self::GenericJsonl => "generic_jsonl",
             Self::Stdout => "stdout",
         }
@@ -240,6 +242,24 @@ const RUNTIME_ADAPTER_REGISTRY: &[RuntimeAdapterDescriptor] = &[
         },
     },
     RuntimeAdapterDescriptor {
+        name: "pi",
+        workflow_delegation_allowed: true,
+        cli_executable: true,
+        requires_managed_gate: true,
+        allowed_commands: &["pi", "pi-coding-agent"],
+        log_mode: RuntimeAdapterLogMode::PiRpcJsonl,
+        supports_turn_metadata: true,
+        capabilities: RuntimeCapabilitySet {
+            streaming_events: true,
+            pre_action_interception: PreActionInterceptionMode::McpBridge,
+            native_resume: true,
+            active_cancel: true,
+            subagent_grant_attenuation: true,
+            structured_output: true,
+            supports_remote_computer: true,
+        },
+    },
+    RuntimeAdapterDescriptor {
         name: "gemini",
         workflow_delegation_allowed: true,
         cli_executable: true,
@@ -352,7 +372,7 @@ impl RuntimeAdapterRegistry {
             })
             .ok_or_else(|| {
                 AppError::bad_request(
-                    "runtime_adapter must be codex_app_server, codex_cli, claude_code, gemini, opencode, aider, or hosted",
+                    "runtime_adapter must be codex_app_server, codex_cli, claude_code, pi, gemini, opencode, aider, or hosted",
                 )
             })
     }
@@ -681,6 +701,20 @@ mod tests {
         let err = native_hook_contract
             .validate_against(claude.name, &claude.capabilities)
             .expect_err("claude_code uses mcp_bridge, not native_hook");
+        assert!(err.message.contains("min_interception_mode"));
+
+        let pi = RuntimeAdapterRegistry::workflow_adapter_descriptor("pi").expect("pi descriptor");
+        assert_eq!(pi.log_mode, RuntimeAdapterLogMode::PiRpcJsonl);
+        assert!(pi.supports_turn_metadata);
+        contract
+            .validate_against(pi.name, &pi.capabilities)
+            .expect("pi satisfies streaming/resume/cancel");
+        pre_action_contract
+            .validate_against(pi.name, &pi.capabilities)
+            .expect("pi satisfies McpBridge pre-action interception & subgrant attenuation");
+        let err = native_hook_contract
+            .validate_against(pi.name, &pi.capabilities)
+            .expect_err("pi uses mcp_bridge, not native_hook");
         assert!(err.message.contains("min_interception_mode"));
     }
 

@@ -73,6 +73,8 @@ mod migration_tests;
 
 #[path = "main_tests/observability_controller_tests.rs"]
 mod observability_controller_tests;
+#[path = "main_tests/pi_runtime_conformance_tests.rs"]
+mod pi_runtime_conformance_tests;
 #[path = "main_tests/postgres_event_stream_tests.rs"]
 mod postgres_event_stream_tests;
 #[path = "main_tests/provider_controller_tests.rs"]
