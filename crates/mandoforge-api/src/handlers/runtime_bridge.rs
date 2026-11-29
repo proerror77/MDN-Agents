@@ -61,8 +61,8 @@ const BRIDGE_GOVERNED_TOOL_MAPPINGS: &[(&str, &str, &str, bool)] = &[
         true,
     ),
     (
-        "forge_tool_sql_schema",
-        "sql.schema",
+        "forge_tool_sql_get_schema",
+        "sql.get_schema",
         "Inspect allowed read-only SQL schema metadata",
         false,
     ),
@@ -276,6 +276,7 @@ fn strip_authoritative_override_keys(args: &Value) -> Value {
                     key.as_str(),
                     "session_id"
                         | "task_grant_id"
+                        | "context_packet_id"
                         | "tenant_id"
                         | "workflow_run_id"
                         | "workflow_step_run_id"
@@ -284,7 +285,12 @@ fn strip_authoritative_override_keys(args: &Value) -> Value {
                 ) {
                     continue;
                 }
-                cleaned.insert(key.clone(), value.clone());
+                let sanitized_value = if key == "args" && value.is_object() {
+                    strip_authoritative_override_keys(value)
+                } else {
+                    value.clone()
+                };
+                cleaned.insert(key.clone(), sanitized_value);
             }
             Value::Object(cleaned)
         }
@@ -690,6 +696,11 @@ async fn handle_mcp_rpc(
                     })
                     .await?;
                 if !claimed_new {
+                    if action_record.status == "pending" {
+                        return Err(AppError::conflict(
+                            "idempotent_action_in_progress: subgrant request with this idempotency_key is still executing",
+                        ));
+                    }
                     let mut cached = action_record.response_payload.clone();
                     if let Some(obj) = cached.as_object_mut() {
                         obj.insert("idempotent_replay".to_string(), json!(true));
@@ -811,6 +822,11 @@ async fn handle_mcp_rpc(
                 .await?;
 
             if !claimed_new {
+                if action_record.status == "pending" {
+                    return Err(AppError::conflict(
+                        "idempotent_action_in_progress: tool call with this idempotency_key is still executing",
+                    ));
+                }
                 let mut cached = action_record.response_payload.clone();
                 if let Some(obj) = cached.as_object_mut() {
                     obj.insert("idempotent_replay".to_string(), json!(true));
@@ -864,14 +880,14 @@ async fn handle_mcp_rpc(
                             .and_then(|events| events.last().map(|event| event.seq))
                             .unwrap_or(0);
 
-                        if let (Some(aid), Some(tcid)) = (approval_id, tool_call_id) {
+                        if let Some(aid) = approval_id {
                             state
                                 .mark_delegated_step_waiting_approval_from_bridge(
                                     auth.step.id,
                                     auth.token.attempt_id,
                                     resume_after_event_seq,
                                     aid,
-                                    tcid,
+                                    tool_call_id,
                                 )
                                 .await?;
                         }
@@ -1019,6 +1035,11 @@ async fn handle_bridge_subgrant(
             })
             .await?;
         if !claimed_new {
+            if action_record.status == "pending" {
+                return Err(AppError::conflict(
+                    "idempotent_action_in_progress: subgrant request with this idempotency_key is still executing",
+                ));
+            }
             let mut cached = action_record.response_payload.clone();
             if let Some(obj) = cached.as_object_mut() {
                 obj.insert("idempotent_replay".to_string(), json!(true));

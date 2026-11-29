@@ -904,7 +904,7 @@ impl AppState {
         attempt_id: uuid::Uuid,
         resume_after_event_seq: i64,
         approval_id: uuid::Uuid,
-        tool_call_id: uuid::Uuid,
+        tool_call_id: Option<uuid::Uuid>,
     ) -> Result<WorkflowStepRun, AppError> {
         let now = chrono::Utc::now();
         let tenant_id = self.current_tenant_id();
@@ -933,8 +933,10 @@ impl AppState {
                 if !step.approval_ids.contains(&approval_id) {
                     step.approval_ids.push(approval_id);
                 }
-                if !step.tool_call_ids.contains(&tool_call_id) {
-                    step.tool_call_ids.push(tool_call_id);
+                if let Some(tcid) = tool_call_id
+                    && !step.tool_call_ids.contains(&tcid)
+                {
+                    step.tool_call_ids.push(tcid);
                 }
                 step.updated_at = now;
                 let workflow_run_id = step.workflow_run_id;
@@ -979,8 +981,10 @@ impl AppState {
                 if !step.approval_ids.contains(&approval_id) {
                     step.approval_ids.push(approval_id);
                 }
-                if !step.tool_call_ids.contains(&tool_call_id) {
-                    step.tool_call_ids.push(tool_call_id);
+                if let Some(tcid) = tool_call_id
+                    && !step.tool_call_ids.contains(&tcid)
+                {
+                    step.tool_call_ids.push(tcid);
                 }
                 let update_sql = format!(
                     "UPDATE workflow_step_runs
