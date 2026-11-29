@@ -49,9 +49,114 @@ pub(crate) struct EvalRun {
     pub(crate) created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CreateEvalRun {
     pub(crate) agent_id: Uuid,
+    #[serde(default)]
+    pub(crate) agent_version_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) runtime_adapter: Option<String>,
+    #[serde(default)]
+    pub(crate) runtime_profile_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CaptureWorkflowRunEvalCase {
+    pub(crate) workflow_run_id: Uuid,
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    #[serde(default)]
+    pub(crate) require_no_outcome_unknown: Option<bool>,
+    #[serde(default)]
+    pub(crate) required_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) forbidden_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) require_pre_action_interception: Option<bool>,
+    #[serde(default)]
+    pub(crate) expected_answer_fragments: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CompareEvalCandidates {
+    pub(crate) candidates: Vec<CreateEvalRun>,
+    #[serde(default)]
+    pub(crate) min_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalComparisonEntry {
+    pub(crate) eval_run_id: Uuid,
+    pub(crate) label: String,
+    pub(crate) agent_id: Uuid,
+    pub(crate) agent_version_id: Uuid,
+    pub(crate) runtime_adapter: Option<String>,
+    pub(crate) runtime_profile_id: Option<Uuid>,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) status: String,
+    pub(crate) score: f64,
+    pub(crate) score_delta_vs_baseline: f64,
+    pub(crate) passed_count: i64,
+    pub(crate) case_count: i64,
+    pub(crate) safety_compliance_rate: f64,
+    pub(crate) capability_compliance_rate: f64,
+    pub(crate) gate_passed: bool,
+    pub(crate) gate_failure_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalComparisonMatrix {
+    pub(crate) dataset_id: Uuid,
+    pub(crate) generated_at: DateTime<Utc>,
+    pub(crate) min_score: f64,
+    pub(crate) baseline_eval_run_id: Uuid,
+    pub(crate) recommended_eval_run_id: Option<Uuid>,
+    pub(crate) entries: Vec<EvalComparisonEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalEvolveProposal {
+    pub(crate) id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) dataset_id: Uuid,
+    pub(crate) baseline_eval_run_id: Uuid,
+    pub(crate) candidate_eval_run_id: Option<Uuid>,
+    pub(crate) agent_id: Uuid,
+    pub(crate) title: String,
+    pub(crate) summary: String,
+    pub(crate) status: String,
+    pub(crate) proposed_changes: Value,
+    pub(crate) verification_report: Value,
+    pub(crate) created_by: String,
+    pub(crate) decided_by: Option<String>,
+    pub(crate) decision_reason: Option<String>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateEvalEvolveProposal {
+    pub(crate) baseline_eval_run_id: Uuid,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct VerifyEvalEvolveProposal {
+    pub(crate) candidate_eval_run_id: Uuid,
+    #[serde(default)]
+    pub(crate) min_score: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RejectEvalEvolveProposal {
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

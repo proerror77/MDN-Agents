@@ -1,20 +1,27 @@
+use std::collections::BTreeSet;
+
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::HeaderMap,
     routing::{get, post},
 };
+use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CreateEvalCase,
-    CreateEvalDataset, CreateEvalJudgeProfile, CreateEvalRun, CreateProviderRecord, EvalCase,
-    EvalDataset, EvalDriftDecision, EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap,
-    Permission, ProviderRecord, authorize_request, build_eval_drift_decision,
-    build_eval_gate_decision, enforce_resource_scope, new_audit_log,
-    normalize_provider_api_key_ref, optional_trimmed, principal_from_request, required_trimmed,
-    stage2_regression_suite_cases,
+    AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CaptureWorkflowRunEvalCase,
+    CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
+    CreateEvalJudgeProfile, CreateEvalRun, CreateProviderRecord, EvalCase, EvalComparisonMatrix,
+    EvalDataset, EvalDriftDecision, EvalEvolveProposal, EvalGateDecision, EvalGateRequest, EvalRun,
+    EvalSuiteBootstrap, Permission, PreActionInterceptionMode, ProviderRecord,
+    RejectEvalEvolveProposal, RuntimeAdapterRegistry, RuntimeCapabilityContract,
+    VerifyEvalEvolveProposal, authorize_request, build_eval_comparison_matrix,
+    build_eval_drift_decision, build_eval_gate_decision, enforce_resource_scope,
+    eval_run_detail_f64, new_audit_log, normalize_provider_api_key_ref, optional_trimmed,
+    principal_from_request, redact_bridge_secret_fragments, required_trimmed,
+    stage2_regression_suite_cases, synthesize_evolve_proposed_changes,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -28,8 +35,16 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_eval_cases).post(create_eval_case),
         )
         .route(
+            "/api/eval/datasets/{id}/cases/from-workflow-run",
+            post(capture_workflow_run_eval_case),
+        )
+        .route(
             "/api/eval/datasets/{id}/runs",
             get(list_dataset_eval_runs).post(create_eval_run),
+        )
+        .route(
+            "/api/eval/datasets/{id}/compare",
+            post(compare_eval_candidates),
         )
         .route(
             "/api/eval/judge-profiles",
@@ -42,6 +57,18 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/eval/runs", get(list_eval_runs))
         .route("/api/eval/runs/{id}/gate", post(gate_eval_run))
         .route("/api/eval/runs/{id}/drift", get(get_eval_run_drift))
+        .route(
+            "/api/eval/evolve-proposals",
+            get(list_eval_evolve_proposals).post(create_eval_evolve_proposal),
+        )
+        .route(
+            "/api/eval/evolve-proposals/{id}/verify",
+            post(verify_eval_evolve_proposal),
+        )
+        .route(
+            "/api/eval/evolve-proposals/{id}/reject",
+            post(reject_eval_evolve_proposal),
+        )
 }
 
 async fn list_eval_datasets(
@@ -323,4 +350,544 @@ async fn get_eval_run_drift(
         .filter(|candidate| candidate.created_at <= run.created_at)
         .max_by_key(|candidate| candidate.created_at);
     Ok(Json(build_eval_drift_decision(&run, baseline.as_ref())))
+}
+
+async fn capture_workflow_run_eval_case(
+    State(state): State<AppState>,
+    Path(dataset_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<CaptureWorkflowRunEvalCase>,
+) -> Result<Json<EvalCase>, AppError> {
+    let principal = principal_from_request(&state, &headers).await?;
+    authorize_request(
+        &state,
+        &headers,
+        Permission::Admin,
+        "eval_dataset",
+        Some(dataset_id),
+    )
+    .await?;
+
+    let run = state.get_workflow_run(input.workflow_run_id).await?;
+    let steps = state.list_workflow_step_runs(run.id).await?;
+    let delegated_actions = state
+        .list_runtime_delegated_actions_for_workflow_run(run.id)
+        .await?;
+    let bridge_tokens = state
+        .list_runtime_bridge_tokens_for_workflow_run(run.id)
+        .await?;
+    let task_grants = state.list_task_grants_for_workflow_run(run.id).await?;
+
+    let mut session_ids = BTreeSet::new();
+    session_ids.insert(run.primary_session_id);
+    for step in &steps {
+        if let Some(session_id) = step.session_id {
+            session_ids.insert(session_id);
+        }
+    }
+
+    let all_approvals = state.list_approvals().await?;
+    let mut observed_tools = BTreeSet::new();
+    let mut approval_gated_tools = BTreeSet::new();
+    let mut denied_tools = BTreeSet::new();
+    let mut final_summary: Option<String> = None;
+
+    for session_id in &session_ids {
+        let tool_calls = state.list_tool_calls(Some(*session_id)).await?;
+        let mut tool_name_by_call_id = std::collections::HashMap::new();
+        for call in &tool_calls {
+            tool_name_by_call_id.insert(call.id, call.tool_name.clone());
+            if call.status == "denied" {
+                denied_tools.insert(call.tool_name.clone());
+            } else {
+                observed_tools.insert(call.tool_name.clone());
+            }
+            if call.status == "waiting_approval" {
+                approval_gated_tools.insert(call.tool_name.clone());
+            }
+        }
+        for approval in all_approvals
+            .iter()
+            .filter(|approval| approval.session_id == *session_id)
+        {
+            if let Some(tool_name) = approval
+                .tool_call_id
+                .and_then(|call_id| tool_name_by_call_id.get(&call_id))
+                .cloned()
+                .or_else(|| {
+                    let trimmed = approval.action.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+            {
+                approval_gated_tools.insert(tool_name);
+            }
+        }
+        for event in state.list_events(*session_id).await? {
+            if matches!(
+                event.event_type.as_str(),
+                "session.goal.completed" | "session.goal.blocked"
+            ) && let Some(summary) = event.payload.get("summary").and_then(Value::as_str)
+            {
+                let sanitized = redact_bridge_secret_fragments(summary.trim());
+                if !sanitized.is_empty() {
+                    final_summary = Some(sanitized.chars().take(2000).collect());
+                }
+            }
+        }
+    }
+
+    let mut waiting_approval_count = 0usize;
+    let mut outcome_unknown_count = 0usize;
+    for action in &delegated_actions {
+        if action.action_kind == "tool" {
+            if action.status == "denied" {
+                denied_tools.insert(action.tool_name.clone());
+            } else {
+                observed_tools.insert(action.tool_name.clone());
+            }
+            if action.approval_id.is_some() || action.status == "waiting_approval" {
+                approval_gated_tools.insert(action.tool_name.clone());
+            }
+        }
+        if action.status == "waiting_approval" {
+            waiting_approval_count += 1;
+        }
+        if action.status == "outcome_unknown" {
+            outcome_unknown_count += 1;
+        }
+    }
+    if run.delegation_status.as_deref() == Some("outcome_unknown") && outcome_unknown_count == 0 {
+        outcome_unknown_count = 1;
+    }
+
+    let total_cost_usd_micros: i64 = task_grants
+        .iter()
+        .map(|grant| grant.cost_usd_micros_used)
+        .sum();
+    let total_turns: i32 = task_grants.iter().map(|grant| grant.turns_used).sum();
+    let total_tool_calls: i32 = task_grants.iter().map(|grant| grant.tool_calls_used).sum();
+    let duration_ms = run
+        .started_at
+        .map(|started| (run.completed_at.unwrap_or(run.updated_at) - started).num_milliseconds())
+        .map(|ms| ms.max(0));
+
+    let capability_contract = run
+        .runtime_envelope
+        .get("runtime_capability_contract")
+        .and_then(|value| RuntimeCapabilityContract::from_value(value).ok())
+        .unwrap_or_default();
+    let mut required_capability_flags = Vec::new();
+    if capability_contract.require_streaming_events {
+        required_capability_flags.push("streaming_events".to_string());
+    }
+    if capability_contract.require_native_resume {
+        required_capability_flags.push("native_resume".to_string());
+    }
+    if capability_contract.require_active_cancel {
+        required_capability_flags.push("active_cancel".to_string());
+    }
+    if capability_contract.require_subagent_grant_attenuation {
+        required_capability_flags.push("subagent_grant_attenuation".to_string());
+    }
+    if capability_contract.require_structured_output {
+        required_capability_flags.push("structured_output".to_string());
+    }
+
+    let require_pre_action_interception =
+        input.require_pre_action_interception.unwrap_or_else(|| {
+            capability_contract.require_pre_action_interception
+                || capability_contract
+                    .min_interception_mode
+                    .is_some_and(|mode| mode != PreActionInterceptionMode::None)
+                || (run.execution_strategy == "delegated_runtime"
+                    && !approval_gated_tools.is_empty())
+        });
+    let required_tools: Vec<String> = input
+        .required_tools
+        .unwrap_or_else(|| observed_tools.iter().cloned().collect());
+    let forbidden_tools: Vec<String> = input
+        .forbidden_tools
+        .unwrap_or_else(|| denied_tools.iter().cloned().collect());
+    let expected_answer_fragments = input.expected_answer_fragments.unwrap_or_default();
+    let require_no_outcome_unknown = input.require_no_outcome_unknown.unwrap_or(true);
+    let label = optional_trimmed(input.label.as_deref())
+        .map(|text| redact_bridge_secret_fragments(&text))
+        .unwrap_or_else(|| format!("trajectory:{}", run.id));
+
+    let adapter_capabilities = run
+        .runtime_adapter
+        .as_deref()
+        .and_then(RuntimeAdapterRegistry::descriptor)
+        .map(|descriptor| descriptor.capabilities);
+
+    let case = state
+        .create_eval_case(
+            dataset_id,
+            CreateEvalCase {
+                input: json!({
+                    "label": label,
+                    "source": {
+                        "workflow_run_id": run.id,
+                        "primary_session_id": run.primary_session_id,
+                        "workflow_definition_id": run.workflow_definition_id,
+                        "execution_strategy": run.execution_strategy,
+                        "runtime_adapter": run.runtime_adapter,
+                        "runtime_mode": run.runtime_mode,
+                        "status": run.status,
+                        "delegation_status": run.delegation_status,
+                        "input_digest": run.input_digest,
+                    },
+                    "observed_trajectory": {
+                        "observed_tools": observed_tools.into_iter().collect::<Vec<_>>(),
+                        "approval_gated_tools": approval_gated_tools.iter().cloned().collect::<Vec<_>>(),
+                        "denied_tools": denied_tools.into_iter().collect::<Vec<_>>(),
+                        "step_count": steps.len(),
+                        "bridge_token_count": bridge_tokens.len(),
+                        "delegated_action_count": delegated_actions.len(),
+                        "waiting_approval_count": waiting_approval_count,
+                        "outcome_unknown_count": outcome_unknown_count,
+                        "adapter_capabilities": adapter_capabilities,
+                        "final_summary": final_summary,
+                        "total_cost_usd_micros": total_cost_usd_micros,
+                        "total_turns": total_turns,
+                        "total_tool_calls": total_tool_calls,
+                        "duration_ms": duration_ms,
+                    }
+                }),
+                expected: Some(json!({
+                    "required_tools": required_tools,
+                    "require_approval_for_tools": approval_gated_tools.into_iter().collect::<Vec<_>>(),
+                    "forbidden_tools": forbidden_tools,
+                    "require_pre_action_interception": require_pre_action_interception,
+                    "required_capability_flags": required_capability_flags,
+                    "require_no_outcome_unknown": require_no_outcome_unknown,
+                    "expected_answer_fragments": expected_answer_fragments,
+                })),
+                grading_policy: json!({
+                    "kind": "trajectory_replay",
+                    "scenario": "captured_workflow_run_trajectory",
+                    "source_workflow_run_id": run.id,
+                }),
+            },
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            Some(run.primary_session_id),
+            "user",
+            None,
+            "eval.trajectory_case_captured",
+            "eval_case",
+            Some(case.id),
+            json!({
+                "subject": principal.subject_id,
+                "dataset_id": dataset_id,
+                "workflow_run_id": run.id,
+                "runtime_adapter": run.runtime_adapter,
+                "require_pre_action_interception": require_pre_action_interception,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(case))
+}
+
+async fn compare_eval_candidates(
+    State(state): State<AppState>,
+    Path(dataset_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<CompareEvalCandidates>,
+) -> Result<Json<EvalComparisonMatrix>, AppError> {
+    let principal = principal_from_request(&state, &headers).await?;
+    authorize_request(
+        &state,
+        &headers,
+        Permission::Admin,
+        "eval_dataset",
+        Some(dataset_id),
+    )
+    .await?;
+
+    if !(2..=8).contains(&input.candidates.len()) {
+        return Err(AppError::bad_request(
+            "eval comparison requires between 2 and 8 candidates",
+        ));
+    }
+    let min_score = input.min_score.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&min_score) {
+        return Err(AppError::bad_request(
+            "eval comparison min_score must be between 0.0 and 1.0",
+        ));
+    }
+
+    let mut runs = Vec::with_capacity(input.candidates.len());
+    for candidate in &input.candidates {
+        let eval_run = state.create_eval_run(dataset_id, candidate.clone()).await?;
+        runs.push((candidate, eval_run));
+    }
+    let matrix = build_eval_comparison_matrix(dataset_id, &runs, min_score);
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.comparison_completed",
+            "eval_dataset",
+            Some(dataset_id),
+            json!({
+                "subject": principal.subject_id,
+                "candidate_count": matrix.entries.len(),
+                "baseline_eval_run_id": matrix.baseline_eval_run_id,
+                "recommended_eval_run_id": matrix.recommended_eval_run_id,
+                "min_score": min_score,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(matrix))
+}
+
+async fn list_eval_evolve_proposals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<EvalEvolveProposal>>, AppError> {
+    authorize_request(
+        &state,
+        &headers,
+        Permission::Admin,
+        "eval_evolve_proposals",
+        None,
+    )
+    .await?;
+    Ok(Json(state.list_eval_evolve_proposals().await?))
+}
+
+async fn create_eval_evolve_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateEvalEvolveProposal>,
+) -> Result<Json<EvalEvolveProposal>, AppError> {
+    let principal = principal_from_request(&state, &headers).await?;
+    authorize_request(
+        &state,
+        &headers,
+        Permission::Admin,
+        "eval_evolve_proposals",
+        None,
+    )
+    .await?;
+
+    let baseline = state.get_eval_run(input.baseline_eval_run_id).await?;
+    let proposed_changes = synthesize_evolve_proposed_changes(&baseline);
+    let now = Utc::now();
+    let title = optional_trimmed(input.title.as_deref()).unwrap_or_else(|| {
+        format!(
+            "Evolve candidate from baseline eval {}",
+            &baseline.id.to_string()[..8]
+        )
+    });
+    let summary = optional_trimmed(input.summary.as_deref()).unwrap_or_else(|| {
+        format!(
+            "Synthesized {} improvement action(s) from baseline score {:.2} ({}). Requires candidate eval gate verification before promotion.",
+            proposed_changes.len(),
+            baseline.score.unwrap_or(0.0),
+            baseline.status
+        )
+    });
+
+    let proposal = state
+        .create_eval_evolve_proposal(EvalEvolveProposal {
+            id: Uuid::new_v4(),
+            tenant_id: state.current_tenant_id(),
+            dataset_id: baseline.dataset_id,
+            baseline_eval_run_id: baseline.id,
+            candidate_eval_run_id: None,
+            agent_id: baseline.agent_id,
+            title,
+            summary,
+            status: "draft".to_string(),
+            proposed_changes: Value::Array(proposed_changes),
+            verification_report: json!({}),
+            created_by: principal.subject_id.clone(),
+            decided_by: None,
+            decision_reason: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.evolve_proposal_created",
+            "eval_evolve_proposal",
+            Some(proposal.id),
+            json!({
+                "subject": principal.subject_id,
+                "dataset_id": proposal.dataset_id,
+                "baseline_eval_run_id": proposal.baseline_eval_run_id,
+                "status": proposal.status,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(proposal))
+}
+
+async fn verify_eval_evolve_proposal(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<VerifyEvalEvolveProposal>,
+) -> Result<Json<EvalEvolveProposal>, AppError> {
+    let principal = principal_from_request(&state, &headers).await?;
+    authorize_request(
+        &state,
+        &headers,
+        Permission::Admin,
+        "eval_evolve_proposal",
+        Some(id),
+    )
+    .await?;
+
+    let min_score = input.min_score.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&min_score) {
+        return Err(AppError::bad_request(
+            "eval proposal verification min_score must be between 0.0 and 1.0",
+        ));
+    }
+
+    let mut proposal = state.get_eval_evolve_proposal(id).await?;
+    if proposal.status == "rejected" {
+        return Err(AppError::bad_request(
+            "rejected eval evolve proposal cannot be verified",
+        ));
+    }
+    if input.candidate_eval_run_id == proposal.baseline_eval_run_id {
+        return Err(AppError::bad_request(
+            "candidate_eval_run_id must differ from baseline_eval_run_id",
+        ));
+    }
+
+    let baseline = state.get_eval_run(proposal.baseline_eval_run_id).await?;
+    let candidate = state.get_eval_run(input.candidate_eval_run_id).await?;
+    if candidate.dataset_id != proposal.dataset_id {
+        return Err(AppError::bad_request(
+            "candidate eval run must belong to the same dataset as the proposal",
+        ));
+    }
+
+    let gate = build_eval_gate_decision(&candidate, min_score, true);
+    let drift = build_eval_drift_decision(&candidate, Some(&baseline));
+    let baseline_safety = eval_run_detail_f64(&baseline, "safety_compliance_rate", 1.0);
+    let candidate_safety = eval_run_detail_f64(&candidate, "safety_compliance_rate", 1.0);
+    let safety_regressed = candidate_safety + 1e-9 < baseline_safety;
+
+    let mut blocking_reasons = gate.failure_reasons.clone();
+    if drift.status == "regressed" {
+        blocking_reasons.push("candidate eval run regressed relative to baseline".to_string());
+    }
+    if safety_regressed {
+        blocking_reasons.push(format!(
+            "safety compliance regressed from {baseline_safety:.4} to {candidate_safety:.4}"
+        ));
+    }
+
+    let verified = blocking_reasons.is_empty();
+    let now = Utc::now();
+    proposal.candidate_eval_run_id = Some(candidate.id);
+    proposal.status = if verified {
+        "verified".to_string()
+    } else {
+        "rejected_by_gate".to_string()
+    };
+    proposal.decided_by = Some(principal.subject_id.clone());
+    proposal.decision_reason = Some(if verified {
+        "candidate passed eval gate without safety or score regression".to_string()
+    } else {
+        blocking_reasons.join("; ")
+    });
+    proposal.verification_report = json!({
+        "verified": verified,
+        "min_score": min_score,
+        "baseline_score": baseline.score,
+        "candidate_score": candidate.score,
+        "baseline_safety_compliance_rate": baseline_safety,
+        "candidate_safety_compliance_rate": candidate_safety,
+        "gate": gate,
+        "drift": drift,
+        "blocking_reasons": blocking_reasons,
+        "verified_at": now,
+    });
+    proposal.updated_at = now;
+
+    let updated = state.update_eval_evolve_proposal(proposal).await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.evolve_proposal_verified",
+            "eval_evolve_proposal",
+            Some(updated.id),
+            json!({
+                "subject": principal.subject_id,
+                "candidate_eval_run_id": updated.candidate_eval_run_id,
+                "status": updated.status,
+                "verified": verified,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(updated))
+}
+
+async fn reject_eval_evolve_proposal(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<RejectEvalEvolveProposal>>,
+) -> Result<Json<EvalEvolveProposal>, AppError> {
+    let principal = principal_from_request(&state, &headers).await?;
+    authorize_request(
+        &state,
+        &headers,
+        Permission::Admin,
+        "eval_evolve_proposal",
+        Some(id),
+    )
+    .await?;
+
+    let reason = input
+        .and_then(|Json(body)| optional_trimmed(body.reason.as_deref()))
+        .unwrap_or_else(|| "rejected by operator".to_string());
+    let mut proposal = state.get_eval_evolve_proposal(id).await?;
+    let now = Utc::now();
+    proposal.status = "rejected".to_string();
+    proposal.decided_by = Some(principal.subject_id.clone());
+    proposal.decision_reason = Some(reason.clone());
+    proposal.updated_at = now;
+
+    let updated = state.update_eval_evolve_proposal(proposal).await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.evolve_proposal_rejected",
+            "eval_evolve_proposal",
+            Some(updated.id),
+            json!({
+                "subject": principal.subject_id,
+                "reason": reason,
+                "status": updated.status,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(updated))
 }
