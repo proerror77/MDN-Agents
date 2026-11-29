@@ -275,9 +275,6 @@ gates=(
   scripts/remote-computer-evidence-gate.sh
   scripts/native-connector-production-readiness-gate.sh
   scripts/live-connector-production-semantics-gate.sh
-  scripts/ontology-engine-production-gate.sh
-  scripts/ontology-release-workflow-trigger-gate.sh
-  scripts/ontology-engine-readiness-gate.sh
   scripts/enterprise-security-admin-readiness-gate.sh
   scripts/enterprise-security-production-controls-gate.sh
   scripts/observability-collector-evidence-gate.sh
@@ -299,8 +296,6 @@ if [[ "$STATIC_ONLY" == "1" ]]; then
     scripts/production-deployment-safety-gate.sh \
     scripts/remote-computer-production-state-gate.sh \
     scripts/live-connector-production-semantics-gate.sh \
-    scripts/ontology-engine-production-gate.sh \
-    scripts/ontology-release-workflow-trigger-gate.sh \
     scripts/enterprise-security-production-controls-gate.sh \
     scripts/observability-ops-production-gate.sh \
     scripts/product-surfaces-production-gate.sh \
@@ -369,7 +364,7 @@ for gate in "${gates[@]}"; do
         ALLOW_BLOCKED=0 \
         "$gate"
       ;;
-    scripts/stage2-production-evidence-gate.sh|scripts/ontology-release-workflow-trigger-gate.sh|scripts/ontology-engine-readiness-gate.sh|scripts/enterprise-security-admin-readiness-gate.sh|scripts/observability-collector-evidence-gate.sh|scripts/remote-computer-evidence-gate.sh|scripts/native-connector-production-readiness-gate.sh)
+    scripts/stage2-production-evidence-gate.sh|scripts/enterprise-security-admin-readiness-gate.sh|scripts/observability-collector-evidence-gate.sh|scripts/remote-computer-evidence-gate.sh|scripts/native-connector-production-readiness-gate.sh)
       BASE_URL="$BASE_URL" EVIDENCE_DIR="$gate_dir" ALLOW_BLOCKED=0 "$gate"
       ;;
     scripts/live-connector-production-semantics-gate.sh)

@@ -27,7 +27,7 @@ steps:
   - agent: platform-analyzer
     handoff_intent: classify-after-sales-risk
     task: classify return risk, missing evidence, and approval gates
-    required_profiles: [store, ontology-seed]
+    required_profiles: [store]
     required_schemas: [after-sales-triage]
     skills: [tiktok-shop-after-sales-triage]
     observability:

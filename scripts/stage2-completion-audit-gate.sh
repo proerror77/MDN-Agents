@@ -199,12 +199,6 @@ required_evidence_artifacts_for_requirement() {
     runtime-production-recovery)
       echo "$SOURCE_EVIDENCE_DIR/runtime-production-recovery-evidence.json"
       ;;
-    ontology-engine-production)
-      echo "$SOURCE_EVIDENCE_DIR/ontology-engine-production/summary.json"
-      ;;
-    ontology-release-workflow-trigger)
-      echo "$SOURCE_EVIDENCE_DIR/ontology-release-workflow-trigger/summary.json"
-      ;;
   esac
 }
 
@@ -1227,65 +1221,6 @@ artifact_contract_issue() {
       printf 'provider rollout lacks audit id or timestamp'
       return 0
     fi
-  fi
-
-  if [[ "$req_id" == "ontology-release-workflow-trigger" && "$artifact" == */ontology-release-workflow-trigger/summary.json ]]; then
-    jq -e '
-      .status == "ready"
-      and (.evidence_class // .required_evidence_class // "") == "customer_grade"
-      and ((.target.environment // "") == "production")
-      and ((.target.id // .target.deployment_id // .target.cluster_id // "") | length > 0)
-      and ((.audit_id // .audit_log_id // .trace_id // .run_id // "") | length > 0)
-      and ((.checked_at // .validated_at // .completed_at // .timestamp // "") | length > 0)
-      and ((.support_owner // .workflow_owner // .oncall_owner // "") | length > 0)
-      and ((.evidence_archive.immutable // .archive.immutable // false) == true)
-      and ((.evidence_archive.uri // .archive.uri // "") | length > 0)
-      and ((.evidence_archive.digest // .archive.digest // "") | length > 0)
-      and ((.evidence_archive.retention_policy // .archive.retention_policy // "") | length > 0)
-      and ((.domain_scope // "") | length > 0)
-      and ((.workflow_definition_id // "") | length > 0)
-      and ((.workflow_run_id // "") | length > 0)
-      and ((.ontology_release_id // "") | length > 0)
-      and (.checks.release_promoted == true)
-      and (.checks.workflow_trigger_reported == true)
-      and (.checks.workflow_run_queued == true)
-      and (.checks.audit_log_recorded == true)
-      and (.checks.scheduler_drain_exposed == true)
-      and (.checks.readiness_reflected == true)
-    ' "$artifact" >/dev/null || {
-      printf 'ontology release workflow trigger summary is incomplete'
-      return 0
-    }
-  fi
-
-  if [[ "$req_id" == "ontology-engine-production" && "$artifact" == */ontology-engine-production/summary.json ]]; then
-    jq -e '
-      .status == "ready"
-      and (.evidence_class // .required_evidence_class // "") == "customer_grade"
-      and ((.target.environment // "") == "production")
-      and ((.target.id // .target.deployment_id // .target.cluster_id // "") | length > 0)
-      and ((.registry.version // .registry_version // "") | length > 0)
-      and ((.audit_id // .audit_log_id // .trace_id // .run_id // "") | length > 0)
-      and ((.support_owner // .ontology_owner // .oncall_owner // "") | length > 0)
-      and ((.evidence_archive.immutable // .archive.immutable // false) == true)
-      and ((.evidence_archive.uri // .archive.uri // "") | length > 0)
-      and ((.evidence_archive.digest // .archive.digest // "") | length > 0)
-      and (.migrations.migration_policy_present == true)
-      and (.migrations.rollback_tested == true)
-      and (.relation_constraints.enforced_before_policy == true)
-      and (.conflict_trust.contradiction_blocks_high_risk == true)
-      and (.conflict_trust.stale_fact_blocks_high_risk == true)
-      and (.conflict_trust.trust_downgrade_blocks_high_risk == true)
-      and (.builder_approvals.approved_changes_audited == true)
-      and (.context_packets.source_refs_rendered == true)
-      and (.context_packets.ontology_version_rendered == true)
-      and (.context_packets.relation_expansion_rendered == true)
-      and (.context_packets.trust_freshness_gates_enforced == true)
-      and (.runtime_enforcement.policy_precheck_uses_constraints == true)
-    ' "$artifact" >/dev/null || {
-      printf 'ontology engine production summary is incomplete'
-      return 0
-    }
   fi
 
   if [[ "$req_id" == "provider-rollout" && "$artifact_name" == "provider-production-rollback-evidence.json" ]]; then

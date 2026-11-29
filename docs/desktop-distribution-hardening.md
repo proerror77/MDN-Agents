@@ -1,6 +1,6 @@
 # Desktop Distribution Hardening
 
-MandoForge Desktop is an operator shell for an API-backed control plane. It does not own governance, approval, audit, connector readiness, ontology promotion, or enterprise completion truth.
+MandoForge Desktop is an operator shell for an API-backed control plane. It does not own governance, approval, audit, connector readiness, or enterprise completion truth.
 
 ## Current Contract
 
@@ -19,7 +19,7 @@ The Tauri bundle metadata exists, but `bundle.active` remains false. Before dist
 - A signed updater feed with public key, release metadata, rollback notes, and verification logs.
 - Packaged WebView CSP review.
 - Packaged notification permission evidence on each supported OS.
-- Customer-grade runtime, connector, ontology, WorkflowPack lifecycle, and deployment evidence as defined in `docs/enterprise-product-completion-contract.md`.
+- Customer-grade runtime, connector, WorkflowPack lifecycle, and deployment evidence as defined in `docs/enterprise-product-completion-contract.md`.
 
 ## Autostart Policy
 

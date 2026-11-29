@@ -128,7 +128,6 @@ ops_issue() {
     and ((.versions.visible // []) | index("deployment") != null)
     and ((.versions.visible // []) | index("migration") != null)
     and ((.versions.visible // []) | index("workflow_pack") != null)
-    and ((.versions.visible // []) | index("ontology") != null)
     and ((.versions.visible // []) | index("connector") != null)
     and (.incident_timeline.status // "unknown" | ready)
     and (.incident_timeline.audit_captured == true)

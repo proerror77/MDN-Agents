@@ -48,9 +48,6 @@ steps:
     required_profiles:
       - store
       - connector-account
-      - ontology-seed
-    required_schemas:
-      - ontology-seed
     skills:
       - taobao-connector-readiness
     observability:

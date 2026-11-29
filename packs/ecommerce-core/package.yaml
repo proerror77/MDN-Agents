@@ -1,9 +1,9 @@
 schema_version: workflowpack.mandoforge.dev/v1
 kind: DomainPack
 id: ecommerce-core
-name: Ecommerce Core Ontology Pack
+name: Ecommerce Core Pack
 version: 0.1.0
-description: Shared ecommerce ontology and connector-readiness template for marketplace workflow packs.
+description: Shared ecommerce semantic and connector-readiness template for marketplace workflow packs.
 semantic_scopes:
   domain_scope: ecommerce
   workflow_scope: core
@@ -11,7 +11,6 @@ semantic_scopes:
   pack_id: ecommerce-core
 capabilities:
   - ecommerce-core-readiness
-  - ecommerce-core-ontology
 profiles:
   - id: default
     path: profiles/default.md
@@ -27,9 +26,6 @@ profiles:
     required: true
   - id: connector-map
     path: profiles/connector_map.yaml
-    required: true
-  - id: ontology-seed
-    path: profiles/ontology_seed.yaml
     required: true
 skills:
   - id: ecommerce-core-readiness
@@ -47,14 +43,14 @@ agents:
       read:
         - connector.read
     handoffs:
-      - target_agent: ontology-analyzer
+      - target_agent: readiness-analyzer
         intents:
           - classify-connector-readiness
         risk_level: medium
         approval_required: false
         schema: schemas/handoff.schema.json
-  - id: ontology-analyzer
-    path: agents/ontology-analyzer.agent.yaml
+  - id: readiness-analyzer
+    path: agents/readiness-analyzer.agent.yaml
     role: analyzer
     tool_scope:
       read:
@@ -116,9 +112,6 @@ schemas:
   - id: connector-map
     path: schemas/connector_map.schema.json
     required: true
-  - id: ontology-seed
-    path: schemas/ontology_seed.schema.json
-    required: true
   - id: connector-readiness-report
     path: schemas/connector_readiness_report.schema.json
     required: true
@@ -139,7 +132,7 @@ release_gates:
   - id: pack-regression
     gate_type: eval
     required: true
-  - id: ontology-contract
+  - id: readiness-contract
     gate_type: audit
     required: true
 onboarding:
@@ -148,7 +141,6 @@ onboarding:
     - store
     - connector-account
     - connector-map
-    - ontology-seed
   profile_schemas:
     - id: store-profile
       path: schemas/store_profile.schema.json
@@ -158,8 +150,5 @@ onboarding:
       required: true
     - id: connector-map
       path: schemas/connector_map.schema.json
-      required: true
-    - id: ontology-seed
-      path: schemas/ontology_seed.schema.json
       required: true
   eval: ecommerce-core-regression

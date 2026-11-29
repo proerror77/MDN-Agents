@@ -1194,8 +1194,8 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
             )
             && archive_verifier
                 .contains("enterprise-product-completion-contract-gate/checklist.json")
-            && archive_verifier.contains("lane_count // 0) == 9")
-            && archive_verifier.contains("lane_results // []) | length == 10")
+            && archive_verifier.contains("lane_count // 0) == 8")
+            && archive_verifier.contains("lane_results // []) | length == 8")
             && archive_verifier.contains("relative_artifact_path_safe()")
             && archive_verifier.contains("enterprise_checklist_summary_paths_exist()")
             && archive_verifier.contains("enterprise-archive-metadata-negative")

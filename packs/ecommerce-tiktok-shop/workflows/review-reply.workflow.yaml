@@ -27,7 +27,7 @@ steps:
   - agent: platform-analyzer
     handoff_intent: classify-review-voc
     task: classify review sentiment, risk, and content constraints
-    required_profiles: [store, ontology-seed]
+    required_profiles: [store]
     required_schemas: [review-reply-draft]
     skills: [tiktok-shop-review-reply]
     observability:
