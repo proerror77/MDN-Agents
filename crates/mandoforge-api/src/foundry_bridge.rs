@@ -198,7 +198,7 @@ struct ProjectedFoundryObject {
     source_uri: String,
 }
 
-fn validate_foundry_bounded_text(
+pub(crate) fn validate_foundry_bounded_text(
     raw: &str,
     label: &str,
     max_len: usize,
@@ -217,7 +217,7 @@ fn validate_foundry_bounded_text(
     Ok(trimmed.to_string())
 }
 
-fn validate_foundry_ontology_name(raw: &str, label: &str) -> Result<String, AppError> {
+pub(crate) fn validate_foundry_ontology_name(raw: &str, label: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty()
@@ -232,7 +232,7 @@ fn validate_foundry_ontology_name(raw: &str, label: &str) -> Result<String, AppE
     Ok(trimmed.to_string())
 }
 
-fn validate_foundry_policy_name(raw: &str) -> Result<String, AppError> {
+pub(crate) fn validate_foundry_policy_name(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty()
@@ -265,7 +265,7 @@ fn truncate_clean_text(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn validate_governed_foundry_server(
+pub(crate) fn validate_governed_foundry_server(
     server: &McpServerRecord,
     required_tool: &str,
 ) -> Result<StreamableHttpMcpServerConfig, AppError> {

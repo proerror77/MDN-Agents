@@ -9,16 +9,16 @@ use crate::{
     AgentTeammate, AgentVersion, Approval, ApprovalCommitToken, ApprovalEscalationRule,
     ApprovalGroup, ApprovalNotificationChannelPolicy, Artifact, AuditLog, CodexAppServerRun,
     ContextPacket, CostAlertRoute, Environment, EvalCase, EvalDataset, EvalEvolveProposal, EvalRun,
-    ManagerAgentPlan, McpServerRecord, Membership, MemoryWritebackCandidate, Organization,
-    PolicyRevision, Project, ProjectGitHubBinding, ProviderAccess, ProviderRecord, RemoteComputer,
-    RemoteComputerAttachment, RemoteComputerJobAssignment, RemoteComputerLease,
-    RemoteComputerSidecarHeartbeat, RemoteComputerStateLock, RuntimeBridgeToken,
-    RuntimeDelegatedAction, SecretRecord, SemanticLink, SemanticObject, SemanticSource, Session,
-    SessionEvent, SessionLoopJob, SessionThread, Squad, SquadMember, TaskGrant, Team,
-    TenantInvitation, ToolCall, UsageRollup, WorkItem, WorkItemActivityEntry, WorkItemAssignment,
-    WorkItemReview, WorkflowDefinition, WorkflowPackBinding, WorkflowPackInstallation,
-    WorkflowPackProfileAsset, WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun,
-    WorkflowTransition,
+    FoundryOntologyDependency, ManagerAgentPlan, McpServerRecord, Membership,
+    MemoryWritebackCandidate, Organization, PolicyRevision, Project, ProjectGitHubBinding,
+    ProviderAccess, ProviderRecord, RemoteComputer, RemoteComputerAttachment,
+    RemoteComputerJobAssignment, RemoteComputerLease, RemoteComputerSidecarHeartbeat,
+    RemoteComputerStateLock, RuntimeBridgeToken, RuntimeDelegatedAction, SecretRecord,
+    SemanticLink, SemanticObject, SemanticSource, Session, SessionEvent, SessionLoopJob,
+    SessionThread, Squad, SquadMember, TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup,
+    WorkItem, WorkItemActivityEntry, WorkItemAssignment, WorkItemReview, WorkflowDefinition,
+    WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
+    WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun, WorkflowTransition,
 };
 
 #[derive(Default)]
@@ -91,6 +91,7 @@ pub(crate) struct MemoryStore {
     pub(crate) project_github_bindings: HashMap<Uuid, ProjectGitHubBinding>,
     pub(crate) runtime_bridge_tokens: HashMap<Uuid, RuntimeBridgeToken>,
     pub(crate) runtime_delegated_actions: HashMap<Uuid, RuntimeDelegatedAction>,
+    pub(crate) foundry_ontology_dependencies: HashMap<Uuid, FoundryOntologyDependency>,
 }
 
 #[derive(Clone)]
