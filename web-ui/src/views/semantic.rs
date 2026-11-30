@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::api::{
-    McpServerHealthInfo, McpServerInfo, OrganizationInfo, RenderedExecutionContext,
+    LoadStatus, McpServerHealthInfo, McpServerInfo, OrganizationInfo, RenderedExecutionContext,
     SemanticGraphSnapshot, SemanticObject, SemanticSourceInfo, SyncFoundryResultInfo, TeamInfo,
     api_get, api_patch, api_post, build_streamable_http_mcp_create_body, build_sync_foundry_body,
     parse_tool_allowlist_csv,
@@ -129,12 +129,71 @@ fn is_auth_denied_error(error: Option<&str>) -> bool {
     error.is_some_and(|msg| msg.starts_with("401:") || msg.starts_with("403:"))
 }
 
+fn active_mcp_sources(sources: &[SemanticSourceInfo]) -> Vec<SemanticSourceInfo> {
+    sources
+        .iter()
+        .filter(|s| s.source_type == "mcp_source" && s.status != "archived")
+        .cloned()
+        .collect()
+}
+
+fn resolve_sync_foundry_server_override(
+    source: &SemanticSourceInfo,
+    fallback_override: &str,
+) -> (Option<String>, String) {
+    let bound = source
+        .metadata
+        .get("mcp_server_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    if bound.is_some() {
+        (bound, String::new())
+    } else {
+        (None, fallback_override.trim().to_string())
+    }
+}
+
+fn upsert_server_in_list(list: &[McpServerInfo], updated: McpServerInfo) -> Vec<McpServerInfo> {
+    let mut next = list.to_vec();
+    if let Some(existing) = next.iter_mut().find(|srv| srv.id == updated.id) {
+        *existing = updated;
+    } else {
+        next.insert(0, updated);
+    }
+    next
+}
+
+fn upsert_source_in_list(
+    list: &[SemanticSourceInfo],
+    updated: SemanticSourceInfo,
+) -> Vec<SemanticSourceInfo> {
+    let mut next = list.to_vec();
+    if let Some(existing) = next.iter_mut().find(|src| src.id == updated.id) {
+        *existing = updated;
+    } else {
+        next.insert(0, updated);
+    }
+    next
+}
+
 #[component]
 fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
     let lang = props.lang;
-    let orgs = crate::use_polling::<Vec<OrganizationInfo>>("/api/organizations", 20_000, true);
-    let semantic_sources =
-        crate::use_polling::<Vec<SemanticSourceInfo>>("/api/semantic-sources", 12_000, true);
+    let mcp_polling_enabled = use_state(|| true);
+    let sources_polling_enabled = use_state(|| true);
+
+    let orgs = crate::use_polling::<Vec<OrganizationInfo>>(
+        "/api/organizations",
+        20_000,
+        *mcp_polling_enabled,
+    );
+    let semantic_sources = crate::use_polling::<Vec<SemanticSourceInfo>>(
+        "/api/semantic-sources",
+        12_000,
+        *sources_polling_enabled,
+    );
 
     let selected_org_id = use_state(String::new);
     let effective_org_id =
@@ -152,7 +211,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
     let teams = crate::use_polling_dynamic::<Vec<TeamInfo>>(
         teams_path,
         20_000,
-        !effective_org_id.is_empty(),
+        *mcp_polling_enabled && !effective_org_id.is_empty(),
     );
 
     let selected_team_id = use_state(String::new);
@@ -171,21 +230,84 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
     let servers = crate::use_polling_dynamic::<Vec<McpServerInfo>>(
         servers_path,
         12_000,
-        !effective_team_id.is_empty(),
+        *mcp_polling_enabled && !effective_team_id.is_empty(),
     );
 
-    // Local optimistic readback overlays populated ONLY after API confirmation.
-    let local_servers = use_state(BTreeMap::<String, McpServerInfo>::new);
+    {
+        let mcp_polling_enabled = mcp_polling_enabled.clone();
+        let mcp_auth_denied = is_auth_denied_error(orgs.error.as_deref())
+            || is_auth_denied_error(teams.error.as_deref())
+            || is_auth_denied_error(servers.error.as_deref());
+        use_effect_with(mcp_auth_denied, move |denied| {
+            if *denied && *mcp_polling_enabled {
+                mcp_polling_enabled.set(false);
+            }
+            || ()
+        });
+    }
+    {
+        let sources_polling_enabled = sources_polling_enabled.clone();
+        let sources_auth_denied = is_auth_denied_error(semantic_sources.error.as_deref());
+        use_effect_with(sources_auth_denied, move |denied| {
+            if *denied && *sources_polling_enabled {
+                sources_polling_enabled.set(false);
+            }
+            || ()
+        });
+    }
+
+    // Timestamped authoritative readbacks populated ONLY after API confirmation and cleared on newer polls.
+    let fresh_servers = use_state(|| None::<(f64, String, Vec<McpServerInfo>)>);
     let server_health_map = use_state(BTreeMap::<String, McpServerHealthInfo>::new);
     let allowlist_drafts = use_state(BTreeMap::<String, String>::new);
-    let local_sources = use_state(BTreeMap::<String, SemanticSourceInfo>::new);
+    let fresh_sources = use_state(|| None::<(f64, Vec<SemanticSourceInfo>)>);
     let last_sync_receipt = use_state(|| None::<SyncFoundryResultInfo>);
+
+    {
+        let fresh_servers = fresh_servers.clone();
+        use_effect_with(
+            (
+                effective_team_id.clone(),
+                servers.status,
+                servers.updated_at_ms.to_bits(),
+            ),
+            move |(team_id, status, ts_bits)| {
+                let updated_at_ms = f64::from_bits(*ts_bits);
+                if let Some((ts, stored_team_id, _)) = fresh_servers.as_ref()
+                    && (stored_team_id != team_id
+                        || (*status == LoadStatus::Ready && updated_at_ms > *ts))
+                {
+                    fresh_servers.set(None);
+                }
+                || ()
+            },
+        );
+    }
+    {
+        let fresh_sources = fresh_sources.clone();
+        use_effect_with(
+            (
+                semantic_sources.status,
+                semantic_sources.updated_at_ms.to_bits(),
+            ),
+            move |(status, ts_bits)| {
+                let updated_at_ms = f64::from_bits(*ts_bits);
+                if *status == LoadStatus::Ready
+                    && let Some((ts, _)) = fresh_sources.as_ref()
+                    && updated_at_ms > *ts
+                {
+                    fresh_sources.set(None);
+                }
+                || ()
+            },
+        );
+    }
 
     // Create streamable_http MCP server form state
     let mcp_name = use_state(|| "mdn-foundry-crm".to_string());
     let mcp_endpoint = use_state(String::new);
     let mcp_health_url = use_state(String::new);
-    let mcp_auth_secret_ref = use_state(|| "vault:mcp/mdn-foundry#bearer_token".to_string());
+    let mcp_auth_secret_ref = use_state(String::new);
     let mcp_discovery_mode = use_state(|| "read_only".to_string());
     let mcp_pinned_ontology = use_state(|| "MDNCompany".to_string());
     let mcp_pinned_org = use_state(String::new);
@@ -200,6 +322,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
     let source_domain_scope = use_state(|| "crm".to_string());
     let source_mcp_server_id = use_state(String::new);
     let selected_source_id = use_state(String::new);
+    let sync_override_server_id = use_state(String::new);
     let sync_object_type = use_state(|| "Opportunity".to_string());
     let sync_title_prop = use_state(|| "name".to_string());
     let sync_summary_prop = use_state(|| "nextAction".to_string());
@@ -208,37 +331,20 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
     let sync_busy = use_state(|| false);
     let sync_pending = use_mut_ref(|| false);
 
-    // Merge server list (polled + API-confirmed updates for current team).
-    let visible_servers: Vec<McpServerInfo> = {
-        let mut by_id: BTreeMap<String, McpServerInfo> = servers
-            .data
-            .iter()
-            .cloned()
-            .map(|s| (s.id.clone(), s))
-            .collect();
-        for (id, srv) in local_servers.iter() {
-            if srv.team_id == effective_team_id {
-                by_id.insert(id.clone(), srv.clone());
-            }
-        }
-        by_id.into_values().collect()
-    };
+    let servers_fresh_for_team = fresh_servers
+        .as_ref()
+        .filter(|(_, team_id, _)| team_id == &effective_team_id)
+        .map(|(_, _, list)| list.clone());
+    let servers_ready = servers_fresh_for_team.is_some() || servers.status == LoadStatus::Ready;
+    let visible_servers: Vec<McpServerInfo> =
+        servers_fresh_for_team.unwrap_or_else(|| servers.data.clone());
 
-    let visible_mcp_sources: Vec<SemanticSourceInfo> = {
-        let mut by_id: BTreeMap<String, SemanticSourceInfo> = semantic_sources
-            .data
-            .iter()
-            .filter(|s| s.source_type == "mcp_source")
-            .cloned()
-            .map(|s| (s.id.clone(), s))
-            .collect();
-        for (id, src) in local_sources.iter() {
-            if src.source_type == "mcp_source" {
-                by_id.insert(id.clone(), src.clone());
-            }
-        }
-        by_id.into_values().collect()
-    };
+    let sources_ready = fresh_sources.is_some() || semantic_sources.status == LoadStatus::Ready;
+    let raw_sources: Vec<SemanticSourceInfo> = fresh_sources
+        .as_ref()
+        .map(|(_, list)| list.clone())
+        .unwrap_or_else(|| semantic_sources.data.clone());
+    let visible_mcp_sources = active_mcp_sources(&raw_sources);
 
     let effective_source_server_id = if !source_mcp_server_id.is_empty()
         && visible_servers
@@ -253,21 +359,49 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
             .unwrap_or_default()
     };
 
-    let effective_sync_source_id = if !selected_source_id.is_empty()
-        && visible_mcp_sources
+    let effective_sync_override_server_id = if !sync_override_server_id.is_empty()
+        && visible_servers
             .iter()
-            .any(|s| s.id == *selected_source_id)
+            .any(|s| s.id == *sync_override_server_id)
     {
-        (*selected_source_id).clone()
+        (*sync_override_server_id).clone()
     } else {
-        visible_mcp_sources
+        visible_servers
             .first()
             .map(|s| s.id.clone())
             .unwrap_or_default()
     };
 
+    let effective_sync_source = if !selected_source_id.is_empty() {
+        visible_mcp_sources
+            .iter()
+            .find(|s| s.id == *selected_source_id)
+            .or_else(|| visible_mcp_sources.first())
+            .cloned()
+    } else {
+        visible_mcp_sources.first().cloned()
+    };
+    let effective_sync_source_id = effective_sync_source
+        .as_ref()
+        .map(|s| s.id.clone())
+        .unwrap_or_default();
+    let (selected_source_bound_server_id, resolved_sync_server_override) = effective_sync_source
+        .as_ref()
+        .map(|src| resolve_sync_foundry_server_override(src, &effective_sync_override_server_id))
+        .unwrap_or_else(|| (None, effective_sync_override_server_id.clone()));
+
+    let on_retry_mcp_auth = {
+        let mcp_polling_enabled = mcp_polling_enabled.clone();
+        Callback::from(move |_| mcp_polling_enabled.set(true))
+    };
+    let on_retry_sources_auth = {
+        let sources_polling_enabled = sources_polling_enabled.clone();
+        Callback::from(move |_| sources_polling_enabled.set(true))
+    };
+
     let on_create_mcp = {
         let effective_team_id = effective_team_id.clone();
+        let visible_servers = visible_servers.clone();
         let mcp_name = mcp_name.clone();
         let mcp_endpoint = mcp_endpoint.clone();
         let mcp_health_url = mcp_health_url.clone();
@@ -279,7 +413,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
         let mcp_feedback = mcp_feedback.clone();
         let mcp_busy = mcp_busy.clone();
         let mcp_pending = mcp_pending.clone();
-        let local_servers = local_servers.clone();
+        let fresh_servers = fresh_servers.clone();
         Callback::from(move |_| {
             if *mcp_pending.borrow() {
                 return;
@@ -317,10 +451,12 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                 .to_string(),
             );
             let path = "/api/teams/{id}/mcp-servers".replace("{id}", &effective_team_id);
+            let team_id = effective_team_id.clone();
+            let fallback_list = visible_servers.clone();
             let mcp_feedback = mcp_feedback.clone();
             let mcp_busy = mcp_busy.clone();
             let mcp_pending = mcp_pending.clone();
-            let local_servers = local_servers.clone();
+            let fresh_servers = fresh_servers.clone();
             spawn_local(async move {
                 match api_post::<McpServerInfo, _>(&path, &body).await {
                     Ok(created) => {
@@ -330,9 +466,10 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             created.name,
                             short_id(&created.id)
                         ));
-                        let mut next = (*local_servers).clone();
-                        next.insert(created.id.clone(), created);
-                        local_servers.set(next);
+                        let refreshed = api_get::<Vec<McpServerInfo>>(&path)
+                            .await
+                            .unwrap_or_else(|_| upsert_server_in_list(&fallback_list, created));
+                        fresh_servers.set(Some((crate::api::now_ms(), team_id, refreshed)));
                     }
                     Err(error) => mcp_feedback.set(format!(
                         "{} {error}",
@@ -348,13 +485,14 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
     let on_create_source = {
         let effective_team_id = effective_team_id.clone();
         let effective_source_server_id = effective_source_server_id.clone();
+        let raw_sources = raw_sources.clone();
         let source_display_name = source_display_name.clone();
         let source_uri = source_uri.clone();
         let source_domain_scope = source_domain_scope.clone();
         let sync_feedback = sync_feedback.clone();
         let sync_busy = sync_busy.clone();
         let sync_pending = sync_pending.clone();
-        let local_sources = local_sources.clone();
+        let fresh_sources = fresh_sources.clone();
         let selected_source_id = selected_source_id.clone();
         Callback::from(move |_| {
             if *sync_pending.borrow() {
@@ -405,10 +543,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                 lang.text("Creating MCP semantic source…", "正在创建 MCP 语义来源…")
                     .to_string(),
             );
+            let fallback_sources = raw_sources.clone();
             let sync_feedback = sync_feedback.clone();
             let sync_busy = sync_busy.clone();
             let sync_pending = sync_pending.clone();
-            let local_sources = local_sources.clone();
+            let fresh_sources = fresh_sources.clone();
             let selected_source_id = selected_source_id.clone();
             spawn_local(async move {
                 match api_post::<SemanticSourceInfo, _>("/api/semantic-sources", &body).await {
@@ -420,9 +559,10 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             short_id(&created.id)
                         ));
                         selected_source_id.set(created.id.clone());
-                        let mut next = (*local_sources).clone();
-                        next.insert(created.id.clone(), created);
-                        local_sources.set(next);
+                        let refreshed = api_get::<Vec<SemanticSourceInfo>>("/api/semantic-sources")
+                            .await
+                            .unwrap_or_else(|_| upsert_source_in_list(&fallback_sources, created));
+                        fresh_sources.set(Some((crate::api::now_ms(), refreshed)));
                     }
                     Err(error) => sync_feedback.set(format!(
                         "{} {error}",
@@ -437,7 +577,9 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
 
     let on_sync_foundry = {
         let effective_sync_source_id = effective_sync_source_id.clone();
-        let effective_source_server_id = effective_source_server_id.clone();
+        let selected_source_bound_server_id = selected_source_bound_server_id.clone();
+        let resolved_sync_server_override = resolved_sync_server_override.clone();
+        let raw_sources = raw_sources.clone();
         let sync_object_type = sync_object_type.clone();
         let sync_title_prop = sync_title_prop.clone();
         let sync_summary_prop = sync_summary_prop.clone();
@@ -445,7 +587,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
         let sync_feedback = sync_feedback.clone();
         let sync_busy = sync_busy.clone();
         let sync_pending = sync_pending.clone();
-        let local_sources = local_sources.clone();
+        let fresh_sources = fresh_sources.clone();
         let last_sync_receipt = last_sync_receipt.clone();
         Callback::from(move |_| {
             if *sync_pending.borrow() {
@@ -461,8 +603,20 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                 );
                 return;
             }
+            if selected_source_bound_server_id.is_none()
+                && resolved_sync_server_override.trim().is_empty()
+            {
+                sync_feedback.set(
+                    lang.text(
+                        "Select an MCP server override for this unbound semantic source.",
+                        "该语义来源未绑定 MCP 服务器，请先选择要使用的 MCP 服务器。",
+                    )
+                    .to_string(),
+                );
+                return;
+            }
             let body = match build_sync_foundry_body(
-                &effective_source_server_id,
+                &resolved_sync_server_override,
                 &sync_object_type,
                 &sync_title_prop,
                 &sync_summary_prop,
@@ -485,10 +639,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
             );
             let path = "/api/semantic-sources/{id}/sync-foundry"
                 .replace("{id}", &effective_sync_source_id);
+            let fallback_sources = raw_sources.clone();
             let sync_feedback = sync_feedback.clone();
             let sync_busy = sync_busy.clone();
             let sync_pending = sync_pending.clone();
-            let local_sources = local_sources.clone();
+            let fresh_sources = fresh_sources.clone();
             let last_sync_receipt = last_sync_receipt.clone();
             spawn_local(async move {
                 match api_post::<SyncFoundryResultInfo, _>(&path, &body).await {
@@ -502,9 +657,12 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             receipt.marked_stale_count,
                             receipt.pages_fetched,
                         ));
-                        let mut next = (*local_sources).clone();
-                        next.insert(receipt.source.id.clone(), receipt.source.clone());
-                        local_sources.set(next);
+                        let refreshed = api_get::<Vec<SemanticSourceInfo>>("/api/semantic-sources")
+                            .await
+                            .unwrap_or_else(|_| {
+                                upsert_source_in_list(&fallback_sources, receipt.source.clone())
+                            });
+                        fresh_sources.set(Some((crate::api::now_ms(), refreshed)));
                         last_sync_receipt.set(Some(receipt));
                     }
                     Err(error) => sync_feedback.set(format!(
@@ -518,33 +676,69 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
         })
     };
 
-    let admin_restricted = is_auth_denied_error(orgs.error.as_deref())
+    let admin_restricted = !*mcp_polling_enabled
+        || is_auth_denied_error(orgs.error.as_deref())
+        || is_auth_denied_error(teams.error.as_deref())
         || is_auth_denied_error(servers.error.as_deref());
+    let mcp_non_auth_error = if !admin_restricted {
+        orgs.error
+            .clone()
+            .or_else(|| teams.error.clone())
+            .or_else(|| servers.error.clone())
+    } else {
+        None
+    };
+
+    let sources_restricted =
+        !*sources_polling_enabled || is_auth_denied_error(semantic_sources.error.as_deref());
+    let sources_non_auth_error = if !sources_restricted {
+        semantic_sources.error.clone()
+    } else {
+        None
+    };
 
     html! {
         <div class="page-grid semantic-debug-grid">
             <Panel title={lang.text("External Ontology / MDN Foundry MCP Servers", "外部本体 / MDN Foundry MCP 服务器")}>
                 if admin_restricted {
-                    <p class="empty">{ lang.text(
-                        "Admin authorization is required to inspect or register team MCP servers. Configure an admin token in Settings if needed.",
-                        "查看或注册团队 MCP 服务器需要管理员权限；如需操作请在系统设置中配置管理员令牌。"
-                    ) }</p>
+                    <div class="form-stack">
+                        <p class="empty">{ lang.text(
+                            "Admin authorization is required to inspect or register team MCP servers. Configure an admin token in Settings if needed.",
+                            "查看或注册团队 MCP 服务器需要管理员权限；如需操作请在系统设置中配置管理员令牌。"
+                        ) }</p>
+                        <button class="secondary" onclick={on_retry_mcp_auth}>
+                            { lang.text("Retry", "重试") }
+                        </button>
+                    </div>
                 } else {
                     <div class="form-stack">
+                        if let Some(error) = mcp_non_auth_error.as_ref() {
+                            <p role="alert">{ format!(
+                                "{} {error}",
+                                lang.text("MCP server readback error:", "MCP 服务器读取失败：")
+                            ) }</p>
+                        }
                         <div class="row-actions">
                             <select
                                 aria-label={lang.text("Organization", "组织")}
                                 value={effective_org_id.clone()}
+                                disabled={*mcp_busy}
                                 onchange={{
                                     let selected_org_id = selected_org_id.clone();
+                                    let selected_team_id = selected_team_id.clone();
+                                    let mcp_feedback = mcp_feedback.clone();
                                     Callback::from(move |e: Event| {
                                         if let Some(el) = e.target_dyn_into::<HtmlSelectElement>() {
                                             selected_org_id.set(el.value());
+                                            selected_team_id.set(String::new());
+                                            mcp_feedback.set(String::new());
                                         }
                                     })
                                 }}
                             >
-                                if orgs.data.is_empty() {
+                                if orgs.status != LoadStatus::Ready && orgs.data.is_empty() {
+                                    <option value="">{ lang.text("Loading organizations…", "正在加载组织…") }</option>
+                                } else if orgs.data.is_empty() {
                                     <option value="">{ lang.text("No organizations", "暂无组织") }</option>
                                 } else {
                                     { for orgs.data.iter().map(|org| html! {
@@ -557,16 +751,21 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             <select
                                 aria-label={lang.text("Team", "团队")}
                                 value={effective_team_id.clone()}
+                                disabled={*mcp_busy}
                                 onchange={{
                                     let selected_team_id = selected_team_id.clone();
+                                    let mcp_feedback = mcp_feedback.clone();
                                     Callback::from(move |e: Event| {
                                         if let Some(el) = e.target_dyn_into::<HtmlSelectElement>() {
                                             selected_team_id.set(el.value());
+                                            mcp_feedback.set(String::new());
                                         }
                                     })
                                 }}
                             >
-                                if teams.data.is_empty() {
+                                if !effective_org_id.is_empty() && teams.status != LoadStatus::Ready && teams.data.is_empty() {
+                                    <option value="">{ lang.text("Loading teams…", "正在加载团队…") }</option>
+                                } else if teams.data.is_empty() {
                                     <option value="">{ lang.text("No teams", "暂无团队") }</option>
                                 } else {
                                     { for teams.data.iter().map(|team| html! {
@@ -619,7 +818,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                 />
                                 <input
                                     value={(*mcp_auth_secret_ref).clone()}
-                                    placeholder={lang.text("Vault secret ref (vault:mcp/mdn-foundry#bearer_token)", "Vault 密钥引用（vault:mcp/mdn-foundry#bearer_token）")}
+                                    placeholder={lang.text("Optional Vault secret ref (vault:mcp/mdn-foundry#bearer_token)", "可选 Vault 密钥引用（vault:mcp/mdn-foundry#bearer_token）")}
                                     oninput={{
                                         let mcp_auth_secret_ref = mcp_auth_secret_ref.clone();
                                         Callback::from(move |e: InputEvent| {
@@ -692,13 +891,16 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             <p role="status" aria-live="polite">{ &*mcp_feedback }</p>
                         }
 
-                        if visible_servers.is_empty() {
+                        if !effective_team_id.is_empty() && !servers_ready && mcp_non_auth_error.is_none() {
+                            <p class="empty">{ lang.text("Loading team MCP servers…", "正在加载团队 MCP 服务器…") }</p>
+                        } else if visible_servers.is_empty() && mcp_non_auth_error.is_none() {
                             <p class="empty">{ lang.text("No MCP servers registered for this team.", "当前团队尚未注册 MCP 服务器。") }</p>
-                        } else {
+                        } else if !visible_servers.is_empty() {
                             <div class="rows">
                                 { for visible_servers.iter().map(|server| {
                                     let srv_id = server.id.clone();
                                     let team_id = effective_team_id.clone();
+                                    let is_active = server.status == "active";
                                     let health = server_health_map.get(&server.id).cloned();
                                     let current_draft = allowlist_drafts
                                         .get(&server.id)
@@ -714,10 +916,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                     let on_discover = {
                                         let team_id = team_id.clone();
                                         let srv_id = srv_id.clone();
+                                        let fallback_list = visible_servers.clone();
                                         let mcp_feedback = mcp_feedback.clone();
                                         let mcp_busy = mcp_busy.clone();
                                         let mcp_pending = mcp_pending.clone();
-                                        let local_servers = local_servers.clone();
+                                        let fresh_servers = fresh_servers.clone();
                                         let allowlist_drafts = allowlist_drafts.clone();
                                         Callback::from(move |_| {
                                             if *mcp_pending.borrow() {
@@ -731,10 +934,14 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                             let path = "/api/teams/{team_id}/mcp-servers/{server_id}/discover"
                                                 .replace("{team_id}", &team_id)
                                                 .replace("{server_id}", &srv_id);
+                                            let list_path = "/api/teams/{id}/mcp-servers"
+                                                .replace("{id}", &team_id);
+                                            let team_id_key = team_id.clone();
+                                            let fallback_list = fallback_list.clone();
                                             let mcp_feedback = mcp_feedback.clone();
                                             let mcp_busy = mcp_busy.clone();
                                             let mcp_pending = mcp_pending.clone();
-                                            let local_servers = local_servers.clone();
+                                            let fresh_servers = fresh_servers.clone();
                                             let allowlist_drafts = allowlist_drafts.clone();
                                             spawn_local(async move {
                                                 match api_post::<McpServerInfo, _>(&path, &json!({})).await {
@@ -748,9 +955,10 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                                         let mut drafts = (*allowlist_drafts).clone();
                                                         drafts.insert(updated.id.clone(), updated.tool_allowlist.join(", "));
                                                         allowlist_drafts.set(drafts);
-                                                        let mut next = (*local_servers).clone();
-                                                        next.insert(updated.id.clone(), updated);
-                                                        local_servers.set(next);
+                                                        let refreshed = api_get::<Vec<McpServerInfo>>(&list_path)
+                                                            .await
+                                                            .unwrap_or_else(|_| upsert_server_in_list(&fallback_list, updated));
+                                                        fresh_servers.set(Some((crate::api::now_ms(), team_id_key, refreshed)));
                                                     }
                                                     Err(error) => mcp_feedback.set(format!(
                                                         "{} {error}",
@@ -815,26 +1023,36 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                     let on_save_allowlist = {
                                         let team_id = team_id.clone();
                                         let srv_id = srv_id.clone();
+                                        let fallback_list = visible_servers.clone();
                                         let draft = current_draft.clone();
                                         let mcp_feedback = mcp_feedback.clone();
                                         let mcp_busy = mcp_busy.clone();
                                         let mcp_pending = mcp_pending.clone();
-                                        let local_servers = local_servers.clone();
+                                        let fresh_servers = fresh_servers.clone();
+                                        let allowlist_drafts = allowlist_drafts.clone();
                                         Callback::from(move |_| {
                                             if *mcp_pending.borrow() {
                                                 return;
                                             }
                                             *mcp_pending.borrow_mut() = true;
                                             mcp_busy.set(true);
+                                            mcp_feedback.set(
+                                                lang.text("Saving MCP tool allowlist…", "正在保存 MCP 工具白名单…").to_string(),
+                                            );
                                             let tools = parse_tool_allowlist_csv(&draft);
                                             let path = "/api/teams/{team_id}/mcp-servers/{server_id}"
                                                 .replace("{team_id}", &team_id)
                                                 .replace("{server_id}", &srv_id);
+                                            let list_path = "/api/teams/{id}/mcp-servers"
+                                                .replace("{id}", &team_id);
                                             let body = json!({ "tool_allowlist": tools });
+                                            let team_id_key = team_id.clone();
+                                            let fallback_list = fallback_list.clone();
                                             let mcp_feedback = mcp_feedback.clone();
                                             let mcp_busy = mcp_busy.clone();
                                             let mcp_pending = mcp_pending.clone();
-                                            let local_servers = local_servers.clone();
+                                            let fresh_servers = fresh_servers.clone();
+                                            let allowlist_drafts = allowlist_drafts.clone();
                                             spawn_local(async move {
                                                 match api_patch::<McpServerInfo, _>(&path, &body).await {
                                                     Ok(updated) => {
@@ -844,9 +1062,13 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                                             updated.name,
                                                             updated.tool_allowlist.len()
                                                         ));
-                                                        let mut next = (*local_servers).clone();
-                                                        next.insert(updated.id.clone(), updated);
-                                                        local_servers.set(next);
+                                                        let mut drafts = (*allowlist_drafts).clone();
+                                                        drafts.remove(&updated.id);
+                                                        allowlist_drafts.set(drafts);
+                                                        let refreshed = api_get::<Vec<McpServerInfo>>(&list_path)
+                                                            .await
+                                                            .unwrap_or_else(|_| upsert_server_in_list(&fallback_list, updated));
+                                                        fresh_servers.set(Some((crate::api::now_ms(), team_id_key, refreshed)));
                                                     }
                                                     Err(error) => mcp_feedback.set(format!(
                                                         "{} {error}",
@@ -905,7 +1127,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                                     oninput={on_allowlist_input}
                                                     disabled={*mcp_busy}
                                                 />
-                                                <button class="secondary" disabled={*mcp_busy} onclick={on_discover}>
+                                                <button class="secondary" disabled={*mcp_busy || !is_active} onclick={on_discover}>
                                                     { lang.text("Discover", "发现工具") }
                                                 </button>
                                                 <button class="secondary" disabled={*mcp_busy} onclick={on_health}>
@@ -925,43 +1147,158 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
             </Panel>
 
             <Panel title={lang.text("Live MDN Foundry Ontology -> Semantic Sync", "MDN Foundry 实时本体同步")}>
-                <div class="form-stack">
-                    <details>
-                        <summary>{ lang.text("Create MCP Semantic Source", "创建 MCP 语义来源") }</summary>
-                        <div class="form-stack">
+                if sources_restricted {
+                    <div class="form-stack">
+                        <p class="empty">{ lang.text(
+                            "Authorization is required to read or sync semantic sources.",
+                            "查看或同步语义来源需要相应权限。"
+                        ) }</p>
+                        <button class="secondary" onclick={on_retry_sources_auth}>
+                            { lang.text("Retry", "重试") }
+                        </button>
+                    </div>
+                } else {
+                    <div class="form-stack">
+                        if let Some(error) = sources_non_auth_error.as_ref() {
+                            <p role="alert">{ format!(
+                                "{} {error}",
+                                lang.text("Semantic sources readback error:", "语义来源读取失败：")
+                            ) }</p>
+                        }
+                        <details>
+                            <summary>{ lang.text("Create MCP Semantic Source", "创建 MCP 语义来源") }</summary>
+                            <div class="form-stack">
+                                <input
+                                    value={(*source_display_name).clone()}
+                                    placeholder={lang.text("Display name", "显示名称")}
+                                    oninput={{
+                                        let source_display_name = source_display_name.clone();
+                                        Callback::from(move |e: InputEvent| {
+                                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                                source_display_name.set(el.value());
+                                            }
+                                        })
+                                    }}
+                                />
+                                <input
+                                    value={(*source_uri).clone()}
+                                    placeholder={lang.text("Source URI (mcp://mdn-foundry/MDNCompany/Opportunity)", "来源 URI")}
+                                    oninput={{
+                                        let source_uri = source_uri.clone();
+                                        Callback::from(move |e: InputEvent| {
+                                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                                source_uri.set(el.value());
+                                            }
+                                        })
+                                    }}
+                                />
+                                <div class="row-actions">
+                                    <select
+                                        aria-label={lang.text("MCP server", "MCP 服务器")}
+                                        value={effective_source_server_id.clone()}
+                                        onchange={{
+                                            let source_mcp_server_id = source_mcp_server_id.clone();
+                                            Callback::from(move |e: Event| {
+                                                if let Some(el) = e.target_dyn_into::<HtmlSelectElement>() {
+                                                    source_mcp_server_id.set(el.value());
+                                                }
+                                            })
+                                        }}
+                                    >
+                                        if visible_servers.is_empty() {
+                                            <option value="">{ lang.text("No MCP servers", "暂无 MCP 服务器") }</option>
+                                        } else {
+                                            { for visible_servers.iter().map(|s| html! {
+                                                <option key={s.id.clone()} value={s.id.clone()} selected={s.id == effective_source_server_id}>
+                                                    { format!("{} ({})", s.name, short_id(&s.id)) }
+                                                </option>
+                                            }) }
+                                        }
+                                    </select>
+                                    <input
+                                        value={(*source_domain_scope).clone()}
+                                        placeholder={lang.text("Domain scope (e.g. crm)", "领域作用域（如 crm）")}
+                                        oninput={{
+                                            let source_domain_scope = source_domain_scope.clone();
+                                            Callback::from(move |e: InputEvent| {
+                                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                                    source_domain_scope.set(el.value());
+                                                }
+                                            })
+                                        }}
+                                    />
+                                </div>
+                                <button disabled={*sync_busy || effective_source_server_id.is_empty()} onclick={on_create_source}>
+                                    { lang.text("Create Semantic Source", "创建语义来源") }
+                                </button>
+                            </div>
+                        </details>
+
+                        <div class="row-actions">
+                            <select
+                                aria-label={lang.text("MCP semantic source", "MCP 语义来源")}
+                                value={effective_sync_source_id.clone()}
+                                disabled={*sync_busy}
+                                onchange={{
+                                    let selected_source_id = selected_source_id.clone();
+                                    Callback::from(move |e: Event| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlSelectElement>() {
+                                            selected_source_id.set(el.value());
+                                        }
+                                    })
+                                }}
+                            >
+                                if !sources_ready && sources_non_auth_error.is_none() {
+                                    <option value="">{ lang.text("Loading mcp_source semantic sources…", "正在加载 mcp_source 语义来源…") }</option>
+                                } else if visible_mcp_sources.is_empty() {
+                                    <option value="">{ lang.text("No active mcp_source semantic sources", "暂无可用 mcp_source 语义来源") }</option>
+                                } else {
+                                    { for visible_mcp_sources.iter().map(|src| html! {
+                                        <option key={src.id.clone()} value={src.id.clone()} selected={src.id == effective_sync_source_id}>
+                                            { format!("{} ({}) · {}", src.display_name, short_id(&src.id), src.status) }
+                                        </option>
+                                    }) }
+                                }
+                            </select>
                             <input
-                                value={(*source_display_name).clone()}
-                                placeholder={lang.text("Display name", "显示名称")}
+                                value={(*sync_object_type).clone()}
+                                placeholder={lang.text("Object type (e.g. Opportunity)", "对象类型（如 Opportunity）")}
                                 oninput={{
-                                    let source_display_name = source_display_name.clone();
+                                    let sync_object_type = sync_object_type.clone();
                                     Callback::from(move |e: InputEvent| {
                                         if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
-                                            source_display_name.set(el.value());
+                                            sync_object_type.set(el.value());
                                         }
                                     })
                                 }}
                             />
-                            <input
-                                value={(*source_uri).clone()}
-                                placeholder={lang.text("Source URI (mcp://mdn-foundry/MDNCompany/Opportunity)", "来源 URI")}
-                                oninput={{
-                                    let source_uri = source_uri.clone();
-                                    Callback::from(move |e: InputEvent| {
-                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
-                                            source_uri.set(el.value());
-                                        }
-                                    })
-                                }}
-                            />
+                        </div>
+
+                        if let Some(bound_server_id) = selected_source_bound_server_id.as_deref() {
+                            <span class="row-action-note">{ format!(
+                                "{} {}",
+                                lang.text("Bound MCP server:", "已绑定 MCP 服务器："),
+                                visible_servers
+                                    .iter()
+                                    .find(|s| s.id == bound_server_id)
+                                    .map(|s| format!("{} ({})", s.name, short_id(&s.id)))
+                                    .unwrap_or_else(|| short_id(bound_server_id))
+                            ) }</span>
+                        } else if !effective_sync_source_id.is_empty() {
                             <div class="row-actions">
+                                <label for="sync-override-mcp-server">
+                                    { lang.text("Override MCP server (source unbound):", "覆盖 MCP 服务器（来源未绑定）：") }
+                                </label>
                                 <select
-                                    aria-label={lang.text("MCP server", "MCP 服务器")}
-                                    value={effective_source_server_id.clone()}
+                                    id="sync-override-mcp-server"
+                                    aria-label={lang.text("Override MCP server", "覆盖 MCP 服务器")}
+                                    value={effective_sync_override_server_id.clone()}
+                                    disabled={*sync_busy}
                                     onchange={{
-                                        let source_mcp_server_id = source_mcp_server_id.clone();
+                                        let sync_override_server_id = sync_override_server_id.clone();
                                         Callback::from(move |e: Event| {
                                             if let Some(el) = e.target_dyn_into::<HtmlSelectElement>() {
-                                                source_mcp_server_id.set(el.value());
+                                                sync_override_server_id.set(el.value());
                                             }
                                         })
                                     }}
@@ -970,127 +1307,84 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                         <option value="">{ lang.text("No MCP servers", "暂无 MCP 服务器") }</option>
                                     } else {
                                         { for visible_servers.iter().map(|s| html! {
-                                            <option key={s.id.clone()} value={s.id.clone()} selected={s.id == effective_source_server_id}>
+                                            <option key={s.id.clone()} value={s.id.clone()} selected={s.id == effective_sync_override_server_id}>
                                                 { format!("{} ({})", s.name, short_id(&s.id)) }
                                             </option>
                                         }) }
                                     }
                                 </select>
-                                <input
-                                    value={(*source_domain_scope).clone()}
-                                    placeholder={lang.text("Domain scope (e.g. crm)", "领域作用域（如 crm）")}
-                                    oninput={{
-                                        let source_domain_scope = source_domain_scope.clone();
-                                        Callback::from(move |e: InputEvent| {
-                                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
-                                                source_domain_scope.set(el.value());
-                                            }
-                                        })
-                                    }}
-                                />
                             </div>
-                            <button disabled={*sync_busy || effective_source_server_id.is_empty()} onclick={on_create_source}>
-                                { lang.text("Create Semantic Source", "创建语义来源") }
-                            </button>
-                        </div>
-                    </details>
+                        }
 
-                    <div class="row-actions">
-                        <select
-                            aria-label={lang.text("MCP semantic source", "MCP 语义来源")}
-                            value={effective_sync_source_id.clone()}
-                            onchange={{
-                                let selected_source_id = selected_source_id.clone();
-                                Callback::from(move |e: Event| {
-                                    if let Some(el) = e.target_dyn_into::<HtmlSelectElement>() {
-                                        selected_source_id.set(el.value());
-                                    }
-                                })
-                            }}
-                        >
-                            if visible_mcp_sources.is_empty() {
-                                <option value="">{ lang.text("No mcp_source semantic sources", "暂无 mcp_source 语义来源") }</option>
-                            } else {
-                                { for visible_mcp_sources.iter().map(|src| html! {
-                                    <option key={src.id.clone()} value={src.id.clone()} selected={src.id == effective_sync_source_id}>
-                                        { format!("{} ({}) · {}", src.display_name, short_id(&src.id), src.status) }
-                                    </option>
-                                }) }
-                            }
-                        </select>
-                        <input
-                            value={(*sync_object_type).clone()}
-                            placeholder={lang.text("Object type (e.g. Opportunity)", "对象类型（如 Opportunity）")}
-                            oninput={{
-                                let sync_object_type = sync_object_type.clone();
-                                Callback::from(move |e: InputEvent| {
-                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
-                                        sync_object_type.set(el.value());
-                                    }
-                                })
-                            }}
-                        />
-                    </div>
-                    <div class="row-actions">
-                        <input
-                            value={(*sync_title_prop).clone()}
-                            placeholder={lang.text("Title property (optional)", "标题属性（可选）")}
-                            oninput={{
-                                let sync_title_prop = sync_title_prop.clone();
-                                Callback::from(move |e: InputEvent| {
-                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
-                                        sync_title_prop.set(el.value());
-                                    }
-                                })
-                            }}
-                        />
-                        <input
-                            value={(*sync_summary_prop).clone()}
-                            placeholder={lang.text("Summary property (optional)", "摘要属性（可选）")}
-                            oninput={{
-                                let sync_summary_prop = sync_summary_prop.clone();
-                                Callback::from(move |e: InputEvent| {
-                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
-                                        sync_summary_prop.set(el.value());
-                                    }
-                                })
-                            }}
-                        />
-                        <label>
+                        <div class="row-actions">
                             <input
-                                type="checkbox"
-                                checked={*sync_mark_stale}
-                                onchange={{
-                                    let sync_mark_stale = sync_mark_stale.clone();
-                                    Callback::from(move |e: Event| {
+                                value={(*sync_title_prop).clone()}
+                                placeholder={lang.text("Title property (optional)", "标题属性（可选）")}
+                                oninput={{
+                                    let sync_title_prop = sync_title_prop.clone();
+                                    Callback::from(move |e: InputEvent| {
                                         if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
-                                            sync_mark_stale.set(el.checked());
+                                            sync_title_prop.set(el.value());
                                         }
                                     })
                                 }}
                             />
-                            { lang.text(" Mark missing stale", " 标记缺失对象为过期") }
-                        </label>
+                            <input
+                                value={(*sync_summary_prop).clone()}
+                                placeholder={lang.text("Summary property (optional)", "摘要属性（可选）")}
+                                oninput={{
+                                    let sync_summary_prop = sync_summary_prop.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            sync_summary_prop.set(el.value());
+                                        }
+                                    })
+                                }}
+                            />
+                            <label>
+                                <input
+                                    type="checkbox"
+                                    checked={*sync_mark_stale}
+                                    onchange={{
+                                        let sync_mark_stale = sync_mark_stale.clone();
+                                        Callback::from(move |e: Event| {
+                                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                                sync_mark_stale.set(el.checked());
+                                            }
+                                        })
+                                    }}
+                                />
+                                { lang.text(" Mark missing stale", " 标记缺失对象为过期") }
+                            </label>
+                        </div>
+                        <button
+                            disabled={
+                                *sync_busy
+                                    || effective_sync_source_id.is_empty()
+                                    || (selected_source_bound_server_id.is_none()
+                                        && resolved_sync_server_override.is_empty())
+                            }
+                            onclick={on_sync_foundry}
+                        >
+                            { lang.text("Sync Foundry Objects Now", "立即同步 Foundry 对象") }
+                        </button>
+
+                        if !sync_feedback.is_empty() {
+                            <p role="status" aria-live="polite">{ &*sync_feedback }</p>
+                        }
+
+                        if let Some(receipt) = last_sync_receipt.as_ref() {
+                            <KeyMetrics values={vec![
+                                (lang.text("Object type", "对象类型").to_string(), receipt.foundry_object_type.clone()),
+                                (lang.text("Created", "新增").to_string(), receipt.created_count.to_string()),
+                                (lang.text("Updated", "更新").to_string(), receipt.updated_count.to_string()),
+                                (lang.text("Marked stale", "标记过期").to_string(), receipt.marked_stale_count.to_string()),
+                                (lang.text("Pages", "分页数").to_string(), receipt.pages_fetched.to_string()),
+                                (lang.text("Has more", "仍有后续").to_string(), receipt.has_more.to_string()),
+                            ]} />
+                        }
                     </div>
-                    <button disabled={*sync_busy || effective_sync_source_id.is_empty()} onclick={on_sync_foundry}>
-                        { lang.text("Sync Foundry Objects Now", "立即同步 Foundry 对象") }
-                    </button>
-
-                    if !sync_feedback.is_empty() {
-                        <p role="status" aria-live="polite">{ &*sync_feedback }</p>
-                    }
-
-                    if let Some(receipt) = last_sync_receipt.as_ref() {
-                        <KeyMetrics values={vec![
-                            (lang.text("Object type", "对象类型").to_string(), receipt.foundry_object_type.clone()),
-                            (lang.text("Created", "新增").to_string(), receipt.created_count.to_string()),
-                            (lang.text("Updated", "更新").to_string(), receipt.updated_count.to_string()),
-                            (lang.text("Marked stale", "标记过期").to_string(), receipt.marked_stale_count.to_string()),
-                            (lang.text("Pages", "分页数").to_string(), receipt.pages_fetched.to_string()),
-                            (lang.text("Has more", "仍有后续").to_string(), receipt.has_more.to_string()),
-                        ]} />
-                    }
-                </div>
+                }
             </Panel>
         </div>
     }
@@ -1205,5 +1499,83 @@ fn RenderedContextPreview(props: &RenderedContextPreviewProps) -> Html {
             </div>
             <JsonPreview value={rendered.semantic_scope.clone()} />
         </div>
+    }
+}
+
+#[cfg(test)]
+mod external_ontology_mcp_panel_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_source(
+        id: &str,
+        source_type: &str,
+        status: &str,
+        metadata: serde_json::Value,
+    ) -> SemanticSourceInfo {
+        SemanticSourceInfo {
+            id: id.to_string(),
+            source_type: source_type.to_string(),
+            source_uri: format!("mcp://mdn-foundry/{id}"),
+            display_name: format!("Source {id}"),
+            status: status.to_string(),
+            metadata,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_sync_foundry_server_override_preserves_bound_server_and_falls_back_when_unbound() {
+        let bound = sample_source(
+            "src-1",
+            "mcp_source",
+            "active",
+            json!({ "mcp_server_id": "srv-bound" }),
+        );
+        assert_eq!(
+            resolve_sync_foundry_server_override(&bound, "srv-other"),
+            (Some("srv-bound".to_string()), String::new())
+        );
+
+        let unbound = sample_source("src-2", "mcp_source", "active", json!({}));
+        assert_eq!(
+            resolve_sync_foundry_server_override(&unbound, "  srv-fallback  "),
+            (None, "srv-fallback".to_string())
+        );
+
+        let blank_bound = sample_source(
+            "src-3",
+            "mcp_source",
+            "active",
+            json!({ "mcp_server_id": "   " }),
+        );
+        assert_eq!(
+            resolve_sync_foundry_server_override(&blank_bound, "srv-override"),
+            (None, "srv-override".to_string())
+        );
+    }
+
+    #[test]
+    fn active_mcp_sources_excludes_non_mcp_and_archived_sources() {
+        let sources = vec![
+            sample_source("1", "mcp_source", "active", json!({})),
+            sample_source("2", "mcp_source", "archived", json!({})),
+            sample_source("3", "manual_doc", "active", json!({})),
+            sample_source("4", "mcp_source", "degraded", json!({})),
+        ];
+        let ids: Vec<String> = active_mcp_sources(&sources)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["1".to_string(), "4".to_string()]);
+    }
+
+    #[test]
+    fn is_auth_denied_error_only_matches_401_and_403_prefixes() {
+        assert!(is_auth_denied_error(Some("401: Unauthorized")));
+        assert!(is_auth_denied_error(Some("403: Forbidden")));
+        assert!(!is_auth_denied_error(Some("500: Internal Server Error")));
+        assert!(!is_auth_denied_error(Some("network timeout")));
+        assert!(!is_auth_denied_error(None));
     }
 }

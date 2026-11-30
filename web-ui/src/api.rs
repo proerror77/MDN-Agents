@@ -669,6 +669,8 @@ pub struct PolicyRevisionInfo {
     #[serde(default)]
     pub gate_status: Option<String>,
     #[serde(default)]
+    pub gate_result: Value,
+    #[serde(default)]
     pub created_by: Option<String>,
     #[serde(default)]
     pub activated_at: Option<String>,
@@ -1264,11 +1266,28 @@ pub fn build_streamable_http_mcp_create_body(
         return Err("Streamable HTTP endpoint must start with http:// or https://.".to_string());
     }
     let auth_secret_ref = auth_secret_ref.trim();
-    if !auth_secret_ref.is_empty() && !auth_secret_ref.starts_with("vault:") {
-        return Err(
-            "Auth secret ref must be a Vault reference (vault:<path>#<key>); raw tokens are not allowed."
-                .to_string(),
-        );
+    if !auth_secret_ref.is_empty() {
+        let Some(rest) = auth_secret_ref.strip_prefix("vault:") else {
+            return Err(
+                "Auth secret ref must be a Vault reference (vault:<path>#<key>); raw tokens are not allowed."
+                    .to_string(),
+            );
+        };
+        let Some((path_part, key_part)) = rest.split_once('#') else {
+            return Err("Auth secret ref must use exact format vault:<path>#<key>.".to_string());
+        };
+        let invalid_chars = |s: &str| s.chars().any(|c| c.is_whitespace() || c.is_control());
+        if path_part.is_empty()
+            || key_part.is_empty()
+            || key_part.contains('#')
+            || invalid_chars(path_part)
+            || invalid_chars(key_part)
+        {
+            return Err(
+                "Auth secret ref must have non-empty <path> and <key> without whitespace (vault:<path>#<key>)."
+                    .to_string(),
+            );
+        }
     }
     let mode = match discovery_mode.trim() {
         "all" => "all",
@@ -1726,6 +1745,32 @@ mod task_flow_tests {
         )
         .unwrap_err();
         assert!(mcp_err.contains("vault:"));
+        assert!(
+            build_streamable_http_mcp_create_body(
+                "mdn",
+                "https://foundry.internal/mcp",
+                "",
+                "vault:missing-key",
+                "read_only",
+                "MDNCompany",
+                "",
+                "",
+            )
+            .is_err()
+        );
+        assert!(
+            build_streamable_http_mcp_create_body(
+                "mdn",
+                "https://foundry.internal/mcp",
+                "",
+                "vault:mcp/path#",
+                "read_only",
+                "MDNCompany",
+                "",
+                "",
+            )
+            .is_err()
+        );
 
         let mcp_ok = build_streamable_http_mcp_create_body(
             "mdn-foundry",
@@ -1768,5 +1813,145 @@ mod task_flow_tests {
         assert!(parse_canary_rollout_percent("0").is_err());
         assert!(parse_canary_rollout_percent("101").is_err());
         assert_eq!(parse_canary_rollout_percent("25").unwrap(), 25);
+
+        // Verify serde deserialization of all 12 Phase 7/8/8B response structs.
+        let org: OrganizationInfo =
+            serde_json::from_value(json!({"id": "org-1", "name": "MDN", "slug": "mdn"})).unwrap();
+        assert_eq!(org.slug, "mdn");
+        let team: TeamInfo = serde_json::from_value(json!({
+            "id": "team-1",
+            "organization_id": "org-1",
+            "name": "CRM Ops",
+            "slug": "crm-ops"
+        }))
+        .unwrap();
+        assert_eq!(team.organization_id, "org-1");
+        let srv: McpServerInfo = serde_json::from_value(json!({
+            "id": "srv-1",
+            "team_id": "team-1",
+            "name": "mdn-foundry",
+            "transport": "streamable_http",
+            "config": {"endpoint": "https://foundry.internal/mcp", "pinned_ontology": "MDNCompany"},
+            "tool_allowlist": ["query_ontology"],
+            "status": "active",
+            "created_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(srv.tool_allowlist, vec!["query_ontology"]);
+        let health: McpServerHealthInfo = serde_json::from_value(json!({
+            "server_id": "srv-1",
+            "team_id": "team-1",
+            "name": "mdn-foundry",
+            "status": "active",
+            "healthy": true,
+            "issues": [],
+            "checks": {"endpoint": "ok"},
+            "checked_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(health.healthy);
+        let src: SemanticSourceInfo = serde_json::from_value(json!({
+            "id": "src-1",
+            "source_type": "mcp_source",
+            "source_uri": "mcp://mdn-foundry/MDNCompany/Opportunity",
+            "display_name": "Opportunities",
+            "owner_type": "team",
+            "owner_id": "team-1",
+            "metadata": {"mcp_server_id": "srv-1"},
+            "status": "ingested",
+            "last_ingested_at": "2026-11-30T00:00:00Z",
+            "updated_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(src.status, "ingested");
+        let sync: SyncFoundryResultInfo = serde_json::from_value(json!({
+            "source": {
+                "id": "src-1",
+                "source_type": "mcp_source",
+                "source_uri": "mcp://mdn-foundry/MDNCompany/Opportunity",
+                "display_name": "Opportunities",
+                "status": "ingested",
+                "updated_at": "2026-11-30T00:00:00Z"
+            },
+            "mcp_server_id": "srv-1",
+            "mcp_server_name": "mdn-foundry",
+            "tool_name": "query_ontology",
+            "foundry_object_type": "Opportunity",
+            "pinned_ontology": "MDNCompany",
+            "pages_fetched": 1,
+            "created_count": 2,
+            "updated_count": 1,
+            "marked_stale_count": 0,
+            "has_more": false,
+            "synced_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(sync.created_count, 2);
+        let trace: FoundryTraceCorrelationReceiptInfo = serde_json::from_value(json!({
+            "workflow_run_id": "wf-1",
+            "primary_session_id": "sess-1",
+            "mcp_server_id": "srv-1",
+            "mcp_server_name": "mdn-foundry",
+            "tool_name": "ontology_record_trace_correlation",
+            "external_run_id": "mandoforge:workflow_run:wf-1",
+            "source_system": "mandoforge",
+            "pinned_ontology": "MDNCompany",
+            "recorded_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(trace.external_run_id, "mandoforge:workflow_run:wf-1");
+        let bundle_eval: FoundryBundleEvaluationReceiptInfo = serde_json::from_value(json!({
+            "proposal_id": "prop-1",
+            "mcp_server_id": "srv-1",
+            "mcp_server_name": "mdn-foundry",
+            "bundle_digest": "a".repeat(64),
+            "policy": "agent_eval_gate",
+            "evaluator_kind": "agent_eval",
+            "eval_suite_digest": "b".repeat(64),
+            "passed": true,
+            "foundry_response": {"evaluation": {"id": "ev-1"}, "bundleState": "approved"},
+            "recorded_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(bundle_eval.passed);
+        let rt: PolicyRuntimeStatusInfo = serde_json::from_value(json!({
+            "active_revision_id": "rev-1",
+            "staged_revision_id": "rev-2",
+            "staged_rollout_percent": 25,
+            "rollout_active": true
+        }))
+        .unwrap();
+        assert!(rt.rollout_active);
+        let rev: PolicyRevisionInfo = serde_json::from_value(json!({
+            "id": "rev-2",
+            "name": "strict-mcp",
+            "status": "active",
+            "gate_status": "passed",
+            "gate_result": {"rollout_percent": 25},
+            "created_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(rev.gate_result["rollout_percent"], 25);
+        let gate: PolicyRevisionGateInfo = serde_json::from_value(json!({
+            "revision_id": "rev-2",
+            "status": "passed",
+            "rollout_percent": 25,
+            "checked_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(gate.rollout_percent, 25);
+        let rb: PolicyRollbackResultInfo = serde_json::from_value(json!({
+            "rolled_back_from_revision_id": "rev-2",
+            "active_revision_id": "rev-1",
+            "active_revision": {
+                "id": "rev-1",
+                "name": "baseline-rev",
+                "status": "active",
+                "created_at": "2026-11-30T00:00:00Z"
+            },
+            "rolled_back_at": "2026-11-30T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(rb.active_revision_id, "rev-1");
     }
 }
