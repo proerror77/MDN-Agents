@@ -56,11 +56,13 @@ jobs:
         run: |
           node --check scripts/stage2-mock-controller.js
           node --check scripts/lib/mdn-foundry-e2e-harness.mjs
+          node --check scripts/lib/oidc-ingress-drill-proxy.mjs
       - run: STATIC_ONLY=1 scripts/verify-three-repo-foundry-live-e2e.sh
       - run: scripts/verify-static-ui-assets.sh
       - run: node scripts/verify-ui-api-truth-gate.mjs
       - run: STATIC_ONLY=1 scripts/product-surfaces-production-gate.sh
       - run: STATIC_ONLY=1 scripts/production-launch-preflight.sh
+      - run: STATIC_ONLY=1 scripts/verify-production-like-target-drill.sh
       - name: Check shell syntax
         shell: bash
         run: |
