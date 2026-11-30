@@ -6,9 +6,11 @@
  * Security invariants:
  * - Generates an ephemeral 2048-bit RSA keypair strictly in memory (never writes private keys to disk).
  * - Exposes /.well-known/openid-configuration and /jwks.json with the active RS256 public JWK.
- * - Accepts ONLY loopback upstream URLs (127.0.0.1 / [::1] / localhost) so it cannot be misused as an open proxy.
- * - Cryptographically verifies Authorization: Bearer <RS256 JWT> (alg, kid, signature, iss, aud, exp, sub, tenant_id).
- * - Strips client-supplied x-mandoforge-* and authorization headers before forwarding upstream.
+ * - Accepts ONLY credential-free, path-free loopback upstream URLs (127.0.0.1 / [::1] / localhost).
+ * - Cryptographically verifies Authorization: Bearer <RS256 JWT> (canonical base64url, alg, kid,
+ *   signature, crit, iss, aud, iat, nbf, exp, sub, tenant_id).
+ * - Strips all x-mandoforge-*, authorization, forwarding, and RFC 9110 hop-by-hop headers before
+ *   forwarding upstream.
  * - Injects ONLY verified x-mandoforge-subject and x-mandoforge-tenant-id (never x-mandoforge-roles).
  * - Writes minted drill tokens and readiness metadata atomically with mode 0600.
  */
@@ -24,14 +26,48 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const STRIPPED_EXACT_HEADERS = new Set([
   "authorization",
   "proxy-authorization",
+  "proxy-authenticate",
+  "proxy-connection",
+  "connection",
+  "keep-alive",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
   "host",
   "x-forwarded-for",
   "forwarded",
 ]);
 
-function isStrippedHeader(name) {
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function collectConnectionTokens(connectionHeader) {
+  const tokens = new Set();
+  const rawList = Array.isArray(connectionHeader)
+    ? connectionHeader
+    : typeof connectionHeader === "string"
+      ? [connectionHeader]
+      : [];
+  for (const raw of rawList) {
+    for (const part of raw.split(",")) {
+      const token = part.trim().toLowerCase();
+      if (token.length > 0) {
+        tokens.add(token);
+      }
+    }
+  }
+  return tokens;
+}
+
+function isStrippedHeader(name, connectionTokens) {
   const lower = name.toLowerCase();
-  return lower.startsWith("x-mandoforge-") || STRIPPED_EXACT_HEADERS.has(lower);
+  return (
+    lower.startsWith("x-mandoforge-") ||
+    STRIPPED_EXACT_HEADERS.has(lower) ||
+    connectionTokens.has(lower)
+  );
 }
 
 function fail(message) {
@@ -80,11 +116,20 @@ function base64UrlEncode(input) {
 }
 
 function base64UrlDecode(str) {
-  if (typeof str !== "string" || !/^[A-Za-z0-9_-]+$/.test(str)) {
+  if (
+    typeof str !== "string" ||
+    str.length === 0 ||
+    str.length % 4 === 1 ||
+    !/^[A-Za-z0-9_-]+$/.test(str)
+  ) {
     throw new Error("invalid base64url encoding");
   }
   const padded = str + "=".repeat((4 - (str.length % 4)) % 4);
-  return Buffer.from(padded.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  const buf = Buffer.from(padded.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  if (base64UrlEncode(buf) !== str) {
+    throw new Error("non-canonical base64url encoding");
+  }
+  return buf;
 }
 
 function writeFileAtomic0600(targetPath, content) {
@@ -123,8 +168,11 @@ function verifyRs256Jwt(token, publicKey, expectedKid, expectedIssuer, expectedA
   } catch {
     return { ok: false, reason: "invalid jwt encoding" };
   }
-  if (!header || typeof header !== "object" || header.alg !== "RS256" || header.kid !== expectedKid) {
+  if (!isPlainObject(header) || header.alg !== "RS256" || header.kid !== expectedKid) {
     return { ok: false, reason: "unsupported alg or unknown kid" };
+  }
+  if (header.crit !== undefined) {
+    return { ok: false, reason: "unsupported critical header extension" };
   }
   const signingInput = `${parts[0]}.${parts[1]}`;
   const verified = crypto.verify(
@@ -137,7 +185,7 @@ function verifyRs256Jwt(token, publicKey, expectedKid, expectedIssuer, expectedA
     return { ok: false, reason: "invalid rs256 signature" };
   }
   const nowSec = Math.floor(Date.now() / 1000);
-  if (!payload || typeof payload !== "object") {
+  if (!isPlainObject(payload)) {
     return { ok: false, reason: "invalid payload" };
   }
   if (payload.iss !== expectedIssuer) {
@@ -146,14 +194,25 @@ function verifyRs256Jwt(token, publicKey, expectedKid, expectedIssuer, expectedA
   if (payload.aud !== expectedAudience) {
     return { ok: false, reason: "audience mismatch" };
   }
-  if (typeof payload.iat !== "number" || typeof payload.exp !== "number" || payload.exp <= payload.iat) {
+  if (
+    typeof payload.iat !== "number" ||
+    !Number.isFinite(payload.iat) ||
+    typeof payload.exp !== "number" ||
+    !Number.isFinite(payload.exp) ||
+    payload.exp <= payload.iat
+  ) {
     return { ok: false, reason: "invalid iat/exp claims" };
   }
   if (nowSec >= payload.exp) {
     return { ok: false, reason: "token expired" };
   }
-  if (typeof payload.nbf === "number" && nowSec < payload.nbf) {
-    return { ok: false, reason: "token not yet valid" };
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf)) {
+      return { ok: false, reason: "invalid nbf claim" };
+    }
+    if (nowSec < payload.nbf) {
+      return { ok: false, reason: "token not yet valid" };
+    }
   }
   if (
     typeof payload.sub !== "string" ||
@@ -186,6 +245,9 @@ if (!upstreamRaw) {
 if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535) {
   fail("--listen-port must be an integer between 0 and 65535");
 }
+if ((mintSpecFile && !tokensFile) || (!mintSpecFile && tokensFile)) {
+  fail("--mint-spec-file and --tokens-file must be provided together");
+}
 let upstreamUrl;
 try {
   upstreamUrl = new URL(upstreamRaw);
@@ -196,10 +258,17 @@ if (
   upstreamUrl.protocol !== "http:" ||
   !LOOPBACK_HOSTS.has(upstreamUrl.hostname) ||
   upstreamUrl.username ||
-  upstreamUrl.password
+  upstreamUrl.password ||
+  (upstreamUrl.pathname && upstreamUrl.pathname !== "/") ||
+  upstreamUrl.search ||
+  upstreamUrl.hash
 ) {
-  fail("--upstream-url must use credential-free http:// on a loopback host (127.0.0.1 / localhost / ::1)");
+  fail(
+    "--upstream-url must use credential-free, path-free http:// on a loopback host (127.0.0.1 / localhost / [::1])"
+  );
 }
+const upstreamHostname = upstreamUrl.hostname.replace(/^\[|\]$/g, "");
+const upstreamPort = Number(upstreamUrl.port || 80);
 
 // Generate ephemeral 2048-bit RSA keypair strictly in memory.
 const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
@@ -222,7 +291,20 @@ let boundPort = listenPort;
 let issuer = args.issuer || "";
 
 const server = http.createServer((req, res) => {
-  const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${boundPort}`);
+  const rawTarget = req.url || "";
+  if (!rawTarget.startsWith("/") || rawTarget.startsWith("//")) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid request target" }));
+    return;
+  }
+  let reqUrl;
+  try {
+    reqUrl = new URL(rawTarget, `http://127.0.0.1:${boundPort}`);
+  } catch {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "malformed request url" }));
+    return;
+  }
 
   if (req.method === "GET" && reqUrl.pathname === "/_proxy/healthz") {
     res.writeHead(200, { "content-type": "application/json" });
@@ -272,9 +354,10 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  const connectionTokens = collectConnectionTokens(req.headers.connection);
   const forwardHeaders = {};
   for (const [k, v] of Object.entries(req.headers)) {
-    if (isStrippedHeader(k)) {
+    if (isStrippedHeader(k, connectionTokens)) {
       continue;
     }
     forwardHeaders[k] = v;
@@ -284,13 +367,16 @@ const server = http.createServer((req, res) => {
 
   const proxyReq = http.request(
     {
-      hostname: upstreamUrl.hostname,
-      port: Number(upstreamUrl.port || 80),
+      hostname: upstreamHostname,
+      port: upstreamPort,
       path: `${reqUrl.pathname}${reqUrl.search}`,
       method: req.method,
       headers: forwardHeaders,
     },
     (proxyRes) => {
+      proxyRes.on("error", () => {
+        res.destroy();
+      });
       res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
       proxyRes.pipe(res);
     }
@@ -308,8 +394,20 @@ const server = http.createServer((req, res) => {
   req.on("aborted", () => {
     proxyReq.destroy();
   });
+  req.on("error", () => {
+    proxyReq.destroy();
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      proxyReq.destroy();
+    }
+  });
 
   req.pipe(proxyReq);
+});
+
+server.on("error", (err) => {
+  fail(`http server failed: ${err.code || err.message}`);
 });
 
 server.listen(listenPort, "127.0.0.1", () => {
@@ -329,7 +427,7 @@ server.listen(listenPort, "127.0.0.1", () => {
         aud: entry.wrongAudience ? "wrong-audience" : entry.aud || audience,
         sub: entry.sub,
         tenant_id: entry.tenant_id,
-        iat: nowSec - 5,
+        iat: entry.expired ? nowSec - 3600 : nowSec - 5,
         exp: entry.expired ? nowSec - 60 : nowSec + 3600,
       };
       minted[name] = signRs256Jwt(privateKey, kid, payload, {
@@ -364,6 +462,9 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   server.close(() => process.exit(0));
+  if (typeof server.closeAllConnections === "function") {
+    server.closeAllConnections();
+  }
   setTimeout(() => process.exit(0), 2000).unref();
 }
 

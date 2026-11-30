@@ -77,10 +77,12 @@ cleanup() {
     docker rm -f "$VAULT_CONTAINER" >/dev/null 2>&1 || true
   fi
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
-    rm -rf "$WORK_DIR"
+    rm -rf "$WORK_DIR" || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$EVIDENCE_DIR"
 SUMMARY_FILE="$EVIDENCE_DIR/summary.json"
@@ -101,7 +103,8 @@ require_cmd docker
 
 "$ROOT_DIR/scripts/verify-stage2-evidence-k8s-manifests.sh" >/dev/null
 K8S_MANIFEST_VERIFY_STATUS="passed"
-STATIC_ONLY=1 "$ROOT_DIR/scripts/production-deployment-safety-gate.sh" >/dev/null
+STATIC_ONLY=1 EVIDENCE_DIR="$EVIDENCE_DIR/production-deployment-safety-gate" \
+  "$ROOT_DIR/scripts/production-deployment-safety-gate.sh" >/dev/null
 K8S_SAFETY_GATE_STATUS="passed"
 
 if [[ "$STATIC_ONLY" == "1" ]]; then
@@ -134,7 +137,6 @@ if [[ "$STATIC_ONLY" == "1" ]]; then
 fi
 
 require_cmd curl
-require_cmd docker
 docker info >/dev/null 2>&1 || fail "Docker daemon is not running"
 
 if [[ ! -x "$API_BIN" ]]; then
@@ -155,9 +157,8 @@ VAULT_CONTAINER="mf-pilot-vault-${RUN_SUFFIX}"
 PG_PORT="$(free_port)"
 VAULT_PORT="$(free_port)"
 API_PORT="$(free_port)"
-PROXY_PORT="$(free_port)"
 
-# Independent random credentials (never derived from RUN_SUFFIX, never passed on curl/docker CLI argv).
+# Independent random credentials (never derived from RUN_SUFFIX, never passed on process CLI argv).
 PG_ADMIN_PASS="pgadm-$(random_hex 16)"
 PG_APP_PASS="pgapp-$(random_hex 16)"
 VAULT_ROOT_TOKEN="vt-$(random_hex 20)"
@@ -168,20 +169,24 @@ VAULT_SECRET_V2="pilot-v2-$(random_hex 16)"
 TENANT_A_ID="$(random_uuid)"
 TENANT_B_ID="$(random_uuid)"
 
-# Helper for zero-argv-secret curl calls via 0600 curlrc files.
+# Helpers for zero-argv-secret curl calls via 0600 curlrc files (subshell-scoped umask).
 write_bearer_curlrc() {
   local target="$1"
   local token="$2"
-  umask 077
-  printf 'header = "Authorization: Bearer %s"\n' "$token" >"$target"
+  (
+    umask 077
+    printf 'header = "Authorization: Bearer %s"\n' "$token" >"$target"
+  )
   chmod 600 "$target"
 }
 
 write_vault_curlrc() {
   local target="$1"
   local token="$2"
-  umask 077
-  printf 'header = "X-Vault-Token: %s"\n' "$token" >"$target"
+  (
+    umask 077
+    printf 'header = "X-Vault-Token: %s"\n' "$token" >"$target"
+  )
   chmod 600 "$target"
 }
 
@@ -223,7 +228,10 @@ done
 [[ "$PG_READY" == "1" ]] || fail "Postgres 17 did not become ready"
 
 # Provision non-superuser NOBYPASSRLS runtime role so forced RLS is genuinely enforced by Postgres.
-pg_exec_admin mandoforge -v app_pass="$PG_APP_PASS" >/dev/null <<'SQL'
+# Pass PG_APP_PASS strictly via env + psql \getenv so it never appears on docker/psql CLI argv.
+PGPASSWORD="$PG_ADMIN_PASS" PG_APP_PASS="$PG_APP_PASS" docker exec -i -e PGPASSWORD -e PG_APP_PASS "$PG_CONTAINER" \
+  psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U mandoforge -d mandoforge >/dev/null <<'SQL'
+\getenv app_pass PG_APP_PASS
 CREATE ROLE mandoforge_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'app_pass';
 GRANT CONNECT ON DATABASE mandoforge TO mandoforge_app;
 GRANT USAGE ON SCHEMA public TO mandoforge_app;
@@ -268,27 +276,45 @@ start_api() {
   local app_db_url="$1"
   local mig_db_url="$2"
   local log_file="$3"
-  env -i \
-    PATH="$PATH" \
-    HOME="$HOME" \
-    MANDOFORGE_ADDR="127.0.0.1:${API_PORT}" \
-    MANDOFORGE_PROCESS_ROLE=api \
-    MANDOFORGE_EXECUTION_WORKER=queue \
-    MANDOFORGE_INSECURE_DEV_AUTH=false \
-    MANDOFORGE_TRUST_X_MANDOFORGE_SUBJECT=1 \
-    MANDOFORGE_TRUST_X_MANDOFORGE_TENANT_ID=1 \
-    MANDOFORGE_TENANT_ROUTING_MODE=tenant_routed \
-    MANDOFORGE_TENANT_ID="$TENANT_A_ID" \
-    MANDOFORGE_MIGRATIONS_DIR="$ROOT_DIR/db/migrations" \
-    MANDOFORGE_WORKSPACE_ROOT="$WORKSPACE_ROOT" \
-    MANDOFORGE_ALLOW_HOST_SHELL_EXEC=0 \
-    MANDOFORGE_SECRET_PROVIDER=vault \
-    MANDOFORGE_VAULT_ADDR="$VAULT_ADDR" \
-    MANDOFORGE_VAULT_MOUNT=secret \
-    MANDOFORGE_VAULT_TOKEN="$VAULT_ROOT_TOKEN" \
-    DATABASE_URL="$app_db_url" \
-    MANDOFORGE_MIGRATION_DATABASE_URL="$mig_db_url" \
-    "$API_BIN" >"$log_file" 2>&1 &
+  (
+    _mf_path="$PATH"
+    _mf_home="$HOME"
+    _mf_addr="127.0.0.1:${API_PORT}"
+    _mf_tenant="$TENANT_A_ID"
+    _mf_mig_dir="$ROOT_DIR/db/migrations"
+    _mf_ws="$WORKSPACE_ROOT"
+    _mf_vaddr="$VAULT_ADDR"
+    _mf_vtok="$VAULT_ROOT_TOKEN"
+    _mf_adb="$app_db_url"
+    _mf_mdb="$mig_db_url"
+    _mf_bin="$API_BIN"
+    while IFS= read -r _mf_var; do
+      case "$_mf_var" in
+        PATH|HOME|_mf_*) ;;
+        *) unset "$_mf_var" 2>/dev/null || true ;;
+      esac
+    done < <(compgen -e)
+    export PATH="$_mf_path" \
+      HOME="$_mf_home" \
+      MANDOFORGE_ADDR="$_mf_addr" \
+      MANDOFORGE_PROCESS_ROLE=api \
+      MANDOFORGE_EXECUTION_WORKER=queue \
+      MANDOFORGE_INSECURE_DEV_AUTH=false \
+      MANDOFORGE_TRUST_X_MANDOFORGE_SUBJECT=1 \
+      MANDOFORGE_TRUST_X_MANDOFORGE_TENANT_ID=1 \
+      MANDOFORGE_TENANT_ROUTING_MODE=tenant_routed \
+      MANDOFORGE_TENANT_ID="$_mf_tenant" \
+      MANDOFORGE_MIGRATIONS_DIR="$_mf_mig_dir" \
+      MANDOFORGE_WORKSPACE_ROOT="$_mf_ws" \
+      MANDOFORGE_ALLOW_HOST_SHELL_EXEC=0 \
+      MANDOFORGE_SECRET_PROVIDER=vault \
+      MANDOFORGE_VAULT_ADDR="$_mf_vaddr" \
+      MANDOFORGE_VAULT_MOUNT=secret \
+      MANDOFORGE_VAULT_TOKEN="$_mf_vtok" \
+      DATABASE_URL="$_mf_adb" \
+      MANDOFORGE_MIGRATION_DATABASE_URL="$_mf_mdb"
+    exec "$_mf_bin"
+  ) >"$log_file" 2>&1 &
   API_PID="$!"
   local ok=0
   local last_code="000"
@@ -319,26 +345,44 @@ start_worker() {
   local worker_id="$1"
   local app_db_url="$2"
   local log_file="$3"
-  env -i \
-    PATH="$PATH" \
-    HOME="$HOME" \
-    MANDOFORGE_PROCESS_ROLE=worker \
-    MANDOFORGE_EXECUTION_WORKER=queue \
-    MANDOFORGE_INSECURE_DEV_AUTH=false \
-    MANDOFORGE_TENANT_ROUTING_MODE=single_runtime_tenant \
-    MANDOFORGE_TENANT_ID="$TENANT_A_ID" \
-    MANDOFORGE_MIGRATIONS_DIR="$ROOT_DIR/db/migrations" \
-    MANDOFORGE_WORKSPACE_ROOT="$WORKSPACE_ROOT" \
-    MANDOFORGE_ALLOW_HOST_SHELL_EXEC=0 \
-    MANDOFORGE_WORKER_TOKEN="$WORKER_TOKEN" \
-    MANDOFORGE_SECRET_PROVIDER=vault \
-    MANDOFORGE_VAULT_ADDR="$VAULT_ADDR" \
-    MANDOFORGE_VAULT_MOUNT=secret \
-    MANDOFORGE_VAULT_TOKEN="$VAULT_ROOT_TOKEN" \
-    WORKER_ID="$worker_id" \
-    POLL_INTERVAL_SECONDS=0.5 \
-    DATABASE_URL="$app_db_url" \
-    "$API_BIN" >"$log_file" 2>&1 &
+  (
+    _mf_path="$PATH"
+    _mf_home="$HOME"
+    _mf_wid="$worker_id"
+    _mf_tenant="$TENANT_A_ID"
+    _mf_mig_dir="$ROOT_DIR/db/migrations"
+    _mf_ws="$WORKSPACE_ROOT"
+    _mf_wtok="$WORKER_TOKEN"
+    _mf_vaddr="$VAULT_ADDR"
+    _mf_vtok="$VAULT_ROOT_TOKEN"
+    _mf_adb="$app_db_url"
+    _mf_bin="$API_BIN"
+    while IFS= read -r _mf_var; do
+      case "$_mf_var" in
+        PATH|HOME|_mf_*) ;;
+        *) unset "$_mf_var" 2>/dev/null || true ;;
+      esac
+    done < <(compgen -e)
+    export PATH="$_mf_path" \
+      HOME="$_mf_home" \
+      MANDOFORGE_PROCESS_ROLE=worker \
+      MANDOFORGE_EXECUTION_WORKER=queue \
+      MANDOFORGE_INSECURE_DEV_AUTH=false \
+      MANDOFORGE_TENANT_ROUTING_MODE=single_runtime_tenant \
+      MANDOFORGE_TENANT_ID="$_mf_tenant" \
+      MANDOFORGE_MIGRATIONS_DIR="$_mf_mig_dir" \
+      MANDOFORGE_WORKSPACE_ROOT="$_mf_ws" \
+      MANDOFORGE_ALLOW_HOST_SHELL_EXEC=0 \
+      MANDOFORGE_WORKER_TOKEN="$_mf_wtok" \
+      MANDOFORGE_SECRET_PROVIDER=vault \
+      MANDOFORGE_VAULT_ADDR="$_mf_vaddr" \
+      MANDOFORGE_VAULT_MOUNT=secret \
+      MANDOFORGE_VAULT_TOKEN="$_mf_vtok" \
+      WORKER_ID="$_mf_wid" \
+      POLL_INTERVAL_SECONDS=0.5 \
+      DATABASE_URL="$_mf_adb"
+    exec "$_mf_bin"
+  ) >"$log_file" 2>&1 &
   WORKER_PID="$!"
   sleep 0.8
   if ! kill -0 "$WORKER_PID" 2>/dev/null; then
@@ -370,24 +414,26 @@ echo "[4/9] Booting RS256 OIDC IdP + verifying identity ingress proxy and runnin
 MINT_SPEC="$WORK_DIR/mint-spec.json"
 TOKENS_FILE="$WORK_DIR/tokens.json"
 PROXY_READY_FILE="$WORK_DIR/proxy-ready.json"
-umask 077
-jq -n \
-  --arg ta "$TENANT_A_ID" \
-  --arg tb "$TENANT_B_ID" \
-  '{
-    admin_a:     { sub: "oidc-admin-a",    tenant_id: $ta },
-    operator_a:  { sub: "oidc-operator-a", tenant_id: $ta },
-    unknown_a:   { sub: "oidc-unknown-a",  tenant_id: $ta },
-    admin_b:     { sub: "oidc-admin-b",    tenant_id: $tb },
-    bad_sig_a:   { sub: "oidc-admin-a",    tenant_id: $ta, tamperSignature: true },
-    expired_a:   { sub: "oidc-admin-a",    tenant_id: $ta, expired: true },
-    wrong_aud_a: { sub: "oidc-admin-a",    tenant_id: $ta, wrongAudience: true }
-  }' >"$MINT_SPEC"
+(
+  umask 077
+  jq -n \
+    --arg ta "$TENANT_A_ID" \
+    --arg tb "$TENANT_B_ID" \
+    '{
+      admin_a:     { sub: "oidc-admin-a",    tenant_id: $ta },
+      operator_a:  { sub: "oidc-operator-a", tenant_id: $ta },
+      unknown_a:   { sub: "oidc-unknown-a",  tenant_id: $ta },
+      admin_b:     { sub: "oidc-admin-b",    tenant_id: $tb },
+      bad_sig_a:   { sub: "oidc-admin-a",    tenant_id: $ta, tamperSignature: true },
+      expired_a:   { sub: "oidc-admin-a",    tenant_id: $ta, expired: true },
+      wrong_aud_a: { sub: "oidc-admin-a",    tenant_id: $ta, wrongAudience: true }
+    }' >"$MINT_SPEC"
+)
 chmod 600 "$MINT_SPEC"
 
 node "$OIDC_PROXY_SCRIPT" \
   --upstream-url "$API_BASE" \
-  --listen-port "$PROXY_PORT" \
+  --listen-port 0 \
   --audience "mandoforge-pilot-api" \
   --mint-spec-file "$MINT_SPEC" \
   --tokens-file "$TOKENS_FILE" \
@@ -444,11 +490,23 @@ assert_http() {
   fi
 }
 
-# Negative OIDC & RBAC probes.
+# Negative OIDC & RBAC probes (asserting exact cryptographic rejection reasons & orthogonal header stripping).
 assert_http "missing_jwt" "401" "$(http_status_and_body "$PROBE_BODY" "" "$PROXY_BASE/api/sessions")"
+jq -e '.error == "missing or malformed bearer jwt"' "$PROBE_BODY" >/dev/null \
+  || { cat "$PROBE_BODY" >&2; fail "missing_jwt returned unexpected error reason"; }
+
 assert_http "bad_sig_jwt" "401" "$(http_status_and_body "$PROBE_BODY" "$BAD_SIG_RC" "$PROXY_BASE/api/sessions")"
+jq -e '.error == "oidc jwt rejected: invalid rs256 signature"' "$PROBE_BODY" >/dev/null \
+  || { cat "$PROBE_BODY" >&2; fail "bad_sig_jwt returned unexpected error reason"; }
+
 assert_http "expired_jwt" "401" "$(http_status_and_body "$PROBE_BODY" "$EXPIRED_RC" "$PROXY_BASE/api/sessions")"
+jq -e '.error == "oidc jwt rejected: token expired"' "$PROBE_BODY" >/dev/null \
+  || { cat "$PROBE_BODY" >&2; fail "expired_jwt returned unexpected error reason"; }
+
 assert_http "wrong_aud_jwt" "401" "$(http_status_and_body "$PROBE_BODY" "$WRONG_AUD_RC" "$PROXY_BASE/api/sessions")"
+jq -e '.error == "oidc jwt rejected: audience mismatch"' "$PROBE_BODY" >/dev/null \
+  || { cat "$PROBE_BODY" >&2; fail "wrong_aud_jwt returned unexpected error reason"; }
+
 assert_http "unknown_subject_no_membership" "403" "$(http_status_and_body "$PROBE_BODY" "$UNKNOWN_A_RC" "$PROXY_BASE/api/sessions")"
 assert_http "operator_blocked_from_admin_policy" "403" "$(http_status_and_body "$PROBE_BODY" "$OP_A_RC" "$PROXY_BASE/api/policy/runtime")"
 assert_http "direct_spoofed_roles_header_blocked" "403" "$(
@@ -463,56 +521,86 @@ assert_http "direct_unauthenticated_no_subject" "401" "$(
     -H "x-mandoforge-tenant-id: $TENANT_A_ID" \
     "$API_BASE/api/sessions"
 )"
-assert_http "proxy_strips_spoofed_identity_headers" "403" "$(
-  http_status_and_body "$PROBE_BODY" "$OP_A_RC" \
-    -H "x-mandoforge-subject: oidc-admin-a" \
+# Positive header-stripping proof: valid Admin A JWT with spoofed subject/tenant/roles MUST still return 200
+# (fails with 403 if ANY of x-mandoforge-subject, x-mandoforge-tenant-id, or x-mandoforge-roles leaks upstream).
+assert_http "proxy_strips_spoofed_headers_positive" "200" "$(
+  http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" \
+    -H "x-mandoforge-subject: oidc-unknown-a" \
     -H "x-mandoforge-tenant-id: $TENANT_B_ID" \
     -H "x-mandoforge-roles: admin" \
     "$PROXY_BASE/api/policy/runtime"
 )"
+# Negative escalation proof: valid Operator A JWT with ONLY spoofed x-mandoforge-subject MUST remain 403.
+assert_http "proxy_blocks_operator_subject_spoof" "403" "$(
+  http_status_and_body "$PROBE_BODY" "$OP_A_RC" \
+    -H "x-mandoforge-subject: oidc-admin-a" \
+    "$PROXY_BASE/api/policy/runtime"
+)"
 assert_http "oidc_admin_a_authorized" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" "$PROXY_BASE/api/policy/runtime")"
+
+# Verify live API readback confirms queue-backed execution worker mode & durable Postgres queue backend.
+assert_http "worker_readiness_queue_mode" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" "$PROXY_BASE/api/execution-jobs/worker-readiness")"
+jq -e '.worker_mode.mode == "queue" and .worker_mode.external_worker_required == true and .worker_mode.api_inline_execution == false and .queue_backend.kind == "postgres" and .queue_backend.durable == true' "$PROBE_BODY" >/dev/null \
+  || { cat "$PROBE_BODY" >&2; fail "worker-readiness did not confirm queue worker mode with durable postgres backend"; }
 
 echo "[5/9] Verifying live HashiCorp Vault KV v2 health, secret creation, rotation, and redaction..." >&2
 assert_http "vault_health" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" "$PROXY_BASE/api/vault/health")"
 jq -e '.provider_kind == "vault" and .healthy == true' "$PROBE_BODY" >/dev/null \
   || { cat "$PROBE_BODY" >&2; fail "Vault health check did not report healthy vault provider"; }
 
-SECRET_CREATE_BODY="$(jq -n --arg val "$VAULT_SECRET_V1" '{
-  name: "pilot-drill-credential",
-  path: "pilot/drill-credential",
-  key: "api_key",
-  scope_type: "tenant",
-  value: $val
-}')"
+SECRET_CREATE_FILE="$WORK_DIR/secret-create.json"
+(
+  umask 077
+  SECRET_VAL="$VAULT_SECRET_V1" jq -n '{
+    name: "pilot-drill-credential",
+    path: "pilot/drill-credential",
+    key: "api_key",
+    scope_type: "tenant",
+    value: env.SECRET_VAL
+  }' >"$SECRET_CREATE_FILE"
+)
+chmod 600 "$SECRET_CREATE_FILE"
 assert_http "vault_secret_create" "200" "$(
   http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" \
     -X POST -H 'content-type: application/json' \
-    --data-binary "$SECRET_CREATE_BODY" \
+    --data-binary @"$SECRET_CREATE_FILE" \
     "$PROXY_BASE/api/vault/secrets"
 )"
 SECRET_ID="$(jq -r '.id' "$PROBE_BODY")"
 SECRET_V1="$(jq -r '.version' "$PROBE_BODY")"
 [[ "$SECRET_V1" == "1" ]] || fail "expected initial secret version 1, got $SECRET_V1"
-grep -Fq "$VAULT_SECRET_V1" "$PROBE_BODY" && fail "plaintext v1 secret leaked in create response"
+SECRET_VAL="$VAULT_SECRET_V1" node -e 'const fs=require("node:fs"); if (fs.readFileSync(process.argv[1],"utf8").includes(process.env.SECRET_VAL)) process.exit(1);' "$PROBE_BODY" \
+  || fail "plaintext v1 secret leaked in create response"
 
-SECRET_ROTATE_BODY="$(jq -n --arg val "$VAULT_SECRET_V2" '{
-  path: "pilot/drill-credential",
-  key: "api_key",
-  value: $val
-}')"
+SECRET_ROTATE_FILE="$WORK_DIR/secret-rotate.json"
+(
+  umask 077
+  SECRET_VAL="$VAULT_SECRET_V2" jq -n '{
+    path: "pilot/drill-credential",
+    key: "api_key",
+    value: env.SECRET_VAL
+  }' >"$SECRET_ROTATE_FILE"
+)
+chmod 600 "$SECRET_ROTATE_FILE"
 assert_http "vault_secret_rotate" "200" "$(
   http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" \
     -X POST -H 'content-type: application/json' \
-    --data-binary "$SECRET_ROTATE_BODY" \
+    --data-binary @"$SECRET_ROTATE_FILE" \
     "$PROXY_BASE/api/vault/secrets/${SECRET_ID}/rotate"
 )"
 SECRET_V2="$(jq -r '.version' "$PROBE_BODY")"
 [[ "$SECRET_V2" == "2" ]] || fail "expected rotated secret version 2, got $SECRET_V2"
-grep -Fq "$VAULT_SECRET_V2" "$PROBE_BODY" && fail "plaintext v2 secret leaked in rotate response"
+SECRET_VAL="$VAULT_SECRET_V2" node -e 'const fs=require("node:fs"); if (fs.readFileSync(process.argv[1],"utf8").includes(process.env.SECRET_VAL)) process.exit(1);' "$PROBE_BODY" \
+  || fail "plaintext v2 secret leaked in rotate response"
 
-# Verify Vault KV v2 itself recorded version 2 and stored the rotated value.
-VAULT_KV_CHECK="$(curl -fsS -K "$VAULT_CURLRC" "$VAULT_ADDR/v1/secret/data/pilot/drill-credential")"
-jq -e --arg expected "$VAULT_SECRET_V2" '.data.metadata.version == 2 and .data.data.api_key == $expected' <<<"$VAULT_KV_CHECK" >/dev/null \
+# Verify Vault KV v2 itself recorded version 2 and stored the rotated value (zero argv secrets).
+VAULT_KV_CHECK_FILE="$WORK_DIR/vault-kv-check.json"
+(
+  umask 077
+  curl -fsS -K "$VAULT_CURLRC" "$VAULT_ADDR/v1/secret/data/pilot/drill-credential" >"$VAULT_KV_CHECK_FILE"
+)
+chmod 600 "$VAULT_KV_CHECK_FILE"
+EXPECTED_SECRET="$VAULT_SECRET_V2" jq -e '.data.metadata.version == 2 and .data.data.api_key == env.EXPECTED_SECRET' "$VAULT_KV_CHECK_FILE" >/dev/null \
   || fail "Vault KV v2 did not persist rotated version 2"
 
 echo "[6/9] Creating Tenant A durable policy revision, semantic object, session, context packet + proving Tenant B RLS isolation..." >&2
@@ -641,6 +729,13 @@ assert_http "check_queued_resume_job" "200" "$(http_status_and_body "$PROBE_BODY
 RESUME_JOB_ID="$(jq -r --arg sid "$SESSION_A_ID" '[.[] | select(.session_id == $sid and .status == "queued")][0].id // empty' "$PROBE_BODY")"
 [[ -n "$RESUME_JOB_ID" ]] || fail "expected queued continuation session_loop_job while worker was down"
 
+# Prove MANDOFORGE_PROCESS_ROLE=api blocks direct HTTP execution of queued session-loop jobs.
+assert_http "api_role_blocks_http_job_run" "403" "$(
+  http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" \
+    -X POST \
+    "$PROXY_BASE/api/session-loop-jobs/${RESUME_JOB_ID}/run"
+)"
+
 # Start brand-new replacement external worker #2 and verify it claims & completes RESUME_JOB_ID with cursor advancement.
 start_worker "pilot-worker-2" "$PRIMARY_APP_DB_URL" "$WORK_DIR/worker-2.log"
 
@@ -675,14 +770,20 @@ PRE_BACKUP_EVENT_COUNT="$(jq 'length' "$PROBE_BODY")"
 [[ "$PRE_BACKUP_EVENT_COUNT" -ge 4 ]] || fail "expected >= 4 durable session events, got $PRE_BACKUP_EVENT_COUNT"
 
 SSE_OUT="$WORK_DIR/sse-replay.txt"
-curl -sS --max-time 3 -K "$ADMIN_A_RC" "$PROXY_BASE/api/sessions/${SESSION_A_ID}/stream?after_seq=1" >"$SSE_OUT" 2>/dev/null || true
+SSE_HDR="$WORK_DIR/sse-replay.hdr"
+curl -sS -N --max-time 3 -D "$SSE_HDR" -K "$ADMIN_A_RC" "$PROXY_BASE/api/sessions/${SESSION_A_ID}/stream?after_seq=1" >"$SSE_OUT" 2>/dev/null || true
+grep -Eq '^HTTP/1\.[01] 200' "$SSE_HDR" || { cat "$SSE_HDR" >&2; fail "SSE replay with ?after_seq=1 did not return HTTP 200"; }
+grep -Eiq '^content-type:[[:space:]]*text/event-stream' "$SSE_HDR" || { cat "$SSE_HDR" >&2; fail "SSE replay with ?after_seq=1 missing text/event-stream content-type"; }
 grep -Eq '^id: ([2-9]|[1-9][0-9]+)$' "$SSE_OUT" || { cat "$SSE_OUT" >&2; fail "SSE replay with ?after_seq=1 did not return replayed event ids >= 2"; }
 if grep -Eq '^id: 1$' "$SSE_OUT"; then
   fail "SSE replay with ?after_seq=1 unexpectedly replayed seq 1"
 fi
 
 SSE_HEADER_OUT="$WORK_DIR/sse-replay-header.txt"
-curl -sS --max-time 3 -K "$ADMIN_A_RC" -H "Last-Event-ID: 1" "$PROXY_BASE/api/sessions/${SESSION_A_ID}/stream" >"$SSE_HEADER_OUT" 2>/dev/null || true
+SSE_HEADER_HDR="$WORK_DIR/sse-replay-header.hdr"
+curl -sS -N --max-time 3 -D "$SSE_HEADER_HDR" -K "$ADMIN_A_RC" -H "Last-Event-ID: 1" "$PROXY_BASE/api/sessions/${SESSION_A_ID}/stream" >"$SSE_HEADER_OUT" 2>/dev/null || true
+grep -Eq '^HTTP/1\.[01] 200' "$SSE_HEADER_HDR" || { cat "$SSE_HEADER_HDR" >&2; fail "SSE replay with Last-Event-ID: 1 did not return HTTP 200"; }
+grep -Eiq '^content-type:[[:space:]]*text/event-stream' "$SSE_HEADER_HDR" || { cat "$SSE_HEADER_HDR" >&2; fail "SSE replay with Last-Event-ID: 1 missing text/event-stream content-type"; }
 grep -Eq '^id: ([2-9]|[1-9][0-9]+)$' "$SSE_HEADER_OUT" || { cat "$SSE_HEADER_OUT" >&2; fail "SSE replay with Last-Event-ID: 1 did not return replayed event ids >= 2"; }
 if grep -Eq '^id: 1$' "$SSE_HEADER_OUT"; then
   fail "SSE replay with Last-Event-ID: 1 unexpectedly replayed seq 1"
@@ -763,9 +864,15 @@ RESTORED_AUDIT_COUNT="$(jq 'length' "$PROBE_BODY")"
 [[ "$RESTORED_AUDIT_COUNT" -ge "$PRE_BACKUP_AUDIT_COUNT" ]] \
   || fail "audit log count dropped after restore ($RESTORED_AUDIT_COUNT < $PRE_BACKUP_AUDIT_COUNT)"
 
-# Confirm Tenant B RLS isolation STILL holds on restored DB.
-assert_http "restored_tenant_b_rls" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_B_RC" "$PROXY_BASE/api/sessions")"
+# Confirm Tenant B RLS isolation STILL holds across all 4 surfaces on restored DB.
+assert_http "restored_tenant_b_sessions" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_B_RC" "$PROXY_BASE/api/sessions")"
 jq -e 'length == 0' "$PROBE_BODY" >/dev/null || fail "Tenant B saw Tenant A sessions after restore"
+assert_http "restored_tenant_b_semantic" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_B_RC" "$PROXY_BASE/api/semantic-objects")"
+jq -e 'length == 0' "$PROBE_BODY" >/dev/null || fail "Tenant B saw Tenant A semantic objects after restore"
+assert_http "restored_tenant_b_secrets" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_B_RC" "$PROXY_BASE/api/vault/secrets")"
+jq -e 'length == 0' "$PROBE_BODY" >/dev/null || fail "Tenant B saw Tenant A Vault secret records after restore"
+assert_http "restored_tenant_b_policy_runtime" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_B_RC" "$PROXY_BASE/api/policy/runtime")"
+jq -e '.active_revision_id == null' "$PROBE_BODY" >/dev/null || fail "Tenant B saw Tenant A active policy revision after restore"
 
 echo "[9/9] Writing honest production_like_pilot evidence summary and scanning for secret leaks..." >&2
 jq -n \
@@ -797,7 +904,9 @@ jq -n \
     architecture_verified: {
       split_api_and_external_queue_worker: true,
       api_without_worker_token: true,
+      api_role_blocks_http_job_run_403: true,
       execution_worker_mode: "queue",
+      queue_backend: "postgres",
       insecure_dev_auth: false,
       dev_admin_token_configured: false,
       tenant_routing_mode: "tenant_routed",
@@ -811,7 +920,8 @@ jq -n \
       wrong_audience_jwt_401: true,
       unknown_subject_no_membership_403: true,
       operator_admin_route_403: true,
-      proxy_strips_spoofed_identity_headers_403: true,
+      proxy_strips_spoofed_headers_positive_200: true,
+      proxy_blocks_operator_subject_spoof_403: true,
       direct_spoofed_roles_header_403: true,
       direct_unauthenticated_401: true,
       unrouted_healthz_fail_closed_403: true,
@@ -858,15 +968,48 @@ jq -n \
     ]
   }' >"$SUMMARY_FILE"
 
-for leaked in "$PG_ADMIN_PASS" "$PG_APP_PASS" "$VAULT_ROOT_TOKEN" "$WORKER_TOKEN" "$VAULT_SECRET_V1" "$VAULT_SECRET_V2"; do
-  if grep -Fq "$leaked" "$SUMMARY_FILE"; then
-    fail "sensitive drill secret leaked into $SUMMARY_FILE"
-  fi
-done
-while IFS= read -r leaked_jwt; do
-  if [[ -n "$leaked_jwt" ]] && grep -Fq "$leaked_jwt" "$SUMMARY_FILE"; then
-    fail "minted OIDC JWT leaked into $SUMMARY_FILE"
-  fi
-done < <(jq -r '.[]' "$TOKENS_FILE")
+# Scan summary.json and all runtime logs for any secret or minted JWT leak via env + file reads (zero argv secrets).
+S_PG_ADMIN="$PG_ADMIN_PASS" \
+S_PG_APP="$PG_APP_PASS" \
+S_VAULT_ROOT="$VAULT_ROOT_TOKEN" \
+S_WORKER="$WORKER_TOKEN" \
+S_V1="$VAULT_SECRET_V1" \
+S_V2="$VAULT_SECRET_V2" \
+node -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const summaryPath = process.argv[1];
+  const tokensPath = process.argv[2];
+  const workDir = process.argv[3];
+  const needles = [
+    ["PG_ADMIN_PASS", process.env.S_PG_ADMIN],
+    ["PG_APP_PASS", process.env.S_PG_APP],
+    ["VAULT_ROOT_TOKEN", process.env.S_VAULT_ROOT],
+    ["WORKER_TOKEN", process.env.S_WORKER],
+    ["VAULT_SECRET_V1", process.env.S_V1],
+    ["VAULT_SECRET_V2", process.env.S_V2],
+  ];
+  const tokens = JSON.parse(fs.readFileSync(tokensPath, "utf8"));
+  for (const [k, v] of Object.entries(tokens)) {
+    if (typeof v === "string" && v.length > 0) {
+      needles.push([`JWT:${k}`, v]);
+    }
+  }
+  const scanFiles = [summaryPath];
+  for (const name of fs.readdirSync(workDir)) {
+    if (name.endsWith(".log")) {
+      scanFiles.push(path.join(workDir, name));
+    }
+  }
+  for (const file of scanFiles) {
+    const body = fs.readFileSync(file, "utf8");
+    for (const [label, secret] of needles) {
+      if (secret && body.includes(secret)) {
+        console.error(`secret leak detected (${label}) in ${file}`);
+        process.exit(1);
+      }
+    }
+  }
+' "$SUMMARY_FILE" "$TOKENS_FILE" "$WORK_DIR" || fail "secret or JWT leaked into evidence or logs"
 
 echo "production-like target drill passed (evidence_class=production_like_pilot, customer_grade=false): $SUMMARY_FILE"
