@@ -92,6 +92,7 @@ mod remote_computer_sidecars;
 mod remote_computer_state_sync;
 mod remote_computer_supervision_runtime;
 mod request_auth;
+mod rid;
 mod runtime_adapter;
 mod runtime_config;
 mod runtime_support;
@@ -274,6 +275,7 @@ pub(crate) use remote_computer_state_sync::{
 };
 pub(crate) use remote_computer_supervision_runtime::*;
 pub(crate) use request_auth::*;
+pub(crate) use rid::*;
 pub(crate) use runtime_adapter::*;
 #[cfg(test)]
 pub(crate) use runtime_config::{

@@ -246,6 +246,190 @@ async fn mock_bridge_foundry_mcp(
                     }))
                     .into_response()
                 }
+                "ontology_analyze_change_impact" => {
+                    let allowed_keys = [
+                        "changedProperties",
+                        "sourceFields",
+                        "pipelineId",
+                        "changedInterfaces",
+                        "changedFunctions",
+                        "changedActions",
+                        "changedComputeEndpoints",
+                        "ontologyRelease",
+                        "_ontology",
+                        "_organization",
+                    ];
+                    let Some(obj) = arguments.as_object() else {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "isError": true, "content": [{ "type": "text", "text": "arguments must be object" }] }
+                        })).into_response();
+                    };
+                    if obj.keys().any(|k| !allowed_keys.contains(&k.as_str())) {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "isError": true, "content": [{ "type": "text", "text": "strict schema validation failed for ontology_analyze_change_impact" }] }
+                        })).into_response();
+                    }
+                    let ontology = obj
+                        .get("_ontology")
+                        .and_then(Value::as_str)
+                        .unwrap_or("CatalogOps");
+                    let changed_fns: Vec<String> = obj
+                        .get("changedFunctions")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let payload = if changed_fns.iter().any(|f| f == "ScoreDelayRisk") {
+                        json!({
+                            "ontology": ontology,
+                            "ontologyRelease": "rel-catalog-v1",
+                            "affectedProperties": [],
+                            "affectedObjectTypes": ["Shipment"],
+                            "affectedDataSources": [],
+                            "affectedPipelineIds": [],
+                            "affectedDerivedProperties": [],
+                            "affectedInterfaces": ["Trackable"],
+                            "affectedFunctions": ["RecommendReroute", "ScoreDelayRisk"],
+                            "affectedActions": ["ApproveReroute"],
+                            "affectedAgentProfiles": ["DispatchCoordinator"],
+                            "affectedProcesses": [],
+                            "affectedDecisionPolicies": [],
+                            "affectedAutomationRules": [],
+                            "affectedRids": [
+                                format!("rid.mdn.foundry.main.action.{ontology}.ApproveReroute"),
+                                format!("rid.mdn.foundry.main.agent-profile.{ontology}.DispatchCoordinator"),
+                                format!("rid.mdn.foundry.main.function.{ontology}.RecommendReroute"),
+                                format!("rid.mdn.foundry.main.function.{ontology}.ScoreDelayRisk"),
+                                format!("rid.mdn.foundry.main.interface.{ontology}.Trackable"),
+                                format!("rid.mdn.foundry.main.object-type.{ontology}.Shipment"),
+                            ],
+                            "impactDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        })
+                    } else {
+                        json!({
+                            "ontology": ontology,
+                            "ontologyRelease": "rel-catalog-v1",
+                            "affectedProperties": [],
+                            "affectedObjectTypes": ["UnrelatedType"],
+                            "affectedDataSources": [],
+                            "affectedPipelineIds": [],
+                            "affectedDerivedProperties": [],
+                            "affectedInterfaces": [],
+                            "affectedFunctions": changed_fns,
+                            "affectedActions": [],
+                            "affectedAgentProfiles": [],
+                            "affectedProcesses": [],
+                            "affectedDecisionPolicies": [],
+                            "affectedAutomationRules": [],
+                            "affectedRids": [
+                                format!("rid.mdn.foundry.main.object-type.{ontology}.UnrelatedType")
+                            ],
+                            "impactDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        })
+                    };
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": payload.to_string() }]
+                        }
+                    }))
+                    .into_response()
+                }
+                "ontology_list_resources" => {
+                    let payload = json!({
+                        "ontology": arguments.get("_ontology").and_then(Value::as_str).unwrap_or("CatalogOps"),
+                        "ontologyRelease": "rel-catalog-v1",
+                        "owner": "owner-digest-demo",
+                        "items": [
+                            { "rid": "rid.mdn.foundry.main.ontology.CatalogOps", "kind": "ontology", "name": "CatalogOps", "dependencies": [] },
+                            { "rid": "rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk", "kind": "function", "name": "ScoreDelayRisk", "dependencies": [] }
+                        ]
+                    });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                    }))
+                    .into_response()
+                }
+                "ontology_compare_sample_builds" => {
+                    let payload = json!({
+                        "objectType": "Shipment",
+                        "baselineEmitted": 10,
+                        "candidateEmitted": 10,
+                        "unchangedCount": 9,
+                        "totalAddedCount": 0,
+                        "totalRemovedCount": 0,
+                        "totalChangedCount": 1,
+                        "aborted": { "baseline": false, "candidate": false },
+                        "diffDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                    });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                    }))
+                    .into_response()
+                }
+                "ontology_create_candidate_bundle" => {
+                    let allowed_keys = [
+                        "name",
+                        "baseBundleDigest",
+                        "ontologyRelease",
+                        "projectionFingerprint",
+                        "pipelines",
+                        "componentDigests",
+                        "agentConfigDigest",
+                        "solutionConfigDigest",
+                        "externalArtifacts",
+                        "_ontology",
+                        "_organization",
+                    ];
+                    let Some(obj) = arguments.as_object() else {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "isError": true, "content": [{ "type": "text", "text": "arguments must be object" }] }
+                        })).into_response();
+                    };
+                    if obj.keys().any(|k| !allowed_keys.contains(&k.as_str()))
+                        || !obj.contains_key("name")
+                        || !obj.contains_key("ontologyRelease")
+                    {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "isError": true, "content": [{ "type": "text", "text": "strict schema validation failed for ontology_create_candidate_bundle" }] }
+                        })).into_response();
+                    }
+                    let payload = json!({
+                        "bundleDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                        "sequence": 12,
+                        "name": obj["name"],
+                        "ontologyRelease": obj["ontologyRelease"],
+                        "state": "draft",
+                        "manifest": {
+                            "ontologyRelease": obj["ontologyRelease"],
+                            "agentConfigDigest": obj.get("agentConfigDigest").cloned().unwrap_or(Value::Null),
+                            "externalArtifacts": obj.get("externalArtifacts").cloned().unwrap_or(json!({}))
+                        }
+                    });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                    }))
+                    .into_response()
+                }
                 "query_ontology" => {
                     let allowed_top = ["ontology", "taskId", "scenarioId", "query"];
                     let Some(obj) = arguments.as_object() else {
@@ -2528,4 +2712,613 @@ async fn postgres_foundry_bridge_persists_projections_and_enforces_rls() {
     assert_eq!(cross_trace_status, StatusCode::NOT_FOUND);
 
     foundry_handle.abort();
+}
+
+#[tokio::test]
+async fn foundry_impact_plan_and_evolve_auto_routes_affected_agents_and_records_bundle_gate() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let bearer = "foundry-impact-secret-token".to_string();
+    let (foundry_addr, mock_state, server_handle) =
+        spawn_mock_bridge_foundry(Some(bearer.clone()), vec![]).await;
+    let (vault_addr, vault_handle) =
+        spawn_mock_bridge_vault("vault-impact-token".to_string(), bearer.clone()).await;
+
+    let _g_provider = EnvVarGuard::set("MANDOFORGE_SECRET_PROVIDER", "vault");
+    let _g_addr = EnvVarGuard::set("MANDOFORGE_VAULT_ADDR", &format!("http://{vault_addr}"));
+    let _g_mount = EnvVarGuard::set("MANDOFORGE_VAULT_MOUNT", "secret");
+    let _g_token = EnvVarGuard::set("MANDOFORGE_VAULT_TOKEN", "vault-impact-token");
+    let _g_hosts = EnvVarGuard::set("MANDOFORGE_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+    let team_a = create_bridge_test_team(app.clone(), None, "Impact Team A", "impact-team-a").await;
+    let team_b = create_bridge_test_team(app.clone(), None, "Impact Team B", "impact-team-b").await;
+
+    for tid in [team_a.id, team_b.id] {
+        state
+            .create_provider_access(
+                tid,
+                CreateProviderAccess {
+                    provider_name: "mock".to_string(),
+                    model_allowlist: vec!["mock-1".to_string()],
+                },
+            )
+            .await
+            .expect("grant mock provider access");
+    }
+
+    let (sec_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/vault/secrets",
+            json!({
+                "name": "foundry-impact-jwt",
+                "path": "mcp/foundry-impact",
+                "key": "bearer_token",
+                "scope_type": "team",
+                "scope_id": team_a.id
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sec_status, StatusCode::OK);
+
+    let server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "mdn-foundry-impact",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/foundry-impact#bearer_token",
+                    "pinned_ontology": "CatalogOps"
+                },
+                "tool_allowlist": [
+                    "ontology_analyze_change_impact",
+                    "ontology_record_bundle_evaluation"
+                ]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent_affected: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Dispatch Coordinator Agent",
+                "kind": "assistant",
+                "team_id": team_a.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Coordinate reroutes",
+                "tools": ["file.read"],
+                "mcp_server_ids": [server.id],
+                "semantic_scopes": {
+                    "foundry_rids": ["rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk"]
+                }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let _agent_unrelated: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Billing Agent",
+                "kind": "assistant",
+                "team_id": team_a.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Handle invoices",
+                "tools": ["file.read"],
+                "mcp_server_ids": [server.id],
+                "semantic_scopes": {
+                    "foundry_rids": ["rid.mdn.foundry.main.object-type.CatalogOps.Invoice"]
+                }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent_team_b: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Cross Team Agent",
+                "kind": "assistant",
+                "team_id": team_b.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Other team",
+                "tools": ["file.read"],
+                "mcp_server_ids": [server.id],
+                "semantic_scopes": {
+                    "foundry_rids": ["rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk"]
+                }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Passing eval dataset with baseline run for affected agent
+    let dataset_pass = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "Reroute Regression Suite".to_string(),
+            description: Some("Tests reroute policy invariants".to_string()),
+        })
+        .await
+        .expect("create passing dataset");
+    state
+        .create_eval_case(
+            dataset_pass.id,
+            CreateEvalCase {
+                input: json!({
+                    "final_answer": "Reroute approved with delay risk evidence and audit trail.",
+                    "foundry_rids": ["rid.mdn.foundry.main.action.CatalogOps.ApproveReroute"]
+                }),
+                expected: Some(json!({ "contains": ["evidence", "audit"] })),
+                grading_policy: json!({ "kind": "final_answer" }),
+            },
+        )
+        .await
+        .expect("create passing case");
+    let baseline_run = state
+        .create_eval_run(
+            dataset_pass.id,
+            CreateEvalRun {
+                agent_id: agent_affected.id,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create baseline run");
+
+    // 1. Dry-run impact plan matches ONLY (agent_affected, dataset_pass)
+    let (plan_status, plan) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/eval/foundry-impact-plan")
+            .header("content-type", "application/json")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "impact-admin")
+            .body(Body::from(
+                json!({
+                    "mcp_server_id": server.id,
+                    "changed_functions": ["ScoreDelayRisk"]
+                })
+                .to_string(),
+            ))
+            .expect("impact plan req"),
+    )
+    .await;
+    assert_eq!(plan_status, StatusCode::OK, "impact plan failed: {plan}");
+    assert_eq!(
+        plan["impact_digest"],
+        json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    let targets = plan["matched_targets"].as_array().expect("matched_targets");
+    assert_eq!(targets.len(), 1, "expected only 1 matched target: {plan}");
+    assert_eq!(targets[0]["agent_id"], json!(agent_affected.id));
+    assert_eq!(
+        targets[0]["agent_rid"],
+        json!(forge_agent_rid(agent_affected.id))
+    );
+    assert_eq!(targets[0]["dataset_id"], json!(dataset_pass.id));
+    assert_eq!(targets[0]["baseline_eval_run_id"], json!(baseline_run.id));
+
+    // 2. Execute impact-driven Evolve and post server-verified bundle evaluation attestation
+    let (exec_status, exec_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/eval/foundry-impact-evolve")
+            .header("content-type", "application/json")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "impact-admin")
+            .body(Body::from(
+                json!({
+                    "mcp_server_id": server.id,
+                    "changed_functions": ["ScoreDelayRisk"],
+                    "min_score": 1.0,
+                    "bundle_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "policy": "agent_regression_gate",
+                    "record_bundle_evaluation": true
+                })
+                .to_string(),
+            ))
+            .expect("impact evolve req"),
+    )
+    .await;
+    assert_eq!(
+        exec_status,
+        StatusCode::OK,
+        "impact evolve failed: {exec_body}"
+    );
+    assert_eq!(exec_body["overall_passed"], json!(true));
+    assert_eq!(exec_body["bundle_evaluation_recorded"], json!(true));
+    assert_eq!(
+        exec_body["foundry_bundle_response"]["bundleState"],
+        json!("evaluated")
+    );
+
+    // Verify Foundry mock received both analyze_change_impact and record_bundle_evaluation with impact metadata
+    let calls = mock_state.calls.lock().await.clone();
+    let eval_call = calls
+        .iter()
+        .rev()
+        .find(|c| c.tool_name.as_deref() == Some("ontology_record_bundle_evaluation"))
+        .expect("ontology_record_bundle_evaluation call");
+    let eval_args = eval_call.arguments.as_ref().expect("eval args");
+    assert_eq!(eval_args["passed"], json!(true));
+    assert_eq!(eval_args["evaluatorKind"], json!("agent_eval"));
+    assert_eq!(
+        eval_args["summary"]["impact_digest"],
+        json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(
+        eval_args["summary"]["matched_agent_rids"],
+        json!([forge_agent_rid(agent_affected.id)])
+    );
+
+    // 3. Fail-closed: zero matched targets refuses to attest bundle evaluation (409 Conflict)
+    let (empty_status, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/eval/foundry-impact-evolve")
+            .header("content-type", "application/json")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "impact-admin")
+            .body(Body::from(
+                json!({
+                    "mcp_server_id": server.id,
+                    "changed_functions": ["NoMatchingFn"],
+                    "bundle_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "policy": "agent_regression_gate",
+                    "record_bundle_evaluation": true
+                })
+                .to_string(),
+            ))
+            .expect("empty coverage req"),
+    )
+    .await;
+    assert_eq!(empty_status, StatusCode::CONFLICT);
+
+    // 4. Fail-closed: explicit cross-team target_agent_ids is rejected (403 Forbidden)
+    let (cross_team_status, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/eval/foundry-impact-plan")
+            .header("content-type", "application/json")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "impact-admin")
+            .body(Body::from(
+                json!({
+                    "mcp_server_id": server.id,
+                    "changed_functions": ["ScoreDelayRisk"],
+                    "target_agent_ids": [agent_team_b.id]
+                })
+                .to_string(),
+            ))
+            .expect("cross-team impact req"),
+    )
+    .await;
+    assert_eq!(cross_team_status, StatusCode::FORBIDDEN);
+
+    // 5. Failing eval case records passed=false to Foundry gate
+    let dataset_fail = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "Failing Reroute Suite".to_string(),
+            description: None,
+        })
+        .await
+        .expect("create failing dataset");
+    state
+        .create_eval_case(
+            dataset_fail.id,
+            CreateEvalCase {
+                input: json!({
+                    "final_answer": "Reroute approved without required proof.",
+                    "foundry_rids": ["rid.mdn.foundry.main.action.CatalogOps.ApproveReroute"]
+                }),
+                expected: Some(json!({ "contains": ["mandatory_audit_token"] })),
+                grading_policy: json!({ "kind": "final_answer" }),
+            },
+        )
+        .await
+        .expect("create failing case");
+
+    let (fail_exec_status, fail_exec_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/eval/foundry-impact-evolve")
+            .header("content-type", "application/json")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "impact-admin")
+            .body(Body::from(
+                json!({
+                    "mcp_server_id": server.id,
+                    "changed_functions": ["ScoreDelayRisk"],
+                    "dataset_ids": [dataset_fail.id],
+                    "min_score": 1.0,
+                    "bundle_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "policy": "agent_regression_gate",
+                    "record_bundle_evaluation": true
+                })
+                .to_string(),
+            ))
+            .expect("failing impact evolve req"),
+    )
+    .await;
+    assert_eq!(
+        fail_exec_status,
+        StatusCode::OK,
+        "failing impact evolve err: {fail_exec_body}"
+    );
+    assert_eq!(fail_exec_body["overall_passed"], json!(false));
+    assert_eq!(fail_exec_body["bundle_evaluation_recorded"], json!(true));
+    assert_eq!(
+        fail_exec_body["foundry_bundle_response"]["bundleState"],
+        json!("draft")
+    );
+
+    server_handle.abort();
+    vault_handle.abort();
+}
+
+#[tokio::test]
+async fn stage2_unified_bundle_and_proposal_only_ai_fde_orchestrate_end_to_end() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let bearer = "foundry-fde-secret-token".to_string();
+    let (foundry_addr, mock_state, server_handle) =
+        spawn_mock_bridge_foundry(Some(bearer.clone()), vec![]).await;
+    let (vault_addr, vault_handle) =
+        spawn_mock_bridge_vault("vault-fde-token".to_string(), bearer.clone()).await;
+
+    let _g_provider = EnvVarGuard::set("MANDOFORGE_SECRET_PROVIDER", "vault");
+    let _g_addr = EnvVarGuard::set("MANDOFORGE_VAULT_ADDR", &format!("http://{vault_addr}"));
+    let _g_mount = EnvVarGuard::set("MANDOFORGE_VAULT_MOUNT", "secret");
+    let _g_token = EnvVarGuard::set("MANDOFORGE_VAULT_TOKEN", "vault-fde-token");
+    let _g_hosts = EnvVarGuard::set("MANDOFORGE_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+    let team = create_bridge_test_team(app.clone(), None, "FDE Team", "fde-team").await;
+    state
+        .create_provider_access(
+            team.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider");
+
+    let (sec_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/vault/secrets",
+            json!({
+                "name": "foundry-fde-jwt",
+                "path": "mcp/foundry-fde",
+                "key": "bearer_token",
+                "scope_type": "team",
+                "scope_id": team.id
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sec_status, StatusCode::OK);
+
+    let server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "mdn-foundry-fde",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/foundry-fde#bearer_token",
+                    "pinned_ontology": "CatalogOps"
+                },
+                "tool_allowlist": [
+                    "ontology_list_resources",
+                    "ontology_analyze_change_impact",
+                    "ontology_compare_sample_builds",
+                    "ontology_create_candidate_bundle",
+                    "ontology_record_bundle_evaluation"
+                ]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "FDE Dispatch Agent",
+                "kind": "assistant",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Coordinate reroutes",
+                "tools": ["file.read"],
+                "mcp_server_ids": [server.id],
+                "semantic_scopes": {
+                    "foundry_rids": ["rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk"]
+                }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let policy_rev: PolicyRevision = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/policy/revisions",
+            json!({
+                "name": "fde-strict-policy",
+                "body": { "approval_tools": ["shell.exec"] }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let dataset = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "FDE Reroute Suite".to_string(),
+            description: None,
+        })
+        .await
+        .expect("create dataset");
+    state
+        .create_eval_case(
+            dataset.id,
+            CreateEvalCase {
+                input: json!({
+                    "final_answer": "Verified reroute with evidence and audit trail.",
+                    "foundry_rids": ["rid.mdn.foundry.main.action.CatalogOps.ApproveReroute"]
+                }),
+                expected: Some(json!({ "contains": ["evidence", "audit"] })),
+                grading_policy: json!({ "kind": "final_answer" }),
+            },
+        )
+        .await
+        .expect("create case");
+
+    // 1. Direct Unified Cross-Repo CandidateBundle creation
+    let (bundle_status, bundle_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/foundry-unified-bundle",
+            json!({
+                "mcp_server_id": server.id,
+                "name": "unified-catalog-release-1",
+                "ontology_release": "rel-catalog-v1",
+                "agent_ids": [agent.id],
+                "policy_revision_ids": [policy_rev.id]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        bundle_status,
+        StatusCode::OK,
+        "unified bundle failed: {bundle_body}"
+    );
+    assert_eq!(
+        bundle_body["bundle_digest"],
+        json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    );
+    assert_eq!(
+        bundle_body["bundle_rid"],
+        json!(
+            "rid.mdn.foundry.main.candidate-bundle.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        )
+    );
+    let artifacts = bundle_body["external_artifacts"]
+        .as_object()
+        .expect("external_artifacts object");
+    assert_eq!(artifacts.len(), 2);
+
+    // 2. Proposal-Only AI FDE end-to-end: Catalog -> Impact -> Sample Diff -> Unified Bundle -> Evolve Gate -> awaiting_human_approval
+    let (fde_status, fde_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Upgrade ScoreDelayRisk model and verify dispatch agents",
+                "goal": "Stage unified release bundle and verify regression safety before human approval",
+                "changed_functions": ["ScoreDelayRisk"],
+                "policy_revision_ids": [policy_rev.id],
+                "sample_diff": {
+                    "baseline_pipeline_id": Uuid::new_v4(),
+                    "candidate_pipeline_id": Uuid::new_v4(),
+                    "input_snapshots": { "raw": Uuid::new_v4() }
+                },
+                "create_candidate_bundle": true,
+                "run_impact_evolve": true,
+                "policy": "fde_agent_gate",
+                "min_score": 1.0
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        fde_status,
+        StatusCode::OK,
+        "fde proposal failed: {fde_body}"
+    );
+    assert_eq!(fde_body["approval_required"], json!(true));
+    assert_eq!(fde_body["status"], json!("awaiting_human_approval"));
+    assert_eq!(fde_body["catalog_resource_count"], json!(2));
+    assert_eq!(
+        fde_body["sample_diff_digest"],
+        json!("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+    );
+    assert_eq!(
+        fde_body["unified_bundle"]["bundle_digest"],
+        json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    );
+    assert_eq!(fde_body["evolve_result"]["overall_passed"], json!(true));
+    assert_eq!(
+        fde_body["evolve_result"]["bundle_evaluation_recorded"],
+        json!(true)
+    );
+
+    // Verify FDE NEVER invoked any activate/publish tool
+    let called_tools: Vec<String> = mock_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|c| c.tool_name.clone())
+        .collect();
+    assert!(
+        called_tools
+            .iter()
+            .all(|t| !t.contains("activate") && !t.contains("publish"))
+    );
+
+    server_handle.abort();
+    vault_handle.abort();
 }

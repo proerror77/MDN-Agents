@@ -13,19 +13,24 @@ use uuid::Uuid;
 use crate::{
     AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CaptureWorkflowRunEvalCase,
     CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
-    CreateEvalJudgeProfile, CreateEvalRun, CreateProviderRecord,
-    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonMatrix, EvalDataset,
-    EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest,
-    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, FoundryBundleEvaluationReceipt,
-    Permission, PreActionInterceptionMode, Principal, ProviderRecord,
+    CreateEvalJudgeProfile, CreateEvalRun, CreateFdeChangeProposalRequest,
+    CreateFoundryUnifiedBundleRequest, CreateProviderRecord, DraftPolicyRevisionFromEvolveProposal,
+    EvalCase, EvalComparisonMatrix, EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft,
+    EvalEvolveProposal, EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun,
+    EvalSuiteBootstrap, FdeChangeProposalReceipt, FoundryBundleEvaluationReceipt,
+    FoundryImpactEvolvePlan, FoundryImpactEvolveResult, FoundryImpactQueryInput,
+    FoundryUnifiedBundleReceipt, Permission, PreActionInterceptionMode, Principal, ProviderRecord,
     RecordFoundryBundleEvaluationRequest, RejectEvalEvolveProposal,
-    RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry, RuntimeCapabilityContract,
-    VerifyEvalEvolveProposal, authorize_request, build_eval_comparison_matrix,
-    build_eval_drift_decision, build_eval_gate_decision, build_eval_threshold_gate_decision,
-    enforce_resource_scope, eval_run_detail_f64, eval_run_detail_i64, new_audit_log,
-    normalize_provider_api_key_ref, optional_trimmed, principal_from_request,
+    RequestReleaseFromEvolveProposal, RunFoundryImpactEvolveRequest, RuntimeAdapterRegistry,
+    RuntimeCapabilityContract, VerifyEvalEvolveProposal, authorize_request,
+    build_eval_comparison_matrix, build_eval_drift_decision, build_eval_gate_decision,
+    build_eval_threshold_gate_decision, create_foundry_unified_candidate_bundle,
+    enforce_resource_scope, eval_run_detail_f64, eval_run_detail_i64,
+    execute_foundry_impact_evolve, new_audit_log, normalize_provider_api_key_ref, optional_trimmed,
+    plan_foundry_impact_evolve, principal_from_request,
     record_evolve_proposal_foundry_bundle_evaluation, redact_bridge_secret_fragments,
     required_trimmed, stage2_regression_suite_cases, synthesize_evolve_proposed_changes,
+    synthesize_fde_change_proposal,
 };
 
 async fn authorize_eval_admin(
@@ -154,6 +159,22 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/eval/evolve-proposals/{id}/foundry-bundle-evaluation",
             post(record_evolve_proposal_foundry_bundle_evaluation_handler),
+        )
+        .route(
+            "/api/eval/foundry-impact-plan",
+            post(plan_foundry_impact_evolve_handler),
+        )
+        .route(
+            "/api/eval/foundry-impact-evolve",
+            post(execute_foundry_impact_evolve_handler),
+        )
+        .route(
+            "/api/eval/foundry-unified-bundle",
+            post(create_foundry_unified_bundle_handler),
+        )
+        .route(
+            "/api/fde/proposals",
+            post(create_fde_change_proposal_handler),
         )
 }
 
@@ -1423,5 +1444,85 @@ async fn record_evolve_proposal_foundry_bundle_evaluation_handler(
         &state, &principal, &proposal, &server, input,
     )
     .await?;
+    Ok(Json(receipt))
+}
+
+async fn plan_foundry_impact_evolve_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<FoundryImpactQueryInput>,
+) -> Result<Json<FoundryImpactEvolvePlan>, AppError> {
+    authorize_eval_admin(&state, &headers, "eval_datasets", None).await?;
+    authorize_eval_admin(&state, &headers, "mcp_server", Some(input.mcp_server_id)).await?;
+    if let Some(ref agent_ids) = input.target_agent_ids {
+        for &agent_id in agent_ids {
+            authorize_eval_admin(&state, &headers, "agent", Some(agent_id)).await?;
+        }
+    }
+    let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
+    let plan = plan_foundry_impact_evolve(&state, &server, &input).await?;
+    Ok(Json(plan))
+}
+
+async fn execute_foundry_impact_evolve_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<RunFoundryImpactEvolveRequest>,
+) -> Result<Json<FoundryImpactEvolveResult>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "eval_datasets", None).await?;
+    authorize_eval_admin(
+        &state,
+        &headers,
+        "mcp_server",
+        Some(input.query.mcp_server_id),
+    )
+    .await?;
+    if let Some(ref agent_ids) = input.query.target_agent_ids {
+        for &agent_id in agent_ids {
+            authorize_eval_admin(&state, &headers, "agent", Some(agent_id)).await?;
+        }
+    }
+    let server = state
+        .get_mcp_server_by_id(input.query.mcp_server_id)
+        .await?;
+    let result = execute_foundry_impact_evolve(&state, &principal, &server, input).await?;
+    Ok(Json(result))
+}
+
+async fn create_foundry_unified_bundle_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateFoundryUnifiedBundleRequest>,
+) -> Result<Json<FoundryUnifiedBundleReceipt>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "eval_datasets", None).await?;
+    authorize_eval_admin(&state, &headers, "mcp_server", Some(input.mcp_server_id)).await?;
+    let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
+    let receipt =
+        create_foundry_unified_candidate_bundle(&state, &principal, &server, input).await?;
+    Ok(Json(receipt))
+}
+
+async fn create_fde_change_proposal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateFdeChangeProposalRequest>,
+) -> Result<Json<FdeChangeProposalReceipt>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "eval_datasets", None).await?;
+    authorize_eval_admin(
+        &state,
+        &headers,
+        "mcp_server",
+        Some(input.query.mcp_server_id),
+    )
+    .await?;
+    if let Some(ref agent_ids) = input.query.target_agent_ids {
+        for &agent_id in agent_ids {
+            authorize_eval_admin(&state, &headers, "agent", Some(agent_id)).await?;
+        }
+    }
+    let server = state
+        .get_mcp_server_by_id(input.query.mcp_server_id)
+        .await?;
+    let receipt = synthesize_fde_change_proposal(&state, &principal, &server, input).await?;
     Ok(Json(receipt))
 }
