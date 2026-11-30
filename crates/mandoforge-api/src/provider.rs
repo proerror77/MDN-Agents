@@ -392,7 +392,7 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         } else {
             body["tool_choice"] = json!("none");
         }
-        let response = self
+        let mut response = self
             .client
             .post(endpoint)
             .bearer_auth(&self.api_key)
@@ -400,8 +400,17 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
             .send()
             .await?;
         let status = response.status();
-        let body = response.bytes().await?;
-        parse_openai_compatible_http_response(status, &body)
+        const MAX_PROVIDER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES {
+                return Err(AppError::bad_request(
+                    "provider response body exceeded 4 MiB limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        parse_openai_compatible_http_response(status, &bytes)
     }
 }
 
@@ -687,15 +696,20 @@ fn parse_provider_token_usage(value: Option<&Value>) -> Option<ProviderTokenUsag
     let prompt_tokens = value
         .get("prompt_tokens")
         .and_then(Value::as_i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let completion_tokens = value
         .get("completion_tokens")
         .and_then(Value::as_i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
+    let sum = prompt_tokens.saturating_add(completion_tokens);
     let total_tokens = value
         .get("total_tokens")
         .and_then(Value::as_i64)
-        .unwrap_or(prompt_tokens + completion_tokens);
+        .map(|v| v.max(0))
+        .unwrap_or(sum)
+        .max(sum);
     Some(ProviderTokenUsage {
         prompt_tokens,
         completion_tokens,

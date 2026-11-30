@@ -54,7 +54,8 @@ impl EvalJudgeConfig {
         let timeout_seconds = lookup("MANDOFORGE_EVAL_JUDGE_TIMEOUT_SECONDS")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .filter(|value| *value > 0)
-            .unwrap_or(30);
+            .unwrap_or(30)
+            .min(600);
 
         Ok(Self {
             endpoint,
@@ -119,11 +120,11 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
             &grade_url,
             "eval_judge.endpoint",
             "MANDOFORGE_EVAL_ALLOWED_HOSTS",
-            config.timeout_seconds,
+            config.timeout_seconds.min(600),
         )
         .await?;
-        let response = tokio::time::timeout(
-            Duration::from_secs(config.timeout_seconds),
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(config.timeout_seconds.min(600)),
             client.post(&grade_url).json(&request).send(),
         )
         .await??;
@@ -133,6 +134,16 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
                 "eval judge failed with status {status}"
             )));
         }
-        Ok(response.json::<EvalJudgeResponse>().await?)
+        const MAX_EVAL_JUDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_EVAL_JUDGE_RESPONSE_BYTES {
+                return Err(AppError::bad_request(
+                    "eval judge response body exceeded 4 MiB limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice::<EvalJudgeResponse>(&bytes)?)
     }
 }

@@ -405,6 +405,42 @@ pub(crate) fn redact_eval_secret_text(
     truncate_utf8_bytes(&redacted, max_bytes)
 }
 
+fn is_sensitive_eval_object_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if normalized.is_empty() {
+        return false;
+    }
+    matches!(
+        normalized.as_str(),
+        "authorization"
+            | "proxyauthorization"
+            | "apikey"
+            | "xapikey"
+            | "secret"
+            | "clientsecret"
+            | "privatekey"
+            | "password"
+            | "passwd"
+            | "token"
+            | "bearertoken"
+            | "accesstoken"
+            | "refreshtoken"
+            | "authtoken"
+            | "idtoken"
+            | "cookie"
+            | "setcookie"
+    ) || normalized.contains("apikey")
+        || normalized.contains("secret")
+        || normalized.contains("password")
+        || normalized.contains("passwd")
+        || normalized.contains("privatekey")
+        || normalized.ends_with("token")
+}
+
 pub(crate) fn redact_eval_secret_value(
     value: &Value,
     exact_secrets: &[String],
@@ -432,19 +468,15 @@ pub(crate) fn redact_eval_secret_value(
         Value::Object(map) => {
             let mut next = serde_json::Map::new();
             for (key, child) in map.iter().take(64) {
-                let lower = key.to_ascii_lowercase();
-                if lower.contains("api_key")
-                    || lower.contains("apikey")
-                    || lower.contains("secret")
-                    || lower.contains("password")
-                    || lower == "authorization"
-                    || lower == "token"
-                    || lower.ends_with("_token")
-                {
-                    next.insert(key.clone(), Value::String("[REDACTED_SECRET]".to_string()));
+                let sanitized_key = redact_eval_secret_text(key, exact_secrets, 128);
+                if is_sensitive_eval_object_key(key) {
+                    next.insert(
+                        sanitized_key,
+                        Value::String("[REDACTED_SECRET]".to_string()),
+                    );
                 } else {
                     next.insert(
-                        key.clone(),
+                        sanitized_key,
                         redact_eval_secret_value(child, exact_secrets, max_string_bytes, depth + 1),
                     );
                 }
