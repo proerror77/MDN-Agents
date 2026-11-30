@@ -487,6 +487,222 @@ pub struct EvalEvolveReleaseRequestResponse {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct OrganizationInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub slug: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct TeamInfo {
+    pub id: String,
+    #[serde(default)]
+    pub organization_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub slug: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct McpServerInfo {
+    pub id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub config: Value,
+    #[serde(default)]
+    pub tool_allowlist: Vec<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct McpServerHealthInfo {
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub issues: Vec<String>,
+    #[serde(default)]
+    pub checks: Value,
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct SemanticSourceInfo {
+    pub id: String,
+    #[serde(default)]
+    pub source_type: String,
+    #[serde(default)]
+    pub source_uri: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub owner_type: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_ingested_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct SyncFoundryResultInfo {
+    pub source: SemanticSourceInfo,
+    #[serde(default)]
+    pub mcp_server_id: String,
+    #[serde(default)]
+    pub mcp_server_name: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub foundry_object_type: String,
+    #[serde(default)]
+    pub pinned_ontology: Option<String>,
+    #[serde(default)]
+    pub pages_fetched: u32,
+    #[serde(default)]
+    pub created_count: usize,
+    #[serde(default)]
+    pub updated_count: usize,
+    #[serde(default)]
+    pub marked_stale_count: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub synced_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryTraceCorrelationReceiptInfo {
+    #[serde(default)]
+    pub workflow_run_id: String,
+    #[serde(default)]
+    pub primary_session_id: String,
+    #[serde(default)]
+    pub mcp_server_id: String,
+    #[serde(default)]
+    pub mcp_server_name: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub external_run_id: String,
+    #[serde(default)]
+    pub source_system: String,
+    #[serde(default)]
+    pub pinned_ontology: Option<String>,
+    #[serde(default)]
+    pub pinned_organization_id: Option<String>,
+    #[serde(default)]
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryBundleEvaluationReceiptInfo {
+    #[serde(default)]
+    pub proposal_id: String,
+    #[serde(default)]
+    pub mcp_server_id: String,
+    #[serde(default)]
+    pub mcp_server_name: String,
+    #[serde(default)]
+    pub bundle_digest: String,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub evaluator_kind: String,
+    #[serde(default)]
+    pub eval_suite_digest: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub pinned_ontology: Option<String>,
+    #[serde(default)]
+    pub pinned_organization_id: Option<String>,
+    #[serde(default)]
+    pub foundry_response: Value,
+    #[serde(default)]
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct PolicyRuntimeStatusInfo {
+    #[serde(default)]
+    pub active_revision_id: Option<String>,
+    #[serde(default)]
+    pub staged_revision_id: Option<String>,
+    #[serde(default)]
+    pub staged_rollout_percent: Option<u8>,
+    #[serde(default)]
+    pub rollout_active: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct PolicyRevisionInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub gate_status: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub activated_at: Option<String>,
+    #[serde(default)]
+    pub gated_at: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct PolicyRevisionGateInfo {
+    #[serde(default)]
+    pub revision_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub rollout_percent: u8,
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct PolicyRollbackResultInfo {
+    #[serde(default)]
+    pub rolled_back_from_revision_id: String,
+    #[serde(default)]
+    pub active_revision_id: String,
+    #[serde(default)]
+    pub active_revision: PolicyRevisionInfo,
+    #[serde(default)]
+    pub rolled_back_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct TaskBoardSnapshot {
     #[serde(default)]
     pub generated_at: String,
@@ -988,6 +1204,212 @@ where
         .map_err(|error| format!("json decode failed: {error}"))
 }
 
+pub async fn api_patch<T, B>(path: &str, body: &B) -> Result<T, String>
+where
+    T: for<'de> Deserialize<'de>,
+    B: Serialize,
+{
+    let mut request = Request::patch(path).header("content-type", "application/json");
+    let token = get_admin_token();
+    if !token.is_empty() {
+        request = request.header("authorization", &format!("Bearer {token}"));
+    }
+    let body =
+        serde_json::to_string(body).map_err(|error| format!("json encode failed: {error}"))?;
+    let response = request
+        .body(body)
+        .map_err(|error| format!("request body failed: {error:?}"))?
+        .send()
+        .await
+        .map_err(|error| format!("request failed: {error}"))?;
+    if !response.ok() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("{status}: {body}"));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| format!("json decode failed: {error}"))
+}
+
+pub fn parse_tool_allowlist_csv(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tools = Vec::new();
+    for part in raw.split([',', '\n']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            tools.push(trimmed.to_string());
+        }
+    }
+    tools
+}
+
+pub fn build_streamable_http_mcp_create_body(
+    name: &str,
+    endpoint: &str,
+    health_url: &str,
+    auth_secret_ref: &str,
+    discovery_mode: &str,
+    pinned_ontology: &str,
+    pinned_organization_id: &str,
+    tool_allowlist_csv: &str,
+) -> Result<Value, String> {
+    let name = name.trim();
+    let endpoint = endpoint.trim();
+    if name.is_empty() {
+        return Err("MCP server name is required.".to_string());
+    }
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        return Err("Streamable HTTP endpoint must start with http:// or https://.".to_string());
+    }
+    let auth_secret_ref = auth_secret_ref.trim();
+    if !auth_secret_ref.is_empty() && !auth_secret_ref.starts_with("vault:") {
+        return Err(
+            "Auth secret ref must be a Vault reference (vault:<path>#<key>); raw tokens are not allowed."
+                .to_string(),
+        );
+    }
+    let mode = match discovery_mode.trim() {
+        "all" => "all",
+        _ => "read_only",
+    };
+    let mut config = serde_json::Map::new();
+    config.insert("endpoint".to_string(), json!(endpoint));
+    config.insert("discovery_mode".to_string(), json!(mode));
+    config.insert("timeout_seconds".to_string(), json!(15));
+    if !health_url.trim().is_empty() {
+        config.insert("health_url".to_string(), json!(health_url.trim()));
+    }
+    if !auth_secret_ref.is_empty() {
+        config.insert("auth_secret_ref".to_string(), json!(auth_secret_ref));
+    }
+    if !pinned_ontology.trim().is_empty() {
+        config.insert("pinned_ontology".to_string(), json!(pinned_ontology.trim()));
+    }
+    if !pinned_organization_id.trim().is_empty() {
+        config.insert(
+            "pinned_organization_id".to_string(),
+            json!(pinned_organization_id.trim()),
+        );
+    }
+    Ok(json!({
+        "name": name,
+        "transport": "streamable_http",
+        "config": Value::Object(config),
+        "tool_allowlist": parse_tool_allowlist_csv(tool_allowlist_csv),
+    }))
+}
+
+pub fn build_sync_foundry_body(
+    mcp_server_id: &str,
+    object_type: &str,
+    title_property: &str,
+    summary_property: &str,
+    mark_missing_stale: bool,
+) -> Result<Value, String> {
+    let object_type = object_type.trim();
+    if object_type.is_empty() {
+        return Err("Foundry object_type is required (e.g. Opportunity).".to_string());
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("object_type".to_string(), json!(object_type));
+    body.insert("where".to_string(), json!({}));
+    body.insert("mark_missing_stale".to_string(), json!(mark_missing_stale));
+    if !mcp_server_id.trim().is_empty() {
+        body.insert("mcp_server_id".to_string(), json!(mcp_server_id.trim()));
+    }
+    if !title_property.trim().is_empty() {
+        body.insert("title_property".to_string(), json!(title_property.trim()));
+    }
+    if !summary_property.trim().is_empty() {
+        body.insert(
+            "summary_property".to_string(),
+            json!(summary_property.trim()),
+        );
+    }
+    Ok(Value::Object(body))
+}
+
+pub fn build_foundry_trace_correlation_body(
+    mcp_server_id: &str,
+    request_id: &str,
+    task_id: &str,
+    scenario_id: &str,
+    bundle_digest: &str,
+) -> Result<Value, String> {
+    let mcp_server_id = mcp_server_id.trim();
+    if mcp_server_id.is_empty() {
+        return Err("MCP server ID is required.".to_string());
+    }
+    let req = request_id.trim();
+    let task = task_id.trim();
+    let scen = scenario_id.trim();
+    if req.is_empty() && task.is_empty() && scen.is_empty() {
+        return Err(
+            "Provide at least one correlation anchor: request_id, task_id, or scenario_id."
+                .to_string(),
+        );
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("mcp_server_id".to_string(), json!(mcp_server_id));
+    if !req.is_empty() {
+        body.insert("request_id".to_string(), json!(req));
+    }
+    if !task.is_empty() {
+        body.insert("task_id".to_string(), json!(task));
+    }
+    if !scen.is_empty() {
+        body.insert("scenario_id".to_string(), json!(scen));
+    }
+    let digest = bundle_digest.trim();
+    if !digest.is_empty() {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bundle_digest must be a 64-character hex SHA-256 digest.".to_string());
+        }
+        body.insert(
+            "bundle_digest".to_string(),
+            json!(digest.to_ascii_lowercase()),
+        );
+    }
+    Ok(Value::Object(body))
+}
+
+pub fn build_foundry_bundle_evaluation_body(
+    mcp_server_id: &str,
+    bundle_digest: &str,
+    policy: &str,
+) -> Result<Value, String> {
+    let mcp_server_id = mcp_server_id.trim();
+    let digest = bundle_digest.trim();
+    let policy = policy.trim();
+    if mcp_server_id.is_empty() {
+        return Err("MCP server ID is required.".to_string());
+    }
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bundle_digest must be a 64-character hex SHA-256 digest.".to_string());
+    }
+    if policy.is_empty() {
+        return Err("Foundry bundle policy name is required (e.g. agent_eval_gate).".to_string());
+    }
+    Ok(json!({
+        "mcp_server_id": mcp_server_id,
+        "bundle_digest": digest.to_ascii_lowercase(),
+        "policy": policy,
+    }))
+}
+
+pub fn parse_canary_rollout_percent(raw: &str) -> Result<u8, String> {
+    let parsed = raw
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| "Rollout percent must be an integer from 1 to 100.".to_string())?;
+    if parsed == 0 || parsed > 100 {
+        return Err("Rollout percent must be between 1 and 100.".to_string());
+    }
+    Ok(parsed)
+}
+
 pub fn render_context_body(
     max_prompt_tokens: usize,
     max_objects: usize,
@@ -1288,5 +1710,63 @@ mod task_flow_tests {
         .unwrap();
         assert_eq!(release_req.release.status, "pending_approval");
         assert_eq!(release_req.release.environment, "staging");
+    }
+
+    #[test]
+    fn foundry_mcp_and_policy_builders_validate_boundaries() {
+        let mcp_err = build_streamable_http_mcp_create_body(
+            "mdn",
+            "https://foundry.internal/mcp",
+            "",
+            "raw-plaintext-token",
+            "read_only",
+            "MDNCompany",
+            "",
+            "",
+        )
+        .unwrap_err();
+        assert!(mcp_err.contains("vault:"));
+
+        let mcp_ok = build_streamable_http_mcp_create_body(
+            "mdn-foundry",
+            "https://foundry.internal/mcp",
+            "https://foundry.internal/health",
+            "vault:mcp/mdn-foundry#bearer_token",
+            "read_only",
+            "MDNCompany",
+            "",
+            "query_ontology, apply_ontology_action, query_ontology",
+        )
+        .unwrap();
+        assert_eq!(mcp_ok["transport"], "streamable_http");
+        assert_eq!(mcp_ok["config"]["pinned_ontology"], "MDNCompany");
+        assert_eq!(
+            mcp_ok["tool_allowlist"],
+            json!(["query_ontology", "apply_ontology_action"])
+        );
+
+        assert!(build_sync_foundry_body("srv-1", "", "name", "", false).is_err());
+        let sync_ok =
+            build_sync_foundry_body("srv-1", "Opportunity", "name", "nextAction", true).unwrap();
+        assert_eq!(sync_ok["object_type"], "Opportunity");
+        assert_eq!(sync_ok["mark_missing_stale"], true);
+
+        assert!(build_foundry_trace_correlation_body("srv-1", "", "", "", "").is_err());
+        assert!(build_foundry_trace_correlation_body("srv-1", "req-1", "", "", "bad-hex").is_err());
+        let trace_ok =
+            build_foundry_trace_correlation_body("srv-1", "req-1", "", "", &"a".repeat(64))
+                .unwrap();
+        assert_eq!(trace_ok["request_id"], "req-1");
+
+        assert!(build_foundry_bundle_evaluation_body("srv-1", "short", "agent_eval").is_err());
+        let bundle_ok =
+            build_foundry_bundle_evaluation_body("srv-1", &"A".repeat(64), "agent_eval_gate")
+                .unwrap();
+        assert_eq!(bundle_ok["bundle_digest"], "a".repeat(64));
+        assert_eq!(bundle_ok["policy"], "agent_eval_gate");
+
+        assert!(parse_canary_rollout_percent("0").is_err());
+        assert!(parse_canary_rollout_percent("101").is_err());
+        assert_eq!(parse_canary_rollout_percent("25").unwrap(), 25);
     }
 }

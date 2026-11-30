@@ -1,12 +1,21 @@
-use crate::api::{EnterpriseProductReadiness, ObservabilitySummary, Stage2Readiness};
+use std::collections::BTreeMap;
+
+use crate::api::{
+    EnterpriseProductReadiness, ObservabilitySummary, PolicyRevisionGateInfo, PolicyRevisionInfo,
+    PolicyRollbackResultInfo, PolicyRuntimeStatusInfo, Stage2Readiness, api_post,
+    parse_canary_rollout_percent,
+};
 use crate::components::{
     EnterpriseReadinessPanel, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, VersionBlock,
 };
 use crate::state::{ConsoleData, UiLang};
 use crate::{
-    compact_json, gauge_style, json_object_count, label_or, readiness_from_status, status_tone,
+    compact_json, gauge_style, json_object_count, label_or, readiness_from_status, short_id,
+    status_tone,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+use wasm_bindgen_futures::spawn_local;
+use web_sys::HtmlInputElement;
 use yew::prelude::*;
 
 #[derive(Properties, Clone, PartialEq)]
@@ -75,7 +84,397 @@ pub(crate) fn DeployView(props: &DeployProps) -> Html {
                     <JsonPreview value={props.data.usage_finance_operations.data.clone()} />
                 </Panel>
             </div>
+            <PolicyRuntimePanel lang={props.lang} />
         </div>
+    }
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct PolicyRuntimePanelProps {
+    lang: UiLang,
+}
+
+fn is_policy_admin_auth_error(error: Option<&str>) -> bool {
+    error.is_some_and(|msg| msg.starts_with("401:") || msg.starts_with("403:"))
+}
+
+fn policy_revision_can_activate(revision: &PolicyRevisionInfo) -> bool {
+    revision.gate_status.as_deref() == Some("passed") && revision.status != "active"
+}
+
+#[component]
+fn PolicyRuntimePanel(props: &PolicyRuntimePanelProps) -> Html {
+    let lang = props.lang;
+    let runtime_status =
+        crate::use_polling::<PolicyRuntimeStatusInfo>("/api/policy/runtime", 10_000, true);
+    let revisions =
+        crate::use_polling::<Vec<PolicyRevisionInfo>>("/api/policy/revisions", 10_000, true);
+
+    let local_runtime = use_state(|| None::<PolicyRuntimeStatusInfo>);
+    let local_revisions = use_state(BTreeMap::<String, PolicyRevisionInfo>::new);
+    let canary_percent_input = use_state(|| "100".to_string());
+    let policy_feedback = use_state(String::new);
+    let policy_busy = use_state(|| false);
+    let policy_pending = use_mut_ref(|| false);
+
+    // Clear stale local overrides when fresher polled snapshots arrive.
+    {
+        let local_runtime = local_runtime.clone();
+        let local_revisions = local_revisions.clone();
+        use_effect_with(
+            (
+                runtime_status.updated_at_ms.to_bits(),
+                revisions.updated_at_ms.to_bits(),
+            ),
+            move |_| {
+                local_runtime.set(None);
+                local_revisions.set(BTreeMap::new());
+                || ()
+            },
+        );
+    }
+
+    let active_runtime = local_runtime
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| runtime_status.data.clone());
+
+    let visible_revisions: Vec<PolicyRevisionInfo> = {
+        let mut by_id: BTreeMap<String, PolicyRevisionInfo> = revisions
+            .data
+            .iter()
+            .cloned()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        for (id, rev) in local_revisions.iter() {
+            by_id.insert(id.clone(), rev.clone());
+        }
+        by_id.into_values().collect()
+    };
+
+    let on_cancel_rollout = {
+        let policy_feedback = policy_feedback.clone();
+        let policy_busy = policy_busy.clone();
+        let policy_pending = policy_pending.clone();
+        let local_runtime = local_runtime.clone();
+        Callback::from(move |_| {
+            if *policy_pending.borrow() {
+                return;
+            }
+            *policy_pending.borrow_mut() = true;
+            policy_busy.set(true);
+            policy_feedback.set(
+                lang.text("Canceling canary policy rollout…", "正在取消灰度策略发布…")
+                    .to_string(),
+            );
+            let policy_feedback = policy_feedback.clone();
+            let policy_busy = policy_busy.clone();
+            let policy_pending = policy_pending.clone();
+            let local_runtime = local_runtime.clone();
+            spawn_local(async move {
+                match api_post::<PolicyRuntimeStatusInfo, _>(
+                    "/api/policy/rollout/cancel",
+                    &json!({}),
+                )
+                .await
+                {
+                    Ok(status) => {
+                        policy_feedback.set(
+                            lang.text(
+                                "Canary rollout cancellation confirmed by API.",
+                                "API 已确认取消灰度发布。",
+                            )
+                            .to_string(),
+                        );
+                        local_runtime.set(Some(status));
+                    }
+                    Err(error) => policy_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Cancel rollout not confirmed:", "未确认取消灰度发布：")
+                    )),
+                }
+                *policy_pending.borrow_mut() = false;
+                policy_busy.set(false);
+            });
+        })
+    };
+
+    let on_rollback_policy = {
+        let policy_feedback = policy_feedback.clone();
+        let policy_busy = policy_busy.clone();
+        let policy_pending = policy_pending.clone();
+        let local_runtime = local_runtime.clone();
+        let local_revisions = local_revisions.clone();
+        Callback::from(move |_| {
+            if *policy_pending.borrow() {
+                return;
+            }
+            *policy_pending.borrow_mut() = true;
+            policy_busy.set(true);
+            policy_feedback.set(
+                lang.text(
+                    "Rolling back active tenant policy…",
+                    "正在回滚当前租户生效策略…",
+                )
+                .to_string(),
+            );
+            let policy_feedback = policy_feedback.clone();
+            let policy_busy = policy_busy.clone();
+            let policy_pending = policy_pending.clone();
+            let local_runtime = local_runtime.clone();
+            let local_revisions = local_revisions.clone();
+            spawn_local(async move {
+                match api_post::<PolicyRollbackResultInfo, _>(
+                    "/api/policy/rollout/rollback",
+                    &json!({}),
+                )
+                .await
+                {
+                    Ok(result) => {
+                        policy_feedback.set(format!(
+                            "{} {} -> {}",
+                            lang.text("Policy rollback confirmed:", "API 已确认策略回滚："),
+                            short_id(&result.rolled_back_from_revision_id),
+                            short_id(&result.active_revision_id)
+                        ));
+                        local_runtime.set(Some(PolicyRuntimeStatusInfo {
+                            active_revision_id: Some(result.active_revision_id.clone()),
+                            staged_revision_id: None,
+                            staged_rollout_percent: None,
+                            rollout_active: false,
+                        }));
+                        let mut next = (*local_revisions).clone();
+                        next.insert(result.active_revision.id.clone(), result.active_revision);
+                        local_revisions.set(next);
+                    }
+                    Err(error) => policy_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Rollback not confirmed:", "未确认回滚成功：")
+                    )),
+                }
+                *policy_pending.borrow_mut() = false;
+                policy_busy.set(false);
+            });
+        })
+    };
+
+    let admin_restricted = is_policy_admin_auth_error(runtime_status.error.as_deref())
+        || is_policy_admin_auth_error(revisions.error.as_deref());
+
+    html! {
+        <Panel title={lang.text("Tenant Policy Runtime & Canary Rollout", "租户策略运行时与灰度发布")}>
+            if admin_restricted {
+                <p class="empty">{ lang.text(
+                    "Admin authorization is required to inspect or change tenant policy runtime revisions.",
+                    "查看或变更租户策略运行时版本需要管理员权限。"
+                ) }</p>
+            } else {
+                <div class="form-stack">
+                    <KeyMetrics values={vec![
+                        (
+                            lang.text("Active revision", "生效策略版本").to_string(),
+                            active_runtime
+                                .active_revision_id
+                                .as_deref()
+                                .map(short_id)
+                                .unwrap_or_else(|| "baseline".to_string()),
+                        ),
+                        (
+                            lang.text("Canary rollout active", "灰度进行中").to_string(),
+                            active_runtime.rollout_active.to_string(),
+                        ),
+                        (
+                            lang.text("Staged revision", "灰度版本").to_string(),
+                            active_runtime
+                                .staged_revision_id
+                                .as_deref()
+                                .map(short_id)
+                                .unwrap_or_else(|| "none".to_string()),
+                        ),
+                        (
+                            lang.text("Canary percent", "灰度比例").to_string(),
+                            active_runtime
+                                .staged_rollout_percent
+                                .map(|pct| format!("{pct}%"))
+                                .unwrap_or_else(|| "-".to_string()),
+                        ),
+                    ]} />
+
+                    <div class="row-actions">
+                        <input
+                            aria-label={lang.text("Gate / canary rollout percent (1-100)", "门禁 / 灰度比例（1-100）")}
+                            value={(*canary_percent_input).clone()}
+                            placeholder="100"
+                            oninput={{
+                                let canary_percent_input = canary_percent_input.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        canary_percent_input.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*policy_busy}
+                        />
+                        <button
+                            class="secondary"
+                            disabled={*policy_busy || !active_runtime.rollout_active}
+                            onclick={on_cancel_rollout}
+                        >
+                            { lang.text("Cancel Canary Rollout", "取消灰度发布") }
+                        </button>
+                        <button
+                            class="action-danger"
+                            disabled={*policy_busy || active_runtime.active_revision_id.is_none()}
+                            onclick={on_rollback_policy}
+                        >
+                            { lang.text("Rollback Active Policy", "回滚生效策略") }
+                        </button>
+                    </div>
+
+                    if !policy_feedback.is_empty() {
+                        <p role="status" aria-live="polite">{ &*policy_feedback }</p>
+                    }
+
+                    if visible_revisions.is_empty() {
+                        <p class="empty">{ lang.text("No tenant policy revisions recorded yet.", "当前租户尚无策略版本记录。") }</p>
+                    } else {
+                        <div class="rows">
+                            { for visible_revisions.iter().map(|rev| {
+                                let rev_id_gate = rev.id.clone();
+                                let rev_id_activate = rev.id.clone();
+                                let rev_snapshot = rev.clone();
+                                let can_activate = policy_revision_can_activate(rev);
+
+                                let on_gate = {
+                                    let canary_percent_input = canary_percent_input.clone();
+                                    let policy_feedback = policy_feedback.clone();
+                                    let policy_busy = policy_busy.clone();
+                                    let policy_pending = policy_pending.clone();
+                                    let local_revisions = local_revisions.clone();
+                                    let rev_snapshot = rev_snapshot.clone();
+                                    Callback::from(move |_| {
+                                        if *policy_pending.borrow() {
+                                            return;
+                                        }
+                                        let pct = match parse_canary_rollout_percent(&canary_percent_input) {
+                                            Ok(pct) => pct,
+                                            Err(error) => {
+                                                policy_feedback.set(error);
+                                                return;
+                                            }
+                                        };
+                                        *policy_pending.borrow_mut() = true;
+                                        policy_busy.set(true);
+                                        policy_feedback.set(
+                                            lang.text("Running policy revision gate…", "正在执行策略门禁检查…")
+                                                .to_string(),
+                                        );
+                                        let path = "/api/policy/revisions/{id}/gate"
+                                            .replace("{id}", &rev_id_gate);
+                                        let body = json!({ "rollout_percent": pct });
+                                        let policy_feedback = policy_feedback.clone();
+                                        let policy_busy = policy_busy.clone();
+                                        let policy_pending = policy_pending.clone();
+                                        let local_revisions = local_revisions.clone();
+                                        let mut updated_rev = rev_snapshot.clone();
+                                        spawn_local(async move {
+                                            match api_post::<PolicyRevisionGateInfo, _>(&path, &body).await {
+                                                Ok(gate) => {
+                                                    policy_feedback.set(format!(
+                                                        "{} {} -> {} ({}%)",
+                                                        lang.text("Policy gate confirmed:", "API 已确认策略门禁结果："),
+                                                        short_id(&gate.revision_id),
+                                                        gate.status,
+                                                        gate.rollout_percent
+                                                    ));
+                                                    updated_rev.gate_status = Some(gate.status);
+                                                    let mut next = (*local_revisions).clone();
+                                                    next.insert(updated_rev.id.clone(), updated_rev);
+                                                    local_revisions.set(next);
+                                                }
+                                                Err(error) => policy_feedback.set(format!(
+                                                    "{} {error}",
+                                                    lang.text("Policy gate not confirmed:", "未确认策略门禁通过：")
+                                                )),
+                                            }
+                                            *policy_pending.borrow_mut() = false;
+                                            policy_busy.set(false);
+                                        });
+                                    })
+                                };
+
+                                let on_activate = {
+                                    let policy_feedback = policy_feedback.clone();
+                                    let policy_busy = policy_busy.clone();
+                                    let policy_pending = policy_pending.clone();
+                                    let local_revisions = local_revisions.clone();
+                                    Callback::from(move |_| {
+                                        if *policy_pending.borrow() {
+                                            return;
+                                        }
+                                        *policy_pending.borrow_mut() = true;
+                                        policy_busy.set(true);
+                                        policy_feedback.set(
+                                            lang.text("Activating / launching policy revision…", "正在激活/发布策略版本…")
+                                                .to_string(),
+                                        );
+                                        let path = "/api/policy/revisions/{id}/activate"
+                                            .replace("{id}", &rev_id_activate);
+                                        let policy_feedback = policy_feedback.clone();
+                                        let policy_busy = policy_busy.clone();
+                                        let policy_pending = policy_pending.clone();
+                                        let local_revisions = local_revisions.clone();
+                                        spawn_local(async move {
+                                            match api_post::<PolicyRevisionInfo, _>(&path, &json!({})).await {
+                                                Ok(updated) => {
+                                                    policy_feedback.set(format!(
+                                                        "{} {} -> {}",
+                                                        lang.text("Activation confirmed:", "API 已确认策略激活/发布："),
+                                                        short_id(&updated.id),
+                                                        updated.status
+                                                    ));
+                                                    let mut next = (*local_revisions).clone();
+                                                    next.insert(updated.id.clone(), updated);
+                                                    local_revisions.set(next);
+                                                }
+                                                Err(error) => policy_feedback.set(format!(
+                                                    "{} {error}",
+                                                    lang.text("Activation not confirmed:", "未确认激活成功：")
+                                                )),
+                                            }
+                                            *policy_pending.borrow_mut() = false;
+                                            policy_busy.set(false);
+                                        });
+                                    })
+                                };
+
+                                html! {
+                                    <article class="row" key={rev.id.clone()}>
+                                        <div>
+                                            <strong>{ format!("{} · {}", label_or(&rev.name, "revision"), short_id(&rev.id)) }</strong>
+                                            <span>{ format!(
+                                                "gate: {} · created_by: {}",
+                                                rev.gate_status.as_deref().unwrap_or("untested"),
+                                                rev.created_by.as_deref().unwrap_or("-")
+                                            ) }</span>
+                                        </div>
+                                        <small>{ rev.status.clone() }</small>
+                                        <div class="row-actions">
+                                            <button class="secondary" disabled={*policy_busy} onclick={on_gate}>
+                                                { lang.text("Run Gate", "运行门禁") }
+                                            </button>
+                                            <button class="action-success" disabled={*policy_busy || !can_activate} onclick={on_activate}>
+                                                { lang.text("Activate / Canary", "激活 / 灰度") }
+                                            </button>
+                                        </div>
+                                    </article>
+                                }
+                            }) }
+                        </div>
+                    }
+                </div>
+            }
+        </Panel>
     }
 }
 
