@@ -173,7 +173,12 @@ fn eval_evolve_proposal_links_migration_adds_nullable_governance_fks() {
 fn tenant_policy_runtime_state_migration_enforces_rls_and_rollout_bounds() {
     let migration = include_str!("../../../../db/migrations/0088_tenant_policy_runtime_state.sql");
     assert!(migration.contains("CREATE TABLE IF NOT EXISTS tenant_policy_runtime_state"));
+    assert!(migration.contains("REFERENCES policy_revisions(id) ON DELETE RESTRICT"));
     assert!(migration.contains("staged_rollout_percent >= 0 AND staged_rollout_percent <= 99"));
+    assert!(
+        migration
+            .contains("CHECK ((staged_revision_id IS NULL) = (staged_rollout_percent IS NULL))")
+    );
     assert!(migration.contains("tenant_isolation_tenant_policy_runtime_state"));
     assert!(migration.contains("FORCE ROW LEVEL SECURITY"));
 }

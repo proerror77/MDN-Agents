@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
 use crate::{
-    AppError, AppState, PolicyConfig, PolicyRevision, PolicyRuntime, PolicyRuntimeStatus,
-    StagedPolicyRuntime, TenantPolicyRuntimeState,
+    AppError, AppState, PolicyConfig, PolicyRuntime, PolicyRuntimeStatus, StagedPolicyRuntime,
+    TenantPolicyRuntimeState,
 };
 
 pub(crate) fn runtime_policy(policy: PolicyConfig) -> Arc<RwLock<PolicyRuntime>> {
@@ -114,7 +114,17 @@ impl AppState {
                                 policy,
                             })
                         }
-                        _ => None,
+                        (Some(revision_id), None) => {
+                            return Err(AppError::internal(format!(
+                                "staged policy revision {revision_id} missing rollout percent for tenant {tenant_id}"
+                            )));
+                        }
+                        (None, Some(pct)) => {
+                            return Err(AppError::internal(format!(
+                                "orphaned staged_rollout_percent {pct} without staged_revision_id for tenant {tenant_id}"
+                            )));
+                        }
+                        (None, None) => None,
                     };
 
                     return Ok(TenantPolicyRuntimeState {
@@ -173,6 +183,7 @@ impl AppState {
         Ok(tenant_state.active)
     }
 
+    #[cfg(test)]
     pub(crate) async fn activate_runtime_policy(
         &self,
         revision_id: Uuid,
@@ -217,32 +228,5 @@ impl AppState {
                 .map(|staged| staged.rollout_percent),
             rollout_active: tenant_state.staged.is_some(),
         })
-    }
-
-    pub(crate) async fn clear_staged_runtime_policy_mirror(&self) {
-        let tenant_id = self.current_tenant_id();
-        let mut runtime = self.policy.write().await;
-        if let Some(entry) = runtime.tenants.get_mut(&tenant_id) {
-            entry.staged = None;
-        }
-    }
-
-    pub(crate) async fn rollback_runtime_policy(
-        &self,
-        revision: &PolicyRevision,
-    ) -> Result<(), AppError> {
-        let policy = serde_json::from_value::<PolicyConfig>(revision.body.clone())
-            .map_err(|error| AppError::bad_request(format!("invalid rollback policy: {error}")))?;
-        let tenant_id = self.current_tenant_id();
-        let mut runtime = self.policy.write().await;
-        runtime.tenants.insert(
-            tenant_id,
-            TenantPolicyRuntimeState {
-                active_revision_id: Some(revision.id),
-                active: policy,
-                staged: None,
-            },
-        );
-        Ok(())
     }
 }

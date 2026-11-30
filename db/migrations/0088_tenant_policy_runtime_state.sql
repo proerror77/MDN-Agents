@@ -6,14 +6,14 @@
 
 CREATE TABLE IF NOT EXISTS tenant_policy_runtime_state (
     tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
-    active_revision_id UUID NULL REFERENCES policy_revisions(id) ON DELETE SET NULL,
-    staged_revision_id UUID NULL REFERENCES policy_revisions(id) ON DELETE SET NULL,
+    active_revision_id UUID NULL REFERENCES policy_revisions(id) ON DELETE RESTRICT,
+    staged_revision_id UUID NULL REFERENCES policy_revisions(id) ON DELETE RESTRICT,
     staged_rollout_percent SMALLINT NULL CHECK (
         staged_rollout_percent IS NULL
         OR (staged_rollout_percent >= 0 AND staged_rollout_percent <= 99)
     ),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (staged_revision_id IS NULL OR staged_rollout_percent IS NOT NULL)
+    CHECK ((staged_revision_id IS NULL) = (staged_rollout_percent IS NULL))
 );
 
 -- tracked tenant table: 'tenant_policy_runtime_state'

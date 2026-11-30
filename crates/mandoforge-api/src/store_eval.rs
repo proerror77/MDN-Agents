@@ -1662,7 +1662,13 @@ impl AppState {
 
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let base_policy = self.active_policy().await?;
+                // Consistent lock order with store_policy_revisions: self.policy FIRST -> inner SECOND.
+                let runtime_guard = self.policy.read().await;
+                let base_policy = runtime_guard
+                    .tenants
+                    .get(&tenant_id)
+                    .map(|entry| entry.active.clone())
+                    .unwrap_or_else(|| runtime_guard.baseline.clone());
                 let mut store = inner.write().await;
                 let proposal_snapshot = store
                     .eval_evolve_proposals
@@ -1674,13 +1680,17 @@ impl AppState {
                     build_draft(&proposal_snapshot, &base_policy)?;
                 if store
                     .policy_revisions
-                    .values()
-                    .any(|existing| existing.name == revision.name)
+                    .iter()
+                    .any(|((existing_tenant, _), existing)| {
+                        *existing_tenant == tenant_id && existing.name == revision.name
+                    })
                 {
                     return Err(AppError::bad_request("policy revision name already exists"));
                 }
                 let updated_at = Utc::now();
-                store.policy_revisions.insert(revision.id, revision.clone());
+                store
+                    .policy_revisions
+                    .insert((tenant_id, revision.id), revision.clone());
                 let stored_proposal = store
                     .eval_evolve_proposals
                     .get_mut(&proposal_id)
