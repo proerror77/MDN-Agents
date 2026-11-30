@@ -18,7 +18,11 @@ use uuid::Uuid;
 
 use crate::codex_app_server::{CodexThreadRequest, CodexTurnRequest, CodexTurnResponse};
 use crate::execution_queue::{ExecutionJob, ExecutionJobRequest};
-use crate::mcp_gateway::McpCallRequest;
+use crate::mcp_gateway::{
+    MCP_TRANSPORT_STREAMABLE_HTTP, McpCallRequest, StreamableHttpMcpServerConfig,
+    StreamableHttpMcpTraceContext, execute_prepared_streamable_http_mcp_call,
+    is_streamable_http_transport, prepare_streamable_http_mcp_call,
+};
 use crate::process_control::{
     configure_process_group, signal_process_group_term, terminate_process_group,
 };
@@ -39,7 +43,8 @@ use crate::{
     record_remote_computer_job_assignment_event,
     record_remote_computer_job_assignment_event_for_execution_claim,
     remote_computer_runtime_identity, required_remote_computer_runtime_identity,
-    resolve_mcp_runtime_secret_refs, revalidate_task_grant_for_tool_invocation,
+    resolve_mcp_runtime_secret_refs, resolve_mcp_runtime_secrets,
+    revalidate_task_grant_for_tool_invocation,
 };
 
 const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
@@ -1079,16 +1084,91 @@ async fn execute_approved_mcp_call(
     tool_call: &ToolCall,
     commit: &mut ExecutionCommit<'_>,
 ) -> Result<(), AppError> {
-    let config = state
-        .mcp_gateway_config
-        .as_ref()
-        .ok_or_else(|| AppError::bad_request("MCP gateway is not configured"))?;
     let request: McpCallRequest = serde_json::from_value(tool_call.args.clone())?;
     let scoped_server = state
         .mcp_server_for_session_tool(approval.session_id, &request.server, &request.tool)
         .await?;
+
+    if let Some(server) = scoped_server
+        .as_ref()
+        .filter(|server| is_streamable_http_transport(&server.transport))
+    {
+        let server_cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
+        let pinned_ontology = server_cfg.pinned_ontology.clone();
+        let pinned_organization_id = server_cfg.pinned_organization_id.clone();
+        let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+        let bearer_token = secrets
+            .bearer_token
+            .as_ref()
+            .map(crate::secrets::SecretValue::expose_for_provider_use);
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: Some(approval.session_id),
+            tool_call_id: Some(tool_call.id),
+        };
+        let prepared = prepare_streamable_http_mcp_call(
+            server_cfg,
+            &request.tool,
+            &request.args,
+            bearer_token,
+            &trace,
+        )
+        .await?;
+        commit.begin().await?;
+        let token =
+            crate::consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
+                .await?;
+        let response =
+            execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await?;
+        let result = json!({
+            "approval": "approved",
+            "status": "called",
+            "transport": MCP_TRANSPORT_STREAMABLE_HTTP,
+            "approval_commit_token_id": token.id,
+            "normalized_args_hash": token.normalized_args_hash,
+            "target_binding": token.target_binding,
+            "pinned_ontology": pinned_ontology,
+            "pinned_organization_id": pinned_organization_id,
+            "secret_refs_resolved_count": secrets.resolved_count,
+            "result": response.result,
+        });
+        commit
+            .append_tool_outcome(tool_call, "tool.result", result.clone(), true)
+            .await?;
+        state
+            .update_tool_call_status(tool_call.id, "completed", Some(result.clone()), None)
+            .await?;
+        state
+            .append_audit_log(new_audit_log(
+                Some(approval.session_id),
+                "worker",
+                Some(tool_call.id),
+                "tool.completed",
+                "tool_call",
+                Some(tool_call.id),
+                json!({
+                    "tool": tool_call.tool_name,
+                    "transport": MCP_TRANSPORT_STREAMABLE_HTTP,
+                    "mcp_server": request.server,
+                    "mcp_tool": request.tool,
+                    "pinned_ontology": pinned_ontology,
+                    "pinned_organization_id": pinned_organization_id,
+                    "approval_id": approval.id,
+                    "approval_commit_token_id": token.id,
+                    "normalized_args_hash": token.normalized_args_hash,
+                    "resumed_after_approval": true
+                }),
+            ))
+            .await?;
+        return Ok(());
+    }
+
+    let config = state
+        .mcp_gateway_config
+        .as_ref()
+        .ok_or_else(|| AppError::bad_request("MCP gateway is not configured"))?;
     let secret_refs_resolved = if let Some(server) = scoped_server.as_ref() {
-        resolve_mcp_runtime_secret_refs(server).await?
+        resolve_mcp_runtime_secret_refs(state, server).await?
     } else {
         0
     };

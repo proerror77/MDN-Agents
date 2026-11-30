@@ -1,0 +1,108 @@
+# Three-Repository Integration Architecture: MandoForge × MDN Foundry × Operation Forge Ontology
+
+This document defines the code-verified architectural boundary and integration contract across three independent repositories that compose one enterprise Agent + Ontology stack:
+
+| Repository | Role | Source of Truth |
+| --- | --- | --- |
+| **`mandoforge`** (this repo) | **Agent OS Control Plane & Managed Runtime** | Sessions, append-only `session_events`, cursor/resume, worker scheduler, multi-harness `RuntimeAdapter` (`codex_cli`, `claude_code`, `codex_app_server`, `pi`), Scoped MCP Governance Bridge, tenant-scoped durable Policy Runtime (`tenant_policy_runtime_state`), 4-eyes Approvals & `ApprovalCommitToken`, Audit Logs, AIP Evolve & Release Governance |
+| **`MDN-Man-Do-Nothing-Foundry`** (`v0.10.0+`) | **Enterprise Data & Ontology Engine** | Authoritative Objects, Links, Interfaces, Shared Properties, Value Types, Bitemporal History, Rust Query Kernel (`kernel/src/`), WASM Function Host (`function-host/src/`), Transactional Actions + Submission Criteria, Scenarios, Machinery, D1 Pipelines / Expectations / Quarantine / Lineage, D2 `CandidateBundle` + synchronous activation gate, D4a `SolutionPackage` / `SolutionOverlay` |
+| **`operation-forge-ontology`** (`v0.18.0+`) | **Domain Ontology Pack & Formal Verifier** | Domain semantic & kinetic model (`of-crm*.ttl`, `of-ontology.palantir.json`, `packs/operation-forge/pack.json`), OWL 2 DL reasoning (HermiT/Pellet/OWL-RL), BFO & FIBO/OMG Commons SKOS alignment, SHACL business-rule verification (R1–R9), domain playbooks & parity tests |
+
+> All three repositories stay independently versioned and deployable. Integration happens exclusively through versioned wire protocols (MCP Streamable HTTP JSON-RPC 2.0, HTTP/A2A, OIDC/JWT) and immutable package artifacts (`eigos-ontology-package-v1`, `mdn-solution-package-v1`)—never by merging codebases or sharing private database tables.
+
+---
+
+## 1. End-to-End Architecture
+
+```mermaid
+flowchart TB
+    subgraph Authoring["1. operation-forge-ontology (Domain Pack & Formal Verification)"]
+        TTL["OWL 2 (.ttl) + SHACL + BFO/FIBO + Pack"]
+        Verify["OWL DL / pySHACL / Parity Checks"]
+        Compiler["Package Compiler (planned)\n-> eigos-ontology-package-v1 / mdn-solution-package-v1"]
+        TTL --> Verify --> Compiler
+    end
+
+    subgraph ControlPlane["2. mandoforge (Agent OS Control Plane)"]
+        Session["Sessions / Events / Workflows / Manager Agents"]
+        Harnesses["RuntimeAdapter (Codex / Claude Code / Pi)\n+ Scoped MCP Governance Bridge"]
+        Governance["Tenant Policy Runtime (RLS) + 4-Eyes Approvals\n+ ApprovalCommitToken + Audit"]
+        McpClient["Direct Streamable HTTP MCP Client\n(Vault Bearer Auth + SSRF/DNS Pinning + Scope Pinning)"]
+        Evolve["AIP Evolve Trajectory Replay & Compare Matrix"]
+        Session --> Harnesses --> Governance --> McpClient
+        Session --> Evolve
+    end
+
+    subgraph DataPlane["3. MDN-Man-Do-Nothing-Foundry (Enterprise Ontology Engine)"]
+        Gateway["Gateway: POST /mcp (Streamable HTTP JSON-RPC 2.0)\n+ /ontology/* + /a2a + /health"]
+        Runtime["Ontology Runtime + Access/Markings + Rust Query Kernel\n+ WASM Function Host + Actions + Scenarios + Machinery"]
+        Pipelines["D1 Pipelines / Lineage / Inbound Listeners"]
+        Bundles["D2 CandidateBundle Activation Gate\n(pipeline_diff / agent_eval / static_check / human_signoff)"]
+        Trace["Append-only Execution Trace\n(recordTraceCorrelation: externalRunId)"]
+        Gateway --> Runtime
+        Gateway --> Pipelines
+        Gateway --> Bundles
+        Gateway --> Trace
+    end
+
+    Compiler -. "Versioned SolutionPackage\n+ Customer SolutionOverlay" .-> Gateway
+    McpClient -- "Streamable HTTP MCP\nBearer JWT (Vault)\nX-MandoForge-Tenant/Session/ToolCall-Id" --> Gateway
+    Evolve -. "Phase 8B: ontology_recordBundleEvaluation\n(evaluatorKind: agent_eval)" .-> Bundles
+    Governance -. "Phase 8B: ontology_recordTraceCorrelation\n(externalRunId = workflow_run_id)" .-> Trace
+```
+
+---
+
+## 2. Ownership Rules (Preventing Split-Brain)
+
+All three repositories evolved independently and therefore contain overlapping prototypes (for example, MDN Foundry has its own `AgentDriver`/`Tasks`, and Operation Forge Ontology has a local Python `of_executor.py`/`of_proposals.py` loop). When deployed together as one integrated platform, ownership MUST follow strict single-owner boundaries:
+
+1. **Single Agent Orchestration & Approval Control Plane (`mandoforge`)**:
+   - MandoForge owns agent sessions, external CLI/RPC harnesses (Codex, Claude Code, Pi), human approval queues, 4-eyes `ApprovalCommitToken` issuance, tenant-scoped policy rollouts, and AIP Evolve regression gates.
+   - MandoForge deliberately dropped its legacy built-in Ontology engine (`db/migrations/0084_drop_legacy_ontology_engine.sql`); it does **not** store authoritative enterprise domain state.
+2. **Single Enterprise Ontology & Data Plane (`MDN-Man-Do-Nothing-Foundry`)**:
+   - MDN Foundry owns authoritative Object/Link/Bitemporal state, Rust Query Kernel, WASM Functions, transactional Actions + Submission Criteria, Scenarios, D1 Pipelines, and D2 CandidateBundle activation gates.
+   - When MandoForge invokes MDN Foundry write actions (`apply_ontology_action`, `complete_with_action`) under a `commit_write` `TaskGrant` or an approval-gated tenant/agent policy rule, MandoForge enforces policy + human approval + `ApprovalCommitToken` (bound to args, endpoint, and scope pins) **before** issuing the MCP call with the caller-supplied `requestId`, while MDN Foundry enforces row/object/marking permissions and declarative `submissionCriteria` transactionally inside Postgres.
+3. **Domain Semantics Authoring & Formal Proof (`operation-forge-ontology`)**:
+   - Operation Forge Ontology owns formal domain semantics (OWL 2 DL, BFO/FIBO alignment, SHACL rules) that Foundry-style engines do not natively reason over.
+   - For enterprise multi-tenant runtime deployment, Operation Forge Ontology compiles its domain pack into `eigos-ontology-package-v1` / `mdn-solution-package-v1` artifacts deployed onto MDN Foundry, rather than running a parallel flat-file `data/state.ttl` production database. (Local CLI / stdio `of_mcp.py` remains valid for personal/offline single-user mode.)
+
+---
+
+## 3. Code-Verified Integration Contract & Gap Ledger
+
+| Seam | Current Status | Concrete Code Contract |
+| --- | --- | --- |
+| **1. MandoForge → MDN Foundry MCP Transport** | **Implemented (Phase 8 / Issue #65)** | MandoForge `McpServerRecord` supports `transport = "streamable_http"` speaking MCP JSON-RPC 2.0 (`initialize`, `notifications/initialized`, paginated `tools/list`, `tools/call`, session `DELETE` teardown, JSON + SSE responses) directly to MDN Foundry `POST /mcp` (`apps/gateway/host.ts`), with catalog-authorized Vault Bearer auth (`auth_secret_ref` verified against tenant/team-scoped `secret_records`), no-proxy zero-redirect SSRF + DNS-pinning defense (blocking cloud IMDS, CGNAT, IPv6 transition/embedded prefixes, query strings, and unallowlisted loopback/ULA), `health_url` exact-origin binding, `discovery_mode: "read_only"` (`annotations.readOnlyHint == true`), and fail-closed `pinned_ontology` / `pinned_organization_id` scoping (`pinned_ontology` permits only `MDN_FOUNDRY_ONTOLOGY_ARG_TOOLS` + `ontology_*` services and rejects non-parameterized tools such as `execute_ontology`; `pinned_organization_id` permits only `ontology_*` service tools because built-in object tools derive organization access from the JWT Principal). |
+| **2. Identity & Multi-Tenant Mapping** | **Compatible (OIDC/JWT + Secret Catalog + Scope Pinning)** | MandoForge scopes MCP servers per `(tenant_id, team_id)` and enforces tenant/team-scoped `secret_records` ownership before reading any Vault `auth_secret_ref`. MDN Foundry verifies Bearer JWT (`iss`, `aud`, `sub`, `tenant_id`, `scope` -> `owner = digest([issuer, tenant, sub])`) and scopes org services via `_organization` (`^[a-z0-9][a-z0-9_-]{0,63}$`). Both systems share an OIDC issuer or team-scoped Vault `auth_secret_ref` service token plus optional `pinned_ontology` / `pinned_organization_id`. |
+| **3. Cross-System Execution Trace & Evolve → D2 Bundle Gate** | **Planned (Phase 8B)** | MDN Foundry already exposes `ontology_recordTraceCorrelation` (`externalRunId`, `sourceSystem`, `pipelineBuildId`, `bundleDigest` in `packages/runtime/execution-trace.ts`) and `ontology_recordBundleEvaluation` (`evaluatorKind: "agent_eval"` in `packages/runtime/candidate-bundles.ts`). MandoForge can now call these via `streamable_http` MCP, and Phase 8B will wire first-class automated emission from `WorkflowRun` / `eval_evolve_proposals` verification into MDN Foundry. |
+| **4. Live External Ontology → MandoForge Context Packets** | **Planned (Phase 8B)** | MandoForge `SemanticSource` / `SemanticObject` / `ContextPacket` currently read rows persisted in MandoForge's semantic store. Agents can already read live Ontology data via governed `mcp.call` (`query_ontology`, `describe_ontology`, `evaluate_ontology`); Phase 8B adds live read-through / projection sync from `streamable_http` Ontology servers into `SemanticSource` batches with provenance & freshness metadata. |
+| **5. `operation-forge-ontology` → MDN Foundry Package Compiler** | **Planned (in `operation-forge-ontology`)** | Translate `of-ontology.palantir.json` + `.ttl` into `eigos-ontology-package-v1` + `mdn-solution-package-v1`: normalize snake_case `apiName` (e.g., `operation_forge`) to MDN Foundry's CamelCase `ontologyName` (`^[A-Za-z][A-Za-z0-9]*$`), map SHACL/guard rules to `submissionCriteria`, and map Feishu/signal collectors to D1 `DataConnections` / `InboundListeners`. |
+
+---
+
+## 4. Configuring MDN Foundry as a MandoForge `streamable_http` MCP Server
+
+1. Register an active tenant- or team-scoped `SecretRecord` (via `POST /api/vault/secrets`) for `mcp/mdn-foundry` key `bearer_token` so `auth_secret_ref` is catalog-authorized for the team.
+2. Register a team-scoped MCP server via `POST /api/teams/{team_id}/mcp-servers` (note: use `pinned_ontology` for built-in object tools + `ontology_*` services, and use a dedicated `ontology_*` server with `pinned_organization_id` when wire-level `_organization` pinning is required; for local loopback endpoints, explicitly list the host in `MANDOFORGE_MCP_ALLOWED_HOSTS`):
+
+```json
+{
+  "name": "mdn-foundry-crm",
+  "transport": "streamable_http",
+  "config": {
+    "endpoint": "https://foundry.internal/mcp",
+    "health_url": "https://foundry.internal/health",
+    "auth_secret_ref": "vault:mcp/mdn-foundry#bearer_token",
+    "timeout_seconds": 15,
+    "discovery_mode": "read_only",
+    "pinned_ontology": "OperationForge"
+  },
+  "tool_allowlist": []
+}
+```
+
+Recommended activation workflow:
+1. Run `POST /api/teams/{team_id}/mcp-servers/{server_id}/discover` with `"discovery_mode": "read_only"` to populate only `readOnlyHint: true` tools (e.g. `query_ontology`, `ontology_executionTrace`). (Before the allowlist is populated, `/health` reports `healthy: false` with `"MCP server tool allowlist is empty"`.)
+2. Run `GET /api/teams/{team_id}/mcp-servers/{server_id}/health` to verify same-origin endpoint reachability and catalog-authorized Vault secret resolvability (secret values are never exposed).
+3. Explicitly allowlist specific write/governance tools (e.g. `apply_ontology_action`, `ontology_recordTraceCorrelation`, `ontology_recordBundleEvaluation`) via governed MCP server rollout (`POST /api/teams/{team_id}/mcp-servers/{server_id}/rollouts`) and keep write `mcp.call` operations behind `commit_write` `TaskGrant` + MandoForge 4-eyes `ApprovalCommitToken` rules.

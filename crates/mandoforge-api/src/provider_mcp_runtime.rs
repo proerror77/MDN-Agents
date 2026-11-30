@@ -144,6 +144,11 @@ pub(crate) fn normalize_mcp_transport(transport: &str) -> Result<String, AppErro
     if transport.is_empty() {
         return Err(AppError::bad_request("MCP server transport is required"));
     }
+    if transport.eq_ignore_ascii_case("streamable_http")
+        || transport.eq_ignore_ascii_case("streamable-http")
+    {
+        return Ok(MCP_TRANSPORT_STREAMABLE_HTTP.to_string());
+    }
     Ok(transport.to_string())
 }
 
@@ -168,15 +173,16 @@ pub(crate) fn normalize_mcp_tool_allowlist(
         .collect();
     tools.sort();
     tools.dedup();
-    if tools.len() > 100 {
+    if tools.len() > 256 {
         return Err(AppError::bad_request(
-            "MCP server tool allowlist cannot exceed 100 tools",
+            "MCP server tool allowlist cannot exceed 256 tools",
         ));
     }
     Ok(tools)
 }
 
 pub(crate) fn normalize_mcp_config(config: Value) -> Result<Value, AppError> {
+    reject_plaintext_secret_keys_in_value(&config)?;
     let mut map = config
         .as_object()
         .cloned()
@@ -198,6 +204,22 @@ pub(crate) fn normalize_mcp_config(config: Value) -> Result<Value, AppError> {
             secret_refs.push(normalize_mcp_secret_ref(secret_ref)?);
         }
     }
+    if let Some(auth_ref_value) = map.get("auth_secret_ref")
+        && !auth_ref_value.is_null()
+    {
+        let Some(auth_ref) = auth_ref_value.as_str() else {
+            return Err(AppError::bad_request(
+                "MCP server config auth_secret_ref must be a string",
+            ));
+        };
+        let trimmed = auth_ref.trim();
+        if trimmed.is_empty() {
+            map.remove("auth_secret_ref");
+        } else {
+            let normalized = normalize_mcp_secret_ref(trimmed)?;
+            map.insert("auth_secret_ref".to_string(), json!(normalized));
+        }
+    }
     secret_refs.sort();
     secret_refs.dedup();
     if !secret_refs.is_empty() {
@@ -205,6 +227,57 @@ pub(crate) fn normalize_mcp_config(config: Value) -> Result<Value, AppError> {
         map.remove("secret_ref");
     }
     Ok(Value::Object(map))
+}
+
+pub(crate) fn normalize_mcp_config_for_transport(
+    transport: &str,
+    config: Value,
+) -> Result<Value, AppError> {
+    let normalized = normalize_mcp_config(config)?;
+    if is_streamable_http_transport(transport) {
+        let parsed = StreamableHttpMcpServerConfig::from_config(&normalized)?;
+        let mut map = normalized.as_object().cloned().unwrap_or_default();
+        map.insert("endpoint".to_string(), json!(parsed.endpoint));
+        match parsed.health_url {
+            Some(url) => {
+                map.insert("health_url".to_string(), json!(url));
+            }
+            None => {
+                map.remove("health_url");
+            }
+        }
+        match parsed.auth_secret_ref {
+            Some(auth_ref) => {
+                map.insert("auth_secret_ref".to_string(), json!(auth_ref));
+            }
+            None => {
+                map.remove("auth_secret_ref");
+            }
+        }
+        map.insert(
+            "discovery_mode".to_string(),
+            json!(parsed.discovery_mode.as_str()),
+        );
+        map.insert("timeout_seconds".to_string(), json!(parsed.timeout_seconds));
+        match parsed.pinned_ontology {
+            Some(ontology) => {
+                map.insert("pinned_ontology".to_string(), json!(ontology));
+            }
+            None => {
+                map.remove("pinned_ontology");
+            }
+        }
+        match parsed.pinned_organization_id {
+            Some(org) => {
+                map.insert("pinned_organization_id".to_string(), json!(org));
+            }
+            None => {
+                map.remove("pinned_organization_id");
+            }
+        }
+        return Ok(Value::Object(map));
+    }
+    Ok(normalized)
 }
 
 pub(crate) fn normalize_mcp_secret_ref(value: &str) -> Result<String, AppError> {
@@ -223,8 +296,17 @@ pub(crate) fn normalize_mcp_secret_ref(value: &str) -> Result<String, AppError> 
     Ok(format!("vault:{}#{}", secret_ref.path, secret_ref.key))
 }
 
-pub(crate) fn mcp_config_secret_refs(config: &Value) -> Vec<String> {
+pub(crate) fn mcp_config_auth_secret_ref(config: &Value) -> Option<String> {
     config
+        .get("auth_secret_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) fn mcp_config_secret_refs(config: &Value) -> Vec<String> {
+    let mut refs: Vec<String> = config
         .get("secret_refs")
         .and_then(Value::as_array)
         .map(|refs| {
@@ -233,7 +315,15 @@ pub(crate) fn mcp_config_secret_refs(config: &Value) -> Vec<String> {
                 .map(ToString::to_string)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(auth_ref) = mcp_config_auth_secret_ref(config)
+        && !refs.contains(&auth_ref)
+    {
+        refs.push(auth_ref);
+    }
+    refs.sort();
+    refs.dedup();
+    refs
 }
 
 pub(crate) fn mcp_secret_ref_from_stored_value(value: &str) -> Result<SecretRef, AppError> {
@@ -250,28 +340,75 @@ pub(crate) fn mcp_secret_ref_from_stored_value(value: &str) -> Result<SecretRef,
     SecretRef::new(path, key)
 }
 
-pub(crate) async fn resolve_mcp_runtime_secret_refs(
-    server: &McpServerRecord,
-) -> Result<usize, AppError> {
-    let refs = mcp_config_secret_refs(&server.config);
+pub(crate) struct ResolvedMcpRuntimeSecrets {
+    pub(crate) resolved_count: usize,
+    pub(crate) bearer_token: Option<SecretValue>,
+}
+
+pub(crate) async fn authorize_mcp_secret_refs_for_team(
+    state: &AppState,
+    team_id: Uuid,
+    config: &Value,
+) -> Result<(), AppError> {
+    let refs = mcp_config_secret_refs(config);
     if refs.is_empty() {
-        return Ok(0);
+        return Ok(());
+    }
+    let tenant_id = state.current_tenant_id();
+    let records = state.list_secret_records().await?;
+    for raw_ref in &refs {
+        let parsed = mcp_secret_ref_from_stored_value(raw_ref)?;
+        let authorized = records.iter().any(|record| {
+            record.status == "active"
+                && record.path == parsed.path
+                && record.key == parsed.key
+                && ((record.scope_type == "tenant"
+                    && (record.scope_id.is_none() || record.scope_id == Some(tenant_id)))
+                    || (record.scope_type == "team" && record.scope_id == Some(team_id)))
+        });
+        if !authorized {
+            return Err(AppError::forbidden(format!(
+                "MCP secret ref {raw_ref} is not registered as an active tenant- or team-scoped SecretRecord for team {team_id}"
+            ))
+            .with_known_execution_outcome());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn resolve_mcp_runtime_secrets(
+    state: &AppState,
+    server: &McpServerRecord,
+) -> Result<ResolvedMcpRuntimeSecrets, AppError> {
+    let refs = mcp_config_secret_refs(&server.config);
+    let auth_ref = mcp_config_auth_secret_ref(&server.config);
+    if refs.is_empty() {
+        return Ok(ResolvedMcpRuntimeSecrets {
+            resolved_count: 0,
+            bearer_token: None,
+        });
+    }
+    if is_streamable_http_transport(&server.transport) {
+        authorize_mcp_secret_refs_for_team(state, server.team_id, &server.config).await?;
     }
     let secret_provider = secret_provider_from_env().map_err(|error| {
         AppError::forbidden(format!(
             "MCP server {} secret ref could not be resolved: {}",
             server.name, error.message
         ))
+        .with_known_execution_outcome()
     })?;
     let secret_config = SecretProviderConfig::from_env().map_err(|error| {
         AppError::forbidden(format!(
             "MCP server {} secret ref could not be resolved: {}",
             server.name, error.message
         ))
+        .with_known_execution_outcome()
     })?;
+    let mut bearer_token = None;
     for value in &refs {
         let secret_ref = mcp_secret_ref_from_stored_value(value)?;
-        secret_provider
+        let secret = secret_provider
             .read_secret(&secret_config, &secret_ref)
             .await
             .map_err(|error| {
@@ -279,9 +416,25 @@ pub(crate) async fn resolve_mcp_runtime_secret_refs(
                     "MCP server {} secret ref could not be resolved: {}",
                     server.name, error.message
                 ))
+                .with_known_execution_outcome()
             })?;
+        if auth_ref.as_deref() == Some(value.as_str()) {
+            bearer_token = Some(secret);
+        }
     }
-    Ok(refs.len())
+    Ok(ResolvedMcpRuntimeSecrets {
+        resolved_count: refs.len(),
+        bearer_token,
+    })
+}
+
+pub(crate) async fn resolve_mcp_runtime_secret_refs(
+    state: &AppState,
+    server: &McpServerRecord,
+) -> Result<usize, AppError> {
+    Ok(resolve_mcp_runtime_secrets(state, server)
+        .await?
+        .resolved_count)
 }
 
 pub(crate) async fn provider_health(provider: &ProviderRecord) -> ProviderHealth {
@@ -1684,10 +1837,24 @@ pub(crate) async fn build_mcp_server_rollout(
     if let Some(transport) = input.transport.as_deref() {
         input.transport = Some(normalize_mcp_transport(transport)?);
     }
+    let effective_transport = input
+        .transport
+        .as_deref()
+        .unwrap_or(&server.transport)
+        .to_string();
     if let Some(config) = input.config.take() {
-        input.config = Some(mcp_config_without_rollout_metadata(&normalize_mcp_config(
-            config,
-        )?));
+        let stripped = mcp_config_without_rollout_metadata(&config);
+        input.config = Some(normalize_mcp_config_for_transport(
+            &effective_transport,
+            stripped,
+        )?);
+    } else if is_streamable_http_transport(&effective_transport) {
+        let stripped = mcp_config_without_rollout_metadata(&server.config);
+        let _ = StreamableHttpMcpServerConfig::from_config(&stripped)?;
+    }
+    if is_streamable_http_transport(&effective_transport) {
+        let effective_config = input.config.as_ref().unwrap_or(&server.config);
+        authorize_mcp_secret_refs_for_team(state, server.team_id, effective_config).await?;
     }
     if let Some(tool_allowlist) = input.tool_allowlist.take() {
         input.tool_allowlist = Some(normalize_mcp_tool_allowlist(tool_allowlist)?);
@@ -1793,18 +1960,26 @@ pub(crate) async fn apply_mcp_server_rollout_inner(
         .ok_or_else(|| AppError::bad_request("MCP server rollout missing target"))?;
     let mut candidate = server.clone();
     if let Some(transport) = target.get("transport").and_then(Value::as_str) {
-        candidate.transport = transport.to_string();
+        candidate.transport = normalize_mcp_transport(transport)?;
     }
     if let Some(config) = target.get("config") {
-        candidate.config = config.clone();
+        let stripped = mcp_config_without_rollout_metadata(config);
+        candidate.config = normalize_mcp_config_for_transport(&candidate.transport, stripped)?;
+    } else if is_streamable_http_transport(&candidate.transport) {
+        let stripped = mcp_config_without_rollout_metadata(&candidate.config);
+        candidate.config = normalize_mcp_config_for_transport(&candidate.transport, stripped)?;
+    }
+    if is_streamable_http_transport(&candidate.transport) {
+        authorize_mcp_secret_refs_for_team(state, team_id, &candidate.config).await?;
     }
     if let Some(tool_allowlist) = target.get("tool_allowlist").cloned() {
-        candidate.tool_allowlist = serde_json::from_value(tool_allowlist).map_err(|error| {
+        let parsed: Vec<String> = serde_json::from_value(tool_allowlist).map_err(|error| {
             AppError::bad_request(format!("invalid rollout tool_allowlist: {error}"))
         })?;
+        candidate.tool_allowlist = normalize_mcp_tool_allowlist(parsed)?;
     }
     if let Some(status) = target.get("status").and_then(Value::as_str) {
-        candidate.status = status.to_string();
+        candidate.status = normalize_mcp_status(status)?;
     }
     let preflight_health = mcp_server_health(state, &candidate).await;
     if candidate.status == "active" && !preflight_health.healthy {
@@ -2047,9 +2222,6 @@ pub(crate) async fn mcp_server_health(
     server: &McpServerRecord,
 ) -> McpServerHealth {
     let mut issues = Vec::new();
-    let gateway_configured = state.mcp_gateway_config.is_some();
-    let mut gateway_allows_server = false;
-    let mut gateway_reachable = false;
     let secret_refs = mcp_config_secret_refs(&server.config);
 
     if server.status != "active" {
@@ -2061,6 +2233,92 @@ pub(crate) async fn mcp_server_health(
     if server.tool_allowlist.is_empty() {
         issues.push("MCP server tool allowlist is empty".to_string());
     }
+
+    if is_streamable_http_transport(&server.transport) {
+        let mut endpoint_configured = false;
+        let mut endpoint_reachable = false;
+        let mut health_url_configured = false;
+        let mut auth_secret_ref_configured = false;
+        let mut auth_secret_resolved = false;
+        let mut pinned_ontology: Option<String> = None;
+        let mut pinned_organization_id: Option<String> = None;
+        let mut discovery_mode: Option<String> = None;
+
+        match StreamableHttpMcpServerConfig::from_config(&server.config) {
+            Ok(cfg) => {
+                endpoint_configured = true;
+                health_url_configured = cfg.health_url.is_some();
+                auth_secret_ref_configured = cfg.auth_secret_ref.is_some();
+                pinned_ontology = cfg.pinned_ontology.clone();
+                pinned_organization_id = cfg.pinned_organization_id.clone();
+                discovery_mode = Some(cfg.discovery_mode.as_str().to_string());
+
+                match resolve_mcp_runtime_secrets(state, server).await {
+                    Ok(secrets) => {
+                        auth_secret_resolved = secrets.bearer_token.is_some();
+                        let trace = StreamableHttpMcpTraceContext {
+                            tenant_id: Some(state.current_tenant_id()),
+                            session_id: None,
+                            tool_call_id: None,
+                        };
+                        match streamable_http_mcp_health_check(
+                            &cfg,
+                            secrets
+                                .bearer_token
+                                .as_ref()
+                                .map(SecretValue::expose_for_provider_use),
+                            &trace,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                endpoint_reachable = true;
+                            }
+                            Err(error) => issues.push(format!(
+                                "streamable_http MCP health check failed: {}",
+                                error.message
+                            )),
+                        }
+                    }
+                    Err(error) => issues.push(error.message),
+                }
+            }
+            Err(error) => issues.push(format!(
+                "invalid streamable_http MCP server config: {}",
+                error.message
+            )),
+        }
+
+        return McpServerHealth {
+            server_id: server.id,
+            team_id: server.team_id,
+            name: server.name.clone(),
+            status: server.status.clone(),
+            healthy: issues.is_empty(),
+            issues,
+            checks: json!({
+                "transport": server.transport,
+                "transport_mode": MCP_TRANSPORT_STREAMABLE_HTTP,
+                "tool_allowlist_count": server.tool_allowlist.len(),
+                "secret_refs_count": secret_refs.len(),
+                "secret_refs": secret_refs,
+                "secret_values_loaded": false,
+                "endpoint_configured": endpoint_configured,
+                "endpoint_reachable": endpoint_reachable,
+                "health_url_configured": health_url_configured,
+                "auth_secret_ref_configured": auth_secret_ref_configured,
+                "auth_secret_resolved": auth_secret_resolved,
+                "discovery_mode": discovery_mode,
+                "pinned_ontology": pinned_ontology,
+                "pinned_organization_id": pinned_organization_id,
+            }),
+            checked_at: Utc::now(),
+        };
+    }
+
+    let gateway_configured = state.mcp_gateway_config.is_some();
+    let mut gateway_allows_server = false;
+    let mut gateway_reachable = false;
 
     if let Some(config) = state.mcp_gateway_config.as_ref() {
         gateway_allows_server = config.allows_server(&server.name);
@@ -2092,6 +2350,7 @@ pub(crate) async fn mcp_server_health(
         issues,
         checks: json!({
             "transport": server.transport,
+            "transport_mode": "gateway_proxy",
             "tool_allowlist_count": server.tool_allowlist.len(),
             "secret_refs_count": secret_refs.len(),
             "secret_refs": secret_refs,

@@ -10,12 +10,14 @@ impl AppState {
     pub(crate) async fn list_secret_records(&self) -> Result<Vec<SecretRecord>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
+                let tenant_id = self.current_tenant_id();
                 let mut records: Vec<_> = inner
                     .read()
                     .await
                     .secret_records
-                    .values()
-                    .cloned()
+                    .iter()
+                    .filter(|((record_tenant_id, _), _)| *record_tenant_id == tenant_id)
+                    .map(|(_, record)| record.clone())
                     .collect();
                 records.sort_by_key(|record| record.created_at);
                 records.reverse();
@@ -55,15 +57,20 @@ impl AppState {
         };
         match &self.store {
             StoreBackend::Memory(inner) => {
+                let tenant_id = self.current_tenant_id();
                 let mut store = inner.write().await;
                 if store
                     .secret_records
-                    .values()
-                    .any(|existing| existing.name == record.name)
+                    .iter()
+                    .any(|((record_tenant_id, _), existing)| {
+                        *record_tenant_id == tenant_id && existing.name == record.name
+                    })
                 {
                     return Err(AppError::bad_request("secret record name already exists"));
                 }
-                store.secret_records.insert(record.id, record.clone());
+                store
+                    .secret_records
+                    .insert((tenant_id, record.id), record.clone());
             }
             StoreBackend::Postgres(pool) => {
                 sqlx::query(
@@ -95,10 +102,11 @@ impl AppState {
     ) -> Result<SecretRecord, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
+                let tenant_id = self.current_tenant_id();
                 let mut store = inner.write().await;
                 let record = store
                     .secret_records
-                    .get_mut(&id)
+                    .get_mut(&(tenant_id, id))
                     .ok_or_else(|| AppError::not_found("secret record not found"))?;
                 record.path = input.path;
                 record.key = input.key;
