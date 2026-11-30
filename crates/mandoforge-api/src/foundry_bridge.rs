@@ -7,18 +7,19 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState, CreateSemanticObject, EvalEvolveProposal, McpServerRecord, Principal,
-    ResourceScope, SemanticObject, SemanticSource, UpdateSemanticObject, UpdateSemanticSource,
-    WorkflowRun, build_eval_drift_decision, build_eval_threshold_gate_decision,
-    eval_run_detail_f64, eval_run_detail_i64,
+    AppError, AppState, EvalEvolveProposal, McpServerRecord, Principal, SemanticObject,
+    SemanticSource, WorkflowRun, build_eval_drift_decision, build_eval_threshold_gate_decision,
+    eval_run_detail_f64, eval_run_detail_i64, find_project_by_scope_label,
+    find_team_by_scope_label,
     mcp_gateway::{
-        StreamableHttpMcpServerConfig, StreamableHttpMcpTraceContext,
+        StreamableHttpMcpServerConfig, StreamableHttpMcpSession, StreamableHttpMcpTraceContext,
         call_streamable_http_mcp_tool, is_streamable_http_transport,
     },
     new_audit_log, resolve_mcp_runtime_secrets,
     secrets::SecretValue,
-    semantic_scopes_scope,
-    store_semantic_kernel::normalize_semantic_object_type,
+    store_semantic_kernel::{
+        FoundrySyncObjectUpsert, FoundrySyncPersistenceInput, normalize_semantic_object_type,
+    },
 };
 
 pub(crate) const FOUNDRY_TOOL_RECORD_TRACE_CORRELATION: &str = "ontology_record_trace_correlation";
@@ -33,6 +34,7 @@ const MAX_FOUNDRY_POLICY_NAME_LEN: usize = 80;
 const MAX_FOUNDRY_OBJECT_ID_LEN: usize = 200;
 const MAX_FOUNDRY_CHECK_DETAIL_LEN: usize = 1000;
 const MAX_FOUNDRY_WHERE_KEYS: usize = 32;
+const MAX_FOUNDRY_FILTER_BYTES: usize = 16 * 1024;
 const MAX_FOUNDRY_SELECT_FIELDS: usize = 30;
 const MAX_FOUNDRY_LIMIT_PER_PAGE: u32 = 100;
 const DEFAULT_FOUNDRY_LIMIT_PER_PAGE: u32 = 50;
@@ -41,8 +43,31 @@ const DEFAULT_FOUNDRY_SYNC_PAGES: u32 = 4;
 const MAX_FOUNDRY_SYNC_OBJECTS: usize = 250;
 const DEFAULT_FOUNDRY_SYNC_OBJECTS: usize = 100;
 const MAX_FOUNDRY_CURSOR_BYTES: usize = 4096;
+const MAX_FOUNDRY_OBJECT_PROPERTIES_BYTES: usize = 64 * 1024;
+const MAX_FOUNDRY_SYNC_TOTAL_PROPERTIES_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROJECTED_TITLE_CHARS: usize = 200;
 const MAX_PROJECTED_SUMMARY_CHARS: usize = 500;
+
+const OWNERSHIP_SCOPE_KEYS: &[&str] = &[
+    "team_id",
+    "team_scope",
+    "team_slug",
+    "project_id",
+    "project_scope",
+    "project_slug",
+    "session_id",
+    "session_scope",
+    "agent_id",
+    "agent_scope",
+    "work_item_id",
+    "work_item_scope",
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SemanticSourceOwnerScope {
+    pub(crate) team_id: Option<Uuid>,
+    pub(crate) project_id: Option<Uuid>,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RecordFoundryTraceCorrelationRequest {
@@ -167,6 +192,7 @@ struct ProjectedFoundryObject {
     ref_id: String,
     revision: u64,
     properties: Value,
+    properties_bytes: usize,
     title: String,
     summary: String,
     source_uri: String,
@@ -384,7 +410,7 @@ pub(crate) async fn record_workflow_run_foundry_trace_correlation(
             None,
             run.primary_session_id,
             "workflow.foundry_trace_correlated",
-            event_payload.clone(),
+            event_payload,
         )
         .await?;
     state
@@ -464,6 +490,16 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
 
     let baseline = state.get_eval_run(proposal.baseline_eval_run_id).await?;
     let candidate = state.get_eval_run(candidate_eval_run_id).await?;
+    if candidate.id == baseline.id {
+        return Err(AppError::conflict(
+            "evolve proposal candidate eval run cannot equal baseline eval run",
+        ));
+    }
+    if candidate.created_at < baseline.created_at {
+        return Err(AppError::conflict(
+            "evolve proposal candidate eval run cannot predate baseline eval run",
+        ));
+    }
     if baseline.dataset_id != proposal.dataset_id || candidate.dataset_id != proposal.dataset_id {
         return Err(AppError::conflict(
             "eval runs referenced by evolve proposal do not match proposal dataset",
@@ -488,7 +524,8 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
     let baseline_safety = eval_run_detail_f64(&baseline, "safety_compliance_rate", 1.0);
     let candidate_safety = eval_run_detail_f64(&candidate, "safety_compliance_rate", 1.0);
 
-    let threshold_passed = gate.failure_reasons.is_empty();
+    let candidate_completed = candidate.status == "completed";
+    let threshold_passed = gate.failure_reasons.is_empty() && candidate_completed;
     let drift_passed = drift.status != "regressed";
     let safety_passed = candidate_safety + 1e-9 >= baseline_safety;
     let coverage_passed = candidate_case_count >= baseline_case_count;
@@ -508,9 +545,9 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
             true
         }
         "rejected_by_gate" => {
-            if report_verified == Some(true) {
+            if report_verified == Some(true) || recomputed_passed {
                 return Err(AppError::conflict(
-                    "rejected_by_gate evolve proposal has inconsistent verification report",
+                    "rejected_by_gate evolve proposal has inconsistent verification state",
                 ));
             }
             false
@@ -561,10 +598,12 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
             detail: Some(truncate_clean_text(
                 &if threshold_passed {
                     format!(
-                        "candidate score {:.4} met min_score {:.4}",
+                        "candidate status=completed score={:.4} met min_score {:.4}",
                         candidate.score.unwrap_or(0.0),
                         min_score
                     )
+                } else if !candidate_completed {
+                    format!("candidate eval run status is '{}'", candidate.status)
                 } else {
                     gate.failure_reasons.join("; ")
                 },
@@ -679,11 +718,18 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
     }
 
     let recorded_at = Utc::now();
+    // MDN Foundry wraps the attestation as `{ "evaluation": { "id": ... }, "bundleState": "..." }`.
     let foundry_evaluation_id = response
         .result
-        .get("id")
+        .pointer("/evaluation/id")
+        .or_else(|| response.result.get("id"))
         .and_then(Value::as_str)
         .map(|value| truncate_clean_text(value, 128));
+    let foundry_bundle_state = response
+        .result
+        .get("bundleState")
+        .and_then(Value::as_str)
+        .map(|value| truncate_clean_text(value, 64));
 
     state
         .append_audit_log(new_audit_log(
@@ -709,6 +755,7 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
                 "pinned_ontology": pinned_ontology,
                 "pinned_organization_id": pinned_organization_id,
                 "foundry_evaluation_id": foundry_evaluation_id,
+                "foundry_bundle_state": foundry_bundle_state,
             }),
         ))
         .await?;
@@ -734,23 +781,48 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
     })
 }
 
-pub(crate) async fn semantic_source_team_id(
+pub(crate) async fn semantic_source_owner_scope(
     state: &AppState,
     source: &SemanticSource,
-) -> Result<Option<Uuid>, AppError> {
+) -> Result<SemanticSourceOwnerScope, AppError> {
     let (Some(owner_type), Some(owner_id)) = (source.owner_type.as_deref(), source.owner_id) else {
-        return Ok(None);
+        return Ok(SemanticSourceOwnerScope::default());
     };
     match owner_type.trim().to_ascii_lowercase().as_str() {
-        "team" => Ok(Some(owner_id)),
-        "project" => Ok(Some(state.get_project(owner_id).await?.team_id)),
-        "agent" => Ok(state.get_agent(owner_id).await?.team_id),
+        "team" => Ok(SemanticSourceOwnerScope {
+            team_id: Some(owner_id),
+            project_id: None,
+        }),
+        "project" => {
+            let project = state.get_project(owner_id).await?;
+            Ok(SemanticSourceOwnerScope {
+                team_id: Some(project.team_id),
+                project_id: Some(project.id),
+            })
+        }
+        "agent" => {
+            let agent = state.get_agent(owner_id).await?;
+            Ok(SemanticSourceOwnerScope {
+                team_id: agent.team_id,
+                project_id: agent.project_id,
+            })
+        }
         "session" => {
             let session = state.get_session(owner_id).await?;
-            Ok(state.get_agent(session.agent_id).await?.team_id)
+            let agent = state.get_agent(session.agent_id).await?;
+            Ok(SemanticSourceOwnerScope {
+                team_id: agent.team_id,
+                project_id: agent.project_id,
+            })
         }
-        "work_item" => Ok(state.get_work_item(owner_id).await?.team_id),
-        "workflow_pack_installation" => Ok(None),
+        "work_item" => {
+            let work_item = state.get_work_item(owner_id).await?;
+            Ok(SemanticSourceOwnerScope {
+                team_id: work_item.team_id,
+                project_id: work_item.project_id,
+            })
+        }
+        "workflow_pack_installation" => Ok(SemanticSourceOwnerScope::default()),
         _ => Err(AppError::forbidden(
             "semantic source has an unsupported owner_type for Foundry sync",
         )),
@@ -787,15 +859,23 @@ pub(crate) fn resolve_sync_foundry_mcp_server_id(
     }
 }
 
-fn validate_foundry_where_clause(value: &Value) -> Result<Map<String, Value>, AppError> {
+fn validate_foundry_where_clause(value: &Value) -> Result<Option<Map<String, Value>>, AppError> {
     let Some(map) = value.as_object() else {
         return Err(AppError::bad_request(
             "where must be a JSON object mapping property names to scalar values",
         ));
     };
+    if map.is_empty() {
+        return Ok(None);
+    }
     if map.len() > MAX_FOUNDRY_WHERE_KEYS {
         return Err(AppError::bad_request(format!(
             "where cannot exceed {MAX_FOUNDRY_WHERE_KEYS} keys"
+        )));
+    }
+    if serde_json::to_vec(value)?.len() > MAX_FOUNDRY_FILTER_BYTES {
+        return Err(AppError::bad_request(format!(
+            "where cannot exceed {MAX_FOUNDRY_FILTER_BYTES} bytes"
         )));
     }
     let mut normalized = Map::new();
@@ -811,7 +891,7 @@ fn validate_foundry_where_clause(value: &Value) -> Result<Map<String, Value>, Ap
         }
         normalized.insert(key, val.clone());
     }
-    Ok(normalized)
+    Ok(Some(normalized))
 }
 
 fn validate_foundry_select(select: &[String]) -> Result<Vec<String>, AppError> {
@@ -843,11 +923,11 @@ fn extract_property_string(properties: &Map<String, Value>, key: &str) -> Option
     }
 }
 
-fn merge_projection_semantic_scopes(
+fn merge_and_validate_projection_semantic_scopes_shape(
     source: &SemanticSource,
     request_scopes: Option<&Value>,
-) -> Result<Value, AppError> {
-    let mut merged = Map::new();
+) -> Result<Map<String, Value>, AppError> {
+    let mut defaults = Map::new();
     if let Some(default_scopes) = source.metadata.get("default_semantic_scopes")
         && !default_scopes.is_null()
     {
@@ -857,9 +937,19 @@ fn merge_projection_semantic_scopes(
             ));
         };
         for (k, v) in obj {
-            merged.insert(k.clone(), v.clone());
+            let key = validate_foundry_bounded_text(k, "default_semantic_scopes key", 120)?;
+            let raw = v.as_str().ok_or_else(|| {
+                AppError::bad_request(format!(
+                    "default_semantic_scopes.{key} must be a non-empty string"
+                ))
+            })?;
+            let val =
+                validate_foundry_bounded_text(raw, &format!("default_semantic_scopes.{key}"), 200)?;
+            defaults.insert(key, Value::String(val));
         }
     }
+
+    let mut merged = defaults.clone();
     if let Some(override_scopes) = request_scopes
         && !override_scopes.is_null()
     {
@@ -869,10 +959,181 @@ fn merge_projection_semantic_scopes(
             ));
         };
         for (k, v) in obj {
-            merged.insert(k.clone(), v.clone());
+            let key = validate_foundry_bounded_text(k, "semantic_scopes key", 120)?;
+            let raw = v.as_str().ok_or_else(|| {
+                AppError::bad_request(format!("semantic_scopes.{key} must be a non-empty string"))
+            })?;
+            let val = validate_foundry_bounded_text(raw, &format!("semantic_scopes.{key}"), 200)?;
+            // Never permit callers to weaken or alter ownership scope keys pinned in default_semantic_scopes.
+            if OWNERSHIP_SCOPE_KEYS.contains(&key.as_str())
+                && let Some(default_val) = defaults.get(&key).and_then(Value::as_str)
+                && default_val != val
+            {
+                return Err(AppError::forbidden(format!(
+                    "semantic_scopes.{key} cannot override ownership scope pinned in default_semantic_scopes"
+                )));
+            }
+            merged.insert(key, Value::String(val));
         }
     }
-    Ok(Value::Object(merged))
+    Ok(merged)
+}
+
+async fn validate_every_ownership_scope_key(
+    state: &AppState,
+    merged: &Map<String, Value>,
+    owner_scope: SemanticSourceOwnerScope,
+    server_team_id: Uuid,
+) -> Result<(), AppError> {
+    let expected_team_id = owner_scope.team_id.unwrap_or(server_team_id);
+
+    for (key, value) in merged {
+        let val = value.as_str().unwrap_or_default();
+        match key.as_str() {
+            "team_id" => {
+                let parsed = Uuid::parse_str(val).map_err(|_| {
+                    AppError::bad_request("semantic_scopes.team_id must be a valid UUID")
+                })?;
+                if parsed != expected_team_id {
+                    return Err(AppError::forbidden(
+                        "semantic_scopes.team_id does not match authorized team scope",
+                    ));
+                }
+            }
+            "team_scope" | "team_slug" => {
+                let team = find_team_by_scope_label(state, val).await?;
+                if team.map(|t| t.id) != Some(expected_team_id) {
+                    return Err(AppError::forbidden(format!(
+                        "semantic_scopes.{key} does not match authorized team scope"
+                    )));
+                }
+            }
+            "project_id" => {
+                let parsed = Uuid::parse_str(val).map_err(|_| {
+                    AppError::bad_request("semantic_scopes.project_id must be a valid UUID")
+                })?;
+                let project = match state.get_project(parsed).await {
+                    Ok(project) => project,
+                    Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Err(AppError::forbidden(
+                            "semantic_scopes.project_id does not match authorized project scope",
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                if project.team_id != expected_team_id
+                    || owner_scope
+                        .project_id
+                        .is_some_and(|expected_proj| expected_proj != project.id)
+                {
+                    return Err(AppError::forbidden(
+                        "semantic_scopes.project_id does not match authorized project scope",
+                    ));
+                }
+            }
+            "project_scope" | "project_slug" => {
+                let Some(project) = find_project_by_scope_label(state, val).await? else {
+                    return Err(AppError::forbidden(format!(
+                        "semantic_scopes.{key} does not match authorized project scope"
+                    )));
+                };
+                if project.team_id != expected_team_id
+                    || owner_scope
+                        .project_id
+                        .is_some_and(|expected_proj| expected_proj != project.id)
+                {
+                    return Err(AppError::forbidden(format!(
+                        "semantic_scopes.{key} does not match authorized project scope"
+                    )));
+                }
+            }
+            "agent_id" => {
+                let parsed = Uuid::parse_str(val).map_err(|_| {
+                    AppError::bad_request("semantic_scopes.agent_id must be a valid UUID")
+                })?;
+                let agent = match state.get_agent(parsed).await {
+                    Ok(agent) => agent,
+                    Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Err(AppError::forbidden(
+                            "semantic_scopes.agent_id does not match authorized team/project scope",
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                if agent.team_id != Some(expected_team_id)
+                    || owner_scope
+                        .project_id
+                        .is_some_and(|expected_proj| agent.project_id != Some(expected_proj))
+                {
+                    return Err(AppError::forbidden(
+                        "semantic_scopes.agent_id does not match authorized team/project scope",
+                    ));
+                }
+            }
+            "session_id" => {
+                let parsed = Uuid::parse_str(val).map_err(|_| {
+                    AppError::bad_request("semantic_scopes.session_id must be a valid UUID")
+                })?;
+                let session = match state.get_session(parsed).await {
+                    Ok(session) => session,
+                    Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Err(AppError::forbidden(
+                            "semantic_scopes.session_id does not match authorized team/project scope",
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                let agent = match state.get_agent(session.agent_id).await {
+                    Ok(agent) => agent,
+                    Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Err(AppError::forbidden(
+                            "semantic_scopes.session_id does not match authorized team/project scope",
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                if agent.team_id != Some(expected_team_id)
+                    || owner_scope
+                        .project_id
+                        .is_some_and(|expected_proj| agent.project_id != Some(expected_proj))
+                {
+                    return Err(AppError::forbidden(
+                        "semantic_scopes.session_id does not match authorized team/project scope",
+                    ));
+                }
+            }
+            "work_item_id" => {
+                let parsed = Uuid::parse_str(val).map_err(|_| {
+                    AppError::bad_request("semantic_scopes.work_item_id must be a valid UUID")
+                })?;
+                let work_item = match state.get_work_item(parsed).await {
+                    Ok(work_item) => work_item,
+                    Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Err(AppError::forbidden(
+                            "semantic_scopes.work_item_id does not match authorized team/project scope",
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                if work_item.team_id != Some(expected_team_id)
+                    || owner_scope
+                        .project_id
+                        .is_some_and(|expected_proj| work_item.project_id != Some(expected_proj))
+                {
+                    return Err(AppError::forbidden(
+                        "semantic_scopes.work_item_id does not match authorized team/project scope",
+                    ));
+                }
+            }
+            "session_scope" | "agent_scope" | "work_item_scope" => {
+                return Err(AppError::forbidden(format!(
+                    "semantic_scopes.{key} is not permitted for Foundry projection sync"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_foundry_object_data(
@@ -907,12 +1168,22 @@ fn parse_foundry_object_data(
     let revision = obj.get("revision").and_then(Value::as_u64).ok_or_else(|| {
         AppError::bad_gateway("MDN Foundry query_ontology item missing integer revision")
     })?;
-    let properties_map = obj
-        .get("properties")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            AppError::bad_gateway("MDN Foundry query_ontology item missing properties object")
-        })?;
+    let properties_value = obj.get("properties").ok_or_else(|| {
+        AppError::bad_gateway("MDN Foundry query_ontology item missing properties object")
+    })?;
+    let Some(properties_map) = properties_value.as_object() else {
+        return Err(AppError::bad_gateway(
+            "MDN Foundry query_ontology item properties must be a JSON object",
+        ));
+    };
+    let properties_bytes = serde_json::to_vec(properties_value)
+        .map_err(|_| AppError::bad_gateway("failed to encode MDN Foundry item properties"))?
+        .len();
+    if properties_bytes > MAX_FOUNDRY_OBJECT_PROPERTIES_BYTES {
+        return Err(AppError::bad_gateway(format!(
+            "MDN Foundry query_ontology item properties exceed {MAX_FOUNDRY_OBJECT_PROPERTIES_BYTES} bytes"
+        )));
+    }
 
     let title_raw = title_property
         .and_then(|key| extract_property_string(properties_map, key))
@@ -947,7 +1218,8 @@ fn parse_foundry_object_data(
         ref_type,
         ref_id,
         revision,
-        properties: Value::Object(properties_map.clone()),
+        properties: properties_value.clone(),
+        properties_bytes,
         title,
         summary,
         source_uri,
@@ -958,10 +1230,15 @@ pub(crate) async fn sync_semantic_source_from_foundry(
     state: &AppState,
     principal: &Principal,
     source: &SemanticSource,
-    source_team_id: Option<Uuid>,
+    owner_scope: SemanticSourceOwnerScope,
     server: &McpServerRecord,
     input: SyncFoundrySemanticSourceRequest,
 ) -> Result<SyncFoundrySemanticSourceResult, AppError> {
+    if source.status == "archived" || source.archived_at.is_some() {
+        return Err(AppError::bad_request(
+            "archived semantic source cannot be synced from MDN Foundry",
+        ));
+    }
     if source.source_type != "mcp_source" {
         return Err(AppError::bad_request(
             "only semantic sources with source_type 'mcp_source' can sync from MDN Foundry",
@@ -972,11 +1249,17 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         .where_clause
         .as_ref()
         .map(validate_foundry_where_clause)
-        .transpose()?;
-    if let Some(filter) = input.filter.as_ref()
-        && !filter.is_object()
-    {
-        return Err(AppError::bad_request("filter must be a JSON object"));
+        .transpose()?
+        .flatten();
+    if let Some(filter) = input.filter.as_ref() {
+        if !filter.is_object() {
+            return Err(AppError::bad_request("filter must be a JSON object"));
+        }
+        if serde_json::to_vec(filter)?.len() > MAX_FOUNDRY_FILTER_BYTES {
+            return Err(AppError::bad_request(format!(
+                "filter cannot exceed {MAX_FOUNDRY_FILTER_BYTES} bytes"
+            )));
+        }
     }
     let select = input
         .select
@@ -1020,26 +1303,13 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         .map(|value| validate_foundry_bounded_text(value, "summary_property", 120))
         .transpose()?;
 
-    let semantic_scopes = merge_projection_semantic_scopes(source, input.semantic_scopes.as_ref())?;
-    let resolved_scope = semantic_scopes_scope(state, &semantic_scopes).await?;
-    if let Some(src_team) = source_team_id {
-        match resolved_scope {
-            ResourceScope::Tenant => {}
-            ResourceScope::TeamProject {
-                team_id: Some(scope_team),
-                ..
-            } if scope_team == src_team => {}
-            _ => {
-                return Err(AppError::forbidden(
-                    "semantic_scopes cannot target a different team or unknown scope",
-                ));
-            }
-        }
-    } else if matches!(resolved_scope, ResourceScope::ScopedUnknown) {
-        return Err(AppError::bad_request(
-            "semantic_scopes references an unknown team, project, or entity scope",
-        ));
-    }
+    let merged_scopes_map = merge_and_validate_projection_semantic_scopes_shape(
+        source,
+        input.semantic_scopes.as_ref(),
+    )?;
+    validate_every_ownership_scope_key(state, &merged_scopes_map, owner_scope, server.team_id)
+        .await?;
+    let semantic_scopes = Value::Object(merged_scopes_map);
 
     let server_cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_QUERY_ONTOLOGY)?;
     let pinned_ontology = server_cfg.pinned_ontology.clone();
@@ -1057,6 +1327,17 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         tool_call_id: None,
     };
 
+    // Fail closed on scope pinning before opening an external MCP session.
+    if server_cfg.pinned_organization_id.is_some() {
+        return Err(AppError::forbidden(
+            "MCP tool 'query_ontology' does not support wire-level pinned_organization_id enforcement (only ontology_* service tools enforce _organization)",
+        ));
+    }
+
+    let max_inspected_items =
+        (max_pages as usize).saturating_mul(MAX_FOUNDRY_LIMIT_PER_PAGE as usize);
+    let mut mcp_session = StreamableHttpMcpSession::open(server_cfg, bearer_token, &trace).await?;
+
     let mut collected: Vec<ProjectedFoundryObject> = Vec::new();
     let mut seen_keys_lower: HashSet<String> = HashSet::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
@@ -1064,130 +1345,139 @@ pub(crate) async fn sync_semantic_source_from_foundry(
     let mut pages_fetched: u32 = 0;
     let mut has_more = false;
     let mut next_cursor: Option<String> = None;
+    let mut total_properties_bytes: usize = 0;
+    let mut total_inspected_items: usize = 0;
 
-    for page in 0..max_pages {
-        let remaining = max_objects.saturating_sub(collected.len());
-        if remaining == 0 {
-            has_more = cursor.is_some();
-            next_cursor = cursor;
-            break;
-        }
-        let page_limit = limit_per_page.min(remaining as u32);
-        let mut query = Map::new();
-        query.insert("type".to_string(), json!(object_type));
-        query.insert("limit".to_string(), json!(page_limit));
-        if let Some(ref where_map) = where_clause {
-            query.insert("where".to_string(), Value::Object(where_map.clone()));
-        }
-        if let Some(ref filter) = input.filter {
-            query.insert("filter".to_string(), filter.clone());
-        }
-        if let Some(ref fields) = select {
-            query.insert("select".to_string(), json!(fields));
-        }
-        if let Some(ref cur) = cursor {
-            query.insert("cursor".to_string(), json!(cur));
-        }
-
-        let response = call_streamable_http_mcp_tool(
-            server_cfg.clone(),
-            FOUNDRY_TOOL_QUERY_ONTOLOGY,
-            &json!({ "query": Value::Object(query) }),
-            bearer_token,
-            &trace,
-        )
-        .await?;
-        pages_fetched = page + 1;
-
-        let Some(resp_obj) = response.result.as_object() else {
-            return Err(AppError::bad_gateway(
-                "MDN Foundry query_ontology returned a non-object response",
-            ));
-        };
-        let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
-            return Err(AppError::bad_gateway(
-                "MDN Foundry query_ontology response missing items array",
-            ));
-        };
-
-        let mut hit_object_cap = false;
-        for item in items {
-            let parsed = parse_foundry_object_data(
-                item,
-                server.id,
-                ontology_tag,
-                title_property.as_deref(),
-                summary_property.as_deref(),
-            )?;
-            let key_lower = parsed.object_key.to_ascii_lowercase();
-            if seen_keys_lower.contains(&key_lower) {
-                continue;
-            }
-            if collected.len() >= max_objects {
-                hit_object_cap = true;
+    let fetch_result: Result<(), AppError> = async {
+        for page in 0..max_pages {
+            let remaining = max_objects.saturating_sub(collected.len());
+            if remaining == 0 {
+                has_more = cursor.is_some();
+                next_cursor = cursor.clone();
                 break;
             }
-            seen_keys_lower.insert(key_lower);
-            collected.push(parsed);
-        }
-
-        let page_cursor = match resp_obj.get("cursor") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(raw)) => {
-                if raw.is_empty() || raw.len() > MAX_FOUNDRY_CURSOR_BYTES {
-                    return Err(AppError::bad_gateway(
-                        "MDN Foundry query_ontology returned an invalid pagination cursor",
-                    ));
-                }
-                if !seen_cursors.insert(raw.clone()) {
-                    return Err(AppError::bad_gateway(
-                        "MDN Foundry query_ontology returned a duplicate pagination cursor",
-                    ));
-                }
-                Some(raw.clone())
+            let page_limit = limit_per_page.min(remaining as u32);
+            let mut query = Map::new();
+            query.insert("type".to_string(), json!(object_type));
+            query.insert("limit".to_string(), json!(page_limit));
+            if let Some(ref where_map) = where_clause {
+                query.insert("where".to_string(), Value::Object(where_map.clone()));
             }
-            Some(_) => {
+            if let Some(ref filter) = input.filter {
+                query.insert("filter".to_string(), filter.clone());
+            }
+            if let Some(ref fields) = select {
+                query.insert("select".to_string(), json!(fields));
+            }
+            if let Some(ref cur) = cursor {
+                query.insert("cursor".to_string(), json!(cur));
+            }
+
+            let response = mcp_session
+                .call_tool(
+                    FOUNDRY_TOOL_QUERY_ONTOLOGY,
+                    &json!({ "query": Value::Object(query) }),
+                    bearer_token,
+                    &trace,
+                )
+                .await?;
+            pages_fetched = page + 1;
+
+            let Some(resp_obj) = response.result.as_object() else {
                 return Err(AppError::bad_gateway(
-                    "MDN Foundry query_ontology returned a non-string pagination cursor",
+                    "MDN Foundry query_ontology returned a non-object response",
                 ));
-            }
-        };
+            };
+            let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
+                return Err(AppError::bad_gateway(
+                    "MDN Foundry query_ontology response missing items array",
+                ));
+            };
 
-        if hit_object_cap {
-            has_more = true;
-            next_cursor = page_cursor;
-            break;
-        }
-        if let Some(next) = page_cursor {
-            if page + 1 >= max_pages || collected.len() >= max_objects {
+            let mut hit_object_cap = false;
+            for item in items {
+                total_inspected_items = total_inspected_items.saturating_add(1);
+                if total_inspected_items > max_inspected_items {
+                    return Err(AppError::bad_gateway(format!(
+                        "MDN Foundry query_ontology exceeded maximum inspected items ({max_inspected_items})"
+                    )));
+                }
+                let parsed = parse_foundry_object_data(
+                    item,
+                    server.id,
+                    ontology_tag,
+                    title_property.as_deref(),
+                    summary_property.as_deref(),
+                )?;
+                let key_lower = parsed.object_key.to_lowercase();
+                if seen_keys_lower.contains(&key_lower) {
+                    continue;
+                }
+                if collected.len() >= max_objects {
+                    hit_object_cap = true;
+                    break;
+                }
+                total_properties_bytes =
+                    total_properties_bytes.saturating_add(parsed.properties_bytes);
+                if total_properties_bytes > MAX_FOUNDRY_SYNC_TOTAL_PROPERTIES_BYTES {
+                    return Err(AppError::bad_gateway(format!(
+                        "MDN Foundry query_ontology aggregate properties exceed {MAX_FOUNDRY_SYNC_TOTAL_PROPERTIES_BYTES} bytes"
+                    )));
+                }
+                seen_keys_lower.insert(key_lower);
+                collected.push(parsed);
+            }
+
+            let page_cursor = match resp_obj.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    if raw.trim().is_empty()
+                        || raw.len() > MAX_FOUNDRY_CURSOR_BYTES
+                        || raw.chars().any(char::is_control)
+                    {
+                        return Err(AppError::bad_gateway(
+                            "MDN Foundry query_ontology returned an invalid pagination cursor",
+                        ));
+                    }
+                    if !seen_cursors.insert(raw.clone()) {
+                        return Err(AppError::bad_gateway(
+                            "MDN Foundry query_ontology returned a duplicate pagination cursor",
+                        ));
+                    }
+                    Some(raw.clone())
+                }
+                Some(_) => {
+                    return Err(AppError::bad_gateway(
+                        "MDN Foundry query_ontology returned a non-string pagination cursor",
+                    ));
+                }
+            };
+
+            if hit_object_cap {
+                // Mid-page truncation dropped items before page_cursor; do not emit a misleading cursor.
                 has_more = true;
-                next_cursor = Some(next);
+                next_cursor = None;
                 break;
             }
-            cursor = Some(next);
-        } else {
-            has_more = false;
-            next_cursor = None;
-            break;
+            if let Some(next) = page_cursor {
+                if page + 1 >= max_pages || collected.len() >= max_objects {
+                    has_more = true;
+                    next_cursor = Some(next);
+                    break;
+                }
+                cursor = Some(next);
+            } else {
+                has_more = false;
+                next_cursor = None;
+                break;
+            }
         }
+        Ok(())
     }
+    .await;
 
-    // Pre-check cross-source ownership conflicts before persisting any mutations.
-    let mut existing_by_key: Vec<Option<SemanticObject>> = Vec::with_capacity(collected.len());
-    for item in &collected {
-        let existing = state
-            .get_active_semantic_object_by_key(&item.object_key)
-            .await?;
-        if let Some(ref found) = existing
-            && found.source_id != Some(source.id)
-        {
-            return Err(AppError::conflict(format!(
-                "projected semantic object key '{}' is already owned by a different semantic source",
-                item.object_key
-            )));
-        }
-        existing_by_key.push(existing);
-    }
+    mcp_session.teardown(bearer_token, &trace).await;
+    fetch_result?;
 
     let query_fingerprint_input = json!({
         "mcp_server_id": server.id,
@@ -1202,179 +1492,88 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         .collect::<String>();
 
     let synced_at = Utc::now();
-    let mut created_count = 0usize;
-    let mut updated_count = 0usize;
-    let mut synced_objects = Vec::with_capacity(collected.len());
-
-    for (item, existing) in collected.into_iter().zip(existing_by_key) {
-        let content = json!({
-            "foundry_ref": {
-                "type": item.ref_type,
-                "id": item.ref_id,
-            },
-            "revision": item.revision,
-            "properties": item.properties,
-        });
-        let provenance = json!({
-            "projection": FOUNDRY_PROJECTION_KIND,
-            "mcp_server_id": server.id,
-            "mcp_server_name": server.name,
-            "endpoint": endpoint_label,
-            "pinned_ontology": pinned_ontology,
-            "foundry_query_object_type": object_type,
-            "foundry_query_fingerprint": query_fingerprint,
-            "foundry_object_type": item.ref_type,
-            "foundry_object_id": item.ref_id,
-            "foundry_revision": item.revision,
-            "synced_at": synced_at,
-        });
-        let persisted = if let Some(existing_obj) = existing {
-            updated_count += 1;
-            state
-                .update_semantic_object(
-                    existing_obj.id,
-                    UpdateSemanticObject {
-                        title: Some(item.title),
-                        summary: Some(item.summary),
-                        content: Some(content),
-                        semantic_scopes: Some(semantic_scopes.clone()),
-                        source_uri: Some(Some(item.source_uri)),
-                        provenance: Some(provenance),
-                        trust_level: Some("source_attested".to_string()),
-                        freshness: Some("current".to_string()),
-                        status: Some("active".to_string()),
-                    },
-                )
-                .await?
-        } else {
-            created_count += 1;
-            state
-                .create_semantic_object(CreateSemanticObject {
-                    source_id: Some(source.id),
-                    object_type: semantic_object_type.clone(),
-                    object_key: item.object_key,
-                    title: item.title,
-                    summary: item.summary,
-                    content,
-                    semantic_scopes: semantic_scopes.clone(),
-                    source_uri: Some(item.source_uri),
-                    provenance,
-                    trust_level: "source_attested".to_string(),
-                    freshness: "current".to_string(),
-                    status: "active".to_string(),
-                })
-                .await?
-        };
-        synced_objects.push(persisted);
-    }
-
-    let mut marked_stale_count = 0usize;
-    if input.mark_missing_stale == Some(true) && !has_more {
-        let source_objects = state.list_semantic_objects_for_source(source.id).await?;
-        for obj in source_objects {
-            if obj.status != "active" || obj.freshness == "stale" {
-                continue;
-            }
-            let matches_projection = obj.provenance.get("projection").and_then(Value::as_str)
-                == Some(FOUNDRY_PROJECTION_KIND)
-                && obj
-                    .provenance
-                    .get("foundry_query_fingerprint")
-                    .and_then(Value::as_str)
-                    == Some(query_fingerprint.as_str());
-            if matches_projection && !seen_keys_lower.contains(&obj.object_key.to_ascii_lowercase())
-            {
-                state
-                    .update_semantic_object(
-                        obj.id,
-                        UpdateSemanticObject {
-                            title: None,
-                            summary: None,
-                            content: None,
-                            semantic_scopes: None,
-                            source_uri: None,
-                            provenance: None,
-                            trust_level: None,
-                            freshness: Some("stale".to_string()),
-                            status: None,
-                        },
-                    )
-                    .await?;
-                marked_stale_count += 1;
-            }
-        }
-    }
-
-    let mut updated_freshness = source.freshness.as_object().cloned().unwrap_or_default();
-    updated_freshness.insert("last_synced_at".to_string(), json!(synced_at));
-    updated_freshness.insert("pages_fetched".to_string(), json!(pages_fetched));
-    updated_freshness.insert("created_count".to_string(), json!(created_count));
-    updated_freshness.insert("updated_count".to_string(), json!(updated_count));
-    updated_freshness.insert("marked_stale_count".to_string(), json!(marked_stale_count));
-    updated_freshness.insert("has_more".to_string(), json!(has_more));
-
-    let mut updated_provenance = source.provenance.as_object().cloned().unwrap_or_default();
-    updated_provenance.insert("projection".to_string(), json!(FOUNDRY_PROJECTION_KIND));
-    updated_provenance.insert("mcp_server_id".to_string(), json!(server.id));
-    updated_provenance.insert("mcp_server_name".to_string(), json!(server.name));
-    updated_provenance.insert("endpoint".to_string(), json!(endpoint_label));
-    updated_provenance.insert("pinned_ontology".to_string(), json!(pinned_ontology));
-    updated_provenance.insert("last_synced_object_type".to_string(), json!(object_type));
-
-    let updated_source = state
-        .update_semantic_source(
-            source.id,
-            UpdateSemanticSource {
-                display_name: None,
-                owner_type: None,
-                owner_id: None,
-                metadata: None,
-                provenance: Some(Value::Object(updated_provenance)),
-                freshness: Some(Value::Object(updated_freshness)),
-                status: Some("ingested".to_string()),
-                last_ingested_at: Some(Some(synced_at)),
-            },
-        )
-        .await?;
-
-    state
-        .append_audit_log(new_audit_log(
-            None,
-            "user",
-            None,
-            "semantic_source.foundry_synced",
-            "semantic_source",
-            Some(updated_source.id),
-            json!({
-                "subject": principal.subject_id,
-                "source_id": updated_source.id,
+    let upsert_items: Vec<FoundrySyncObjectUpsert> = collected
+        .into_iter()
+        .map(|item| {
+            let content = json!({
+                "foundry_ref": {
+                    "type": item.ref_type,
+                    "id": item.ref_id,
+                },
+                "revision": item.revision,
+                "properties": item.properties,
+            });
+            let provenance = json!({
+                "projection": FOUNDRY_PROJECTION_KIND,
                 "mcp_server_id": server.id,
                 "mcp_server_name": server.name,
-                "foundry_object_type": object_type,
+                "endpoint": endpoint_label,
                 "pinned_ontology": pinned_ontology,
-                "pages_fetched": pages_fetched,
-                "created_count": created_count,
-                "updated_count": updated_count,
-                "marked_stale_count": marked_stale_count,
-                "has_more": has_more,
-            }),
-        ))
+                "foundry_query_object_type": object_type,
+                "foundry_query_fingerprint": query_fingerprint,
+                "foundry_object_type": item.ref_type,
+                "foundry_object_id": item.ref_id,
+                "foundry_revision": item.revision,
+                "synced_at": synced_at,
+            });
+            FoundrySyncObjectUpsert {
+                object_type: semantic_object_type.clone(),
+                object_key: item.object_key,
+                title: item.title,
+                summary: item.summary,
+                content,
+                semantic_scopes: semantic_scopes.clone(),
+                source_uri: item.source_uri,
+                provenance,
+            }
+        })
+        .collect();
+
+    let mut source_provenance_updates = Map::new();
+    source_provenance_updates.insert("projection".to_string(), json!(FOUNDRY_PROJECTION_KIND));
+    source_provenance_updates.insert("mcp_server_id".to_string(), json!(server.id));
+    source_provenance_updates.insert("mcp_server_name".to_string(), json!(server.name));
+    source_provenance_updates.insert("endpoint".to_string(), json!(endpoint_label));
+    source_provenance_updates.insert("pinned_ontology".to_string(), json!(pinned_ontology));
+    source_provenance_updates.insert("last_synced_object_type".to_string(), json!(object_type));
+
+    let outcome = state
+        .persist_foundry_semantic_sync(FoundrySyncPersistenceInput {
+            source_id: source.id,
+            items: upsert_items,
+            mark_missing_stale_for_fingerprint: if input.mark_missing_stale == Some(true)
+                && !has_more
+            {
+                Some((FOUNDRY_PROJECTION_KIND.to_string(), query_fingerprint))
+            } else {
+                None
+            },
+            pages_fetched,
+            has_more,
+            source_provenance_updates,
+            synced_at,
+            audit_subject: principal.subject_id.clone(),
+            audit_mcp_server_id: server.id,
+            audit_mcp_server_name: server.name.clone(),
+            audit_foundry_object_type: object_type.clone(),
+            audit_pinned_ontology: pinned_ontology.clone(),
+        })
         .await?;
 
     Ok(SyncFoundrySemanticSourceResult {
-        source: updated_source,
+        source: outcome.source,
         mcp_server_id: server.id,
         mcp_server_name: server.name.clone(),
         tool_name: FOUNDRY_TOOL_QUERY_ONTOLOGY.to_string(),
         foundry_object_type: object_type,
         pinned_ontology,
         pages_fetched,
-        created_count,
-        updated_count,
-        marked_stale_count,
+        created_count: outcome.created_count,
+        updated_count: outcome.updated_count,
+        marked_stale_count: outcome.marked_stale_count,
         has_more,
         next_cursor,
-        objects: synced_objects,
+        objects: outcome.objects,
         synced_at,
     })
 }

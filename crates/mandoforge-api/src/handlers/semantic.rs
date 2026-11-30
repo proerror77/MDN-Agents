@@ -28,7 +28,7 @@ use crate::{
     record_memory_writeback_candidate_review, record_semantic_link_audit,
     record_semantic_object_audit, record_semantic_source_audit, resolve_sync_foundry_mcp_server_id,
     semantic_object_matched_fields, semantic_object_matches_product_query,
-    semantic_retrieval_backend_registry_from_env, semantic_source_team_id,
+    semantic_retrieval_backend_registry_from_env, semantic_source_owner_scope,
     sync_semantic_source_from_foundry, validate_semantic_ingestion_batch,
     validate_semantic_link_relation_type, visible_semantic_links_for_principal,
     visible_semantic_objects_for_principal, visible_semantic_sources_for_principal,
@@ -250,8 +250,8 @@ async fn sync_semantic_source_from_foundry_handler(
     let principal = principal_from_request(&state, &headers).await?;
     let source = state.get_semantic_source(id).await?;
     let mcp_server_id = resolve_sync_foundry_mcp_server_id(&source, input.mcp_server_id)?;
-    let source_team_id = semantic_source_team_id(&state, &source).await?;
-    let required_mcp_permission = if source_team_id.is_some() {
+    let owner_scope = semantic_source_owner_scope(&state, &source).await?;
+    let required_mcp_permission = if owner_scope.team_id.is_some() {
         Permission::AgentsWrite
     } else {
         Permission::Admin
@@ -265,22 +265,16 @@ async fn sync_semantic_source_from_foundry_handler(
     )
     .await?;
     let server = state.get_mcp_server_by_id(mcp_server_id).await?;
-    if let Some(src_team) = source_team_id
+    if let Some(src_team) = owner_scope.team_id
         && src_team != server.team_id
     {
         return Err(AppError::forbidden(
             "semantic source team does not match MCP server team",
         ));
     }
-    let result = sync_semantic_source_from_foundry(
-        &state,
-        &principal,
-        &source,
-        source_team_id,
-        &server,
-        input,
-    )
-    .await?;
+    let result =
+        sync_semantic_source_from_foundry(&state, &principal, &source, owner_scope, &server, input)
+            .await?;
     Ok(Json(result))
 }
 

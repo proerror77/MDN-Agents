@@ -10,6 +10,7 @@ struct MockBridgeFoundryState {
     teardown_sessions: Arc<tokio::sync::Mutex<Vec<String>>>,
     objects: Arc<tokio::sync::Mutex<Vec<Value>>>,
     force_loop_cursor: Arc<std::sync::atomic::AtomicBool>,
+    echo_bearer_in_trace_response: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,9 +147,20 @@ async fn mock_bridge_foundry_mcp(
                             "result": { "isError": true, "content": [{ "type": "text", "text": "strict schema validation failed for ontology_record_trace_correlation" }] }
                         })).into_response();
                     }
+                    let release_value = if state
+                        .echo_bearer_in_trace_response
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        format!(
+                            "rel-foundry-8b-echo-{}",
+                            state.expected_bearer.as_deref().unwrap_or("")
+                        )
+                    } else {
+                        "rel-foundry-8b".to_string()
+                    };
                     let payload = json!({
                         "owner": "owner-digest-demo",
-                        "release": "rel-foundry-8b",
+                        "release": release_value,
                         "projection": "proj-v1",
                         "taskId": obj.get("taskId").cloned().unwrap_or(Value::Null),
                         "scenarioId": obj.get("scenarioId").cloned().unwrap_or(Value::Null),
@@ -205,21 +217,25 @@ async fn mock_bridge_foundry_mcp(
                             "result": { "isError": true, "content": [{ "type": "text", "text": "strict schema validation failed for ontology_record_bundle_evaluation" }] }
                         })).into_response();
                     }
+                    // Match live MDN Foundry candidate-bundles.ts:769-772 `{ evaluation, bundleState }`.
                     let payload = json!({
-                        "id": "11111111-2222-4333-8444-555555555555",
-                        "sequence": 7,
-                        "bundleDigest": obj["bundleDigest"],
-                        "owner": "owner-digest-demo",
-                        "ontology": obj.get("_ontology").cloned().unwrap_or(json!("OperationForge")),
-                        "policy": obj["policy"],
-                        "evaluatorKind": obj["evaluatorKind"],
-                        "evalSuiteDigest": obj.get("evalSuiteDigest").cloned().unwrap_or(Value::Null),
-                        "passed": obj["passed"],
-                        "checks": obj["checks"],
-                        "summary": obj.get("summary").cloned().unwrap_or(json!({})),
-                        "recordedBy": "owner-digest-demo",
-                        "recordedAt": "2026-11-30T10:00:00Z",
-                        "expiresAt": obj.get("expiresAt").cloned().unwrap_or(Value::Null),
+                        "evaluation": {
+                            "id": "11111111-2222-4333-8444-555555555555",
+                            "sequence": 7,
+                            "bundleDigest": obj["bundleDigest"],
+                            "owner": "owner-digest-demo",
+                            "ontology": obj.get("_ontology").cloned().unwrap_or(json!("OperationForge")),
+                            "policy": obj["policy"],
+                            "evaluatorKind": obj["evaluatorKind"],
+                            "evalSuiteDigest": obj.get("evalSuiteDigest").cloned().unwrap_or(Value::Null),
+                            "passed": obj["passed"],
+                            "checks": obj["checks"],
+                            "summary": obj.get("summary").cloned().unwrap_or(json!({})),
+                            "recordedBy": "owner-digest-demo",
+                            "recordedAt": "2026-11-30T10:00:00Z",
+                            "expiresAt": obj.get("expiresAt").cloned().unwrap_or(Value::Null),
+                        },
+                        "bundleState": if obj["passed"] == json!(true) { "evaluated" } else { "draft" }
                     });
                     Json(json!({
                         "jsonrpc": "2.0",
@@ -334,6 +350,7 @@ async fn spawn_mock_bridge_foundry(
         teardown_sessions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         objects: Arc::new(tokio::sync::Mutex::new(initial_objects)),
         force_loop_cursor: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        echo_bearer_in_trace_response: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let app = Router::new()
         .route(
@@ -1056,7 +1073,33 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
             .iter()
             .all(|check| check["passed"] == json!(true))
     );
-    assert_eq!(pass_attest["foundry_response"]["passed"], json!(true));
+    assert_eq!(
+        pass_attest["foundry_response"]["evaluation"]["passed"],
+        json!(true)
+    );
+    assert_eq!(
+        pass_attest["foundry_response"]["bundleState"],
+        json!("evaluated")
+    );
+    // Verify audit_logs extracted evaluation.id and bundleState from MDN Foundry's wrapped shape (P1-2)
+    let eval_audit = state
+        .list_audit_logs(None)
+        .await
+        .expect("list audit logs")
+        .into_iter()
+        .find(|log| {
+            log.action == "eval.evolve_proposal_foundry_bundle_evaluated"
+                && log.details["passed"] == json!(true)
+        })
+        .expect("foundry bundle evaluation audit log");
+    assert_eq!(
+        eval_audit.details["foundry_evaluation_id"],
+        json!("11111111-2222-4333-8444-555555555555")
+    );
+    assert_eq!(
+        eval_audit.details["foundry_bundle_state"],
+        json!("evaluated")
+    );
 
     // =========================================================================
     // SEAM 4: Live MDN Foundry query_ontology -> SemanticSource -> ContextPacket
@@ -1150,7 +1193,14 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
     .await;
     assert_eq!(org_pin_query_status, StatusCode::FORBIDDEN);
 
-    // Positive 1: paginated initial sync (2 pages: 2 + 1 = 3 objects)
+    // Positive 1: paginated initial sync (2 pages: 2 + 1 = 3 objects) reusing ONE MCP session (P1-3)
+    let init_calls_before_sync = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|c| c.method == "initialize")
+        .count();
     let (sync1_status, sync1) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -1158,6 +1208,7 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
             &format!("/api/semantic-sources/{}/sync-foundry", source.id),
             json!({
                 "object_type": "Opportunity",
+                "where": {},
                 "limit_per_page": 2,
                 "max_pages": 4
             }),
@@ -1173,6 +1224,18 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
     assert_eq!(sync1["has_more"], json!(false));
     assert_eq!(sync1["source"]["status"], json!("ingested"));
     assert!(sync1["source"]["last_ingested_at"].is_string());
+    let init_calls_after_sync = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|c| c.method == "initialize")
+        .count();
+    assert_eq!(
+        init_calls_after_sync - init_calls_before_sync,
+        1,
+        "2-page sync must reuse a single StreamableHttpMcpSession instead of handshaking per page"
+    );
 
     let opp1_id = sync1["objects"]
         .as_array()
@@ -1226,6 +1289,91 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
                 && o["freshness"] == json!("current"))
     );
 
+    // P0-1 regression proof: Team B agent with IDENTICAL domain_scope: "crm"
+    // must see ZERO Team A synced objects in ContextPacket and cannot fetch them!
+    state
+        .create_provider_access(
+            team_b.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider access to team_b");
+    let team_b_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Team B CRM Agent",
+                "team_id": team_b.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Team B agent with same domain_scope",
+                "semantic_scopes": { "domain_scope": "crm" },
+                "tools": ["mcp.call"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_b_session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": team_b_agent.id,
+                "environment_id": env.id,
+                "title": "Team B CRM Session"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (team_b_pkt_status, team_b_pkt) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/sessions/{}/context-packet",
+                team_b_session.id
+            ))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("team_b context packet req"),
+    )
+    .await;
+    assert_eq!(team_b_pkt_status, StatusCode::OK);
+    assert!(
+        team_b_pkt["retrieved_objects"]
+            .as_array()
+            .expect("retrieved_objects")
+            .is_empty(),
+        "Team B ContextPacket must NEVER leak Team A's team-scoped Foundry objects: {team_b_pkt}"
+    );
+    let team_b_packet_id = team_b_pkt["id"].as_str().expect("team_b packet id");
+    let (cross_fetch_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-objects/{opp1_id}/fetch"),
+            json!({
+                "context_packet_id": team_b_packet_id,
+                "include_content": true
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        cross_fetch_status,
+        StatusCode::FORBIDDEN,
+        "Team B must not be able to fetch Team A's synced Foundry object"
+    );
+
     // Positive 2: idempotent re-sync with bumped revision on opp-1 and opp-3 removed -> mark_missing_stale
     {
         let mut objs = foundry_state.objects.lock().await;
@@ -1249,6 +1397,7 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
             &format!("/api/semantic-sources/{}/sync-foundry", source.id),
             json!({
                 "object_type": "Opportunity",
+                "semantic_object_type": "business_metric",
                 "limit_per_page": 2,
                 "mark_missing_stale": true
             }),
@@ -1268,6 +1417,7 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
         .find(|o| o["content"]["foundry_ref"]["id"] == json!("opp-1"))
         .expect("opp-1 updated");
     assert_eq!(opp1_after["id"].as_str(), Some(opp1_id.as_str()));
+    assert_eq!(opp1_after["object_type"], json!("business_metric"));
     assert_eq!(
         opp1_after["title"],
         json!("Acme Enterprise Renewal (Signed)")
@@ -1283,6 +1433,25 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
         .find(|o| o.content.pointer("/foundry_ref/id") == Some(&json!("opp-3")))
         .expect("opp-3 still present");
     assert_eq!(opp3_after.freshness, "stale");
+
+    // P0-1 context-gate regression proof: Team A's stale opp-3 must NOT block Team B's high-risk tools!
+    let team_b_gate = crate::evaluate_semantic_context_gate(
+        &state,
+        &team_b_agent,
+        None,
+        &ExecuteTool {
+            session_id: team_b_session.id,
+            args: json!({}),
+            task_grant_id: None,
+        },
+        "high",
+        "require_approval",
+    )
+    .await
+    .expect("evaluate team_b gate")
+    .expect("gate report");
+    assert_eq!(team_b_gate["status"], json!("passed"));
+    assert_eq!(team_b_gate["evaluated_object_count"], json!(0));
 
     // Negative: cross-source object_key conflict rejected with 409 Conflict (no hijacking!)
     let (conflict_status, _) = request_value(
@@ -1321,6 +1490,654 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
     )
     .await;
     assert_eq!(loop_status, StatusCode::BAD_GATEWAY);
+
+    foundry_handle.abort();
+    vault_handle.abort();
+}
+
+#[tokio::test]
+async fn foundry_bridge_rbac_scope_hardening_redaction_and_pre_commit_teardown() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let bearer = "foundry-super-secret-jwt-p2-redaction-token".to_string();
+    let unicode_objects = vec![
+        json!({
+            "ref": { "type": "Opportunity", "id": "É1" },
+            "revision": 1,
+            "properties": { "name": "Unicode Upper E-Acute" }
+        }),
+        json!({
+            "ref": { "type": "Opportunity", "id": "é1" },
+            "revision": 2,
+            "properties": { "name": "Unicode Lower E-Acute Duplicate" }
+        }),
+    ];
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(Some(bearer.clone()), unicode_objects).await;
+    let (vault_addr, vault_handle) =
+        spawn_mock_bridge_vault("vault-p2-token".to_string(), bearer.clone()).await;
+
+    let _g_provider = EnvVarGuard::set("MANDOFORGE_SECRET_PROVIDER", "vault");
+    let _g_addr = EnvVarGuard::set("MANDOFORGE_VAULT_ADDR", &format!("http://{vault_addr}"));
+    let _g_mount = EnvVarGuard::set("MANDOFORGE_VAULT_MOUNT", "secret");
+    let _g_token = EnvVarGuard::set("MANDOFORGE_VAULT_TOKEN", "vault-p2-token");
+    let _g_hosts = EnvVarGuard::set("MANDOFORGE_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let org_a: Organization = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/organizations",
+            json!({ "name": "RBAC Org A", "slug": "rbac-org-a" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_a: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org_a.id),
+            json!({ "name": "RBAC Team A", "slug": "rbac-team-a" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_b: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org_a.id),
+            json!({ "name": "RBAC Team B", "slug": "rbac-team-b" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let proj_a1: Project = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/projects", team_a.id),
+            json!({ "name": "Project A1", "slug": "proj-a1" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let proj_a2: Project = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/projects", team_a.id),
+            json!({ "name": "Project A2", "slug": "proj-a2" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Enroll non-admin operator & viewer in Team A
+    for (subject, role) in [("op-team-a", "operator"), ("viewer-team-a", "viewer")] {
+        let (m_status, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/organizations/{}/memberships", org_a.id),
+                json!({
+                    "user_id": subject,
+                    "role": role,
+                    "team_id": team_a.id
+                }),
+                &[("x-mandoforge-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(m_status, StatusCode::OK);
+    }
+
+    state
+        .create_provider_access(
+            team_a.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider access");
+
+    // Active Vault SecretRecord for Team A
+    let (sec_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/vault/secrets",
+            json!({
+                "name": "p2-foundry-jwt",
+                "path": "mcp/foundry-p2",
+                "key": "bearer_token",
+                "scope_type": "team",
+                "scope_id": team_a.id
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sec_status, StatusCode::OK);
+
+    let active_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "foundry-p2-active",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/foundry-p2#bearer_token",
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": [
+                    "ontology_record_trace_correlation",
+                    "ontology_record_bundle_evaluation",
+                    "query_ontology"
+                ]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let disabled_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "foundry-p2-disabled",
+                "transport": "streamable_http",
+                "config": { "endpoint": format!("http://{foundry_addr}/mcp") },
+                "tool_allowlist": ["ontology_record_trace_correlation", "query_ontology"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let (dis_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!(
+                "/api/teams/{}/mcp-servers/{}/status",
+                team_a.id, disabled_server.id
+            ),
+            json!({ "status": "disabled" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dis_status, StatusCode::OK);
+
+    let stdio_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "foundry-p2-stdio",
+                "transport": "stdio",
+                "config": { "command": "npx", "args": ["mock"] },
+                "tool_allowlist": ["ontology_record_trace_correlation", "query_ontology"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Create Team A agent + workflow run, plus unscoped agent + workflow run
+    let env: Environment = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/environments",
+            json!({ "name": "rbac-env", "kind": "local", "config": {} }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_a_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "RBAC Team A Agent",
+                "team_id": team_a.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Team A",
+                "tools": ["mcp.call"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let wf_def_a: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "RBAC WF A",
+                "entrypoint": "run",
+                "default_agent_id": team_a_agent.id,
+                "default_environment_id": env.id,
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let wf_run_a: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({ "workflow_definition_id": wf_def_a.id, "title": "RBAC Run A" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let unscoped_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "RBAC Unscoped Agent",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Unscoped",
+                "tools": ["mcp.call"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let wf_def_unscoped: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "RBAC WF Unscoped",
+                "entrypoint": "run",
+                "default_agent_id": unscoped_agent.id,
+                "default_environment_id": env.id,
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let wf_run_unscoped: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({ "workflow_definition_id": wf_def_unscoped.id, "title": "RBAC Unscoped Run" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // P2-1 + P2-4: Operator can correlate Team A run, AND echoing upstream bearer is redacted on 200 OK!
+    foundry_state
+        .echo_bearer_in_trace_response
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (op_trace_status, op_trace_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/workflow-runs/{}/foundry-trace-correlation",
+                wf_run_a.id
+            ),
+            json!({
+                "mcp_server_id": active_server.id,
+                "request_id": "op-req-1"
+            }),
+            &[
+                ("x-mandoforge-subject", "op-team-a"),
+                ("x-mandoforge-roles", "operator"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        op_trace_status,
+        StatusCode::OK,
+        "operator trace failed: {op_trace_body}"
+    );
+    assert!(
+        !op_trace_body.to_string().contains(&bearer),
+        "200 OK MCP response must redact echoed bearer token: {op_trace_body}"
+    );
+    assert!(
+        op_trace_body["foundry_response"]["release"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<redacted>"),
+        "expected <redacted> placeholder in release: {op_trace_body}"
+    );
+    let op_events = state
+        .list_events(wf_run_a.primary_session_id)
+        .await
+        .expect("list events");
+    assert!(
+        op_events
+            .iter()
+            .all(|ev| !ev.payload.to_string().contains(&bearer)),
+        "session events must never contain raw bearer secret"
+    );
+
+    // Non-admin RBAC denials: viewer rejected, operator rejected on unscoped workflow run
+    let (viewer_trace_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/workflow-runs/{}/foundry-trace-correlation",
+                wf_run_a.id
+            ),
+            json!({ "mcp_server_id": active_server.id, "request_id": "v-1" }),
+            &[
+                ("x-mandoforge-subject", "viewer-team-a"),
+                ("x-mandoforge-roles", "viewer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(viewer_trace_status, StatusCode::FORBIDDEN);
+
+    let (op_unscoped_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/workflow-runs/{}/foundry-trace-correlation",
+                wf_run_unscoped.id
+            ),
+            json!({ "mcp_server_id": active_server.id, "request_id": "u-1" }),
+            &[
+                ("x-mandoforge-subject", "op-team-a"),
+                ("x-mandoforge-roles", "operator"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(op_unscoped_status, StatusCode::FORBIDDEN);
+
+    // Disabled server & non-streamable_http transport rejected with 400
+    let (dis_call_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/workflow-runs/{}/foundry-trace-correlation",
+                wf_run_a.id
+            ),
+            json!({ "mcp_server_id": disabled_server.id, "request_id": "d-1" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dis_call_status, StatusCode::BAD_REQUEST);
+
+    let (stdio_call_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/workflow-runs/{}/foundry-trace-correlation",
+                wf_run_a.id
+            ),
+            json!({ "mcp_server_id": stdio_server.id, "request_id": "s-1" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(stdio_call_status, StatusCode::BAD_REQUEST);
+
+    // P1-1 semantic_scopes anti-spoofing + P2-4 RBAC on sync-foundry + P1-3 DoS caps + P1-4 Unicode dedup
+    let proj_source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "mcp_source",
+                "source_uri": "mcp://mdn-foundry/proj-a1-opp",
+                "display_name": "Proj A1 Opportunities",
+                "owner_type": "project",
+                "owner_id": proj_a1.id,
+                "metadata": {
+                    "mcp_server_id": active_server.id,
+                    "default_semantic_scopes": {
+                        "team_id": team_a.id.to_string(),
+                        "project_id": proj_a1.id.to_string(),
+                        "domain_scope": "crm"
+                    }
+                }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Viewer & Operator (without AgentsWrite) rejected on sync-foundry
+    for (subject, role) in [("viewer-team-a", "viewer"), ("op-team-a", "operator")] {
+        let (st, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+                json!({ "object_type": "Opportunity" }),
+                &[
+                    ("x-mandoforge-subject", subject),
+                    ("x-mandoforge-roles", role),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // P1-1: strip default team_id via null -> 400
+    let (null_strip_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({
+                "object_type": "Opportunity",
+                "semantic_scopes": { "team_id": null }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(null_strip_st, StatusCode::BAD_REQUEST);
+
+    // P1-1: overriding pinned default_semantic_scopes.team_id -> 403; malformed unpinned UUID -> 400
+    let (override_pinned_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({
+                "object_type": "Opportunity",
+                "semantic_scopes": { "team_id": "not-a-uuid" }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(override_pinned_st, StatusCode::FORBIDDEN);
+
+    let (bad_uuid_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({
+                "object_type": "Opportunity",
+                "semantic_scopes": { "agent_id": "not-a-uuid" }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(bad_uuid_st, StatusCode::BAD_REQUEST);
+
+    // P1-1: multi-key first-key short-circuit attempt (valid project_id + cross-team team_id) -> 403
+    let (multi_key_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({
+                "object_type": "Opportunity",
+                "semantic_scopes": {
+                    "project_id": proj_a1.id.to_string(),
+                    "team_id": team_b.id.to_string()
+                }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(multi_key_st, StatusCode::FORBIDDEN);
+
+    // P1-1: project-scope escalation to sibling proj_a2 -> 403, and random UUID -> uniform 403 (no 404 oracle)
+    for bad_proj in [proj_a2.id, Uuid::new_v4()] {
+        let (st, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+                json!({
+                    "object_type": "Opportunity",
+                    "semantic_scopes": { "project_id": bad_proj.to_string() }
+                }),
+                &[("x-mandoforge-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // P1-3: oversized filter (>16 KiB) rejected with 400 before contacting Foundry
+    let huge_filter = json!({ "blob": "x".repeat(20_000) });
+    let (huge_filter_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({
+                "object_type": "Opportunity",
+                "filter": huge_filter
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(huge_filter_st, StatusCode::BAD_REQUEST);
+
+    // P1-4: Unicode case-folding dedup ("É1" vs "é1" collapses to 1 row matching Postgres lower())
+    let (uni_st, uni_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({ "object_type": "Opportunity" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(uni_st, StatusCode::OK, "unicode sync failed: {uni_body}");
+    assert_eq!(uni_body["created_count"], json!(1));
+
+    // P1-3: oversized item properties (>64 KiB) rejected with 502 Bad Gateway
+    {
+        let mut objs = foundry_state.objects.lock().await;
+        *objs = vec![json!({
+            "ref": { "type": "Opportunity", "id": "huge-1" },
+            "revision": 1,
+            "properties": { "name": "Too Large", "blob": "y".repeat(70_000) }
+        })];
+    }
+    let (huge_prop_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({ "object_type": "Opportunity" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(huge_prop_st, StatusCode::BAD_GATEWAY);
+
+    // P2-3: source patched to status = "archived" cannot be synced
+    let (arch_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!("/api/semantic-sources/{}", proj_source.id),
+            json!({ "status": "archived" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(arch_st, StatusCode::OK);
+    let (arch_sync_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", proj_source.id),
+            json!({ "object_type": "Opportunity" }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(arch_sync_st, StatusCode::BAD_REQUEST);
+
+    // Phase 8 hardening #2: verify teardown_prepared_streamable_http_mcp_call sends HTTP DELETE
+    let teardowns_before = foundry_state.teardown_sessions.lock().await.len();
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&active_server.config)
+        .expect("cfg");
+    let trace = crate::mcp_gateway::StreamableHttpMcpTraceContext::default();
+    let prepared = crate::mcp_gateway::prepare_streamable_http_mcp_call(
+        cfg,
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some(&bearer),
+        &trace,
+    )
+    .await
+    .expect("prepare");
+    crate::mcp_gateway::teardown_prepared_streamable_http_mcp_call(prepared, Some(&bearer), &trace)
+        .await;
+    let teardowns_after = foundry_state.teardown_sessions.lock().await.len();
+    assert_eq!(
+        teardowns_after,
+        teardowns_before + 1,
+        "pre-commit teardown must send MCP session DELETE"
+    );
 
     foundry_handle.abort();
     vault_handle.abort();
