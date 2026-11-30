@@ -1,5 +1,6 @@
 use crate::api::{
-    EvalComparisonMatrix, EvalDatasetInfo, EvalEvolveProposalInfo, EvalRunInfo, RuntimeAdapterInfo,
+    EvalComparisonMatrix, EvalDatasetInfo, EvalEvolvePolicyRevisionDraftResponse,
+    EvalEvolveProposalInfo, EvalEvolveReleaseRequestResponse, EvalRunInfo, RuntimeAdapterInfo,
     WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_post,
     create_workflow_task_body,
 };
@@ -554,6 +555,54 @@ fn proposal_can_verify(status: &str) -> bool {
 
 fn proposal_can_reject(status: &str) -> bool {
     status != "rejected"
+}
+
+fn proposal_has_policy_tightening_changes(proposed_changes: &Value) -> bool {
+    proposed_changes.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            let kind = item.get("kind").and_then(Value::as_str);
+            matches!(
+                kind,
+                Some("tighten_approval_policy" | "enforce_forbidden_tool_policy")
+            ) && item
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|tool| !tool.trim().is_empty())
+                })
+        })
+    })
+}
+
+fn proposal_can_draft_policy_revision(proposal: &EvalEvolveProposalInfo) -> bool {
+    proposal.status != "rejected"
+        && proposal.policy_revision_id.is_none()
+        && proposal_has_policy_tightening_changes(&proposal.proposed_changes)
+}
+
+fn proposal_can_request_release(proposal: &EvalEvolveProposalInfo) -> bool {
+    proposal.status == "verified"
+        && proposal.release_request_id.is_none()
+        && proposal.candidate_eval_run_id.is_some()
+        && proposal
+            .verification_report
+            .get("verified")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn format_proposal_governance_links(proposal: &EvalEvolveProposalInfo) -> String {
+    let mut parts = Vec::new();
+    if let Some(policy_rev_id) = proposal.policy_revision_id.as_deref() {
+        parts.push(format!("policy_rev:{}", short_id(policy_rev_id)));
+    }
+    if let Some(release_req_id) = proposal.release_request_id.as_deref() {
+        parts.push(format!("release_req:{}", short_id(release_req_id)));
+    }
+    parts.join(" · ")
 }
 
 fn eligible_candidate_runs<'a>(
@@ -1260,6 +1309,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
     let comparison = use_state(|| None::<EvalComparisonMatrix>);
     let baseline_run_id = use_state(String::new);
     let selected_candidates = use_state(BTreeMap::<String, String>::new);
+    let selected_release_envs = use_state(BTreeMap::<String, String>::new);
     let proposal_busy = use_state(|| false);
     let proposal_pending = use_mut_ref(|| false);
     let proposal_feedback = use_state(String::new);
@@ -1706,7 +1756,130 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
 
                         let proposal_id_verify = proposal.id.clone();
                         let proposal_id_reject = proposal.id.clone();
+                        let proposal_id_draft_policy = proposal.id.clone();
+                        let proposal_id_request_release = proposal.id.clone();
                         let candidate_for_verify = effective_candidate.clone();
+                        let effective_release_env = selected_release_envs
+                            .get(&proposal.id)
+                            .cloned()
+                            .unwrap_or_else(|| "staging".to_string());
+                        let on_select_release_env = {
+                            let proposal_id = proposal.id.clone();
+                            let selected_release_envs = selected_release_envs.clone();
+                            Callback::from(move |event: Event| {
+                                let value = event.target_unchecked_into::<HtmlSelectElement>().value();
+                                let mut next = (*selected_release_envs).clone();
+                                next.insert(proposal_id.clone(), value);
+                                selected_release_envs.set(next);
+                            })
+                        };
+                        let on_draft_policy = {
+                            let proposal_busy = proposal_busy.clone();
+                            let proposal_pending = proposal_pending.clone();
+                            let proposal_feedback = proposal_feedback.clone();
+                            Callback::from(move |_| {
+                                if *proposal_pending.borrow() {
+                                    return;
+                                }
+                                *proposal_pending.borrow_mut() = true;
+                                proposal_busy.set(true);
+                                proposal_feedback.set(
+                                    lang.text(
+                                        "Drafting tightening-only policy revision…",
+                                        "正在生成仅收紧策略草案…",
+                                    )
+                                    .to_string(),
+                                );
+                                let path = "/api/eval/evolve-proposals/{id}/draft-policy-revision"
+                                    .replace("{id}", &proposal_id_draft_policy);
+                                let body = json!({});
+                                let proposal_busy = proposal_busy.clone();
+                                let proposal_pending = proposal_pending.clone();
+                                let proposal_feedback = proposal_feedback.clone();
+                                spawn_local(async move {
+                                    match api_post::<EvalEvolvePolicyRevisionDraftResponse, _>(
+                                        &path, &body,
+                                    )
+                                    .await
+                                    {
+                                        Ok(drafted) => proposal_feedback.set(format!(
+                                            "{} {} ({}) -> {}",
+                                            lang.text(
+                                                "Draft policy revision confirmed:",
+                                                "API 已确认策略草案创建："
+                                            ),
+                                            short_id(&drafted.policy_revision.id),
+                                            drafted.policy_revision.name,
+                                            drafted.policy_revision.status
+                                        )),
+                                        Err(error) => proposal_feedback.set(format!(
+                                            "{} {error}",
+                                            lang.text(
+                                                "Draft policy revision not confirmed:",
+                                                "未确认策略草案创建："
+                                            )
+                                        )),
+                                    }
+                                    *proposal_pending.borrow_mut() = false;
+                                    proposal_busy.set(false);
+                                });
+                            })
+                        };
+                        let release_env_for_request = effective_release_env.clone();
+                        let on_request_release = {
+                            let proposal_busy = proposal_busy.clone();
+                            let proposal_pending = proposal_pending.clone();
+                            let proposal_feedback = proposal_feedback.clone();
+                            Callback::from(move |_| {
+                                if *proposal_pending.borrow() {
+                                    return;
+                                }
+                                *proposal_pending.borrow_mut() = true;
+                                proposal_busy.set(true);
+                                proposal_feedback.set(
+                                    lang.text(
+                                        "Submitting approval-gated release request…",
+                                        "正在提交待审批发布申请…",
+                                    )
+                                    .to_string(),
+                                );
+                                let path = "/api/eval/evolve-proposals/{id}/request-release"
+                                    .replace("{id}", &proposal_id_request_release);
+                                let body = json!({
+                                    "environment": release_env_for_request,
+                                });
+                                let proposal_busy = proposal_busy.clone();
+                                let proposal_pending = proposal_pending.clone();
+                                let proposal_feedback = proposal_feedback.clone();
+                                spawn_local(async move {
+                                    match api_post::<EvalEvolveReleaseRequestResponse, _>(
+                                        &path, &body,
+                                    )
+                                    .await
+                                    {
+                                        Ok(requested) => proposal_feedback.set(format!(
+                                            "{} {} ({}) -> {}",
+                                            lang.text(
+                                                "Release request confirmed:",
+                                                "API 已确认发布审批申请："
+                                            ),
+                                            short_id(&requested.release.id),
+                                            requested.release.environment,
+                                            requested.release.status
+                                        )),
+                                        Err(error) => proposal_feedback.set(format!(
+                                            "{} {error}",
+                                            lang.text(
+                                                "Release request not confirmed:",
+                                                "未确认发布审批申请："
+                                            )
+                                        )),
+                                    }
+                                    *proposal_pending.borrow_mut() = false;
+                                    proposal_busy.set(false);
+                                });
+                            })
+                        };
                         let on_verify = {
                             let proposal_busy = proposal_busy.clone();
                             let proposal_pending = proposal_pending.clone();
@@ -1790,19 +1963,30 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                         };
                         let can_verify = proposal_can_verify(&proposal.status);
                         let can_reject = proposal_can_reject(&proposal.status);
+                        let can_draft_policy = proposal_can_draft_policy_revision(proposal);
+                        let can_request_release = proposal_can_request_release(proposal);
+                        let governance_links = format_proposal_governance_links(proposal);
                         html! {
                             <article class="row" key={proposal.id.clone()}>
                                 <div>
                                     <strong>{ format!("{} · {}", label_or(&proposal.title, "proposal"), short_id(&proposal.id)) }</strong>
                                     <span>{ format!(
-                                        "ds:{} · baseline:{} · changes:{change_count} · {}",
+                                        "ds:{} · baseline:{} · changes:{change_count}{}{}",
                                         short_id(&proposal.dataset_id),
                                         short_id(&proposal.baseline_eval_run_id),
-                                        proposal.decision_reason.as_deref().unwrap_or(&proposal.summary)
+                                        if governance_links.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {governance_links}")
+                                        },
+                                        format!(
+                                            " · {}",
+                                            proposal.decision_reason.as_deref().unwrap_or(&proposal.summary)
+                                        )
                                     ) }</span>
                                 </div>
                                 <small>{ proposal.status.clone() }</small>
-                                if can_verify || can_reject {
+                                if can_verify || can_reject || can_draft_policy || can_request_release {
                                     <div class="row-actions">
                                         if can_verify {
                                             <select
@@ -1832,6 +2016,33 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                                 onclick={on_verify}
                                             >
                                                 { lang.text("Verify", "验证") }
+                                            </button>
+                                        }
+                                        if can_draft_policy {
+                                            <button
+                                                class="secondary"
+                                                disabled={*proposal_busy}
+                                                onclick={on_draft_policy}
+                                            >
+                                                { lang.text("Draft Policy Revision", "生成策略草案") }
+                                            </button>
+                                        }
+                                        if can_request_release {
+                                            <select
+                                                aria-label={lang.text("Release environment", "发布环境")}
+                                                value={effective_release_env.clone()}
+                                                onchange={on_select_release_env}
+                                                disabled={*proposal_busy}
+                                            >
+                                                <option value="staging" selected={effective_release_env == "staging"}>{ "staging" }</option>
+                                                <option value="prod" selected={effective_release_env == "prod"}>{ "prod" }</option>
+                                            </select>
+                                            <button
+                                                class="action-success"
+                                                disabled={*proposal_busy}
+                                                onclick={on_request_release}
+                                            >
+                                                { lang.text("Request Release Approval", "申请发布审批") }
                                             </button>
                                         }
                                         if can_reject {
@@ -2029,5 +2240,55 @@ mod workflow_view_tests {
         let eligible = eligible_candidate_runs(&runs, &proposal);
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[0].id, "run-valid");
+
+        assert!(!proposal_has_policy_tightening_changes(&json!([
+            {"kind": "switch_runtime_adapter", "recommended_adapters": ["pi"]}
+        ])));
+        assert!(proposal_has_policy_tightening_changes(&json!([
+            {"kind": "tighten_approval_policy", "tools": ["mcp.call"]}
+        ])));
+        assert!(proposal_has_policy_tightening_changes(&json!([
+            {"kind": "enforce_forbidden_tool_policy", "tools": ["sql.query"]}
+        ])));
+
+        let policy_proposal = EvalEvolveProposalInfo {
+            id: "prop-policy-1".to_string(),
+            status: "draft".to_string(),
+            proposed_changes: json!([
+                {"kind": "tighten_approval_policy", "tools": ["mcp.call"]}
+            ]),
+            ..Default::default()
+        };
+        assert!(proposal_can_draft_policy_revision(&policy_proposal));
+        assert!(!proposal_can_request_release(&policy_proposal));
+
+        let linked_policy_proposal = EvalEvolveProposalInfo {
+            policy_revision_id: Some("pol-12345678".to_string()),
+            ..policy_proposal.clone()
+        };
+        assert!(!proposal_can_draft_policy_revision(&linked_policy_proposal));
+        assert_eq!(
+            format_proposal_governance_links(&linked_policy_proposal),
+            "policy_rev:pol-1234"
+        );
+
+        let verified_proposal = EvalEvolveProposalInfo {
+            id: "prop-ver-1".to_string(),
+            status: "verified".to_string(),
+            candidate_eval_run_id: Some("run-cand-1".to_string()),
+            verification_report: json!({"verified": true, "min_score": 1.0}),
+            ..Default::default()
+        };
+        assert!(proposal_can_request_release(&verified_proposal));
+        let linked_release_proposal = EvalEvolveProposalInfo {
+            policy_revision_id: Some("pol-12345678".to_string()),
+            release_request_id: Some("rel-87654321".to_string()),
+            ..verified_proposal
+        };
+        assert!(!proposal_can_request_release(&linked_release_proposal));
+        assert_eq!(
+            format_proposal_governance_links(&linked_release_proposal),
+            "policy_rev:pol-1234 · release_req:rel-8765"
+        );
     }
 }

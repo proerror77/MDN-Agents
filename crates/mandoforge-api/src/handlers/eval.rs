@@ -13,10 +13,12 @@ use uuid::Uuid;
 use crate::{
     AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CaptureWorkflowRunEvalCase,
     CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
-    CreateEvalJudgeProfile, CreateEvalRun, CreateProviderRecord, EvalCase, EvalComparisonMatrix,
-    EvalDataset, EvalDriftDecision, EvalEvolveProposal, EvalGateDecision, EvalGateRequest, EvalRun,
-    EvalSuiteBootstrap, Permission, PreActionInterceptionMode, Principal, ProviderRecord,
-    RejectEvalEvolveProposal, RuntimeAdapterRegistry, RuntimeCapabilityContract,
+    CreateEvalJudgeProfile, CreateEvalRun, CreateProviderRecord,
+    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonMatrix, EvalDataset,
+    EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest,
+    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, Permission,
+    PreActionInterceptionMode, Principal, ProviderRecord, RejectEvalEvolveProposal,
+    RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry, RuntimeCapabilityContract,
     VerifyEvalEvolveProposal, authorize_request, build_eval_comparison_matrix,
     build_eval_drift_decision, build_eval_gate_decision, build_eval_threshold_gate_decision,
     enforce_resource_scope, eval_run_detail_f64, eval_run_detail_i64, new_audit_log,
@@ -139,6 +141,14 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/eval/evolve-proposals/{id}/reject",
             post(reject_eval_evolve_proposal),
+        )
+        .route(
+            "/api/eval/evolve-proposals/{id}/draft-policy-revision",
+            post(draft_policy_revision_from_evolve_proposal),
+        )
+        .route(
+            "/api/eval/evolve-proposals/{id}/request-release",
+            post(request_release_from_evolve_proposal),
         )
 }
 
@@ -1086,6 +1096,8 @@ async fn create_eval_evolve_proposal(
             created_by: principal.subject_id.clone(),
             decided_by: None,
             decision_reason: None,
+            policy_revision_id: None,
+            release_request_id: None,
             created_at: now,
             updated_at: now,
         })
@@ -1291,4 +1303,95 @@ async fn reject_eval_evolve_proposal(
         .await?;
 
     Ok(Json(updated))
+}
+
+async fn draft_policy_revision_from_evolve_proposal(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<DraftPolicyRevisionFromEvolveProposal>>,
+) -> Result<Json<EvalEvolvePolicyRevisionDraft>, AppError> {
+    let principal =
+        authorize_eval_admin(&state, &headers, "eval_evolve_proposal", Some(id)).await?;
+    authorize_eval_admin(&state, &headers, "policy", None).await?;
+
+    let input = input.map(|Json(body)| body).unwrap_or_default();
+    let active_policy = state.active_policy().await;
+    let drafted = state
+        .draft_policy_revision_for_evolve_proposal(
+            id,
+            optional_trimmed(input.name.as_deref()),
+            &active_policy,
+            principal.subject_id.clone(),
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.evolve_proposal_policy_revision_drafted",
+            "eval_evolve_proposal",
+            Some(drafted.proposal.id),
+            json!({
+                "subject": principal.subject_id,
+                "policy_revision_id": drafted.policy_revision.id,
+                "policy_revision_name": drafted.policy_revision.name,
+                "policy_revision_status": drafted.policy_revision.status,
+                "applied_approval_tools": drafted.applied_approval_tools,
+                "applied_blocked_tools": drafted.applied_blocked_tools,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(drafted))
+}
+
+async fn request_release_from_evolve_proposal(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<RequestReleaseFromEvolveProposal>>,
+) -> Result<Json<EvalEvolveReleaseRequest>, AppError> {
+    let principal =
+        authorize_eval_admin(&state, &headers, "eval_evolve_proposal", Some(id)).await?;
+    let proposal = state.get_eval_evolve_proposal(id).await?;
+    authorize_eval_admin(&state, &headers, "agent", Some(proposal.agent_id)).await?;
+
+    let input = input.map(|Json(body)| body).unwrap_or_default();
+    let requested = state
+        .request_release_for_evolve_proposal(
+            id,
+            input.environment,
+            input.min_score,
+            principal.subject_id.clone(),
+            optional_trimmed(input.approver_subject.as_deref()),
+            optional_trimmed(input.reason.as_deref()),
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.evolve_proposal_release_requested",
+            "eval_evolve_proposal",
+            Some(requested.proposal.id),
+            json!({
+                "subject": principal.subject_id,
+                "release_id": requested.release.id,
+                "agent_id": requested.release.agent_id,
+                "agent_version_id": requested.release.agent_version_id,
+                "environment": requested.release.environment,
+                "eval_run_id": requested.release.eval_run_id,
+                "min_score": requested.release.min_score,
+                "approver_subject": requested.release.approver_subject,
+                "status": requested.release.status,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(requested))
 }

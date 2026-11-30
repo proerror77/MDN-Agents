@@ -445,7 +445,45 @@ pub struct EvalEvolveProposalInfo {
     #[serde(default)]
     pub decision_reason: Option<String>,
     #[serde(default)]
+    pub policy_revision_id: Option<String>,
+    #[serde(default)]
+    pub release_request_id: Option<String>,
+    #[serde(default)]
     pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalEvolvePolicyRevisionSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalEvolvePolicyRevisionDraftResponse {
+    pub proposal: EvalEvolveProposalInfo,
+    pub policy_revision: EvalEvolvePolicyRevisionSummary,
+    #[serde(default)]
+    pub applied_approval_tools: Vec<String>,
+    #[serde(default)]
+    pub applied_blocked_tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalEvolveReleaseSummary {
+    pub id: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalEvolveReleaseRequestResponse {
+    pub proposal: EvalEvolveProposalInfo,
+    pub release: EvalEvolveReleaseSummary,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1207,10 +1245,48 @@ mod task_flow_tests {
             "proposed_changes": [{"kind": "switch_runtime_adapter"}],
             "verification_report": {"verified": true},
             "created_by": "admin",
+            "policy_revision_id": "pol-1",
+            "release_request_id": "rel-1",
             "updated_at": "2026-11-29T18:05:00Z"
         }))
         .unwrap();
         assert_eq!(proposal.status, "verified");
         assert_eq!(proposal.candidate_eval_run_id.as_deref(), Some("run-b"));
+        assert_eq!(proposal.policy_revision_id.as_deref(), Some("pol-1"));
+        assert_eq!(proposal.release_request_id.as_deref(), Some("rel-1"));
+
+        let drafted: EvalEvolvePolicyRevisionDraftResponse = serde_json::from_value(json!({
+            "proposal": {
+                "id": "prop-1",
+                "status": "draft",
+                "policy_revision_id": "pol-1"
+            },
+            "policy_revision": {
+                "id": "pol-1",
+                "name": "evolve-prop-1-policy",
+                "status": "draft"
+            },
+            "applied_approval_tools": ["mcp.call"],
+            "applied_blocked_tools": ["secret.read"]
+        }))
+        .unwrap();
+        assert_eq!(drafted.policy_revision.status, "draft");
+        assert_eq!(drafted.applied_approval_tools, vec!["mcp.call"]);
+
+        let release_req: EvalEvolveReleaseRequestResponse = serde_json::from_value(json!({
+            "proposal": {
+                "id": "prop-1",
+                "status": "verified",
+                "release_request_id": "rel-1"
+            },
+            "release": {
+                "id": "rel-1",
+                "environment": "staging",
+                "status": "pending_approval"
+            }
+        }))
+        .unwrap();
+        assert_eq!(release_req.release.status, "pending_approval");
+        assert_eq!(release_req.release.environment, "staging");
     }
 }

@@ -10,11 +10,14 @@ use crate::policy::{agent_version_tool_enabled, ensure_read_only_sql_with_policy
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{eval_case_from_row, eval_dataset_from_row, eval_run_from_row};
 use crate::{
-    AppError, AppState, CreateEvalCase, CreateEvalDataset, CreateEvalRun, EvalCase, EvalDataset,
-    EvalEvolveProposal, EvalRun, PreActionInterceptionMode, RuntimeAdapterRegistry,
+    AgentRelease, AppError, AppState, CreateEvalCase, CreateEvalDataset, CreateEvalRun,
+    CreatePolicyRevision, EvalCase, EvalDataset, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
+    EvalEvolveReleaseRequest, EvalRun, PolicyConfig, PolicyRevision, PreActionInterceptionMode,
+    RuntimeAdapterRegistry, extract_evolve_policy_tightening_tools,
+    normalize_evolve_release_environment, validate_policy_revision_input,
 };
 
-const EVAL_EVOLVE_PROPOSAL_COLUMNS: &str = "id, tenant_id, dataset_id, baseline_eval_run_id, candidate_eval_run_id, agent_id, title, summary, status, proposed_changes, verification_report, created_by, decided_by, decision_reason, created_at, updated_at";
+const EVAL_EVOLVE_PROPOSAL_COLUMNS: &str = "id, tenant_id, dataset_id, baseline_eval_run_id, candidate_eval_run_id, agent_id, title, summary, status, proposed_changes, verification_report, created_by, decided_by, decision_reason, policy_revision_id, release_request_id, created_at, updated_at";
 
 fn eval_evolve_proposal_from_row(row: PgRow) -> Result<EvalEvolveProposal, AppError> {
     Ok(EvalEvolveProposal {
@@ -32,6 +35,8 @@ fn eval_evolve_proposal_from_row(row: PgRow) -> Result<EvalEvolveProposal, AppEr
         created_by: row.try_get("created_by")?,
         decided_by: row.try_get("decided_by")?,
         decision_reason: row.try_get("decision_reason")?,
+        policy_revision_id: row.try_get("policy_revision_id")?,
+        release_request_id: row.try_get("release_request_id")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -1255,7 +1260,7 @@ impl AppState {
                 let sql = format!(
                     "INSERT INTO eval_evolve_proposals
                         ({EVAL_EVOLVE_PROPOSAL_COLUMNS})
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
                      RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
                 );
                 let row = sqlx::query(&sql)
@@ -1273,6 +1278,8 @@ impl AppState {
                     .bind(&proposal.created_by)
                     .bind(&proposal.decided_by)
                     .bind(&proposal.decision_reason)
+                    .bind(proposal.policy_revision_id)
+                    .bind(proposal.release_request_id)
                     .bind(proposal.created_at)
                     .bind(proposal.updated_at)
                     .fetch_one(pool)
@@ -1361,7 +1368,7 @@ impl AppState {
                 let mut store = inner.write().await;
                 let existing = store
                     .eval_evolve_proposals
-                    .get(&proposal.id)
+                    .get_mut(&proposal.id)
                     .filter(|item| item.tenant_id == tenant_id)
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
                 if !allowed_current_statuses.contains(&existing.status.as_str()) {
@@ -1370,10 +1377,14 @@ impl AppState {
                         existing.status, proposal.status
                     )));
                 }
-                store
-                    .eval_evolve_proposals
-                    .insert(proposal.id, proposal.clone());
-                Ok(proposal)
+                // Update only verification columns so concurrent policy/release links are preserved.
+                existing.candidate_eval_run_id = proposal.candidate_eval_run_id;
+                existing.status = proposal.status;
+                existing.verification_report = proposal.verification_report;
+                existing.decided_by = proposal.decided_by;
+                existing.decision_reason = proposal.decision_reason;
+                existing.updated_at = proposal.updated_at;
+                Ok(existing.clone())
             }
             StoreBackend::Postgres(pool) => {
                 let allowed: Vec<String> = allowed_current_statuses
@@ -1501,6 +1512,450 @@ impl AppState {
                     ))),
                     None => Err(AppError::not_found("eval evolve proposal not found")),
                 }
+            }
+        }
+    }
+
+    pub(crate) async fn draft_policy_revision_for_evolve_proposal(
+        &self,
+        proposal_id: Uuid,
+        custom_name: Option<String>,
+        active_policy: &PolicyConfig,
+        created_by: String,
+    ) -> Result<EvalEvolvePolicyRevisionDraft, AppError> {
+        let tenant_id = self.current_tenant_id();
+        let build_draft = |proposal: &EvalEvolveProposal| -> Result<
+            (PolicyRevision, Vec<String>, Vec<String>),
+            AppError,
+        > {
+            if proposal.policy_revision_id.is_some() {
+                return Err(AppError::conflict(
+                    "eval evolve proposal already has a linked policy revision",
+                ));
+            }
+            if proposal.status == "rejected" {
+                return Err(AppError::bad_request(
+                    "rejected eval evolve proposal cannot draft a policy revision",
+                ));
+            }
+            let (approval_tools, forbidden_tools) =
+                extract_evolve_policy_tightening_tools(&proposal.proposed_changes);
+            if approval_tools.is_empty() && forbidden_tools.is_empty() {
+                return Err(AppError::bad_request(
+                    "eval evolve proposal has no policy tightening changes to draft",
+                ));
+            }
+            let (tightened, summary) =
+                active_policy.tighten_for_evolve(&approval_tools, &forbidden_tools);
+            if summary.applied_approval_tools.is_empty()
+                && summary.applied_blocked_tools.is_empty()
+            {
+                return Err(AppError::bad_request(
+                    "active policy already enforces all tightening changes from this proposal",
+                ));
+            }
+            let default_name = format!("evolve-{}-policy", &proposal.id.to_string()[..8]);
+            let name = custom_name.clone().unwrap_or(default_name);
+            if name.len() > 128 {
+                return Err(AppError::bad_request(
+                    "policy revision name must be at most 128 characters",
+                ));
+            }
+            let body = serde_json::to_value(&tightened)?;
+            let validated = validate_policy_revision_input(CreatePolicyRevision { name, body })?;
+            let now = Utc::now();
+            let revision = PolicyRevision {
+                id: Uuid::new_v4(),
+                name: validated.name,
+                body: validated.body,
+                status: "draft".to_string(),
+                created_by: Some(created_by.clone()),
+                created_at: now,
+                activated_at: None,
+                gate_status: None,
+                gate_result: json!({}),
+                gated_at: None,
+            };
+            Ok((
+                revision,
+                summary.applied_approval_tools,
+                summary.applied_blocked_tools,
+            ))
+        };
+
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let proposal_snapshot = store
+                    .eval_evolve_proposals
+                    .get(&proposal_id)
+                    .filter(|item| item.tenant_id == tenant_id)
+                    .cloned()
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                let (revision, applied_approval_tools, applied_blocked_tools) =
+                    build_draft(&proposal_snapshot)?;
+                if store
+                    .policy_revisions
+                    .values()
+                    .any(|existing| existing.name == revision.name)
+                {
+                    return Err(AppError::bad_request("policy revision name already exists"));
+                }
+                let updated_at = Utc::now();
+                store.policy_revisions.insert(revision.id, revision.clone());
+                let stored_proposal = store
+                    .eval_evolve_proposals
+                    .get_mut(&proposal_id)
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                stored_proposal.policy_revision_id = Some(revision.id);
+                stored_proposal.updated_at = updated_at;
+                Ok(EvalEvolvePolicyRevisionDraft {
+                    proposal: stored_proposal.clone(),
+                    policy_revision: revision,
+                    applied_approval_tools,
+                    applied_blocked_tools,
+                })
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let select_sql = format!(
+                    "SELECT {EVAL_EVOLVE_PROPOSAL_COLUMNS}
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1 AND id = $2
+                     FOR UPDATE"
+                );
+                let row = sqlx::query(&select_sql)
+                    .bind(tenant_id)
+                    .bind(proposal_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                let proposal = eval_evolve_proposal_from_row(row)?;
+                let (revision, applied_approval_tools, applied_blocked_tools) =
+                    build_draft(&proposal)?;
+
+                let insert_result = sqlx::query(
+                    "INSERT INTO policy_revisions (id, tenant_id, name, body, status, created_by, created_at, activated_at, gate_status, gate_result, gated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                )
+                .bind(revision.id)
+                .bind(tenant_id)
+                .bind(&revision.name)
+                .bind(&revision.body)
+                .bind(&revision.status)
+                .bind(&revision.created_by)
+                .bind(revision.created_at)
+                .bind(revision.activated_at)
+                .bind(&revision.gate_status)
+                .bind(&revision.gate_result)
+                .bind(revision.gated_at)
+                .execute(&mut *tx)
+                .await;
+                if let Err(error) = insert_result {
+                    if let sqlx::Error::Database(db_error) = &error
+                        && db_error.code().as_deref() == Some("23505")
+                    {
+                        return Err(AppError::bad_request("policy revision name already exists"));
+                    }
+                    return Err(error.into());
+                }
+
+                let updated_at = Utc::now();
+                let update_sql = format!(
+                    "UPDATE eval_evolve_proposals
+                     SET policy_revision_id = $3,
+                         updated_at = $4
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND policy_revision_id IS NULL
+                     RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
+                );
+                let updated_row = sqlx::query(&update_sql)
+                    .bind(tenant_id)
+                    .bind(proposal_id)
+                    .bind(revision.id)
+                    .bind(updated_at)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::conflict(
+                            "eval evolve proposal already has a linked policy revision",
+                        )
+                    })?;
+                let updated_proposal = eval_evolve_proposal_from_row(updated_row)?;
+                tx.commit().await?;
+                Ok(EvalEvolvePolicyRevisionDraft {
+                    proposal: updated_proposal,
+                    policy_revision: revision,
+                    applied_approval_tools,
+                    applied_blocked_tools,
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn request_release_for_evolve_proposal(
+        &self,
+        proposal_id: Uuid,
+        environment: String,
+        min_score: Option<f64>,
+        requested_by: String,
+        approver_subject: Option<String>,
+        request_reason: Option<String>,
+    ) -> Result<EvalEvolveReleaseRequest, AppError> {
+        let tenant_id = self.current_tenant_id();
+        let environment = normalize_evolve_release_environment(&environment)?;
+        if approver_subject.as_deref() == Some(requested_by.as_str()) {
+            return Err(AppError::bad_request(
+                "approver_subject must differ from release requester",
+            ));
+        }
+
+        let validate_proposal = |proposal: &EvalEvolveProposal| -> Result<(Uuid, f64), AppError> {
+            if proposal.release_request_id.is_some() {
+                return Err(AppError::conflict(
+                    "eval evolve proposal already has a linked release request",
+                ));
+            }
+            if proposal.status != "verified" {
+                return Err(AppError::bad_request(
+                    "only verified eval evolve proposals can request a release",
+                ));
+            }
+            if proposal
+                .verification_report
+                .get("verified")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                return Err(AppError::bad_request(
+                    "eval evolve proposal verification report is not verified",
+                ));
+            }
+            let candidate_eval_run_id = proposal.candidate_eval_run_id.ok_or_else(|| {
+                AppError::bad_request("verified eval evolve proposal is missing candidate eval run")
+            })?;
+            let verified_min_score = proposal
+                .verification_report
+                .get("min_score")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let effective_min_score = min_score.unwrap_or(verified_min_score);
+            if !effective_min_score.is_finite() || !(0.0..=1.0).contains(&effective_min_score) {
+                return Err(AppError::bad_request(
+                    "release min_score must be between 0.0 and 1.0",
+                ));
+            }
+            if effective_min_score + 1e-9 < verified_min_score {
+                return Err(AppError::bad_request(format!(
+                    "release min_score ({effective_min_score:.4}) cannot be lower than verified proposal min_score ({verified_min_score:.4})"
+                )));
+            }
+            Ok((candidate_eval_run_id, effective_min_score))
+        };
+
+        let build_release = |proposal: &EvalEvolveProposal,
+                             candidate: &EvalRun,
+                             effective_min_score: f64|
+         -> Result<AgentRelease, AppError> {
+            if candidate.agent_id != proposal.agent_id
+                || candidate.dataset_id != proposal.dataset_id
+            {
+                return Err(AppError::bad_request(
+                    "candidate eval run does not match proposal agent or dataset",
+                ));
+            }
+            let score = candidate.score.unwrap_or(0.0);
+            if candidate.status != "completed" || score < effective_min_score {
+                return Err(AppError::bad_request(format!(
+                    "eval gate failed: status={}, score={score:.4}, min_score={effective_min_score:.4}",
+                    candidate.status
+                )));
+            }
+            let now = Utc::now();
+            let resolved_reason = request_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "Requested from verified evolve proposal {} (baseline={}, candidate={})",
+                    proposal.id, proposal.baseline_eval_run_id, candidate.id
+                )
+            });
+            let automation_policy = json!({
+                "auto_approve": false,
+                "activate_after": Value::Null,
+                "expires_at": Value::Null,
+                "source": "eval_evolve_proposal",
+                "evolve_proposal_id": proposal.id,
+                "baseline_eval_run_id": proposal.baseline_eval_run_id,
+                "candidate_eval_run_id": candidate.id,
+                "policy_revision_id": proposal.policy_revision_id,
+            });
+            Ok(AgentRelease {
+                id: Uuid::new_v4(),
+                agent_id: proposal.agent_id,
+                agent_version_id: candidate.agent_version_id,
+                environment: environment.clone(),
+                status: "pending_approval".to_string(),
+                eval_run_id: Some(candidate.id),
+                eval_score: Some(score),
+                min_score: effective_min_score,
+                requested_by: Some(requested_by.clone()),
+                requested_at: Some(now),
+                request_reason: Some(resolved_reason),
+                approver_subject: approver_subject.clone(),
+                decision_by: None,
+                decided_at: None,
+                decision_reason: None,
+                promoted_by: None,
+                promoted_at: None,
+                automation_policy,
+                created_at: now,
+            })
+        };
+
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let proposal_snapshot = store
+                    .eval_evolve_proposals
+                    .get(&proposal_id)
+                    .filter(|item| item.tenant_id == tenant_id)
+                    .cloned()
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                let (candidate_eval_run_id, effective_min_score) =
+                    validate_proposal(&proposal_snapshot)?;
+                let candidate = store
+                    .eval_runs
+                    .get(&candidate_eval_run_id)
+                    .cloned()
+                    .ok_or_else(|| AppError::not_found("candidate eval run not found"))?;
+                if !store.agents.contains_key(&proposal_snapshot.agent_id) {
+                    return Err(AppError::not_found("agent not found"));
+                }
+                let version_exists = store
+                    .agent_versions
+                    .get(&proposal_snapshot.agent_id)
+                    .is_some_and(|versions| {
+                        versions
+                            .iter()
+                            .any(|version| version.id == candidate.agent_version_id)
+                    });
+                if !version_exists {
+                    return Err(AppError::not_found("agent version not found"));
+                }
+                let release = build_release(&proposal_snapshot, &candidate, effective_min_score)?;
+                let updated_at = Utc::now();
+                store.agent_releases.insert(release.id, release.clone());
+                let stored_proposal = store
+                    .eval_evolve_proposals
+                    .get_mut(&proposal_id)
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                stored_proposal.release_request_id = Some(release.id);
+                stored_proposal.updated_at = updated_at;
+                Ok(EvalEvolveReleaseRequest {
+                    proposal: stored_proposal.clone(),
+                    release,
+                })
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let select_sql = format!(
+                    "SELECT {EVAL_EVOLVE_PROPOSAL_COLUMNS}
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1 AND id = $2
+                     FOR UPDATE"
+                );
+                let row = sqlx::query(&select_sql)
+                    .bind(tenant_id)
+                    .bind(proposal_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                let proposal = eval_evolve_proposal_from_row(row)?;
+                let (candidate_eval_run_id, effective_min_score) = validate_proposal(&proposal)?;
+
+                let candidate_row = sqlx::query(
+                    "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
+                     FROM eval_runs
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(candidate_eval_run_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("candidate eval run not found"))?;
+                let candidate = eval_run_from_row(candidate_row)?;
+
+                let version_exists: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT av.id
+                     FROM agent_versions av
+                     JOIN agents a ON a.id = av.agent_id
+                     WHERE a.tenant_id = $1 AND av.agent_id = $2 AND av.id = $3",
+                )
+                .bind(tenant_id)
+                .bind(proposal.agent_id)
+                .bind(candidate.agent_version_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if version_exists.is_none() {
+                    return Err(AppError::not_found("agent version not found"));
+                }
+
+                let release = build_release(&proposal, &candidate, effective_min_score)?;
+                sqlx::query(
+                    "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+                )
+                .bind(release.id)
+                .bind(tenant_id)
+                .bind(release.agent_id)
+                .bind(release.agent_version_id)
+                .bind(&release.environment)
+                .bind(&release.status)
+                .bind(release.eval_run_id)
+                .bind(release.eval_score)
+                .bind(release.min_score)
+                .bind(&release.requested_by)
+                .bind(release.requested_at)
+                .bind(&release.request_reason)
+                .bind(&release.approver_subject)
+                .bind(&release.decision_by)
+                .bind(release.decided_at)
+                .bind(&release.decision_reason)
+                .bind(&release.promoted_by)
+                .bind(release.promoted_at)
+                .bind(&release.automation_policy)
+                .bind(release.created_at)
+                .execute(&mut *tx)
+                .await?;
+
+                let updated_at = Utc::now();
+                let update_sql = format!(
+                    "UPDATE eval_evolve_proposals
+                     SET release_request_id = $3,
+                         updated_at = $4
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND release_request_id IS NULL
+                     RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
+                );
+                let updated_row = sqlx::query(&update_sql)
+                    .bind(tenant_id)
+                    .bind(proposal_id)
+                    .bind(release.id)
+                    .bind(updated_at)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::conflict(
+                            "eval evolve proposal already has a linked release request",
+                        )
+                    })?;
+                let updated_proposal = eval_evolve_proposal_from_row(updated_row)?;
+                tx.commit().await?;
+                Ok(EvalEvolveReleaseRequest {
+                    proposal: updated_proposal,
+                    release,
+                })
             }
         }
     }

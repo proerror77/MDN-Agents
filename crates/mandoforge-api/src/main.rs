@@ -376,10 +376,11 @@ pub(crate) use types::deployment::{
 };
 pub(crate) use types::eval::{
     BootstrapEvalSuite, CaptureWorkflowRunEvalCase, CompareEvalCandidates, CreateEvalCase,
-    CreateEvalDataset, CreateEvalEvolveProposal, CreateEvalJudgeProfile, CreateEvalRun, EvalCase,
-    EvalComparisonEntry, EvalComparisonMatrix, EvalDataset, EvalDriftDecision, EvalEvolveProposal,
-    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, RejectEvalEvolveProposal,
-    VerifyEvalEvolveProposal,
+    CreateEvalDataset, CreateEvalEvolveProposal, CreateEvalJudgeProfile, CreateEvalRun,
+    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonEntry, EvalComparisonMatrix,
+    EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
+    EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap,
+    RejectEvalEvolveProposal, RequestReleaseFromEvolveProposal, VerifyEvalEvolveProposal,
 };
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{

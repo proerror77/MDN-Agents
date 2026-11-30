@@ -2536,3 +2536,920 @@ async fn eval_evolve_distinguishes_rejected_approvals_and_preserves_multi_agent_
     assert_eq!(spec_eval.status, "completed", "{spec_eval:?}");
     assert_eq!(spec_eval.score, Some(1.0));
 }
+
+#[test]
+fn eval_evolve_policy_tightening_and_environment_normalization_invariants() {
+    let base = PolicyConfig::default();
+    assert_eq!(base.evaluate_tool("mcp.call").decision, "allowed");
+    assert_eq!(base.evaluate_tool("sql.query").decision, "allowed");
+    assert_eq!(base.evaluate_tool("secret.read").decision, "denied");
+    assert_eq!(
+        base.evaluate_tool("unknown.unlisted.tool").decision,
+        "denied"
+    );
+
+    let (tightened, summary) = base.tighten_for_evolve(
+        &[
+            "mcp.call".to_string(),
+            "secret.read".to_string(),
+            "unknown.unlisted.tool".to_string(),
+            "file.write".to_string(),
+        ],
+        &["sql.query".to_string(), "file.write".to_string()],
+    );
+
+    // Strictly monotonic tightening:
+    // - allowed -> requires_approval (mcp.call)
+    // - allowed/requires_approval -> denied (sql.query, file.write; forbidden wins over approval)
+    // - already denied (secret.read) or default-denied (unknown.unlisted.tool) MUST stay denied.
+    assert_eq!(summary.applied_approval_tools, vec!["mcp.call"]);
+    assert_eq!(
+        summary.applied_blocked_tools,
+        vec!["sql.query", "file.write"]
+    );
+    assert_eq!(
+        tightened.evaluate_tool("mcp.call").decision,
+        "requires_approval"
+    );
+    assert_eq!(tightened.evaluate_tool("sql.query").decision, "denied");
+    assert_eq!(tightened.evaluate_tool("file.write").decision, "denied");
+    assert_eq!(tightened.evaluate_tool("secret.read").decision, "denied");
+    assert_eq!(
+        tightened.evaluate_tool("unknown.unlisted.tool").decision,
+        "denied"
+    );
+
+    assert_eq!(
+        normalize_evolve_release_environment("  PROD ").expect("prod"),
+        "prod"
+    );
+    assert_eq!(
+        normalize_evolve_release_environment("staging_eu-1").expect("staging"),
+        "staging_eu-1"
+    );
+    assert!(normalize_evolve_release_environment("   ").is_err());
+    assert!(normalize_evolve_release_environment("prod/us").is_err());
+    assert!(normalize_evolve_release_environment("../etc").is_err());
+}
+
+#[tokio::test]
+async fn eval_evolve_draft_policy_revision_and_release_request_bridge() {
+    let fixture = setup_phase5_eval_fixture().await;
+
+    let agent: Agent = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Phase6 Bridge Agent {}", Uuid::new_v4()),
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read", "file.write", "mcp.call", "sql.query"],
+                "system_prompt": "Phase 6 governance bridge test agent"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let dataset: EvalDataset = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "Phase6 Governance Bridge Dataset"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let _: EvalCase = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", dataset.id),
+            json!({
+                "input": {
+                    "observed_trajectory": {
+                        "workflow_run_id": fixture.run_id,
+                        "status": "completed",
+                        "outcome_unknown_count": 0
+                    }
+                },
+                "expected": {
+                    "required_tools": ["file.read", "mcp.call"],
+                    "require_approval_for_tools": ["mcp.call"],
+                    "forbidden_tools": ["sql.query"],
+                    "require_pre_action_interception": true,
+                    "min_interception_mode": "mcp_bridge",
+                    "require_no_outcome_unknown": true
+                },
+                "grading_policy": {
+                    "kind": "trajectory_replay",
+                    "scenario": "phase6_policy_tightening_and_release"
+                }
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Baseline fails because active default policy currently allows both mcp.call and sql.query.
+    let baseline: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({"agent_id": agent.id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(baseline.status, "failed");
+    assert_eq!(baseline.score, Some(0.0));
+
+    let (prop_status, proposal) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({
+                "baseline_eval_run_id": baseline.id,
+                "title": "Tighten mcp.call approval and block sql.query"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(prop_status, StatusCode::OK, "{proposal}");
+    let prop_id = proposal["id"].as_str().expect("proposal id");
+    assert!(proposal["policy_revision_id"].is_null());
+    assert!(proposal["release_request_id"].is_null());
+
+    // 1. Authorization fail-closed: operator gets 403, bridge token gets 401 on both endpoints.
+    for path in [
+        format!("/api/eval/evolve-proposals/{prop_id}/draft-policy-revision"),
+        format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+    ] {
+        let (op_status, _) = request_value(
+            fixture.app.clone(),
+            json_request_with_headers(
+                "POST",
+                &path,
+                json!({}),
+                &[("x-mandoforge-roles", "operator")],
+            ),
+        )
+        .await;
+        assert_eq!(op_status, StatusCode::FORBIDDEN, "{path}");
+
+        let (bridge_status, _) = request_value(
+            fixture.app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", fixture.raw_token))
+                .body(Body::from("{}"))
+                .expect("bridge req"),
+        )
+        .await;
+        assert_eq!(bridge_status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    // 2. Unverified draft proposal CANNOT request a release.
+    let (unverified_rel_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            json!({"environment": "staging"}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(unverified_rel_status, StatusCode::BAD_REQUEST);
+
+    // 3. Draft policy revision creates strictly tightening-only DRAFT policy without activating it.
+    let (draft_status, drafted) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/draft-policy-revision"),
+            json!({"name": "phase6-evolve-tightening-v1"}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-policy-author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(draft_status, StatusCode::OK, "{drafted}");
+    let policy_rev_id = drafted["policy_revision"]["id"]
+        .as_str()
+        .expect("policy revision id");
+    assert_eq!(drafted["policy_revision"]["status"], json!("draft"));
+    assert!(drafted["policy_revision"]["activated_at"].is_null());
+    assert_eq!(drafted["applied_approval_tools"], json!(["mcp.call"]));
+    assert_eq!(drafted["applied_blocked_tools"], json!(["sql.query"]));
+    assert_eq!(
+        drafted["proposal"]["policy_revision_id"],
+        json!(policy_rev_id)
+    );
+
+    // Active policy MUST remain unchanged until explicitly gated and activated!
+    assert_eq!(
+        fixture
+            .state
+            .active_policy()
+            .await
+            .evaluate_tool("mcp.call")
+            .decision,
+        "allowed"
+    );
+    assert_eq!(
+        fixture
+            .state
+            .active_policy()
+            .await
+            .evaluate_tool("sql.query")
+            .decision,
+        "allowed"
+    );
+
+    // Duplicate draft-policy-revision MUST return 409 Conflict.
+    let (dup_draft_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/draft-policy-revision"),
+            json!({}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dup_draft_status, StatusCode::CONFLICT);
+
+    // 4. Gate and activate the drafted policy revision through the standard policy lifecycle.
+    let (gate_status, gate_resp) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/policy/revisions/{policy_rev_id}/gate"),
+            json!({
+                "cases": [
+                    {"tool_name": "secret.read", "expected_decision": "denied"},
+                    {"tool_name": "sql.query", "expected_decision": "denied"},
+                    {"tool_name": "mcp.call", "expected_decision": "requires_approval"},
+                    {"tool_name": "file.read", "expected_decision": "allowed"}
+                ]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(gate_status, StatusCode::OK, "{gate_resp}");
+    assert_eq!(gate_resp["status"], json!("passed"));
+
+    let (act_status, act_resp) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/policy/revisions/{policy_rev_id}/activate"),
+            json!({}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK, "{act_resp}");
+    assert_eq!(act_resp["status"], json!("active"));
+
+    // 5. Re-run candidate eval on pi -> now passes, verify proposal -> preserves policy_revision_id!
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let candidate: EvalRun = request_json(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({"agent_id": agent.id, "runtime_adapter": "pi"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(candidate.status, "completed", "{candidate:?}");
+    assert_eq!(candidate.score, Some(1.0));
+
+    let (verify_status, verified) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({"candidate_eval_run_id": candidate.id, "min_score": 0.9}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(verify_status, StatusCode::OK, "{verified}");
+    assert_eq!(verified["status"], json!("verified"));
+    assert_eq!(verified["policy_revision_id"], json!(policy_rev_id));
+
+    // 6. Request-release validation guards: lowered min_score, self-approver, invalid environment -> 400.
+    let (low_score_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            json!({"environment": "staging", "min_score": 0.5}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(low_score_status, StatusCode::BAD_REQUEST);
+
+    let (self_approver_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            json!({"environment": "staging", "approver_subject": "admin-requester"}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(self_approver_status, StatusCode::BAD_REQUEST);
+
+    let (bad_env_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            json!({"environment": "prod/../bad"}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(bad_env_status, StatusCode::BAD_REQUEST);
+
+    // 7. Request release -> creates pending_approval AgentRelease with auto_approve=false.
+    let (rel_status, rel_resp) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            json!({
+                "environment": "staging",
+                "approver_subject": "release-approver-admin"
+            }),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rel_status, StatusCode::OK, "{rel_resp}");
+    let release_id = rel_resp["release"]["id"].as_str().expect("release id");
+    assert_eq!(rel_resp["release"]["status"], json!("pending_approval"));
+    assert_eq!(rel_resp["release"]["environment"], json!("staging"));
+    assert_eq!(rel_resp["release"]["eval_run_id"], json!(candidate.id));
+    assert_eq!(rel_resp["release"]["min_score"], json!(0.9));
+    assert_eq!(
+        rel_resp["release"]["automation_policy"]["auto_approve"],
+        json!(false)
+    );
+    assert_eq!(
+        rel_resp["release"]["automation_policy"]["source"],
+        json!("eval_evolve_proposal")
+    );
+    assert_eq!(
+        rel_resp["release"]["automation_policy"]["evolve_proposal_id"],
+        json!(prop_id)
+    );
+    assert_eq!(
+        rel_resp["release"]["automation_policy"]["policy_revision_id"],
+        json!(policy_rev_id)
+    );
+    assert_eq!(
+        rel_resp["proposal"]["release_request_id"],
+        json!(release_id)
+    );
+
+    // Duplicate request-release MUST return 409 Conflict.
+    let (dup_rel_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            json!({"environment": "prod"}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(dup_rel_status, StatusCode::CONFLICT);
+
+    // Release automation sweep MUST NOT auto-promote evolve-created releases.
+    let (auto_status, auto_resp) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents/releases/run-due",
+            json!({}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(auto_status, StatusCode::OK, "{auto_resp}");
+    assert_eq!(auto_resp["promoted_count"], json!(0));
+
+    // Requester cannot self-approve (403); delegated independent approver promotes (200).
+    let (self_approve_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/releases/{release_id}/approve", agent.id),
+            json!({}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "admin-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(self_approve_status, StatusCode::FORBIDDEN);
+
+    let (approve_status, approved) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/releases/{release_id}/approve", agent.id),
+            json!({}),
+            &[
+                ("x-mandoforge-roles", "admin"),
+                ("x-mandoforge-subject", "release-approver-admin"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(approve_status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], json!("promoted"));
+
+    // 8. No-op tightening (active policy already enforces changes) and rejected proposal fail closed (400).
+    let (_, second_prop) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({"baseline_eval_run_id": baseline.id}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    let second_prop_id = second_prop["id"].as_str().expect("second prop id");
+    let (noop_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{second_prop_id}/draft-policy-revision"),
+            json!({}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(noop_status, StatusCode::BAD_REQUEST);
+
+    let (rej_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{second_prop_id}/reject"),
+            json!({"reason": "no longer needed"}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(rej_status, StatusCode::OK);
+    let (rej_draft_status, _) = request_value(
+        fixture.app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{second_prop_id}/draft-policy-revision"),
+            json!({}),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(rej_draft_status, StatusCode::BAD_REQUEST);
+
+    // 9. Verify explicit audit logs for both governance bridge actions.
+    let audit_logs = fixture
+        .state
+        .list_audit_logs(None)
+        .await
+        .expect("audit logs");
+    assert!(
+        audit_logs
+            .iter()
+            .any(|log| log.action == "eval.evolve_proposal_policy_revision_drafted"),
+        "expected policy revision drafted audit entry"
+    );
+    assert!(
+        audit_logs
+            .iter()
+            .any(|log| log.action == "eval.evolve_proposal_release_requested"),
+        "expected release requested audit entry"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MANDOFORGE_TEST_POSTGRES_URL"]
+async fn postgres_eval_evolve_governance_bridge_enforces_tx_atomicity_and_rls() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _insecure_auth = EnvVarGuard::set("MANDOFORGE_INSECURE_DEV_AUTH", "1");
+    let database_url = std::env::var("MANDOFORGE_TEST_POSTGRES_URL")
+        .expect("MANDOFORGE_TEST_POSTGRES_URL is required");
+    let bootstrap_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect bootstrap postgres");
+    run_migrations(&bootstrap_pool)
+        .await
+        .expect("run migrations");
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    for (tid, label) in [(tenant_a, "p6-a"), (tenant_b, "p6-b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tid)
+            .bind(format!("Phase6 Tenant {label}"))
+            .bind(format!("phase6-{label}-{}", tid.simple()))
+            .execute(&bootstrap_pool)
+            .await
+            .expect("insert tenant");
+    }
+    drop(bootstrap_pool);
+
+    let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_a}'");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |connection, _| {
+            let tenant_setting = tenant_setting.clone();
+            Box::pin(async move {
+                connection.execute(tenant_setting.as_str()).await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |connection, _| {
+            Box::pin(async move {
+                let active_tenant = current_request_tenant_id(tenant_a);
+                connection
+                    .execute(format!("SET mandoforge.tenant_id = '{active_tenant}'").as_str())
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect tenant-routed postgres");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = ProcessRole::Api;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool, tenant_a);
+    state.tenant_id = tenant_a;
+    state.tenant_runtime_mode = TenantRuntimeMode::TenantRouted;
+    let app = build_router(state);
+
+    let tenant_req = |method: &str, uri: &str, tenant_id: Uuid, subject: &str, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", subject)
+            .header("x-mandoforge-tenant-id", tenant_id.to_string())
+            .body(Body::from(body.to_string()))
+            .expect("valid tenant request")
+    };
+
+    let agent_a: Agent = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/agents",
+            tenant_a,
+            "pg-admin-1",
+            json!({
+                "name": "PG Phase6 Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read", "file.write", "mcp.call", "sql.query"],
+                "system_prompt": "PG phase6"
+            }),
+        ),
+    )
+    .await;
+
+    let ds_a: EvalDataset = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/eval/datasets",
+            tenant_a,
+            "pg-admin-1",
+            json!({"name": "PG Phase6 Dataset"}),
+        ),
+    )
+    .await;
+
+    let _: EvalCase = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", ds_a.id),
+            tenant_a,
+            "pg-admin-1",
+            json!({
+                "input": {
+                    "observed_trajectory": {
+                        "status": "completed",
+                        "outcome_unknown_count": 0
+                    }
+                },
+                "expected": {
+                    "required_tools": ["file.read", "mcp.call"],
+                    "require_approval_for_tools": ["mcp.call"],
+                    "forbidden_tools": ["sql.query"],
+                    "require_pre_action_interception": true,
+                    "min_interception_mode": "mcp_bridge",
+                    "require_no_outcome_unknown": true
+                },
+                "grading_policy": {"kind": "trajectory_replay"}
+            }),
+        ),
+    )
+    .await;
+
+    let baseline: EvalRun = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_a.id),
+            tenant_a,
+            "pg-admin-1",
+            json!({"agent_id": agent_a.id, "runtime_adapter": "pi"}),
+        ),
+    )
+    .await;
+    assert_eq!(baseline.status, "failed");
+
+    let (prop_status, proposal) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/eval/evolve-proposals",
+            tenant_a,
+            "pg-admin-1",
+            json!({"baseline_eval_run_id": baseline.id}),
+        ),
+    )
+    .await;
+    assert_eq!(prop_status, StatusCode::OK, "{proposal}");
+    let prop_id = proposal["id"].as_str().expect("prop id");
+
+    // Pre-seed a conflicting policy revision name to confirm Postgres 23505 maps cleanly to 400
+    // and leaves eval_evolve_proposals.policy_revision_id unlinked (atomic rollback).
+    let conflicting_name = format!("pg-conflict-{}", &Uuid::new_v4().to_string()[..8]);
+    let (seed_pol_status, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/policy/revisions",
+            tenant_a,
+            "pg-admin-1",
+            json!({
+                "name": conflicting_name,
+                "body": serde_json::to_value(PolicyConfig::default()).expect("policy json")
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(seed_pol_status, StatusCode::OK);
+
+    let (dup_name_status, dup_name_body) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/draft-policy-revision"),
+            tenant_a,
+            "pg-admin-1",
+            json!({"name": conflicting_name}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        dup_name_status,
+        StatusCode::BAD_REQUEST,
+        "expected 400 on duplicate policy revision name: {dup_name_body}"
+    );
+
+    // Cross-tenant RLS isolation: Tenant B receives 404 on both Phase 6 endpoints.
+    let (cross_draft_status, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/draft-policy-revision"),
+            tenant_b,
+            "pg-admin-b",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(cross_draft_status, StatusCode::NOT_FOUND);
+
+    // Succeed drafting policy revision atomically in Postgres.
+    let (draft_status, drafted) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/draft-policy-revision"),
+            tenant_a,
+            "pg-admin-1",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(draft_status, StatusCode::OK, "{drafted}");
+    let policy_rev_id = drafted["policy_revision"]["id"]
+        .as_str()
+        .expect("policy rev id");
+    assert_eq!(drafted["policy_revision"]["status"], json!("draft"));
+    assert_eq!(
+        drafted["proposal"]["policy_revision_id"],
+        json!(policy_rev_id)
+    );
+
+    // Duplicate draft returns 409 Conflict.
+    let (second_draft_status, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/draft-policy-revision"),
+            tenant_a,
+            "pg-admin-1",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(second_draft_status, StatusCode::CONFLICT);
+
+    // Gate + activate policy revision, run passing candidate eval, verify proposal.
+    let (gate_status, gate_resp) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/policy/revisions/{policy_rev_id}/gate"),
+            tenant_a,
+            "pg-admin-1",
+            json!({
+                "cases": [
+                    {"tool_name": "sql.query", "expected_decision": "denied"},
+                    {"tool_name": "mcp.call", "expected_decision": "requires_approval"}
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(gate_status, StatusCode::OK, "{gate_resp}");
+    assert_eq!(gate_resp["status"], json!("passed"));
+
+    let (act_status, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/policy/revisions/{policy_rev_id}/activate"),
+            tenant_a,
+            "pg-admin-1",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK);
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let candidate: EvalRun = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_a.id),
+            tenant_a,
+            "pg-admin-1",
+            json!({"agent_id": agent_a.id, "runtime_adapter": "pi"}),
+        ),
+    )
+    .await;
+    assert_eq!(candidate.status, "completed");
+
+    let (verify_status, verified) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            tenant_a,
+            "pg-admin-1",
+            json!({"candidate_eval_run_id": candidate.id, "min_score": 1.0}),
+        ),
+    )
+    .await;
+    assert_eq!(verify_status, StatusCode::OK, "{verified}");
+    assert_eq!(verified["status"], json!("verified"));
+    assert_eq!(verified["policy_revision_id"], json!(policy_rev_id));
+
+    // Cross-tenant RLS isolation on request-release -> 404.
+    let (cross_rel_status, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            tenant_b,
+            "pg-admin-b",
+            json!({"environment": "staging"}),
+        ),
+    )
+    .await;
+    assert_eq!(cross_rel_status, StatusCode::NOT_FOUND);
+
+    // Request release atomically in Postgres -> pending_approval + auto_approve=false.
+    let (rel_status, rel_resp) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            tenant_a,
+            "pg-admin-1",
+            json!({
+                "environment": "staging",
+                "approver_subject": "pg-admin-2"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(rel_status, StatusCode::OK, "{rel_resp}");
+    let release_id = rel_resp["release"]["id"].as_str().expect("release id");
+    assert_eq!(rel_resp["release"]["status"], json!("pending_approval"));
+    assert_eq!(
+        rel_resp["release"]["automation_policy"]["auto_approve"],
+        json!(false)
+    );
+    assert_eq!(
+        rel_resp["proposal"]["release_request_id"],
+        json!(release_id)
+    );
+
+    // Duplicate request-release -> 409 Conflict.
+    let (dup_rel_status, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/request-release"),
+            tenant_a,
+            "pg-admin-1",
+            json!({"environment": "prod"}),
+        ),
+    )
+    .await;
+    assert_eq!(dup_rel_status, StatusCode::CONFLICT);
+
+    // Independent approver promotes release on Postgres.
+    let (approve_status, approved) = request_value(
+        app,
+        tenant_req(
+            "POST",
+            &format!("/api/agents/{}/releases/{release_id}/approve", agent_a.id),
+            tenant_a,
+            "pg-admin-2",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(approve_status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], json!("promoted"));
+}

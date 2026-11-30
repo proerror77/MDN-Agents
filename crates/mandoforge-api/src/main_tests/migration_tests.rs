@@ -84,6 +84,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0084_drop_legacy_ontology_engine.sql"));
     assert!(names.contains(&"0085_runtime_bridge_and_delegation_actions.sql"));
     assert!(names.contains(&"0086_eval_evolve_proposals.sql"));
+    assert!(names.contains(&"0087_eval_evolve_proposal_links.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -151,6 +152,20 @@ fn eval_evolve_proposals_migration_enforces_rls_and_status_check() {
     ));
     assert!(migration.contains("tenant_isolation_eval_evolve_proposals"));
     assert!(migration.contains("FORCE ROW LEVEL SECURITY"));
+}
+
+#[test]
+fn eval_evolve_proposal_links_migration_adds_nullable_governance_fks() {
+    let migration = include_str!("../../../../db/migrations/0087_eval_evolve_proposal_links.sql");
+    assert!(migration.contains("ALTER TABLE eval_evolve_proposals"));
+    assert!(migration.contains(
+        "ADD COLUMN IF NOT EXISTS policy_revision_id UUID NULL REFERENCES policy_revisions(id) ON DELETE SET NULL"
+    ));
+    assert!(migration.contains(
+        "ADD COLUMN IF NOT EXISTS release_request_id UUID NULL REFERENCES agent_releases(id) ON DELETE SET NULL"
+    ));
+    assert!(migration.contains("uq_eval_evolve_proposals_policy_revision"));
+    assert!(migration.contains("uq_eval_evolve_proposals_release_request"));
 }
 
 #[test]
