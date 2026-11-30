@@ -619,6 +619,13 @@ pub(crate) fn synthesize_evolve_proposed_changes(baseline: &EvalRun) -> Vec<Valu
 fn is_valid_evolve_policy_tool_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
+        && !value.contains("..")
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && !value.eq_ignore_ascii_case("approval.request")
         && !value.eq_ignore_ascii_case("complete_task")
         && value.bytes().all(|byte| {

@@ -1316,12 +1316,10 @@ async fn draft_policy_revision_from_evolve_proposal(
     authorize_eval_admin(&state, &headers, "policy", None).await?;
 
     let input = input.map(|Json(body)| body).unwrap_or_default();
-    let active_policy = state.active_policy().await;
     let drafted = state
         .draft_policy_revision_for_evolve_proposal(
             id,
             optional_trimmed(input.name.as_deref()),
-            &active_policy,
             principal.subject_id.clone(),
         )
         .await?;

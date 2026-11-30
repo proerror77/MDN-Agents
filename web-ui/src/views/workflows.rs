@@ -553,8 +553,8 @@ fn proposal_can_verify(status: &str) -> bool {
     matches!(status, "draft" | "rejected_by_gate")
 }
 
-fn proposal_can_reject(status: &str) -> bool {
-    status != "rejected"
+fn proposal_can_reject(proposal: &EvalEvolveProposalInfo) -> bool {
+    proposal.status != "rejected" && proposal.release_request_id.is_none()
 }
 
 fn proposal_has_policy_tightening_changes(proposed_changes: &Value) -> bool {
@@ -583,15 +583,64 @@ fn proposal_can_draft_policy_revision(proposal: &EvalEvolveProposalInfo) -> bool
         && proposal_has_policy_tightening_changes(&proposal.proposed_changes)
 }
 
-fn proposal_can_request_release(proposal: &EvalEvolveProposalInfo) -> bool {
-    proposal.status == "verified"
-        && proposal.release_request_id.is_none()
-        && proposal.candidate_eval_run_id.is_some()
-        && proposal
+fn proposal_can_request_release(
+    proposal: &EvalEvolveProposalInfo,
+    eval_runs: &[EvalRunInfo],
+) -> bool {
+    if proposal.status != "verified"
+        || proposal.release_request_id.is_some()
+        || proposal
             .verification_report
             .get("verified")
             .and_then(Value::as_bool)
-            == Some(true)
+            != Some(true)
+    {
+        return false;
+    }
+    let Some(candidate_id) = proposal.candidate_eval_run_id.as_deref() else {
+        return false;
+    };
+    if let Some(candidate) = eval_runs.iter().find(|run| run.id == candidate_id) {
+        candidate.status == "completed"
+    } else {
+        proposal
+            .verification_report
+            .get("candidate_score")
+            .and_then(Value::as_f64)
+            .is_some_and(|score| score >= 1.0)
+    }
+}
+
+fn merge_evolve_proposals(
+    polled: &[EvalEvolveProposalInfo],
+    local: &BTreeMap<String, EvalEvolveProposalInfo>,
+) -> Vec<EvalEvolveProposalInfo> {
+    let mut merged = Vec::with_capacity(polled.len() + local.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for item in polled {
+        seen.insert(item.id.clone());
+        if let Some(updated) = local.get(&item.id)
+            && !is_timestamp_at_least(&item.updated_at, &updated.updated_at)
+        {
+            merged.push(updated.clone());
+        } else {
+            merged.push(item.clone());
+        }
+    }
+    let mut local_only: Vec<&EvalEvolveProposalInfo> = local
+        .values()
+        .filter(|item| !seen.contains(&item.id))
+        .collect();
+    local_only.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    for item in local_only.into_iter().rev() {
+        merged.insert(0, item.clone());
+    }
+    merged
 }
 
 fn format_proposal_governance_links(proposal: &EvalEvolveProposalInfo) -> String {
@@ -1310,6 +1359,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
     let baseline_run_id = use_state(String::new);
     let selected_candidates = use_state(BTreeMap::<String, String>::new);
     let selected_release_envs = use_state(BTreeMap::<String, String>::new);
+    let local_proposals = use_state(BTreeMap::<String, EvalEvolveProposalInfo>::new);
     let proposal_busy = use_state(|| false);
     let proposal_pending = use_mut_ref(|| false);
     let proposal_feedback = use_state(String::new);
@@ -1449,6 +1499,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         let proposal_busy = proposal_busy.clone();
         let proposal_pending = proposal_pending.clone();
         let proposal_feedback = proposal_feedback.clone();
+        let local_proposals = local_proposals.clone();
         Callback::from(move |_| {
             if *proposal_pending.borrow() || effective_baseline_run.is_empty() {
                 return;
@@ -1465,16 +1516,22 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
             let proposal_busy = proposal_busy.clone();
             let proposal_pending = proposal_pending.clone();
             let proposal_feedback = proposal_feedback.clone();
+            let local_proposals = local_proposals.clone();
             spawn_local(async move {
                 match api_post::<EvalEvolveProposalInfo, _>("/api/eval/evolve-proposals", &body)
                     .await
                 {
-                    Ok(created) => proposal_feedback.set(format!(
-                        "{} {} ({})",
-                        lang.text("Proposal created in draft:", "已创建草案提案："),
-                        short_id(&created.id),
-                        created.status
-                    )),
+                    Ok(created) => {
+                        proposal_feedback.set(format!(
+                            "{} {} ({})",
+                            lang.text("Proposal created in draft:", "已创建草案提案："),
+                            short_id(&created.id),
+                            created.status
+                        ));
+                        let mut next = (*local_proposals).clone();
+                        next.insert(created.id.clone(), created);
+                        local_proposals.set(next);
+                    }
                     Err(error) => proposal_feedback.set(format!(
                         "{} {error}",
                         lang.text("Proposal creation not confirmed:", "未确认提案创建成功：")
@@ -1544,6 +1601,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         && !effective_agent.is_empty()
         && !effective_adapter_a.is_empty()
         && !effective_adapter_b.is_empty();
+    let visible_proposals = merge_evolve_proposals(&eval_evolve_proposals.data, &local_proposals);
 
     html! {
         <div class="page-stack">
@@ -1725,7 +1783,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                     <p role="status" aria-live="polite">{ &*proposal_feedback }</p>
                 }
                 <div class="rows">
-                    { for eval_evolve_proposals.data.iter().take(12).map(|proposal| {
+                    { for visible_proposals.iter().take(12).map(|proposal| {
                         let change_count = proposal
                             .proposed_changes
                             .as_array()
@@ -1777,6 +1835,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             let proposal_busy = proposal_busy.clone();
                             let proposal_pending = proposal_pending.clone();
                             let proposal_feedback = proposal_feedback.clone();
+                            let local_proposals = local_proposals.clone();
                             Callback::from(move |_| {
                                 if *proposal_pending.borrow() {
                                     return;
@@ -1796,22 +1855,31 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 let proposal_busy = proposal_busy.clone();
                                 let proposal_pending = proposal_pending.clone();
                                 let proposal_feedback = proposal_feedback.clone();
+                                let local_proposals = local_proposals.clone();
                                 spawn_local(async move {
                                     match api_post::<EvalEvolvePolicyRevisionDraftResponse, _>(
                                         &path, &body,
                                     )
                                     .await
                                     {
-                                        Ok(drafted) => proposal_feedback.set(format!(
-                                            "{} {} ({}) -> {}",
-                                            lang.text(
-                                                "Draft policy revision confirmed:",
-                                                "API 已确认策略草案创建："
-                                            ),
-                                            short_id(&drafted.policy_revision.id),
-                                            drafted.policy_revision.name,
-                                            drafted.policy_revision.status
-                                        )),
+                                        Ok(drafted) => {
+                                            proposal_feedback.set(format!(
+                                                "{} {} ({}) -> {}",
+                                                lang.text(
+                                                    "Draft policy revision confirmed:",
+                                                    "API 已确认策略草案创建："
+                                                ),
+                                                short_id(&drafted.policy_revision.id),
+                                                drafted.policy_revision.name,
+                                                drafted.policy_revision.status
+                                            ));
+                                            let mut next = (*local_proposals).clone();
+                                            next.insert(
+                                                drafted.proposal.id.clone(),
+                                                drafted.proposal,
+                                            );
+                                            local_proposals.set(next);
+                                        }
                                         Err(error) => proposal_feedback.set(format!(
                                             "{} {error}",
                                             lang.text(
@@ -1830,6 +1898,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             let proposal_busy = proposal_busy.clone();
                             let proposal_pending = proposal_pending.clone();
                             let proposal_feedback = proposal_feedback.clone();
+                            let local_proposals = local_proposals.clone();
                             Callback::from(move |_| {
                                 if *proposal_pending.borrow() {
                                     return;
@@ -1851,22 +1920,31 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 let proposal_busy = proposal_busy.clone();
                                 let proposal_pending = proposal_pending.clone();
                                 let proposal_feedback = proposal_feedback.clone();
+                                let local_proposals = local_proposals.clone();
                                 spawn_local(async move {
                                     match api_post::<EvalEvolveReleaseRequestResponse, _>(
                                         &path, &body,
                                     )
                                     .await
                                     {
-                                        Ok(requested) => proposal_feedback.set(format!(
-                                            "{} {} ({}) -> {}",
-                                            lang.text(
-                                                "Release request confirmed:",
-                                                "API 已确认发布审批申请："
-                                            ),
-                                            short_id(&requested.release.id),
-                                            requested.release.environment,
-                                            requested.release.status
-                                        )),
+                                        Ok(requested) => {
+                                            proposal_feedback.set(format!(
+                                                "{} {} ({}) -> {}",
+                                                lang.text(
+                                                    "Release request confirmed:",
+                                                    "API 已确认发布审批申请："
+                                                ),
+                                                short_id(&requested.release.id),
+                                                requested.release.environment,
+                                                requested.release.status
+                                            ));
+                                            let mut next = (*local_proposals).clone();
+                                            next.insert(
+                                                requested.proposal.id.clone(),
+                                                requested.proposal,
+                                            );
+                                            local_proposals.set(next);
+                                        }
                                         Err(error) => proposal_feedback.set(format!(
                                             "{} {error}",
                                             lang.text(
@@ -1884,6 +1962,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             let proposal_busy = proposal_busy.clone();
                             let proposal_pending = proposal_pending.clone();
                             let proposal_feedback = proposal_feedback.clone();
+                            let local_proposals = local_proposals.clone();
                             Callback::from(move |_| {
                                 if *proposal_pending.borrow() || candidate_for_verify.is_empty() {
                                     return;
@@ -1903,14 +1982,20 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 let proposal_busy = proposal_busy.clone();
                                 let proposal_pending = proposal_pending.clone();
                                 let proposal_feedback = proposal_feedback.clone();
+                                let local_proposals = local_proposals.clone();
                                 spawn_local(async move {
                                     match api_post::<EvalEvolveProposalInfo, _>(&path, &body).await {
-                                        Ok(updated) => proposal_feedback.set(format!(
-                                            "{} {} -> {}",
-                                            lang.text("Verification confirmed:", "API 已确认验证结果："),
-                                            short_id(&updated.id),
-                                            updated.status
-                                        )),
+                                        Ok(updated) => {
+                                            proposal_feedback.set(format!(
+                                                "{} {} -> {}",
+                                                lang.text("Verification confirmed:", "API 已确认验证结果："),
+                                                short_id(&updated.id),
+                                                updated.status
+                                            ));
+                                            let mut next = (*local_proposals).clone();
+                                            next.insert(updated.id.clone(), updated);
+                                            local_proposals.set(next);
+                                        }
                                         Err(error) => proposal_feedback.set(format!(
                                             "{} {error}",
                                             lang.text("Verification not confirmed:", "未确认验证成功：")
@@ -1925,6 +2010,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             let proposal_busy = proposal_busy.clone();
                             let proposal_pending = proposal_pending.clone();
                             let proposal_feedback = proposal_feedback.clone();
+                            let local_proposals = local_proposals.clone();
                             Callback::from(move |_| {
                                 if *proposal_pending.borrow() {
                                     return;
@@ -1943,14 +2029,20 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 let proposal_busy = proposal_busy.clone();
                                 let proposal_pending = proposal_pending.clone();
                                 let proposal_feedback = proposal_feedback.clone();
+                                let local_proposals = local_proposals.clone();
                                 spawn_local(async move {
                                     match api_post::<EvalEvolveProposalInfo, _>(&path, &body).await {
-                                        Ok(updated) => proposal_feedback.set(format!(
-                                            "{} {} -> {}",
-                                            lang.text("Rejection confirmed:", "API 已确认拒绝："),
-                                            short_id(&updated.id),
-                                            updated.status
-                                        )),
+                                        Ok(updated) => {
+                                            proposal_feedback.set(format!(
+                                                "{} {} -> {}",
+                                                lang.text("Rejection confirmed:", "API 已确认拒绝："),
+                                                short_id(&updated.id),
+                                                updated.status
+                                            ));
+                                            let mut next = (*local_proposals).clone();
+                                            next.insert(updated.id.clone(), updated);
+                                            local_proposals.set(next);
+                                        }
                                         Err(error) => proposal_feedback.set(format!(
                                             "{} {error}",
                                             lang.text("Rejection not confirmed:", "未确认拒绝成功：")
@@ -1962,9 +2054,10 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             })
                         };
                         let can_verify = proposal_can_verify(&proposal.status);
-                        let can_reject = proposal_can_reject(&proposal.status);
+                        let can_reject = proposal_can_reject(proposal);
                         let can_draft_policy = proposal_can_draft_policy_revision(proposal);
-                        let can_request_release = proposal_can_request_release(proposal);
+                        let can_request_release =
+                            proposal_can_request_release(proposal, &eval_runs.data);
                         let governance_links = format_proposal_governance_links(proposal);
                         html! {
                             <article class="row" key={proposal.id.clone()}>
@@ -2060,7 +2153,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                         }
                     }) }
                 </div>
-                if eval_evolve_proposals.data.is_empty() {
+                if visible_proposals.is_empty() {
                     <p class="empty">{ lang.text("No Evolve proposals yet.", "暂无 Evolve 改进提案。") }</p>
                 }
             </Panel>
@@ -2187,10 +2280,27 @@ mod workflow_view_tests {
         assert!(!proposal_can_verify("verified"));
         assert!(!proposal_can_verify("rejected"));
 
-        assert!(proposal_can_reject("draft"));
-        assert!(proposal_can_reject("verified"));
-        assert!(proposal_can_reject("rejected_by_gate"));
-        assert!(!proposal_can_reject("rejected"));
+        assert!(proposal_can_reject(&EvalEvolveProposalInfo {
+            status: "draft".to_string(),
+            ..Default::default()
+        }));
+        assert!(proposal_can_reject(&EvalEvolveProposalInfo {
+            status: "verified".to_string(),
+            ..Default::default()
+        }));
+        assert!(proposal_can_reject(&EvalEvolveProposalInfo {
+            status: "rejected_by_gate".to_string(),
+            ..Default::default()
+        }));
+        assert!(!proposal_can_reject(&EvalEvolveProposalInfo {
+            status: "rejected".to_string(),
+            ..Default::default()
+        }));
+        assert!(!proposal_can_reject(&EvalEvolveProposalInfo {
+            status: "verified".to_string(),
+            release_request_id: Some("rel-12345678".to_string()),
+            ..Default::default()
+        }));
 
         let proposal = EvalEvolveProposalInfo {
             id: "prop-1".to_string(),
@@ -2260,7 +2370,7 @@ mod workflow_view_tests {
             ..Default::default()
         };
         assert!(proposal_can_draft_policy_revision(&policy_proposal));
-        assert!(!proposal_can_request_release(&policy_proposal));
+        assert!(!proposal_can_request_release(&policy_proposal, &runs));
 
         let linked_policy_proposal = EvalEvolveProposalInfo {
             policy_revision_id: Some("pol-12345678".to_string()),
@@ -2272,23 +2382,64 @@ mod workflow_view_tests {
             "policy_rev:pol-1234"
         );
 
+        let completed_cand_runs = vec![
+            EvalRunInfo {
+                id: "run-cand-1".to_string(),
+                status: "completed".to_string(),
+                ..Default::default()
+            },
+            EvalRunInfo {
+                id: "run-cand-partial".to_string(),
+                status: "failed".to_string(),
+                ..Default::default()
+            },
+        ];
         let verified_proposal = EvalEvolveProposalInfo {
             id: "prop-ver-1".to_string(),
             status: "verified".to_string(),
             candidate_eval_run_id: Some("run-cand-1".to_string()),
-            verification_report: json!({"verified": true, "min_score": 1.0}),
+            verification_report: json!({"verified": true, "min_score": 1.0, "candidate_score": 1.0}),
+            updated_at: "2026-11-30T01:00:00Z".to_string(),
             ..Default::default()
         };
-        assert!(proposal_can_request_release(&verified_proposal));
+        assert!(proposal_can_request_release(
+            &verified_proposal,
+            &completed_cand_runs
+        ));
+        // Partial-pass candidate (`status = "failed"`) verified at min_score < 1.0 cannot request release.
+        let partial_verified_proposal = EvalEvolveProposalInfo {
+            candidate_eval_run_id: Some("run-cand-partial".to_string()),
+            verification_report: json!({"verified": true, "min_score": 0.5, "candidate_score": 0.5}),
+            ..verified_proposal.clone()
+        };
+        assert!(!proposal_can_request_release(
+            &partial_verified_proposal,
+            &completed_cand_runs
+        ));
+        assert!(!proposal_can_request_release(&partial_verified_proposal, &[]));
+
         let linked_release_proposal = EvalEvolveProposalInfo {
             policy_revision_id: Some("pol-12345678".to_string()),
             release_request_id: Some("rel-87654321".to_string()),
-            ..verified_proposal
+            updated_at: "2026-11-30T01:01:00Z".to_string(),
+            ..verified_proposal.clone()
         };
-        assert!(!proposal_can_request_release(&linked_release_proposal));
+        assert!(!proposal_can_request_release(
+            &linked_release_proposal,
+            &completed_cand_runs
+        ));
         assert_eq!(
             format_proposal_governance_links(&linked_release_proposal),
             "policy_rev:pol-1234 · release_req:rel-8765"
+        );
+
+        let mut local = BTreeMap::new();
+        local.insert(linked_release_proposal.id.clone(), linked_release_proposal.clone());
+        let merged = merge_evolve_proposals(&[verified_proposal], &local);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].release_request_id.as_deref(),
+            Some("rel-87654321")
         );
     }
 }

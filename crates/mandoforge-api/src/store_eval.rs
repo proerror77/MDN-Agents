@@ -1451,17 +1451,33 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                let (current_status, linked_release_id) = store
+                    .eval_evolve_proposals
+                    .get(&id)
+                    .filter(|item| item.tenant_id == tenant_id)
+                    .map(|item| (item.status.clone(), item.release_request_id))
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                if !allowed_current_statuses.contains(&current_status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{current_status}' does not allow transition to 'rejected'"
+                    )));
+                }
+                if let Some(release_id) = linked_release_id
+                    && let Some(release) = store.agent_releases.get(&release_id)
+                    && !matches!(
+                        release.status.as_str(),
+                        "rejected" | "rolled_back" | "superseded"
+                    )
+                {
+                    return Err(AppError::conflict(format!(
+                        "cannot reject eval evolve proposal while linked agent release {release_id} is in status '{}'; reject or roll back the release first",
+                        release.status
+                    )));
+                }
                 let existing = store
                     .eval_evolve_proposals
                     .get_mut(&id)
-                    .filter(|item| item.tenant_id == tenant_id)
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
-                if !allowed_current_statuses.contains(&existing.status.as_str()) {
-                    return Err(AppError::conflict(format!(
-                        "eval evolve proposal status '{}' does not allow transition to 'rejected'",
-                        existing.status
-                    )));
-                }
                 existing.status = "rejected".to_string();
                 existing.decided_by = Some(decided_by);
                 existing.decision_reason = Some(decision_reason);
@@ -1469,6 +1485,45 @@ impl AppState {
                 Ok(existing.clone())
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let select_sql = format!(
+                    "SELECT {EVAL_EVOLVE_PROPOSAL_COLUMNS}
+                     FROM eval_evolve_proposals
+                     WHERE tenant_id = $1 AND id = $2
+                     FOR UPDATE"
+                );
+                let row = sqlx::query(&select_sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                let existing = eval_evolve_proposal_from_row(row)?;
+                if !allowed_current_statuses.contains(&existing.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "eval evolve proposal status '{}' does not allow transition to 'rejected'",
+                        existing.status
+                    )));
+                }
+                if let Some(release_id) = existing.release_request_id {
+                    let release_status: Option<String> = sqlx::query_scalar(
+                        "SELECT status
+                         FROM agent_releases
+                         WHERE tenant_id = $1 AND id = $2
+                         FOR SHARE",
+                    )
+                    .bind(tenant_id)
+                    .bind(release_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(status) = release_status
+                        && !matches!(status.as_str(), "rejected" | "rolled_back" | "superseded")
+                    {
+                        return Err(AppError::conflict(format!(
+                            "cannot reject eval evolve proposal while linked agent release {release_id} is in status '{status}'; reject or roll back the release first"
+                        )));
+                    }
+                }
                 let allowed: Vec<String> = allowed_current_statuses
                     .iter()
                     .map(|status| (*status).to_string())
@@ -1485,33 +1540,24 @@ impl AppState {
                        AND status = ANY($6)
                      RETURNING {EVAL_EVOLVE_PROPOSAL_COLUMNS}"
                 );
-                let maybe_row = sqlx::query(&sql)
+                let updated_row = sqlx::query(&sql)
                     .bind(tenant_id)
                     .bind(id)
                     .bind(&decided_by)
                     .bind(&decision_reason)
                     .bind(updated_at)
                     .bind(&allowed)
-                    .fetch_optional(pool)
-                    .await?;
-                if let Some(row) = maybe_row {
-                    return eval_evolve_proposal_from_row(row);
-                }
-                let current_status: Option<String> = sqlx::query_scalar(
-                    "SELECT status
-                     FROM eval_evolve_proposals
-                     WHERE tenant_id = $1 AND id = $2",
-                )
-                .bind(tenant_id)
-                .bind(id)
-                .fetch_optional(pool)
-                .await?;
-                match current_status {
-                    Some(status) => Err(AppError::conflict(format!(
-                        "eval evolve proposal status '{status}' does not allow transition to 'rejected'"
-                    ))),
-                    None => Err(AppError::not_found("eval evolve proposal not found")),
-                }
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::conflict(format!(
+                            "eval evolve proposal status '{}' does not allow transition to 'rejected'",
+                            existing.status
+                        ))
+                    })?;
+                let updated = eval_evolve_proposal_from_row(updated_row)?;
+                tx.commit().await?;
+                Ok(updated)
             }
         }
     }
@@ -1520,14 +1566,12 @@ impl AppState {
         &self,
         proposal_id: Uuid,
         custom_name: Option<String>,
-        active_policy: &PolicyConfig,
         created_by: String,
     ) -> Result<EvalEvolvePolicyRevisionDraft, AppError> {
         let tenant_id = self.current_tenant_id();
-        let build_draft = |proposal: &EvalEvolveProposal| -> Result<
-            (PolicyRevision, Vec<String>, Vec<String>),
-            AppError,
-        > {
+        let build_draft = |proposal: &EvalEvolveProposal,
+                           base_policy: &PolicyConfig|
+         -> Result<(PolicyRevision, Vec<String>, Vec<String>), AppError> {
             if proposal.policy_revision_id.is_some() {
                 return Err(AppError::conflict(
                     "eval evolve proposal already has a linked policy revision",
@@ -1546,9 +1590,8 @@ impl AppState {
                 ));
             }
             let (tightened, summary) =
-                active_policy.tighten_for_evolve(&approval_tools, &forbidden_tools);
-            if summary.applied_approval_tools.is_empty()
-                && summary.applied_blocked_tools.is_empty()
+                base_policy.tighten_for_evolve(&approval_tools, &forbidden_tools);
+            if summary.applied_approval_tools.is_empty() && summary.applied_blocked_tools.is_empty()
             {
                 return Err(AppError::bad_request(
                     "active policy already enforces all tightening changes from this proposal",
@@ -1585,6 +1628,7 @@ impl AppState {
 
         match &self.store {
             StoreBackend::Memory(inner) => {
+                let fallback_active = self.active_policy().await;
                 let mut store = inner.write().await;
                 let proposal_snapshot = store
                     .eval_evolve_proposals
@@ -1592,8 +1636,24 @@ impl AppState {
                     .filter(|item| item.tenant_id == tenant_id)
                     .cloned()
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
+                let base_policy = if let Some(active_rev) = store
+                    .policy_revisions
+                    .values()
+                    .filter(|rev| rev.status == "active")
+                    .max_by_key(|rev| (rev.activated_at, rev.created_at))
+                {
+                    serde_json::from_value::<PolicyConfig>(active_rev.body.clone()).map_err(
+                        |error| {
+                            AppError::bad_request(format!(
+                                "active policy revision has invalid body: {error}"
+                            ))
+                        },
+                    )?
+                } else {
+                    fallback_active
+                };
                 let (revision, applied_approval_tools, applied_blocked_tools) =
-                    build_draft(&proposal_snapshot)?;
+                    build_draft(&proposal_snapshot, &base_policy)?;
                 if store
                     .policy_revisions
                     .values()
@@ -1617,6 +1677,10 @@ impl AppState {
                 })
             }
             StoreBackend::Postgres(pool) => {
+                // Always resolve base policy from the requesting tenant's durable active Postgres
+                // revision, falling back strictly to the immutable startup baseline (never the
+                // process-global mutable PolicyRuntime, which may reflect another tenant or stale replica state).
+                let baseline_policy = self.baseline_policy().await;
                 let mut tx = pool.begin().await?;
                 let select_sql = format!(
                     "SELECT {EVAL_EVOLVE_PROPOSAL_COLUMNS}
@@ -1631,8 +1695,30 @@ impl AppState {
                     .await?
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
                 let proposal = eval_evolve_proposal_from_row(row)?;
+
+                let active_body: Option<Value> = sqlx::query_scalar(
+                    "SELECT body
+                     FROM policy_revisions
+                     WHERE tenant_id = $1 AND status = 'active'
+                     ORDER BY activated_at DESC NULLS LAST, created_at DESC
+                     LIMIT 1",
+                )
+                .bind(tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let base_policy = match active_body {
+                    Some(body) => {
+                        serde_json::from_value::<PolicyConfig>(body).map_err(|error| {
+                            AppError::bad_request(format!(
+                                "active policy revision has invalid body: {error}"
+                            ))
+                        })?
+                    }
+                    None => baseline_policy,
+                };
+
                 let (revision, applied_approval_tools, applied_blocked_tools) =
-                    build_draft(&proposal)?;
+                    build_draft(&proposal, &base_policy)?;
 
                 let insert_result = sqlx::query(
                     "INSERT INTO policy_revisions (id, tenant_id, name, body, status, created_by, created_at, activated_at, gate_status, gate_result, gated_at)
@@ -1740,13 +1826,18 @@ impl AppState {
                 .get("min_score")
                 .and_then(Value::as_f64)
                 .unwrap_or(1.0);
+            if !verified_min_score.is_finite() || !(0.0..=1.0).contains(&verified_min_score) {
+                return Err(AppError::bad_request(
+                    "proposal verified min_score must be between 0.0 and 1.0",
+                ));
+            }
             let effective_min_score = min_score.unwrap_or(verified_min_score);
             if !effective_min_score.is_finite() || !(0.0..=1.0).contains(&effective_min_score) {
                 return Err(AppError::bad_request(
                     "release min_score must be between 0.0 and 1.0",
                 ));
             }
-            if effective_min_score + 1e-9 < verified_min_score {
+            if effective_min_score < verified_min_score {
                 return Err(AppError::bad_request(format!(
                     "release min_score ({effective_min_score:.4}) cannot be lower than verified proposal min_score ({verified_min_score:.4})"
                 )));
@@ -1766,7 +1857,8 @@ impl AppState {
                 ));
             }
             let score = candidate.score.unwrap_or(0.0);
-            if candidate.status != "completed" || score < effective_min_score {
+            if !score.is_finite() || candidate.status != "completed" || score < effective_min_score
+            {
                 return Err(AppError::bad_request(format!(
                     "eval gate failed: status={}, score={score:.4}, min_score={effective_min_score:.4}",
                     candidate.status
@@ -1889,7 +1981,10 @@ impl AppState {
                     "SELECT av.id
                      FROM agent_versions av
                      JOIN agents a ON a.id = av.agent_id
-                     WHERE a.tenant_id = $1 AND av.agent_id = $2 AND av.id = $3",
+                     WHERE a.tenant_id = $1
+                       AND a.archived_at IS NULL
+                       AND av.agent_id = $2
+                       AND av.id = $3",
                 )
                 .bind(tenant_id)
                 .bind(proposal.agent_id)
