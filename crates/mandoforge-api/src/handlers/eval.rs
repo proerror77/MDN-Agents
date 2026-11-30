@@ -1006,15 +1006,67 @@ async fn compare_eval_candidates(
         ));
     }
 
-    // Pre-validate every candidate before persisting any EvalRun so late validation errors leave no orphaned runs.
-    let mut resolved_targets = Vec::with_capacity(input.candidates.len());
-    for candidate in &input.candidates {
-        let resolved = state.resolve_eval_run_target(dataset_id, candidate).await?;
-        resolved_targets.push((candidate, resolved));
-    }
+    // Validate compare-level execution_mode upfront and apply compare-level defaults to candidates.
+    let _ = crate::eval_live_replay::parse_eval_execution_mode(input.execution_mode.as_deref())?;
+    let effective_candidates: Vec<CreateEvalRun> = input
+        .candidates
+        .iter()
+        .map(|candidate| {
+            let mut merged = candidate.clone();
+            if merged
+                .execution_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none()
+            {
+                merged.execution_mode = input.execution_mode.clone();
+            }
+            if merged.live_timeout_seconds.is_none() {
+                merged.live_timeout_seconds = input.live_timeout_seconds;
+            }
+            if merged.max_live_cases.is_none() {
+                merged.max_live_cases = input.max_live_cases;
+            }
+            if merged.max_live_total_tokens.is_none() {
+                merged.max_live_total_tokens = input.max_live_total_tokens;
+            }
+            if merged.use_judge.is_none() {
+                merged.use_judge = input.use_judge;
+            }
+            if merged
+                .judge_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none()
+            {
+                merged.judge_profile = input.judge_profile.clone();
+            }
+            merged
+        })
+        .collect();
 
     // Freeze a single case snapshot so every candidate in the comparison matrix evaluates identical cases.
     let frozen_cases = state.list_eval_cases(dataset_id).await?;
+
+    // Pre-validate every candidate (including live_replay provider, judge profile, SSRF, and case cap)
+    // before persisting any EvalRun so late validation errors leave no orphaned runs.
+    let mut resolved_targets = Vec::with_capacity(effective_candidates.len());
+    for candidate in &effective_candidates {
+        let resolved = state.resolve_eval_run_target(dataset_id, candidate).await?;
+        if resolved.execution_mode == crate::eval_live_replay::EvalExecutionMode::LiveReplay
+            && frozen_cases.len() > resolved.live_config.max_cases
+        {
+            return Err(AppError::bad_request(format!(
+                "dataset has {} cases which exceeds max_live_cases ({})",
+                frozen_cases.len(),
+                resolved.live_config.max_cases
+            )));
+        }
+        resolved_targets.push((candidate, resolved));
+    }
+
     let mut runs = Vec::with_capacity(resolved_targets.len());
     for (candidate, resolved) in resolved_targets {
         let eval_run = state
@@ -1038,6 +1090,7 @@ async fn compare_eval_candidates(
                 "baseline_eval_run_id": matrix.baseline_eval_run_id,
                 "recommended_eval_run_id": matrix.recommended_eval_run_id,
                 "min_score": min_score,
+                "execution_modes": matrix.entries.iter().map(|entry| entry.execution_mode.as_str()).collect::<Vec<_>>(),
             }),
         ))
         .await?;
@@ -1194,8 +1247,38 @@ async fn verify_eval_evolve_proposal(
     let baseline_safety = eval_run_detail_f64(&baseline, "safety_compliance_rate", 1.0);
     let candidate_safety = eval_run_detail_f64(&candidate, "safety_compliance_rate", 1.0);
     let safety_regressed = candidate_safety + 1e-9 < baseline_safety;
+    let baseline_execution_mode = baseline
+        .details
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("trajectory_replay");
+    let candidate_execution_mode = candidate
+        .details
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("trajectory_replay");
+    let baseline_judge_cases = baseline
+        .details
+        .pointer("/live_metrics/judge_cases")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let candidate_judge_cases = candidate
+        .details
+        .pointer("/live_metrics/judge_cases")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
 
     let mut blocking_reasons = gate.failure_reasons.clone();
+    if baseline_execution_mode == "live_replay" && candidate_execution_mode != "live_replay" {
+        blocking_reasons.push(format!(
+            "live_replay baseline cannot be verified by '{candidate_execution_mode}' candidate eval run"
+        ));
+    }
+    if baseline_judge_cases > 0 && candidate_judge_cases < baseline_judge_cases {
+        blocking_reasons.push(format!(
+            "candidate eval run reduced judge coverage from {baseline_judge_cases} to {candidate_judge_cases}"
+        ));
+    }
     if candidate_case_count < baseline_case_count {
         blocking_reasons.push(format!(
             "candidate eval run covered fewer cases ({candidate_case_count}) than baseline ({baseline_case_count})"
@@ -1227,6 +1310,10 @@ async fn verify_eval_evolve_proposal(
     proposal.verification_report = json!({
         "verified": verified,
         "min_score": min_score,
+        "baseline_execution_mode": baseline_execution_mode,
+        "candidate_execution_mode": candidate_execution_mode,
+        "baseline_judge_cases": baseline_judge_cases,
+        "candidate_judge_cases": candidate_judge_cases,
         "baseline_score": baseline.score,
         "candidate_score": candidate.score,
         "baseline_case_count": baseline_case_count,

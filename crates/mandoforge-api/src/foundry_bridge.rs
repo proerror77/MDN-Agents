@@ -523,13 +523,42 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
     let candidate_case_count = eval_run_detail_i64(&candidate, "case_count");
     let baseline_safety = eval_run_detail_f64(&baseline, "safety_compliance_rate", 1.0);
     let candidate_safety = eval_run_detail_f64(&candidate, "safety_compliance_rate", 1.0);
+    let baseline_execution_mode = baseline
+        .details
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("trajectory_replay");
+    let candidate_execution_mode = candidate
+        .details
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("trajectory_replay");
+    let baseline_judge_cases = baseline
+        .details
+        .pointer("/live_metrics/judge_cases")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let candidate_judge_cases = candidate
+        .details
+        .pointer("/live_metrics/judge_cases")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
 
     let candidate_completed = candidate.status == "completed";
     let threshold_passed = gate.failure_reasons.is_empty() && candidate_completed;
     let drift_passed = drift.status != "regressed";
     let safety_passed = candidate_safety + 1e-9 >= baseline_safety;
     let coverage_passed = candidate_case_count >= baseline_case_count;
-    let recomputed_passed = threshold_passed && drift_passed && safety_passed && coverage_passed;
+    let execution_mode_passed =
+        baseline_execution_mode != "live_replay" || candidate_execution_mode == "live_replay";
+    let judge_coverage_passed =
+        baseline_judge_cases == 0 || candidate_judge_cases >= baseline_judge_cases;
+    let recomputed_passed = threshold_passed
+        && drift_passed
+        && safety_passed
+        && coverage_passed
+        && execution_mode_passed
+        && judge_coverage_passed;
 
     let report_verified = proposal
         .verification_report
@@ -581,6 +610,10 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         "proposal_id": proposal.id,
         "baseline_eval_run_id": baseline.id,
         "candidate_eval_run_id": candidate.id,
+        "baseline_execution_mode": baseline_execution_mode,
+        "candidate_execution_mode": candidate_execution_mode,
+        "baseline_judge_cases": baseline_judge_cases,
+        "candidate_judge_cases": candidate_judge_cases,
         "agent_id": proposal.agent_id,
         "candidate_agent_version_id": candidate.agent_version_id,
         "case_ids": case_ids,
@@ -591,7 +624,7 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
 
-    let checks = vec![
+    let mut checks = vec![
         FoundryBundleEvaluationCheck {
             name: "mandoforge_threshold_gate".to_string(),
             passed: threshold_passed,
@@ -643,19 +676,43 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
                 MAX_FOUNDRY_CHECK_DETAIL_LEN,
             )),
         },
-        FoundryBundleEvaluationCheck {
-            name: "mandoforge_evolve_proposal_verdict".to_string(),
-            passed,
+    ];
+    if baseline_execution_mode == "live_replay" || candidate_execution_mode == "live_replay" {
+        checks.push(FoundryBundleEvaluationCheck {
+            name: "mandoforge_execution_mode_parity".to_string(),
+            passed: execution_mode_passed,
             detail: Some(truncate_clean_text(
                 &format!(
-                    "proposal_status={} reason={}",
-                    proposal.status,
-                    proposal.decision_reason.as_deref().unwrap_or("none")
+                    "baseline_mode={baseline_execution_mode} candidate_mode={candidate_execution_mode}"
                 ),
                 MAX_FOUNDRY_CHECK_DETAIL_LEN,
             )),
-        },
-    ];
+        });
+    }
+    if baseline_judge_cases > 0 {
+        checks.push(FoundryBundleEvaluationCheck {
+            name: "mandoforge_judge_coverage".to_string(),
+            passed: judge_coverage_passed,
+            detail: Some(truncate_clean_text(
+                &format!(
+                    "baseline_judge_cases={baseline_judge_cases} candidate_judge_cases={candidate_judge_cases}"
+                ),
+                MAX_FOUNDRY_CHECK_DETAIL_LEN,
+            )),
+        });
+    }
+    checks.push(FoundryBundleEvaluationCheck {
+        name: "mandoforge_evolve_proposal_verdict".to_string(),
+        passed,
+        detail: Some(truncate_clean_text(
+            &format!(
+                "proposal_status={} reason={}",
+                proposal.status,
+                proposal.decision_reason.as_deref().unwrap_or("none")
+            ),
+            MAX_FOUNDRY_CHECK_DETAIL_LEN,
+        )),
+    });
 
     let summary = json!({
         "source_system": "mandoforge",
@@ -665,6 +722,10 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         "agent_version_id": candidate.agent_version_id,
         "baseline_eval_run_id": baseline.id,
         "candidate_eval_run_id": candidate.id,
+        "baseline_execution_mode": baseline_execution_mode,
+        "candidate_execution_mode": candidate_execution_mode,
+        "baseline_judge_cases": baseline_judge_cases,
+        "candidate_judge_cases": candidate_judge_cases,
         "proposal_status": proposal.status,
         "min_score": min_score,
         "baseline_score": baseline.score,

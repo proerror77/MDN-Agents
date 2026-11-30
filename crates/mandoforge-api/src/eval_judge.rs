@@ -54,7 +54,8 @@ impl EvalJudgeConfig {
         let timeout_seconds = lookup("MANDOFORGE_EVAL_JUDGE_TIMEOUT_SECONDS")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .filter(|value| *value > 0)
-            .unwrap_or(30);
+            .unwrap_or(30)
+            .min(600);
 
         Ok(Self {
             endpoint,
@@ -94,16 +95,12 @@ impl EvalJudgeClient for ReservedEvalJudgeClient {
 }
 
 #[allow(dead_code)]
-pub(crate) struct HttpEvalJudgeClient {
-    client: reqwest::Client,
-}
+pub(crate) struct HttpEvalJudgeClient;
 
 #[allow(dead_code)]
 impl HttpEvalJudgeClient {
     pub(crate) fn new() -> Result<Self, AppError> {
-        Ok(Self {
-            client: reqwest::Client::builder().build()?,
-        })
+        Ok(Self)
     }
 
     fn grade_url(config: &EvalJudgeConfig) -> String {
@@ -118,12 +115,17 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
         config: &EvalJudgeConfig,
         request: EvalJudgeRequest,
     ) -> Result<EvalJudgeResponse, AppError> {
-        let response = tokio::time::timeout(
-            Duration::from_secs(config.timeout_seconds),
-            self.client
-                .post(Self::grade_url(config))
-                .json(&request)
-                .send(),
+        let grade_url = Self::grade_url(config);
+        let (_, client) = crate::mcp_gateway::build_pinned_http_client_for_allowlist_env(
+            &grade_url,
+            "eval_judge.endpoint",
+            "MANDOFORGE_EVAL_ALLOWED_HOSTS",
+            config.timeout_seconds.min(600),
+        )
+        .await?;
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(config.timeout_seconds.min(600)),
+            client.post(&grade_url).json(&request).send(),
         )
         .await??;
         let status = response.status();
@@ -132,6 +134,16 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
                 "eval judge failed with status {status}"
             )));
         }
-        Ok(response.json::<EvalJudgeResponse>().await?)
+        const MAX_EVAL_JUDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_EVAL_JUDGE_RESPONSE_BYTES {
+                return Err(AppError::bad_request(
+                    "eval judge response body exceeded 4 MiB limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice::<EvalJudgeResponse>(&bytes)?)
     }
 }

@@ -64,6 +64,7 @@ mod enterprise_product_readiness;
 mod enterprise_security_readiness;
 mod error;
 mod eval_judge;
+mod eval_live_replay;
 mod eval_runtime;
 mod execution;
 mod execution_queue;

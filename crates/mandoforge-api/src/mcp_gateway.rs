@@ -521,6 +521,18 @@ pub(crate) fn validate_streamable_http_url_with_lookup<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    validate_http_url_with_allowlist_env_lookup(raw, field, "MANDOFORGE_MCP_ALLOWED_HOSTS", lookup)
+}
+
+pub(crate) fn validate_http_url_with_allowlist_env_lookup<F>(
+    raw: &str,
+    field: &str,
+    allowlist_env: &str,
+    lookup: &F,
+) -> Result<Url, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let url = Url::parse(raw)
         .map_err(|error| AppError::bad_request(format!("invalid {field} URL: {error}")))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -549,17 +561,17 @@ where
         )));
     };
     let target_host = canonical_host(host_str);
-    let allowlist_matched = match lookup("MANDOFORGE_MCP_ALLOWED_HOSTS") {
+    let allowlist_matched = match lookup(allowlist_env) {
         Some(raw_allowlist) => {
             let allowed = parse_csv(&raw_allowlist);
             if allowed.is_empty() {
-                return Err(AppError::forbidden(
-                    "MANDOFORGE_MCP_ALLOWED_HOSTS is set but contains no valid hosts",
-                ));
+                return Err(AppError::forbidden(format!(
+                    "{allowlist_env} is set but contains no valid hosts"
+                )));
             }
             if !host_matches_allowlist(&url, &allowed) {
                 return Err(AppError::forbidden(format!(
-                    "{field} host is not in MANDOFORGE_MCP_ALLOWED_HOSTS"
+                    "{field} host is not in {allowlist_env}"
                 )));
             }
             true
@@ -576,25 +588,27 @@ where
         }
         if requires_explicit_allowlist_ip(ip) && !allowlist_matched {
             return Err(AppError::forbidden(format!(
-                "{field} targets loopback/ULA address without explicit MANDOFORGE_MCP_ALLOWED_HOSTS allowlist entry"
+                "{field} targets loopback/ULA address without explicit {allowlist_env} allowlist entry"
             )));
         }
     } else if is_localhost_domain(&target_host) && !allowlist_matched {
         return Err(AppError::forbidden(format!(
-            "{field} targets localhost without explicit MANDOFORGE_MCP_ALLOWED_HOSTS allowlist entry"
+            "{field} targets localhost without explicit {allowlist_env} allowlist entry"
         )));
     }
     Ok(url)
 }
 
-async fn build_pinned_streamable_http_client(
+pub(crate) async fn build_pinned_http_client_for_allowlist_env(
     raw_url: &str,
     field: &str,
+    allowlist_env: &str,
     timeout_seconds: u64,
 ) -> Result<(Url, reqwest::Client), AppError> {
-    let url =
-        validate_streamable_http_url_with_lookup(raw_url, field, &|key| std::env::var(key).ok())?;
-    let allowlist_configured = std::env::var("MANDOFORGE_MCP_ALLOWED_HOSTS").is_ok();
+    let url = validate_http_url_with_allowlist_env_lookup(raw_url, field, allowlist_env, &|key| {
+        std::env::var(key).ok()
+    })?;
+    let allowlist_configured = std::env::var(allowlist_env).is_ok();
     let port = url
         .port_or_known_default()
         .ok_or_else(|| AppError::bad_request(format!("{field} missing port")))?;
@@ -638,7 +652,7 @@ async fn build_pinned_streamable_http_client(
                 .any(|addr| requires_explicit_allowlist_ip(addr.ip()))
         {
             return Err(AppError::forbidden(format!(
-                "{field} resolved to loopback/ULA address without explicit MANDOFORGE_MCP_ALLOWED_HOSTS allowlist entry"
+                "{field} resolved to loopback/ULA address without explicit {allowlist_env} allowlist entry"
             ))
             .with_known_execution_outcome());
         }
@@ -646,10 +660,24 @@ async fn build_pinned_streamable_http_client(
     }
 
     let client = builder.build().map_err(|error| {
-        AppError::bad_request(format!("failed to construct MCP HTTP client: {error}"))
+        AppError::bad_request(format!("failed to construct HTTP client: {error}"))
             .with_known_execution_outcome()
     })?;
     Ok((url, client))
+}
+
+async fn build_pinned_streamable_http_client(
+    raw_url: &str,
+    field: &str,
+    timeout_seconds: u64,
+) -> Result<(Url, reqwest::Client), AppError> {
+    build_pinned_http_client_for_allowlist_env(
+        raw_url,
+        field,
+        "MANDOFORGE_MCP_ALLOWED_HOSTS",
+        timeout_seconds,
+    )
+    .await
 }
 
 fn validate_nested_scope_pins(

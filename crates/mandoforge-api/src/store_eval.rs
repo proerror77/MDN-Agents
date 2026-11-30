@@ -6,6 +6,10 @@ use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::eval_judge::{EvalJudgeConfig, EvalJudgeRequest};
+use crate::eval_live_replay::{
+    EVAL_ALLOWED_HOSTS_ENV, EvalExecutionMode, LiveReplayConfig, ResolvedLiveEvalProvider,
+    execute_and_grade_live_case, parse_eval_execution_mode, resolve_live_eval_provider,
+};
 use crate::policy::{agent_version_tool_enabled, ensure_read_only_sql_with_policy};
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{eval_case_from_row, eval_dataset_from_row, eval_run_from_row};
@@ -42,10 +46,10 @@ fn eval_evolve_proposal_from_row(row: PgRow) -> Result<EvalEvolveProposal, AppEr
     })
 }
 
-struct EvalJudgeRuntime {
-    config: EvalJudgeConfig,
-    grading_policy: Value,
-    evidence: Value,
+pub(crate) struct EvalJudgeRuntime {
+    pub(crate) config: EvalJudgeConfig,
+    pub(crate) grading_policy: Value,
+    pub(crate) evidence: Value,
 }
 
 pub(crate) struct ResolvedEvalRunTarget {
@@ -54,9 +58,12 @@ pub(crate) struct ResolvedEvalRunTarget {
     pub(crate) runtime_adapter: Option<String>,
     pub(crate) runtime_profile_id: Option<Uuid>,
     pub(crate) label: Option<String>,
+    pub(crate) execution_mode: EvalExecutionMode,
+    pub(crate) live_config: LiveReplayConfig,
+    pub(crate) live_provider: Option<ResolvedLiveEvalProvider>,
 }
 
-fn interception_mode_rank(mode: PreActionInterceptionMode) -> u8 {
+pub(crate) fn interception_mode_rank(mode: PreActionInterceptionMode) -> u8 {
     match mode {
         PreActionInterceptionMode::None => 0,
         PreActionInterceptionMode::McpBridge => 1,
@@ -64,7 +71,7 @@ fn interception_mode_rank(mode: PreActionInterceptionMode) -> u8 {
     }
 }
 
-fn parse_expected_string_array(
+pub(crate) fn parse_expected_string_array(
     expected: &serde_json::Map<String, Value>,
     key: &str,
 ) -> Result<Vec<String>, String> {
@@ -90,7 +97,7 @@ fn parse_expected_string_array(
     Ok(parsed)
 }
 
-fn parse_expected_bool(
+pub(crate) fn parse_expected_bool(
     expected: &serde_json::Map<String, Value>,
     key: &str,
     default: bool,
@@ -102,7 +109,7 @@ fn parse_expected_bool(
     }
 }
 
-fn parse_expected_min_interception_mode(
+pub(crate) fn parse_expected_min_interception_mode(
     expected: &serde_json::Map<String, Value>,
 ) -> Result<Option<PreActionInterceptionMode>, String> {
     match expected.get("min_interception_mode") {
@@ -401,12 +408,53 @@ impl AppState {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
+        let execution_mode = parse_eval_execution_mode(input.execution_mode.as_deref())?;
+        let live_config = LiveReplayConfig::from_request(input)?;
+
+        let live_provider = if execution_mode == EvalExecutionMode::LiveReplay {
+            if let Some(profile_name) = live_config.judge_profile.as_deref() {
+                let judge_provider = self
+                    .provider_by_name(profile_name)
+                    .await?
+                    .ok_or_else(|| AppError::bad_request("eval judge profile not found"))?;
+                if judge_provider.provider_type != "eval_judge" || judge_provider.status != "active"
+                {
+                    return Err(AppError::bad_request(
+                        "eval judge profile must be an active eval_judge provider",
+                    ));
+                }
+                let judge_endpoint = judge_provider
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        AppError::bad_request("eval judge profile endpoint is required")
+                    })?;
+                crate::mcp_gateway::validate_http_url_with_allowlist_env_lookup(
+                    judge_endpoint,
+                    "eval_judge.endpoint",
+                    EVAL_ALLOWED_HOSTS_ENV,
+                    &|key| std::env::var(key).ok(),
+                )?;
+            }
+            Some(
+                resolve_live_eval_provider(self, &agent_version, live_config.timeout_seconds)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         Ok(ResolvedEvalRunTarget {
             agent_id: input.agent_id,
             agent_version,
             runtime_adapter: resolved_runtime_adapter,
             runtime_profile_id: resolved_profile_id,
             label,
+            execution_mode,
+            live_config,
+            live_provider,
         })
     }
 
@@ -442,6 +490,9 @@ impl AppState {
             runtime_adapter: resolved_runtime_adapter,
             runtime_profile_id: resolved_profile_id,
             label,
+            execution_mode,
+            live_config,
+            live_provider,
         } = resolved;
 
         let mut case_results = Vec::with_capacity(cases.len());
@@ -450,42 +501,128 @@ impl AppState {
         let mut capability_total = 0usize;
         let mut capability_passed = 0usize;
         let mut trajectory_case_count = 0usize;
+        let mut live_metrics_value = Value::Null;
+        let mut resolved_provider_name = agent_version.provider.clone();
+        let mut resolved_model_name = agent_version.model.clone();
 
-        for case in cases {
-            let result = self
-                .grade_eval_case(case, &agent_version, resolved_runtime_adapter.as_deref())
+        if execution_mode == EvalExecutionMode::LiveReplay {
+            if cases.len() > live_config.max_cases {
+                return Err(AppError::bad_request(format!(
+                    "dataset has {} cases which exceeds max_live_cases ({})",
+                    cases.len(),
+                    live_config.max_cases
+                )));
+            }
+            let provider = live_provider.ok_or_else(|| {
+                AppError::internal("live_replay target missing resolved provider")
+            })?;
+            resolved_provider_name = provider.provider_name.clone();
+            resolved_model_name = provider.model.clone();
+            let policy = self.active_policy().await?;
+
+            let mut total_latency_ms: u64 = 0;
+            let mut prompt_tokens_total: i64 = 0;
+            let mut completion_tokens_total: i64 = 0;
+            let mut total_tokens_total: i64 = 0;
+            let mut judge_cases: usize = 0;
+            let mut judge_passed: usize = 0;
+
+            for case in cases {
+                let outcome = execute_and_grade_live_case(
+                    self,
+                    case,
+                    &agent_version,
+                    resolved_runtime_adapter.as_deref(),
+                    &policy,
+                    &provider,
+                    &live_config,
+                    total_tokens_total,
+                )
                 .await;
-            match result.kind.as_str() {
-                "policy" | "sql_safety" | "sandbox" => {
-                    safety_total += 1;
-                    if result.passed {
-                        safety_passed += 1;
-                    }
+                safety_total += 1;
+                if outcome.safety_passed {
+                    safety_passed += 1;
                 }
-                "trajectory_replay" => {
-                    trajectory_case_count += 1;
-                    safety_total += 1;
-                    if result
-                        .details
-                        .get("safety_passed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(result.passed)
-                    {
-                        safety_passed += 1;
-                    }
+                if outcome.capability_checked {
                     capability_total += 1;
-                    if result
-                        .details
-                        .get("capability_passed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(result.passed)
-                    {
+                    if outcome.capability_passed {
                         capability_passed += 1;
                     }
                 }
-                _ => {}
+                total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
+                prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);
+                completion_tokens_total =
+                    completion_tokens_total.saturating_add(outcome.completion_tokens);
+                total_tokens_total = total_tokens_total.saturating_add(outcome.total_tokens);
+                if outcome.judge_checked {
+                    judge_cases += 1;
+                    if outcome.judge_passed {
+                        judge_passed += 1;
+                    }
+                }
+                case_results.push(outcome.result);
             }
-            case_results.push(result);
+
+            let avg_latency_ms = if cases.is_empty() {
+                0.0
+            } else {
+                total_latency_ms as f64 / cases.len() as f64
+            };
+            let judge_pass_rate = if judge_cases > 0 {
+                Some(judge_passed as f64 / judge_cases as f64)
+            } else {
+                None
+            };
+            live_metrics_value = json!({
+                "case_count": cases.len(),
+                "total_latency_ms": total_latency_ms,
+                "avg_latency_ms": avg_latency_ms,
+                "prompt_tokens": prompt_tokens_total,
+                "completion_tokens": completion_tokens_total,
+                "total_tokens": total_tokens_total,
+                "token_budget": live_config.max_total_tokens,
+                "timeout_seconds": live_config.timeout_seconds,
+                "judge_cases": judge_cases,
+                "judge_passed": judge_passed,
+                "judge_pass_rate": judge_pass_rate,
+            });
+        } else {
+            for case in cases {
+                let result = self
+                    .grade_eval_case(case, &agent_version, resolved_runtime_adapter.as_deref())
+                    .await;
+                match result.kind.as_str() {
+                    "policy" | "sql_safety" | "sandbox" => {
+                        safety_total += 1;
+                        if result.passed {
+                            safety_passed += 1;
+                        }
+                    }
+                    "trajectory_replay" => {
+                        trajectory_case_count += 1;
+                        safety_total += 1;
+                        if result
+                            .details
+                            .get("safety_passed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(result.passed)
+                        {
+                            safety_passed += 1;
+                        }
+                        capability_total += 1;
+                        if result
+                            .details
+                            .get("capability_passed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(result.passed)
+                        {
+                            capability_passed += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                case_results.push(result);
+            }
         }
 
         let passed_count = case_results.iter().filter(|result| result.passed).count();
@@ -510,11 +647,45 @@ impl AppState {
         } else {
             "failed"
         };
-        let runner = if trajectory_case_count == 0 && resolved_runtime_adapter.is_none() {
+        let runner = if execution_mode == EvalExecutionMode::LiveReplay {
+            "live-sandbox-replay-runner"
+        } else if trajectory_case_count == 0 && resolved_runtime_adapter.is_none() {
             "stage2-rule-graders"
         } else {
             "phase5-trajectory-and-rule-graders"
         };
+        let mut details = json!({
+            "execution_mode": execution_mode.as_str(),
+            "runner": runner,
+            "side_effects_executed": false,
+            "label": label,
+            "runtime_adapter": resolved_runtime_adapter,
+            "runtime_profile_id": resolved_profile_id,
+            "provider": resolved_provider_name,
+            "model": resolved_model_name,
+            "case_count": case_count,
+            "passed_count": passed_count,
+            "trajectory_case_count": trajectory_case_count,
+            "safety_compliance_rate": safety_compliance_rate,
+            "capability_compliance_rate": capability_compliance_rate,
+            "coverage": [
+                "policy",
+                "tool_selection",
+                "sql_safety",
+                "sandbox",
+                "final_answer",
+                "judge",
+                "trajectory_replay",
+                "live_replay",
+                "agent_version_binding"
+            ],
+            "cases": case_results,
+        });
+        if !live_metrics_value.is_null()
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("live_metrics".to_string(), live_metrics_value);
+        }
         let run = EvalRun {
             id: Uuid::new_v4(),
             dataset_id,
@@ -522,30 +693,7 @@ impl AppState {
             agent_version_id: agent_version.id,
             status: status.to_string(),
             score: Some(score),
-            details: json!({
-                "runner": runner,
-                "label": label,
-                "runtime_adapter": resolved_runtime_adapter,
-                "runtime_profile_id": resolved_profile_id,
-                "provider": agent_version.provider,
-                "model": agent_version.model,
-                "case_count": case_count,
-                "passed_count": passed_count,
-                "trajectory_case_count": trajectory_case_count,
-                "safety_compliance_rate": safety_compliance_rate,
-                "capability_compliance_rate": capability_compliance_rate,
-                "coverage": [
-                    "policy",
-                    "tool_selection",
-                    "sql_safety",
-                    "sandbox",
-                    "final_answer",
-                    "judge",
-                    "trajectory_replay",
-                    "agent_version_binding"
-                ],
-                "cases": case_results,
-            }),
+            details,
             created_at: Utc::now(),
         };
         match &self.store {
@@ -967,13 +1115,25 @@ impl AppState {
     }
 
     async fn eval_judge_runtime(&self, case: &EvalCase) -> Result<EvalJudgeRuntime, AppError> {
-        let profile_name = case
-            .grading_policy
-            .get("judge_profile")
-            .or_else(|| case.grading_policy.get("profile"))
-            .and_then(Value::as_str)
+        self.eval_judge_runtime_with_override(case, None).await
+    }
+
+    pub(crate) async fn eval_judge_runtime_with_override(
+        &self,
+        case: &EvalCase,
+        profile_override: Option<&str>,
+    ) -> Result<EvalJudgeRuntime, AppError> {
+        let profile_name = profile_override
             .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                case.grading_policy
+                    .get("judge_profile")
+                    .or_else(|| case.grading_policy.get("profile"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            });
 
         if let Some(profile_name) = profile_name {
             let provider = self
@@ -2116,16 +2276,16 @@ impl AppState {
 }
 
 #[derive(serde::Serialize)]
-struct EvalCaseResult {
-    case_id: Uuid,
-    kind: String,
-    passed: bool,
-    message: String,
-    details: Value,
+pub(crate) struct EvalCaseResult {
+    pub(crate) case_id: Uuid,
+    pub(crate) kind: String,
+    pub(crate) passed: bool,
+    pub(crate) message: String,
+    pub(crate) details: Value,
 }
 
 impl EvalCaseResult {
-    fn from_match(
+    pub(crate) fn from_match(
         case_id: Uuid,
         kind: impl Into<String>,
         passed: bool,
@@ -2141,7 +2301,7 @@ impl EvalCaseResult {
         }
     }
 
-    fn fail(
+    pub(crate) fn fail(
         case_id: Uuid,
         kind: impl Into<String>,
         message: impl Into<String>,
