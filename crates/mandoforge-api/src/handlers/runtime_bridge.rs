@@ -379,7 +379,7 @@ pub(crate) async fn scoped_bridge_tools_for_session_grant(
     task_grant: &TaskGrant,
 ) -> Result<Vec<Value>, AppError> {
     let agent_version = state.agent_version_for_session(session_id).await?;
-    let policy = state.policy_for_session(session_id).await;
+    let policy = state.policy_for_session(session_id).await?;
 
     let mut tools = vec![json!({
         "name": "forge_context_read",

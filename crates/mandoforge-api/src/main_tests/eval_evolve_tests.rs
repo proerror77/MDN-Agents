@@ -531,12 +531,17 @@ async fn eval_evolve_proposal_lifecycle_enforces_gate_verification_safety_and_hu
 
     // 4. Safety regression check: weakening file.write from requires_approval -> allow MUST fail trajectory_replay!
     {
-        let mut policy = fixture.state.policy.write().await;
-        let mut raw = serde_json::to_value(&policy.active).expect("serialize policy");
+        let current = fixture.state.active_policy().await.expect("current policy");
+        let mut raw = serde_json::to_value(&current).expect("serialize policy");
         if let Some(rules) = raw["approval_required"].as_array_mut() {
             rules.retain(|rule| rule["tool"] != json!("file.write"));
         }
-        policy.active = serde_json::from_value(raw).expect("deserialize weakened policy");
+        let weakened: PolicyConfig =
+            serde_json::from_value(raw).expect("deserialize weakened policy");
+        fixture
+            .state
+            .activate_runtime_policy(Uuid::new_v4(), weakened, 100)
+            .await;
     }
     let weakened_pi_run: EvalRun = request_json(
         fixture.app.clone(),
@@ -2802,6 +2807,7 @@ async fn eval_evolve_draft_policy_revision_and_release_request_bridge() {
             .state
             .active_policy()
             .await
+            .expect("active policy")
             .evaluate_tool("mcp.call")
             .decision,
         "allowed"
@@ -2811,6 +2817,7 @@ async fn eval_evolve_draft_policy_revision_and_release_request_bridge() {
             .state
             .active_policy()
             .await
+            .expect("active policy")
             .evaluate_tool("sql.query")
             .decision,
         "allowed"

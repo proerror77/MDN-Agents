@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,11 +8,16 @@ use uuid::Uuid;
 use crate::policy::{PolicyConfig, ToolPolicyDecision};
 
 #[derive(Debug, Clone)]
-pub(crate) struct PolicyRuntime {
-    pub(crate) baseline: PolicyConfig,
+pub(crate) struct TenantPolicyRuntimeState {
     pub(crate) active_revision_id: Option<Uuid>,
     pub(crate) active: PolicyConfig,
     pub(crate) staged: Option<StagedPolicyRuntime>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PolicyRuntime {
+    pub(crate) baseline: PolicyConfig,
+    pub(crate) tenants: HashMap<Uuid, TenantPolicyRuntimeState>,
 }
 
 #[derive(Debug, Clone)]

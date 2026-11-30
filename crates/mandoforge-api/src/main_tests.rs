@@ -74,6 +74,8 @@ mod finance_controller_tests;
 mod github_security_tests;
 #[path = "main_tests/migration_tests.rs"]
 mod migration_tests;
+#[path = "main_tests/policy_runtime_tests.rs"]
+mod policy_runtime_tests;
 
 #[path = "main_tests/observability_controller_tests.rs"]
 mod observability_controller_tests;
@@ -23160,6 +23162,7 @@ async fn staged_policy_rollout_selects_candidate_by_session_bucket() {
         state
             .policy_for_session(candidate_session)
             .await
+            .expect("candidate policy")
             .evaluate_tool("http.request")
             .decision,
         "allowed"
@@ -23168,6 +23171,7 @@ async fn staged_policy_rollout_selects_candidate_by_session_bucket() {
         state
             .policy_for_session(baseline_session)
             .await
+            .expect("baseline policy")
             .evaluate_tool("http.request")
             .decision,
         "requires_approval"

@@ -408,7 +408,8 @@ pub(crate) use types::policy::{
     PolicyRevisionGateRequest, PolicyRollbackResult, PolicyRolloutControllerBinding,
     PolicyRolloutOrchestrationReadiness, PolicyRolloutOrchestrationValidationRun, PolicyRuntime,
     PolicyRuntimeStatus, PolicyScheduledRolloutRun, PolicyScheduledRolloutScanDetail,
-    PolicyTestResult, SimulatePolicy, StagedPolicyRuntime, TestPolicyRequest,
+    PolicyTestResult, SimulatePolicy, StagedPolicyRuntime, TenantPolicyRuntimeState,
+    TestPolicyRequest,
 };
 pub(crate) use types::provider::{
     CreateProviderAccess, CreateProviderRecord, DecideProviderStatusApproval, ProviderAccess,
