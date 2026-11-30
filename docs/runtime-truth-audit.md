@@ -8,15 +8,21 @@ inside MandoForge today, and what core runtime work remains.
 
 MandoForge is the Agent OS managed runtime. It owns sessions, events, tool
 routing, policy, approvals, audit, artifacts, threads, resume cursors,
-streaming, and worker leases.
+streaming, worker leases, eval/evolve governance, and release approval gates.
 
-Codex CLI, Claude Code CLI, Codex App Server, and future hosted runtimes are
-runtime adapters called and supervised by MandoForge. They are not the Agent OS
-itself.
+Codex CLI, Claude Code CLI, Codex App Server, Pi (`pi`), and future
+hosted runtimes are runtime adapters called and supervised by MandoForge via
+the unified `RuntimeAdapter` contract and Scoped MCP/Tool Governance Bridge.
+They are not the Agent OS itself.
 
 Manager Agents are managed agents running on MandoForge. They coordinate
-WorkItems, Assignments, Reviews, escalations, and child threads. They do not own
-a second execution stack.
+WorkItems, Assignments, Reviews, escalations, delegated runtime runs, and child
+threads. They do not own a second execution stack.
+
+The legacy built-in Ontology engine / Builder / OSDK stack has been removed
+(`db/migrations/0084_drop_legacy_ontology_engine.sql`); semantic context stays
+scoped to external semantic objects, links, and context packets layered on top
+of the managed runtime.
 
 ## Implemented Runtime Facts
 
@@ -24,14 +30,20 @@ a second execution stack.
 | --- | --- | --- |
 | Durable session input | `POST /api/sessions/:id/events` persists incoming session events and wakes the session loop. | Session-event tests cover `user.message`, `user.custom_tool_result`, and session goal events driving loop jobs. |
 | Session-loop cursor | Session-loop jobs store `pending_event_seq_start`, `pending_event_seq_end`, and `processed_event_seq`. Workers process explicit event windows and advance the high-water mark on completion. | `db/migrations/0041_session_loop_event_cursor.sql` and `store_session_loop_jobs.rs`. |
+| Unified `RuntimeAdapter` & capability catalog | `RuntimeAdapterRegistry` exposes adapter contracts (`codex_cli`, `claude_code`, `codex_app_server`, `pi`) and `GET /api/runtime-adapters` readback for capability-gated delegation, pre-action interception, active cancel, and native resume. | `runtime_adapter.rs`, `runtime_adapter_contract_tests.rs`, `pi_runtime_conformance_tests.rs`, and `agent_manager_delegation_tests.rs`. |
+| Scoped MCP/Tool Governance Bridge | External harnesses receive scoped, short-lived, single-attempt bridge tokens (`runtime_bridge_tokens`) and route side-effecting tool calls and subgrants through `/api/runtime-bridge/*` (`runtime_delegated_actions`) with idempotency, policy/approval enforcement, and zero-split-brain Postgres delegated wakeup guards. | `db/migrations/0085_runtime_bridge_and_delegation_actions.sql`, `handlers/runtime_bridge.rs`, `store_runtime_bridge.rs`, and `runtime_bridge_tests.rs`. |
+| Dual-backend Pi conformance | Pi (`pi`) runs through the same `RuntimeAdapter` trait, normalized event taxonomy, MCP governance bridge, approval resume, and active cancel contract as Codex/Claude adapters. | `pi_runtime_conformance_tests.rs` and `runtime_adapter.rs`. |
+| Agent Manager delegation readback & active cancel | `GET /api/workflow-runs/{id}`, `GET /api/workflow-runs/{id}/delegation`, and Web UI surfaces expose live delegation status, bridge token/action ledger, runtime adapter/cursor readback, and active cancel (`POST /api/workflow-runs/{id}/cancel`) backed by durable state and adapter cancellation. | `db/migrations/0083_runtime_adapter_delegation_state.sql`, `agent_manager_delegation_tests.rs`, and `web-ui/src/views/workflows.rs`. |
 | Runtime adapter event ingest | CLI JSONL or stream output is preserved as `runtime_adapter.event` session events with sensitive fields redacted. | `record_runtime_adapter_events` in `execution.rs`. |
-| Normalized runtime turn metadata | Codex CLI and Claude Code CLI output is mapped into `runtime.turn.started`, `runtime.item`, `runtime.tool_call`, `runtime.usage`, `runtime.final`, and `runtime.turn.completed`. Final messages are stored as artifacts. | `record_runtime_adapter_turn_metadata`, tests for `codex_cli` / `claude_code`, and `scripts/verify-runtime-adapter-turn-metadata.sh`. |
+| Normalized runtime turn metadata | Codex CLI, Claude Code CLI, and Pi (`pi`) output is mapped into `runtime.turn.started`, `runtime.item`, `runtime.tool_call`, `runtime.usage`, `runtime.final`, and `runtime.turn.completed`. Final messages are stored as artifacts. | `record_runtime_adapter_turn_metadata`, tests for `codex_cli` / `claude_code` / `pi`, and `scripts/verify-runtime-adapter-turn-metadata.sh`. |
 | Runtime adapter audit summary | Completed `agent_cli.exec` adapter runs write `tool.completed` audit rows with profile, runtime type, runner, adapter-event count, normalized-turn count, and final-artifact count. | `execute_approved_agent_cli` / Remote Computer agent CLI audit details and `scripts/verify-runtime-adapter-turn-metadata.sh`. |
-| Codex App Server taxonomy | App Server turn create, poll, and finalize paths emit the same normalized runtime event family with thread and turn lineage. | Codex App Server runtime recording paths in `execution.rs` and app-server tests. |
-| Approval and tool-result loopback | Approval decisions and queued execution completion write durable events and enqueue session-loop continuation. | Approval, execution job, and session-loop tests. |
-| Streaming replay and reconnect | `/api/sessions/:id/stream` supports `?after_seq=`, `Last-Event-ID`, SSE event ids, replay, and live push for newly appended events. | `stream_events`, `stream_after_seq`, and session stream tests. |
+| Codex App Server taxonomy | App Server turn create, poll, and finalize paths emit the same normalized runtime event family with thread and turn lineage. | Codex App Server runtime recording paths in `execution.rs` and `codex_app_server_tests.rs`. |
+| Approval and tool-result loopback | Approval decisions and queued execution completion write durable events and enqueue session-loop continuation (guarded against delegated split-brain wakeups). | Approval, execution job, session-loop, and `runtime_bridge_tests.rs` suites. |
+| Streaming replay and reconnect | `/api/sessions/:id/stream` supports `?after_seq=`, `Last-Event-ID`, SSE event ids, replay, and live push for newly appended events. | `stream_events`, `stream_after_seq`, and `postgres_event_stream_tests.rs`. |
 | Environment worker binding | Workers can bind session-loop and execution-job claim/run paths to an Environment id or worker pool/queue. | `WORKER_ENVIRONMENT_ID`, `WORKER_POOL`, `WORKER_QUEUE`, and worker binding route guards. |
-| Restart/resume core drill | A local Postgres-backed gate enqueues a managed session event, restarts the API, drains the queued session-loop and execution jobs with a restarted worker, verifies processed cursor advancement, thread lineage, approval/execution loopback, stale-worker rejection, and runtime adapter final-message evidence. | `scripts/managed-session-restart-resume-core-gate.sh`. |
+| AIP Evolve trajectory eval & compare matrix | Real workflow trajectories can be captured into `trajectory_replay` eval cases (`POST /api/eval/datasets/{id}/cases/from-workflow-run`), evaluated across frozen case snapshots for multi-harness comparison (`POST /api/eval/datasets/{id}/compare`), and tracked as gate-verified `eval_evolve_proposals` (`draft` / `verified` / `rejected_by_gate` / `rejected`). | `db/migrations/0086_eval_evolve_proposals.sql`, `eval_runtime.rs`, `handlers/eval.rs`, `store_eval.rs`, and `eval_evolve_tests.rs`. |
+| Approval-gated Evolve governance bridge | Evolve proposals can atomically materialize strictly tightening-only `draft` `PolicyRevision` rows (`POST /api/eval/evolve-proposals/{id}/draft-policy-revision`) and, once `verified`, create `pending_approval` `AgentRelease` requests (`POST /api/eval/evolve-proposals/{id}/request-release`) with `auto_approve=false` and four-eyes release approval; neither auto-activates policy nor auto-promotes releases. | `db/migrations/0087_eval_evolve_proposal_links.sql`, `policy.rs`, `handlers/eval.rs`, `store_eval.rs`, and `eval_evolve_tests.rs`. |
+| Live Postgres 17 CI & restart/resume core drill | GitHub Actions runs live Postgres 17 integration tests (`--ignored`) including migrations, RLS isolation, delegated wakeup guard SQL trigger, and Evolve persistence. A local Postgres-backed gate also verifies API/worker restart-resume cursor advancement, thread lineage, stale-worker rejection, and runtime adapter final-message evidence. | `.github/workflows/ci.yml` (`postgres` / `Postgres tests`), `migration_tests.rs`, `eval_evolve_tests.rs`, and `scripts/managed-session-restart-resume-core-gate.sh`. |
 
 ## Task Execution Flow
 
@@ -65,15 +77,17 @@ concurrency, queue fairness, and finite-batch outcomes share one implementation.
   payloads are not fetched into every context-building pass. Execution records and workflow
   reconciliation are scoped to the exact session, including child sessions.
 - The task page submits the existing `/api/workflow-runs` contract and shows
-  progress, session results, child-session artifacts, and relevant approvals.
-  Operators receive a visible, published capability catalog; full workflow
-  configuration and management remain admin-only. Starting a run also checks
-  access to its default agent. This is a read-catalog projection, not a new
-  workflow or authorization service.
+  progress, delegation/runtime adapter readback, session results, child-session
+  artifacts, and relevant approvals. Operators receive a visible, published
+  capability catalog; full workflow configuration, eval/evolve governance, and
+  management remain admin-only. Starting a run also checks access to its default
+  agent. This is a read-catalog projection, not a new workflow or authorization
+  service.
 
-These are implementation boundaries. Local mock-provider and Postgres tests
-establish their tested behavior; target-specific production readiness still
-requires deployment and runtime evidence.
+These are implementation boundaries. Local mock-provider and Postgres 17 CI
+tests establish their tested behavior; target-specific production readiness
+still requires deployment and runtime evidence per
+`docs/enterprise-product-completion-contract.md`.
 
 ## Important Gaps
 
@@ -86,14 +100,22 @@ requires deployment and runtime evidence.
   `MANDOFORGE_EXECUTION_WORKER=queue` and external workers.
 - Codex App Server uses the normalized taxonomy, but richer native payload
   support can still be added as that adapter surface grows.
-- Any specific deployment readiness claim still needs the same restart/resume
-  evidence against that target, not only the local core drill.
+- Trajectory replay evals today grade deterministic policy, approval,
+  capability, answer-evidence, and `outcome_unknown` invariants against
+  captured workflow trajectories; live online LLM-re-executed A/B harness
+  replay against isolated staging sandboxes remains future work.
+- Any specific deployment readiness claim still needs live target-environment
+  restart/resume, TLS/OIDC, durable storage, and controller evidence against
+  that deployment target, not only CI or local core drills.
 
 ## Next Core Work
 
 1. Keep runtime correctness stable: session event log, cursor, queue worker,
-   adapter taxonomy, approval/tool-result loopback, streaming, and audit.
-2. Move productization upward into WorkItem, Project, Assignment, Review,
-   Agent Teammate, Squad, Activity Feed, and Manager Agent records.
-3. Add semantic objects and context packets on top of the runtime, not inside a
-   separate orchestration stack.
+   `RuntimeAdapter` / MCP governance bridge, approval/tool-result loopback,
+   streaming, and audit.
+2. Expand Evolve & release governance toward automated staging-sandbox replay
+   and richer rollout telemetry while keeping policy activation and production
+   release promotion strictly approval-gated.
+3. Continue moving productization upward into WorkItem, Project, Assignment,
+   Review, Agent Teammate, Squad, Activity Feed, and Manager Agent workflows on
+   top of the single managed runtime.

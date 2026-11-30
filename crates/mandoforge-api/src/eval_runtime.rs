@@ -615,3 +615,68 @@ pub(crate) fn synthesize_evolve_proposed_changes(baseline: &EvalRun) -> Vec<Valu
     }
     changes
 }
+
+fn is_valid_evolve_policy_tool_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.contains("..")
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && !value.eq_ignore_ascii_case("approval.request")
+        && !value.eq_ignore_ascii_case("complete_task")
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'/')
+        })
+        && redact_bridge_secret_fragments(value) == value
+}
+
+pub(crate) fn extract_evolve_policy_tightening_tools(
+    proposed_changes: &Value,
+) -> (Vec<String>, Vec<String>) {
+    let mut approval_tools = std::collections::BTreeSet::new();
+    let mut forbidden_tools = std::collections::BTreeSet::new();
+    let Some(items) = proposed_changes.as_array() else {
+        return (Vec::new(), Vec::new());
+    };
+    for item in items {
+        let Some(kind) = item.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        let target = match kind {
+            "tighten_approval_policy" => &mut approval_tools,
+            "enforce_forbidden_tool_policy" => &mut forbidden_tools,
+            _ => continue,
+        };
+        if let Some(tools) = item.get("tools").and_then(Value::as_array) {
+            for tool in tools.iter().filter_map(Value::as_str) {
+                let trimmed = tool.trim();
+                if is_valid_evolve_policy_tool_name(trimmed) {
+                    target.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+    (
+        approval_tools.into_iter().collect(),
+        forbidden_tools.into_iter().collect(),
+    )
+}
+
+pub(crate) fn normalize_evolve_release_environment(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 64
+        || !normalized
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(AppError::bad_request(
+            "release environment must be 1-64 ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    Ok(normalized)
+}

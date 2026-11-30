@@ -43,6 +43,12 @@ pub(crate) struct ToolPolicyDecision {
     pub(crate) reason: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PolicyTighteningSummary {
+    pub(crate) applied_approval_tools: Vec<String>,
+    pub(crate) applied_blocked_tools: Vec<String>,
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
@@ -205,6 +211,75 @@ impl PolicyConfig {
         }
 
         self.evaluate_tool_with_args(name, args)
+    }
+
+    /// Returns a strictly tighter copy of `self`:
+    /// - `forbidden_tools` are added to `blocked_tools` and stripped from `approval_required` and
+    ///   `allowed_tools`.
+    /// - `approval_tools` are added to `approval_required` only when currently allowed (present in
+    ///   `allowed_tools` and neither blocked nor already approval-gated), so default-denied or
+    ///   blocked tools are never weakened into `requires_approval`.
+    pub(crate) fn tighten_for_evolve(
+        &self,
+        approval_tools: &[String],
+        forbidden_tools: &[String],
+    ) -> (Self, PolicyTighteningSummary) {
+        let mut next = self.clone();
+        let mut summary = PolicyTighteningSummary::default();
+
+        for raw in forbidden_tools {
+            let tool = raw.trim();
+            if tool.is_empty() {
+                continue;
+            }
+            let was_blocked = next.blocked_tools.iter().any(|existing| existing == tool);
+            let removed_from_approval = next.approval_required.iter().any(|rule| rule.tool == tool);
+            let removed_from_allowed = next
+                .allowed_tools
+                .values()
+                .any(|tools| tools.iter().any(|existing| existing == tool));
+            if !was_blocked {
+                next.blocked_tools.push(tool.to_string());
+            }
+            next.approval_required.retain(|rule| rule.tool != tool);
+            for tools in next.allowed_tools.values_mut() {
+                tools.retain(|existing| existing != tool);
+            }
+            if !was_blocked || removed_from_approval || removed_from_allowed {
+                summary.applied_blocked_tools.push(tool.to_string());
+            }
+        }
+
+        for raw in approval_tools {
+            let tool = raw.trim();
+            if tool.is_empty() {
+                continue;
+            }
+            if next.blocked_tools.iter().any(|existing| existing == tool) {
+                continue;
+            }
+            if next.approval_required.iter().any(|rule| rule.tool == tool) {
+                continue;
+            }
+            let currently_allowed = next
+                .allowed_tools
+                .values()
+                .any(|tools| tools.iter().any(|existing| existing == tool));
+            if !currently_allowed {
+                continue;
+            }
+            let risk = match tool_risk_level(tool) {
+                "medium" => "medium",
+                _ => "high",
+            };
+            next.approval_required.push(ApprovalRequiredRule {
+                tool: tool.to_string(),
+                risk: risk.to_string(),
+            });
+            summary.applied_approval_tools.push(tool.to_string());
+        }
+
+        (next, summary)
     }
 }
 

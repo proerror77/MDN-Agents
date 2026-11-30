@@ -133,6 +133,8 @@ pub(crate) struct EvalEvolveProposal {
     pub(crate) created_by: String,
     pub(crate) decided_by: Option<String>,
     pub(crate) decision_reason: Option<String>,
+    pub(crate) policy_revision_id: Option<Uuid>,
+    pub(crate) release_request_id: Option<Uuid>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
 }
@@ -157,6 +159,49 @@ pub(crate) struct VerifyEvalEvolveProposal {
 pub(crate) struct RejectEvalEvolveProposal {
     #[serde(default)]
     pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DraftPolicyRevisionFromEvolveProposal {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalEvolvePolicyRevisionDraft {
+    pub(crate) proposal: EvalEvolveProposal,
+    pub(crate) policy_revision: crate::PolicyRevision,
+    pub(crate) applied_approval_tools: Vec<String>,
+    pub(crate) applied_blocked_tools: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RequestReleaseFromEvolveProposal {
+    #[serde(default = "crate::default_release_environment")]
+    pub(crate) environment: String,
+    #[serde(default)]
+    pub(crate) min_score: Option<f64>,
+    #[serde(default)]
+    pub(crate) approver_subject: Option<String>,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
+
+impl Default for RequestReleaseFromEvolveProposal {
+    fn default() -> Self {
+        Self {
+            environment: crate::default_release_environment(),
+            min_score: None,
+            approver_subject: None,
+            reason: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalEvolveReleaseRequest {
+    pub(crate) proposal: EvalEvolveProposal,
+    pub(crate) release: crate::AgentRelease,
 }
 
 #[derive(Debug, Deserialize)]

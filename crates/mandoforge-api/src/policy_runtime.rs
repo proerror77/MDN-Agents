@@ -10,6 +10,7 @@ use crate::{
 
 pub(crate) fn runtime_policy(policy: PolicyConfig) -> Arc<RwLock<PolicyRuntime>> {
     Arc::new(RwLock::new(PolicyRuntime {
+        baseline: policy.clone(),
         active_revision_id: None,
         active: policy,
         staged: None,
@@ -21,6 +22,10 @@ fn session_rollout_bucket(session_id: Uuid) -> u8 {
 }
 
 impl AppState {
+    pub(crate) async fn baseline_policy(&self) -> PolicyConfig {
+        self.policy.read().await.baseline.clone()
+    }
+
     pub(crate) async fn active_policy(&self) -> PolicyConfig {
         self.policy.read().await.active.clone()
     }

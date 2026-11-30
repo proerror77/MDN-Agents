@@ -7,6 +7,7 @@ use crate::policy::{PolicyConfig, ToolPolicyDecision};
 
 #[derive(Debug, Clone)]
 pub(crate) struct PolicyRuntime {
+    pub(crate) baseline: PolicyConfig,
     pub(crate) active_revision_id: Option<Uuid>,
     pub(crate) active: PolicyConfig,
     pub(crate) staged: Option<StagedPolicyRuntime>,
