@@ -467,6 +467,7 @@ pub(crate) fn tenant_isolation_tracked_tables() -> Vec<&'static str> {
         "usage_rollups",
         "agent_releases",
         "policy_revisions",
+        "tenant_policy_runtime_state",
         "approval_groups",
         "approval_escalation_rules",
         "cost_alert_routes",

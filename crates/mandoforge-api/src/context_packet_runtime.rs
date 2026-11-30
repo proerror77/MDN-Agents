@@ -100,7 +100,7 @@ pub(crate) async fn build_context_packet_for_task_grant(
             .unwrap_or(base_semantic_scopes)
     };
     let events = state.list_events(session_id).await?;
-    let policy = state.policy_for_session(session_id).await;
+    let policy = state.policy_for_session(session_id).await?;
     let (effective_runtime_profile_id, runtime_profile_source, runtime_profile_lookup) =
         resolve_context_packet_runtime_profile(
             state,
@@ -1977,7 +1977,7 @@ impl ToolExecutor for SqlQueryTool {
             .get("sql")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let policy = state.policy_for_session(input.session_id).await;
+        let policy = state.policy_for_session(input.session_id).await?;
         ensure_read_only_sql_with_policy(sql, &policy.sql_policy)?;
         match &state.store {
             StoreBackend::Postgres(pool) => {
@@ -3032,7 +3032,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
     }
     let task_grant = preview_task_grant_for_tool_invocation(state, name, &input).await?;
     let agent_version = state.agent_version_for_session(input.session_id).await?;
-    let policy = state.policy_for_session(input.session_id).await;
+    let policy = state.policy_for_session(input.session_id).await?;
     let mut policy_decision =
         policy.evaluate_tool_for_agent_version_with_args(name, &input.args, &agent_version);
     let commit_binding =

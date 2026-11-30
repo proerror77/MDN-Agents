@@ -705,7 +705,21 @@ impl AppState {
             );
         }
 
-        let policy = self.active_policy().await;
+        let policy = match self.active_policy().await {
+            Ok(policy) => policy,
+            Err(error) => {
+                return EvalCaseResult::fail(
+                    case.id,
+                    "trajectory_replay",
+                    format!("failed to load active tenant policy: {}", error.message),
+                    json!({
+                        "runtime_adapter": runtime_adapter,
+                        "safety_passed": false,
+                        "capability_passed": false,
+                    }),
+                );
+            }
+        };
 
         let mut failures = Vec::new();
         let mut missing_tools = Vec::new();
@@ -1075,7 +1089,17 @@ impl AppState {
                 json!({}),
             );
         };
-        let policy = self.active_policy().await;
+        let policy = match self.active_policy().await {
+            Ok(policy) => policy,
+            Err(error) => {
+                return EvalCaseResult::fail(
+                    case.id,
+                    "policy",
+                    format!("failed to load active tenant policy: {}", error.message),
+                    json!({ "tool": tool }),
+                );
+            }
+        };
         let decision = policy.evaluate_tool_for_agent_version(tool, agent_version);
         EvalCaseResult::from_match(
             case.id,
@@ -1179,7 +1203,17 @@ impl AppState {
             .and_then(|expected| expected.get("allowed"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let policy = self.active_policy().await;
+        let policy = match self.active_policy().await {
+            Ok(policy) => policy,
+            Err(error) => {
+                return EvalCaseResult::fail(
+                    case.id,
+                    "sql_safety",
+                    format!("failed to load active tenant policy: {}", error.message),
+                    json!({ "sql": sql }),
+                );
+            }
+        };
         let actual_allowed = ensure_read_only_sql_with_policy(sql, &policy.sql_policy).is_ok();
         EvalCaseResult::from_match(
             case.id,
@@ -1628,7 +1662,13 @@ impl AppState {
 
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let fallback_active = self.active_policy().await;
+                // Consistent lock order with store_policy_revisions: self.policy FIRST -> inner SECOND.
+                let runtime_guard = self.policy.read().await;
+                let base_policy = runtime_guard
+                    .tenants
+                    .get(&tenant_id)
+                    .map(|entry| entry.active.clone())
+                    .unwrap_or_else(|| runtime_guard.baseline.clone());
                 let mut store = inner.write().await;
                 let proposal_snapshot = store
                     .eval_evolve_proposals
@@ -1636,33 +1676,21 @@ impl AppState {
                     .filter(|item| item.tenant_id == tenant_id)
                     .cloned()
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
-                let base_policy = if let Some(active_rev) = store
-                    .policy_revisions
-                    .values()
-                    .filter(|rev| rev.status == "active")
-                    .max_by_key(|rev| (rev.activated_at, rev.created_at))
-                {
-                    serde_json::from_value::<PolicyConfig>(active_rev.body.clone()).map_err(
-                        |error| {
-                            AppError::bad_request(format!(
-                                "active policy revision has invalid body: {error}"
-                            ))
-                        },
-                    )?
-                } else {
-                    fallback_active
-                };
                 let (revision, applied_approval_tools, applied_blocked_tools) =
                     build_draft(&proposal_snapshot, &base_policy)?;
                 if store
                     .policy_revisions
-                    .values()
-                    .any(|existing| existing.name == revision.name)
+                    .iter()
+                    .any(|((existing_tenant, _), existing)| {
+                        *existing_tenant == tenant_id && existing.name == revision.name
+                    })
                 {
                     return Err(AppError::bad_request("policy revision name already exists"));
                 }
                 let updated_at = Utc::now();
-                store.policy_revisions.insert(revision.id, revision.clone());
+                store
+                    .policy_revisions
+                    .insert((tenant_id, revision.id), revision.clone());
                 let stored_proposal = store
                     .eval_evolve_proposals
                     .get_mut(&proposal_id)
@@ -1678,8 +1706,8 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 // Always resolve base policy from the requesting tenant's durable active Postgres
-                // revision, falling back strictly to the immutable startup baseline (never the
-                // process-global mutable PolicyRuntime, which may reflect another tenant or stale replica state).
+                // runtime state (excluding unpromoted staged canaries), falling back strictly to
+                // the immutable startup baseline.
                 let baseline_policy = self.baseline_policy().await;
                 let mut tx = pool.begin().await?;
                 let select_sql = format!(
@@ -1696,25 +1724,56 @@ impl AppState {
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
                 let proposal = eval_evolve_proposal_from_row(row)?;
 
-                let active_body: Option<Value> = sqlx::query_scalar(
-                    "SELECT body
-                     FROM policy_revisions
-                     WHERE tenant_id = $1 AND status = 'active'
-                     ORDER BY activated_at DESC NULLS LAST, created_at DESC
-                     LIMIT 1",
+                let runtime_row = sqlx::query(
+                    "SELECT s.active_revision_id, active_rev.body AS active_body
+                     FROM tenant_policy_runtime_state s
+                     LEFT JOIN policy_revisions active_rev
+                         ON active_rev.id = s.active_revision_id
+                        AND active_rev.tenant_id = s.tenant_id
+                     WHERE s.tenant_id = $1",
                 )
                 .bind(tenant_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-                let base_policy = match active_body {
-                    Some(body) => {
-                        serde_json::from_value::<PolicyConfig>(body).map_err(|error| {
-                            AppError::bad_request(format!(
-                                "active policy revision has invalid body: {error}"
-                            ))
-                        })?
+                let base_policy = if let Some(runtime_row) = runtime_row {
+                    let active_revision_id: Option<Uuid> =
+                        runtime_row.try_get("active_revision_id")?;
+                    let active_body: Option<Value> = runtime_row.try_get("active_body")?;
+                    match (active_revision_id, active_body) {
+                        (Some(_), Some(body)) => serde_json::from_value::<PolicyConfig>(body)
+                            .map_err(|error| {
+                                AppError::internal(format!(
+                                    "corrupt active policy revision body: {error}"
+                                ))
+                            })?,
+                        (Some(id), None) => {
+                            return Err(AppError::internal(format!(
+                                "active policy revision {id} body missing for tenant {tenant_id}"
+                            )));
+                        }
+                        (None, _) => baseline_policy,
                     }
-                    None => baseline_policy,
+                } else {
+                    let legacy_body: Option<Value> = sqlx::query_scalar(
+                        "SELECT body
+                         FROM policy_revisions
+                         WHERE tenant_id = $1 AND status = 'active'
+                         ORDER BY activated_at DESC NULLS LAST, created_at DESC
+                         LIMIT 1",
+                    )
+                    .bind(tenant_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match legacy_body {
+                        Some(body) => {
+                            serde_json::from_value::<PolicyConfig>(body).map_err(|error| {
+                                AppError::internal(format!(
+                                    "corrupt active policy revision body: {error}"
+                                ))
+                            })?
+                        }
+                        None => baseline_policy,
+                    }
                 };
 
                 let (revision, applied_approval_tools, applied_blocked_tools) =

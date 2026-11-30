@@ -63,7 +63,7 @@ async fn get_policy(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     authorize_request(&state, &headers, Permission::Admin, "policy", None).await?;
-    Ok(Json(serde_json::to_value(state.active_policy().await)?))
+    Ok(Json(serde_json::to_value(state.active_policy().await?)?))
 }
 
 async fn get_policy_runtime(
@@ -71,7 +71,7 @@ async fn get_policy_runtime(
     headers: HeaderMap,
 ) -> Result<Json<PolicyRuntimeStatus>, AppError> {
     authorize_request(&state, &headers, Permission::Admin, "policy", None).await?;
-    Ok(Json(state.policy_runtime_status().await))
+    Ok(Json(state.policy_runtime_status().await?))
 }
 
 async fn cancel_policy_rollout(
@@ -87,8 +87,7 @@ async fn cancel_policy_rollout(
     };
     state.authorizer.authorize(&principal, &request).await?;
     enforce_resource_scope(&state, &principal, &request).await?;
-    let before = state.policy_runtime_status().await;
-    let status = state.cancel_staged_policy_rollout().await?;
+    let (before, status) = state.cancel_staged_policy_rollout_for_tenant().await?;
     state
         .append_audit_log(new_audit_log(
             None,
@@ -115,7 +114,7 @@ async fn get_policy_rollout_orchestration_readiness(
     authorize_request(&state, &headers, Permission::Admin, "policy", None).await?;
     let lookup = |key: &str| std::env::var(key).ok();
     Ok(Json(build_policy_rollout_orchestration_readiness(
-        &state.policy_runtime_status().await,
+        &state.policy_runtime_status().await?,
         &state.list_audit_logs(None).await?,
         Utc::now(),
         policy_rollout_orchestration_controller_required(&lookup),
@@ -138,7 +137,7 @@ async fn validate_policy_rollout_orchestration(
     enforce_resource_scope(&state, &principal, &request).await?;
 
     let checked_at = Utc::now();
-    let runtime = state.policy_runtime_status().await;
+    let runtime = state.policy_runtime_status().await?;
     let audit_logs = state.list_audit_logs(None).await?;
     let lookup = |key: &str| std::env::var(key).ok();
     let controller_required = policy_rollout_orchestration_controller_required(&lookup);
@@ -262,29 +261,7 @@ async fn rollback_policy_rollout(
     };
     state.authorizer.authorize(&principal, &request).await?;
     enforce_resource_scope(&state, &principal, &request).await?;
-    let runtime = state.policy_runtime_status().await;
-    if runtime.rollout_active {
-        return Err(AppError::bad_request(
-            "cancel staged policy rollout before rollback",
-        ));
-    }
-    let current_id = runtime
-        .active_revision_id
-        .ok_or_else(|| AppError::bad_request("no active policy revision to roll back"))?;
-    let target = state
-        .previous_activated_policy_revision(current_id)
-        .await?
-        .ok_or_else(|| AppError::bad_request("no previous policy revision to roll back to"))?;
-    let active_revision = state
-        .rollback_policy_revision(current_id, target.id)
-        .await?;
-    state.rollback_runtime_policy(&active_revision).await?;
-    let result = PolicyRollbackResult {
-        rolled_back_from_revision_id: current_id,
-        active_revision_id: active_revision.id,
-        active_revision,
-        rolled_back_at: Utc::now(),
-    };
+    let result = state.rollback_policy_for_tenant().await?;
     state
         .append_audit_log(new_audit_log(
             None,
@@ -340,7 +317,7 @@ async fn simulate_policy(
     if tool_name.is_empty() {
         return Err(AppError::bad_request("tool_name is required"));
     }
-    let policy = state.active_policy().await;
+    let policy = state.active_policy().await?;
     let decision = policy.evaluate_tool(tool_name);
     state
         .append_audit_log(new_audit_log(
@@ -392,7 +369,7 @@ async fn test_policy(
             "policy test supports at most 50 tool names",
         ));
     }
-    let policy = state.active_policy().await;
+    let policy = state.active_policy().await?;
     let decisions: Vec<_> = tool_names
         .iter()
         .map(|tool_name| policy.evaluate_tool(tool_name))
@@ -513,7 +490,7 @@ async fn diff_policy_revision(
     )
     .await?;
     let revision = state.get_policy_revision(id).await?;
-    let policy = state.active_policy().await;
+    let policy = state.active_policy().await?;
     Ok(Json(build_policy_revision_diff(&policy, &revision)?))
 }
 
@@ -533,7 +510,7 @@ async fn gate_policy_revision(
     state.authorizer.authorize(&principal, &request).await?;
     enforce_resource_scope(&state, &principal, &request).await?;
     let revision = state.get_policy_revision(id).await?;
-    let policy = state.active_policy().await;
+    let policy = state.active_policy().await?;
     let gate = build_policy_revision_gate(
         &policy,
         &revision,

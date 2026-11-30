@@ -470,15 +470,9 @@ pub(crate) async fn activate_policy_revision_for_runtime(
     state: &AppState,
     id: Uuid,
 ) -> Result<PolicyRevision, AppError> {
-    let pending_revision = state.get_policy_revision(id).await?;
-    enforce_policy_activation_window(&pending_revision, Utc::now())?;
-    let revision = state.activate_policy_revision(id).await?;
-    let activated_policy = serde_json::from_value::<PolicyConfig>(revision.body.clone())
-        .map_err(|error| AppError::bad_request(format!("invalid activated policy: {error}")))?;
-    let rollout_percent = policy_revision_rollout_percent(&revision);
-    state
-        .activate_runtime_policy(revision.id, activated_policy, rollout_percent)
-        .await;
+    let (revision, _activated_policy, _rollout_percent) = state
+        .activate_policy_revision_with_rollout(id, Utc::now())
+        .await?;
     Ok(revision)
 }
 
