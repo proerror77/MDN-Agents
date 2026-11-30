@@ -2304,7 +2304,7 @@ pub(crate) async fn execute_foundry_impact_evolve(
     input: RunFoundryImpactEvolveRequest,
 ) -> Result<FoundryImpactEvolveResult, AppError> {
     let plan = plan_foundry_impact_evolve(state, principal, server, &input.query).await?;
-    execute_foundry_impact_evolve_with_plan(state, principal, server, plan, &input).await
+    execute_foundry_impact_evolve_with_plan(state, principal, server, plan, &input, None).await
 }
 
 async fn execute_foundry_impact_evolve_with_plan(
@@ -2313,6 +2313,7 @@ async fn execute_foundry_impact_evolve_with_plan(
     server: &McpServerRecord,
     plan: FoundryImpactEvolvePlan,
     input: &RunFoundryImpactEvolveRequest,
+    staged_agent_versions: Option<&std::collections::BTreeMap<Uuid, Uuid>>,
 ) -> Result<FoundryImpactEvolveResult, AppError> {
     let min_score = input.min_score.unwrap_or(1.0);
     if !(0.0..=1.0).contains(&min_score) {
@@ -2384,11 +2385,14 @@ async fn execute_foundry_impact_evolve_with_plan(
             Some(bid) => Some(state.get_eval_run(bid).await?),
             None => None,
         };
+        let pinned_version_id =
+            staged_agent_versions.and_then(|versions| versions.get(&target.agent_id).copied());
         let candidate = state
             .create_eval_run(
                 target.dataset_id,
                 CreateEvalRun {
                     agent_id: target.agent_id,
+                    agent_version_id: pinned_version_id,
                     label: Some(format!("foundry-impact:{short_impact}")),
                     ..Default::default()
                 },
@@ -2648,6 +2652,7 @@ pub(crate) struct FoundryUnifiedBundleReceipt {
     pub(crate) mcp_server_name: String,
     pub(crate) ontology_release: String,
     pub(crate) agent_config_digest: String,
+    pub(crate) staged_agent_versions: std::collections::BTreeMap<Uuid, Uuid>,
     pub(crate) external_artifacts:
         std::collections::BTreeMap<String, FoundryExternalArtifactBinding>,
     pub(crate) foundry_response: Value,
@@ -2703,6 +2708,7 @@ pub(crate) async fn create_foundry_unified_candidate_bundle(
         validate_governed_foundry_server(server, FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE)?;
 
     let mut external_artifacts = std::collections::BTreeMap::new();
+    let mut staged_agent_versions = std::collections::BTreeMap::new();
     let mut seen_agents = HashSet::new();
     for agent_id in &input.agent_ids {
         if !seen_agents.insert(*agent_id) {
@@ -2745,6 +2751,7 @@ pub(crate) async fn create_foundry_unified_candidate_bundle(
             "semantic_scopes": latest.semantic_scopes,
         }));
         let alias = format!("agent:{}", agent.id);
+        staged_agent_versions.insert(agent.id, latest.id);
         external_artifacts.insert(
             alias,
             FoundryExternalArtifactBinding {
@@ -2927,6 +2934,7 @@ pub(crate) async fn create_foundry_unified_candidate_bundle(
         mcp_server_name: server.name.clone(),
         ontology_release,
         agent_config_digest,
+        staged_agent_versions,
         external_artifacts,
         foundry_response: response.result,
         created_at,
@@ -3053,12 +3061,32 @@ pub(crate) async fn synthesize_fde_change_proposal(
     // 2. Cross-layer impact analysis & affected MandoForge target routing
     let impact_plan = plan_foundry_impact_evolve(state, principal, server, &input.query).await?;
 
-    // Pre-check empty coverage before staging any Foundry CandidateBundle so we never leave an orphan draft bundle.
+    // Pre-check empty coverage & unevaluated draft policy revisions before staging any Foundry CandidateBundle
+    // so we never leave an orphan draft bundle or attest a bundle whose draft policy was not evaluated.
     let will_record_gate = create_bundle && run_evolve && input.policy.is_some();
     if will_record_gate && impact_plan.matched_targets.is_empty() {
         return Err(AppError::conflict(
             "no MandoForge agent eval targets matched the Foundry change impact; refusing to stage bundle or attest empty coverage",
         ));
+    }
+    if will_record_gate && !input.policy_revision_ids.is_empty() {
+        for &policy_id in &input.policy_revision_ids {
+            let req = AuthorizationRequest {
+                tenant_id: state.current_tenant_id(),
+                permission: Permission::Admin,
+                resource_type: "policy_revision".to_string(),
+                resource_id: Some(policy_id),
+            };
+            state.authorizer.authorize(principal, &req).await?;
+            enforce_resource_scope(state, principal, &req).await?;
+            let rev = state.get_policy_revision(policy_id).await?;
+            if rev.status != "active" {
+                return Err(AppError::conflict(format!(
+                    "policy revision '{}' ({}) is '{}' and not active in the current eval policy context; refusing to record passing bundle gate attestation for an unevaluated draft policy",
+                    rev.name, rev.id, rev.status
+                )));
+            }
+        }
     }
 
     // 3. Optional non-mutating sample build diff
@@ -3213,6 +3241,7 @@ pub(crate) async fn synthesize_fde_change_proposal(
             server,
             impact_plan.clone(),
             &eval_req,
+            unified_bundle.as_ref().map(|b| &b.staged_agent_versions),
         )
         .await?;
         if !res.overall_passed {

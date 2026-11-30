@@ -3284,7 +3284,30 @@ async fn stage2_unified_bundle_and_proposal_only_ai_fde_orchestrate_end_to_end()
     .await;
     assert_eq!(spoof_status, StatusCode::BAD_REQUEST);
 
-    // 2. Proposal-Only AI FDE end-to-end: Catalog -> Impact -> Sample Diff -> Unified Bundle -> Evolve Gate -> awaiting_human_approval
+    // 2a. Fail-closed: FDE refuses to record a bundle gate attestation when staging an unactivated draft policy_revision
+    let (draft_pol_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Draft policy gate rejection test",
+                "goal": "Ensure unactivated draft policies cannot be attested as evaluated",
+                "changed_functions": ["ScoreDelayRisk"],
+                "policy_revision_ids": [policy_rev.id],
+                "create_candidate_bundle": true,
+                "run_impact_evolve": true,
+                "policy": "fde_agent_gate",
+                "min_score": 1.0
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(draft_pol_status, StatusCode::CONFLICT);
+
+    // 2b. Proposal-Only AI FDE end-to-end: Catalog -> Impact -> Sample Diff -> Unified Bundle -> Evolve Gate -> awaiting_human_approval
     let (fde_status, fde_body) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -3295,7 +3318,6 @@ async fn stage2_unified_bundle_and_proposal_only_ai_fde_orchestrate_end_to_end()
                 "title": "Upgrade ScoreDelayRisk model and verify dispatch agents",
                 "goal": "Stage unified release bundle and verify regression safety before human approval",
                 "changed_functions": ["ScoreDelayRisk"],
-                "policy_revision_ids": [policy_rev.id],
                 "sample_diff": {
                     "baseline_pipeline_id": Uuid::new_v4(),
                     "candidate_pipeline_id": Uuid::new_v4(),
