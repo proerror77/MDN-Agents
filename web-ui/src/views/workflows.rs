@@ -1,7 +1,9 @@
 use crate::api::{
     EvalComparisonMatrix, EvalDatasetInfo, EvalEvolvePolicyRevisionDraftResponse,
-    EvalEvolveProposalInfo, EvalEvolveReleaseRequestResponse, EvalRunInfo, RuntimeAdapterInfo,
+    EvalEvolveProposalInfo, EvalEvolveReleaseRequestResponse, EvalRunInfo,
+    FoundryBundleEvaluationReceiptInfo, FoundryTraceCorrelationReceiptInfo, RuntimeAdapterInfo,
     WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_post,
+    build_foundry_bundle_evaluation_body, build_foundry_trace_correlation_body,
     create_workflow_task_body,
 };
 use crate::components::{ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows};
@@ -10,7 +12,7 @@ use crate::{board_column, is_active_status, label_or, short_id, status_tone};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{HtmlSelectElement, HtmlTextAreaElement};
+use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,6 +585,11 @@ fn proposal_can_draft_policy_revision(proposal: &EvalEvolveProposalInfo) -> bool
         && proposal_has_policy_tightening_changes(&proposal.proposed_changes)
 }
 
+fn proposal_can_publish_foundry_bundle_eval(proposal: &EvalEvolveProposalInfo) -> bool {
+    matches!(proposal.status.as_str(), "verified" | "rejected_by_gate")
+        && proposal.candidate_eval_run_id.is_some()
+}
+
 fn proposal_can_request_release(
     proposal: &EvalEvolveProposalInfo,
     eval_runs: &[EvalRunInfo],
@@ -903,8 +910,11 @@ fn TaskResult(props: &TaskResultProps) -> Html {
                             );
                         } else {
                             cancel_feedback.set(
-                                lang.text("Cancellation confirmed by API.", "API 已确认任务已取消。")
-                                    .to_string(),
+                                lang.text(
+                                    "Cancellation confirmed by API.",
+                                    "API 已确认任务已取消。",
+                                )
+                                .to_string(),
                             );
                         }
                         on_updated.emit(updated);
@@ -1144,7 +1154,344 @@ fn TaskResult(props: &TaskResultProps) -> Html {
             { for session_ids.iter().map(|session_id| html! {
                 <SessionTaskOutput key={session_id.to_string()} session_id={session_id.to_string()} task_status={props.run.status.clone()} lang={props.lang} />
             }) }
+            <WorkflowFoundryTraceSection key={format!("trace-{}", props.run.id)} run_id={props.run.id.clone()} lang={props.lang} />
         </Panel>
+    }
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct WorkflowFoundryTraceSectionProps {
+    run_id: String,
+    lang: UiLang,
+}
+
+#[component]
+fn WorkflowFoundryTraceSection(props: &WorkflowFoundryTraceSectionProps) -> Html {
+    let lang = props.lang;
+    let mcp_server_id = use_state(String::new);
+    let request_id = use_state(String::new);
+    let task_id = use_state(String::new);
+    let scenario_id = use_state(String::new);
+    let bundle_digest = use_state(String::new);
+    let busy = use_state(|| false);
+    let pending = use_mut_ref(|| false);
+    let feedback = use_state(String::new);
+    let receipt = use_state(|| None::<FoundryTraceCorrelationReceiptInfo>);
+
+    let on_correlate = {
+        let run_id = props.run_id.clone();
+        let mcp_server_id = mcp_server_id.clone();
+        let request_id = request_id.clone();
+        let task_id = task_id.clone();
+        let scenario_id = scenario_id.clone();
+        let bundle_digest = bundle_digest.clone();
+        let busy = busy.clone();
+        let pending = pending.clone();
+        let feedback = feedback.clone();
+        let receipt = receipt.clone();
+        Callback::from(move |_| {
+            if *pending.borrow() {
+                return;
+            }
+            let body = match build_foundry_trace_correlation_body(
+                &mcp_server_id,
+                &request_id,
+                &task_id,
+                &scenario_id,
+                &bundle_digest,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    feedback.set(error);
+                    return;
+                }
+            };
+            *pending.borrow_mut() = true;
+            busy.set(true);
+            feedback.set(
+                lang.text(
+                    "Correlating WorkflowRun trace to MDN Foundry…",
+                    "正在将工作流运行轨迹关联到 MDN Foundry…",
+                )
+                .to_string(),
+            );
+            let path = "/api/workflow-runs/{id}/foundry-trace-correlation".replace("{id}", &run_id);
+            let busy = busy.clone();
+            let pending = pending.clone();
+            let feedback = feedback.clone();
+            let receipt = receipt.clone();
+            spawn_local(async move {
+                match api_post::<FoundryTraceCorrelationReceiptInfo, _>(&path, &body).await {
+                    Ok(confirmed) => {
+                        feedback.set(format!(
+                            "{} {} ({})",
+                            lang.text("Trace correlation confirmed:", "API 已确认轨迹关联："),
+                            confirmed.external_run_id,
+                            confirmed.mcp_server_name
+                        ));
+                        receipt.set(Some(confirmed));
+                    }
+                    Err(error) => feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Trace correlation not confirmed:", "未确认轨迹关联成功：")
+                    )),
+                }
+                *pending.borrow_mut() = false;
+                busy.set(false);
+            });
+        })
+    };
+
+    html! {
+        <details>
+            <summary>{ lang.text("MDN Foundry Execution Trace Correlation", "MDN Foundry 执行轨迹关联") }</summary>
+            <div class="form-stack">
+                <input
+                    value={(*mcp_server_id).clone()}
+                    placeholder={lang.text("MCP server ID (UUID with ontology_record_trace_correlation)", "MCP 服务器 ID（需允许 ontology_record_trace_correlation）")}
+                    oninput={{
+                        let mcp_server_id = mcp_server_id.clone();
+                        Callback::from(move |e: InputEvent| {
+                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                mcp_server_id.set(el.value());
+                            }
+                        })
+                    }}
+                    disabled={*busy}
+                />
+                <div class="row-actions">
+                    <input
+                        value={(*request_id).clone()}
+                        placeholder={lang.text("Foundry action request_id", "Foundry 动作 request_id")}
+                        oninput={{
+                            let request_id = request_id.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    request_id.set(el.value());
+                                }
+                            })
+                        }}
+                        disabled={*busy}
+                    />
+                    <input
+                        value={(*task_id).clone()}
+                        placeholder={lang.text("Optional Foundry task_id (UUID)", "可选 Foundry task_id")}
+                        oninput={{
+                            let task_id = task_id.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    task_id.set(el.value());
+                                }
+                            })
+                        }}
+                        disabled={*busy}
+                    />
+                    <input
+                        value={(*scenario_id).clone()}
+                        placeholder={lang.text("Optional scenario_id (UUID)", "可选 scenario_id")}
+                        oninput={{
+                            let scenario_id = scenario_id.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    scenario_id.set(el.value());
+                                }
+                            })
+                        }}
+                        disabled={*busy}
+                    />
+                </div>
+                <input
+                    value={(*bundle_digest).clone()}
+                    placeholder={lang.text("Optional 64-hex CandidateBundle digest", "可选 64 位 CandidateBundle 摘要")}
+                    oninput={{
+                        let bundle_digest = bundle_digest.clone();
+                        Callback::from(move |e: InputEvent| {
+                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                bundle_digest.set(el.value());
+                            }
+                        })
+                    }}
+                    disabled={*busy}
+                />
+                <button class="secondary" disabled={*busy} onclick={on_correlate}>
+                    { lang.text("Record Foundry Trace Correlation", "写入 Foundry 轨迹关联") }
+                </button>
+                if !feedback.is_empty() {
+                    <p role="status" aria-live="polite">{ &*feedback }</p>
+                }
+                if let Some(item) = receipt.as_ref() {
+                    <KeyMetrics values={vec![
+                        (lang.text("External run ID", "外部运行 ID").to_string(), item.external_run_id.clone()),
+                        (lang.text("MCP server", "MCP 服务器").to_string(), item.mcp_server_name.clone()),
+                        (lang.text("Pinned ontology", "锁定本体").to_string(), item.pinned_ontology.clone().unwrap_or_else(|| "-".to_string())),
+                        (lang.text("Recorded at", "记录时间").to_string(), item.recorded_at.clone()),
+                    ]} />
+                }
+            </div>
+        </details>
+    }
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct FoundryBundleEvalControlsProps {
+    proposal_id: String,
+    lang: UiLang,
+}
+
+#[component]
+fn FoundryBundleEvalControls(props: &FoundryBundleEvalControlsProps) -> Html {
+    let lang = props.lang;
+    let mcp_server_id = use_state(String::new);
+    let bundle_digest = use_state(String::new);
+    let policy_name = use_state(|| "agent_eval_gate".to_string());
+    let busy = use_state(|| false);
+    let pending = use_mut_ref(|| false);
+    let feedback = use_state(String::new);
+    let receipt = use_state(|| None::<FoundryBundleEvaluationReceiptInfo>);
+
+    let on_publish = {
+        let proposal_id = props.proposal_id.clone();
+        let mcp_server_id = mcp_server_id.clone();
+        let bundle_digest = bundle_digest.clone();
+        let policy_name = policy_name.clone();
+        let busy = busy.clone();
+        let pending = pending.clone();
+        let feedback = feedback.clone();
+        let receipt = receipt.clone();
+        Callback::from(move |_| {
+            if *pending.borrow() {
+                return;
+            }
+            let body = match build_foundry_bundle_evaluation_body(
+                &mcp_server_id,
+                &bundle_digest,
+                &policy_name,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    feedback.set(error);
+                    return;
+                }
+            };
+            *pending.borrow_mut() = true;
+            busy.set(true);
+            feedback.set(
+                lang.text(
+                    "Publishing agent_eval attestation to MDN Foundry D2 gate…",
+                    "正在向 MDN Foundry D2 门禁发布 agent_eval 认证…",
+                )
+                .to_string(),
+            );
+            let path = "/api/eval/evolve-proposals/{id}/foundry-bundle-evaluation"
+                .replace("{id}", &proposal_id);
+            let busy = busy.clone();
+            let pending = pending.clone();
+            let feedback = feedback.clone();
+            let receipt = receipt.clone();
+            spawn_local(async move {
+                match api_post::<FoundryBundleEvaluationReceiptInfo, _>(&path, &body).await {
+                    Ok(confirmed) => {
+                        let eval_id = confirmed
+                            .foundry_response
+                            .pointer("/evaluation/id")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                confirmed.foundry_response.get("id").and_then(Value::as_str)
+                            })
+                            .unwrap_or("-");
+                        let bundle_state = confirmed
+                            .foundry_response
+                            .get("bundleState")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        feedback.set(format!(
+                            "{} passed={} · eval_id={} · bundle_state={}",
+                            lang.text(
+                                "Foundry D2 attestation confirmed:",
+                                "API 已确认 Foundry D2 认证："
+                            ),
+                            confirmed.passed,
+                            eval_id,
+                            bundle_state
+                        ));
+                        receipt.set(Some(confirmed));
+                    }
+                    Err(error) => feedback.set(format!(
+                        "{} {error}",
+                        lang.text(
+                            "Foundry D2 attestation not confirmed:",
+                            "未确认 Foundry D2 认证成功："
+                        )
+                    )),
+                }
+                *pending.borrow_mut() = false;
+                busy.set(false);
+            });
+        })
+    };
+
+    html! {
+        <details>
+            <summary>{ lang.text("Publish to MDN Foundry D2 CandidateBundle Gate", "发布到 MDN Foundry D2 CandidateBundle 门禁") }</summary>
+            <div class="form-stack">
+                <div class="row-actions">
+                    <input
+                        value={(*mcp_server_id).clone()}
+                        placeholder={lang.text("MCP server ID (UUID)", "MCP 服务器 ID (UUID)")}
+                        oninput={{
+                            let mcp_server_id = mcp_server_id.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    mcp_server_id.set(el.value());
+                                }
+                            })
+                        }}
+                        disabled={*busy}
+                    />
+                    <input
+                        value={(*policy_name).clone()}
+                        placeholder="agent_eval_gate"
+                        oninput={{
+                            let policy_name = policy_name.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    policy_name.set(el.value());
+                                }
+                            })
+                        }}
+                        disabled={*busy}
+                    />
+                </div>
+                <input
+                    value={(*bundle_digest).clone()}
+                    placeholder={lang.text("64-hex CandidateBundle digest", "64 位 CandidateBundle SHA-256 摘要")}
+                    oninput={{
+                        let bundle_digest = bundle_digest.clone();
+                        Callback::from(move |e: InputEvent| {
+                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                bundle_digest.set(el.value());
+                            }
+                        })
+                    }}
+                    disabled={*busy}
+                />
+                <button class="secondary" disabled={*busy} onclick={on_publish}>
+                    { lang.text("Publish D2 Gate Attestation", "发布 D2 门禁认证") }
+                </button>
+                if !feedback.is_empty() {
+                    <p role="status" aria-live="polite">{ &*feedback }</p>
+                }
+                if let Some(item) = receipt.as_ref() {
+                    <p class="row-action-note">{ format!(
+                        "policy={} · evaluator={} · passed={} · suite_digest={}",
+                        item.policy,
+                        item.evaluator_kind,
+                        item.passed,
+                        short_id(&item.eval_suite_digest)
+                    ) }</p>
+                }
+            </div>
+        </details>
     }
 }
 
@@ -1418,8 +1765,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
     let effective_agent = resolve_selected_option(&agent_id, &agent_options);
     let effective_adapter_a =
         resolve_preferred_option(&adapter_a, "gemini", 0, &delegatable_adapters);
-    let effective_adapter_b =
-        resolve_preferred_option(&adapter_b, "pi", 1, &delegatable_adapters);
+    let effective_adapter_b = resolve_preferred_option(&adapter_b, "pi", 1, &delegatable_adapters);
     let effective_baseline_run = resolve_selected_option(&baseline_run_id, &baseline_run_options);
 
     let on_compare = {
@@ -1444,8 +1790,11 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
             *compare_pending.borrow_mut() = true;
             comparing.set(true);
             compare_feedback.set(
-                lang.text("Running multi-harness comparison…", "正在执行多 Harness 对比评测…")
-                    .to_string(),
+                lang.text(
+                    "Running multi-harness comparison…",
+                    "正在执行多 Harness 对比评测…",
+                )
+                .to_string(),
             );
             let path = "/api/eval/datasets/{id}/compare".replace("{id}", &effective_dataset);
             let body = json!({
@@ -1546,13 +1895,13 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
     let eval_run_rows: Vec<(String, String, String)> = visible_eval_runs
         .iter()
         .map(|run| {
-            let adapter = run.details["runtime_adapter"]
-                .as_str()
-                .unwrap_or("native");
+            let adapter = run.details["runtime_adapter"].as_str().unwrap_or("native");
             let score = run.score.unwrap_or(0.0);
             let passed = run.details["passed_count"].as_i64().unwrap_or(0);
             let total = run.details["case_count"].as_i64().unwrap_or(0);
-            let safety = run.details["safety_compliance_rate"].as_f64().unwrap_or(1.0);
+            let safety = run.details["safety_compliance_rate"]
+                .as_f64()
+                .unwrap_or(1.0);
             (
                 run.status.clone(),
                 format!("{adapter} · {}", short_id(&run.id)),
@@ -1579,7 +1928,11 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                 .entries
                 .iter()
                 .map(|entry| {
-                    let status = if entry.gate_passed { "verified" } else { "failed" };
+                    let status = if entry.gate_passed {
+                        "verified"
+                    } else {
+                        "failed"
+                    };
                     let title = format!("{} · {}", entry.label, short_id(&entry.eval_run_id));
                     let detail = format!(
                         "score={:.2} (delta {:+.2}) · {}/{} · safety={:.2} · cap={:.2}",
@@ -2149,6 +2502,13 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                         }
                                     </div>
                                 }
+                                if proposal_can_publish_foundry_bundle_eval(proposal) {
+                                    <FoundryBundleEvalControls
+                                        key={format!("foundry-eval-{}", proposal.id)}
+                                        proposal_id={proposal.id.clone()}
+                                        lang={lang}
+                                    />
+                                }
                             </article>
                         }
                     }) }
@@ -2265,7 +2625,10 @@ mod workflow_view_tests {
         assert_eq!(resolve_selected_option("ds-1", &[]), "");
 
         let adapters = vec!["claude_code".to_string(), "pi".to_string()];
-        assert_eq!(resolve_preferred_option("", "gemini", 0, &adapters), "claude_code");
+        assert_eq!(
+            resolve_preferred_option("", "gemini", 0, &adapters),
+            "claude_code"
+        );
         assert_eq!(resolve_preferred_option("", "pi", 1, &adapters), "pi");
         assert_eq!(resolve_preferred_option("stale", "pi", 0, &adapters), "pi");
         assert_eq!(resolve_preferred_option("gemini", "gemini", 0, &[]), "");
@@ -2416,7 +2779,10 @@ mod workflow_view_tests {
             &partial_verified_proposal,
             &completed_cand_runs
         ));
-        assert!(!proposal_can_request_release(&partial_verified_proposal, &[]));
+        assert!(!proposal_can_request_release(
+            &partial_verified_proposal,
+            &[]
+        ));
 
         let linked_release_proposal = EvalEvolveProposalInfo {
             policy_revision_id: Some("pol-12345678".to_string()),
@@ -2434,12 +2800,32 @@ mod workflow_view_tests {
         );
 
         let mut local = BTreeMap::new();
-        local.insert(linked_release_proposal.id.clone(), linked_release_proposal.clone());
-        let merged = merge_evolve_proposals(&[verified_proposal], &local);
+        local.insert(
+            linked_release_proposal.id.clone(),
+            linked_release_proposal.clone(),
+        );
+        let merged = merge_evolve_proposals(std::slice::from_ref(&verified_proposal), &local);
         assert_eq!(merged.len(), 1);
         assert_eq!(
             merged[0].release_request_id.as_deref(),
             Some("rel-87654321")
         );
+
+        assert!(proposal_can_publish_foundry_bundle_eval(&verified_proposal));
+        let rejected_by_gate = EvalEvolveProposalInfo {
+            status: "rejected_by_gate".to_string(),
+            ..verified_proposal.clone()
+        };
+        assert!(proposal_can_publish_foundry_bundle_eval(&rejected_by_gate));
+        let draft_proposal = EvalEvolveProposalInfo {
+            status: "draft".to_string(),
+            ..verified_proposal.clone()
+        };
+        assert!(!proposal_can_publish_foundry_bundle_eval(&draft_proposal));
+        let manual_rejected = EvalEvolveProposalInfo {
+            status: "rejected".to_string(),
+            ..verified_proposal
+        };
+        assert!(!proposal_can_publish_foundry_bundle_eval(&manual_rejected));
     }
 }
