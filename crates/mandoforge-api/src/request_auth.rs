@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::*;
 
 #[derive(Clone)]
-enum ResourceScope {
+pub(crate) enum ResourceScope {
     Tenant,
     ScopedUnknown,
     TeamProject {
@@ -213,7 +213,7 @@ fn text_from_semantic_scope<'a>(scopes: &'a serde_json::Value, key: &str) -> Opt
         .filter(|value| !value.is_empty())
 }
 
-async fn semantic_scopes_scope(
+pub(crate) async fn semantic_scopes_scope(
     state: &AppState,
     scopes: &serde_json::Value,
 ) -> Result<ResourceScope, AppError> {

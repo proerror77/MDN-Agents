@@ -77,6 +77,8 @@ mod migration_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
 
+#[path = "main_tests/foundry_bridge_tests.rs"]
+mod foundry_bridge_tests;
 #[path = "main_tests/observability_controller_tests.rs"]
 mod observability_controller_tests;
 #[path = "main_tests/pi_runtime_conformance_tests.rs"]

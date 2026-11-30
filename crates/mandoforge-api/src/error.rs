@@ -60,6 +60,15 @@ impl AppError {
         }
     }
 
+    pub(crate) fn bad_gateway(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            message: message.into(),
+            execution_outcome_known: false,
+            execution_retry_safe: false,
+        }
+    }
+
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         let detail: String = message.into();
         tracing::error!(detail, "internal server error");

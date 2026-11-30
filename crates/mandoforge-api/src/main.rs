@@ -67,6 +67,7 @@ mod eval_judge;
 mod eval_runtime;
 mod execution;
 mod execution_queue;
+mod foundry_bridge;
 mod handlers;
 mod http_shell;
 mod mcp_gateway;
@@ -205,6 +206,7 @@ use execution::{codex_jsonl_event_type, parse_codex_jsonl, run_agent_cli, run_ex
 #[cfg(test)]
 use execution_queue::ExecutionJobRequest;
 use execution_queue::{ExecutionJobStatus, ExecutionQueue};
+pub(crate) use foundry_bridge::*;
 pub(crate) use http_shell::{api_cors_layer, security_headers_middleware};
 use mcp_gateway::{
     HttpMcpGatewayClient, MCP_TRANSPORT_STREAMABLE_HTTP, McpCallRequest, McpGatewayClient,

@@ -18,19 +18,21 @@ use crate::{
     SemanticGovernanceRunRequest, SemanticGovernanceRunResult, SemanticGraphSnapshot,
     SemanticIngestionBatchResult, SemanticLink, SemanticObject, SemanticProductQuery,
     SemanticRetrievalBackendRegistry, SemanticSearchResponse, SemanticSearchResult, SemanticSource,
-    SemanticSynthesisRunResult, UpdateSemanticLink, UpdateSemanticObject, UpdateSemanticSource,
-    authorize_collection_request, authorize_request, build_semantic_graph_snapshot,
-    expand_semantic_links_for_context, fetch_semantic_object_for_context,
-    generate_memory_writeback_candidates, materialize_semantic_ingestion_batch,
-    materialize_semantic_synthesis_run, memory_governance_object_partition_key,
-    memory_governance_scope_value, new_audit_log, normalize_optional_text,
-    normalize_semantic_conflict_strategy, principal_from_request,
+    SemanticSynthesisRunResult, SyncFoundrySemanticSourceRequest, SyncFoundrySemanticSourceResult,
+    UpdateSemanticLink, UpdateSemanticObject, UpdateSemanticSource, authorize_collection_request,
+    authorize_request, build_semantic_graph_snapshot, expand_semantic_links_for_context,
+    fetch_semantic_object_for_context, generate_memory_writeback_candidates,
+    materialize_semantic_ingestion_batch, materialize_semantic_synthesis_run,
+    memory_governance_object_partition_key, memory_governance_scope_value, new_audit_log,
+    normalize_optional_text, normalize_semantic_conflict_strategy, principal_from_request,
     record_memory_writeback_candidate_review, record_semantic_link_audit,
-    record_semantic_object_audit, record_semantic_source_audit, semantic_object_matched_fields,
-    semantic_object_matches_product_query, semantic_retrieval_backend_registry_from_env,
-    validate_semantic_ingestion_batch, validate_semantic_link_relation_type,
-    visible_semantic_links_for_principal, visible_semantic_objects_for_principal,
-    visible_semantic_sources_for_principal, visible_session_ids_for_principal,
+    record_semantic_object_audit, record_semantic_source_audit, resolve_sync_foundry_mcp_server_id,
+    semantic_object_matched_fields, semantic_object_matches_product_query,
+    semantic_retrieval_backend_registry_from_env, semantic_source_team_id,
+    sync_semantic_source_from_foundry, validate_semantic_ingestion_batch,
+    validate_semantic_link_relation_type, visible_semantic_links_for_principal,
+    visible_semantic_objects_for_principal, visible_semantic_sources_for_principal,
+    visible_session_ids_for_principal,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -48,6 +50,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/semantic-sources/{id}/objects",
             get(list_semantic_source_objects),
+        )
+        .route(
+            "/api/semantic-sources/{id}/sync-foundry",
+            post(sync_semantic_source_from_foundry_handler),
         )
         .route(
             "/api/semantic-objects",
@@ -225,6 +231,57 @@ async fn list_semantic_source_objects(
     )
     .await?;
     Ok(Json(state.list_semantic_objects_for_source(id).await?))
+}
+
+async fn sync_semantic_source_from_foundry_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<SyncFoundrySemanticSourceRequest>,
+) -> Result<Json<SyncFoundrySemanticSourceResult>, AppError> {
+    authorize_request(
+        &state,
+        &headers,
+        Permission::AgentsWrite,
+        "semantic_source",
+        Some(id),
+    )
+    .await?;
+    let principal = principal_from_request(&state, &headers).await?;
+    let source = state.get_semantic_source(id).await?;
+    let mcp_server_id = resolve_sync_foundry_mcp_server_id(&source, input.mcp_server_id)?;
+    let source_team_id = semantic_source_team_id(&state, &source).await?;
+    let required_mcp_permission = if source_team_id.is_some() {
+        Permission::AgentsWrite
+    } else {
+        Permission::Admin
+    };
+    authorize_request(
+        &state,
+        &headers,
+        required_mcp_permission,
+        "mcp_server",
+        Some(mcp_server_id),
+    )
+    .await?;
+    let server = state.get_mcp_server_by_id(mcp_server_id).await?;
+    if let Some(src_team) = source_team_id
+        && src_team != server.team_id
+    {
+        return Err(AppError::forbidden(
+            "semantic source team does not match MCP server team",
+        ));
+    }
+    let result = sync_semantic_source_from_foundry(
+        &state,
+        &principal,
+        &source,
+        source_team_id,
+        &server,
+        input,
+    )
+    .await?;
+    Ok(Json(result))
 }
 
 async fn list_semantic_objects(

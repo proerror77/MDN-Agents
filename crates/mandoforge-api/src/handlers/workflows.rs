@@ -14,12 +14,12 @@ use crate::{
     AgentInboxSnapshot, AppError, AppState, AuthorizationRequest, CancelWorkflowRun,
     ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse, CreateSession, CreateTaskGrant,
     CreateWorkflowDefinition, CreateWorkflowRun, CreateWorkflowStepRun, EventIngestionPolicy,
-    Permission, Principal, Role, RunDueWorkflowSteps, RunWorkflowStepRun,
-    RunWorkflowStepRunResponse, RuntimeAdapterCatalogEntry, RuntimeAdapterRegistry,
-    SanitizedRuntimeBridgeTokenView, SessionStatus, TaskBoardSnapshot, TaskGrant,
-    UpdateWorkflowDefinition, UpdateWorkflowStepRun, WorkflowDefinition,
-    WorkflowDelegatedActionView, WorkflowDelegationStepView, WorkflowDelegationSummary,
-    WorkflowRun, WorkflowRunDelegationReadback, WorkflowRunGraphConsole,
+    FoundryTraceCorrelationReceipt, Permission, Principal, RecordFoundryTraceCorrelationRequest,
+    Role, RunDueWorkflowSteps, RunWorkflowStepRun, RunWorkflowStepRunResponse,
+    RuntimeAdapterCatalogEntry, RuntimeAdapterRegistry, SanitizedRuntimeBridgeTokenView,
+    SessionStatus, TaskBoardSnapshot, TaskGrant, UpdateWorkflowDefinition, UpdateWorkflowStepRun,
+    WorkflowDefinition, WorkflowDelegatedActionView, WorkflowDelegationStepView,
+    WorkflowDelegationSummary, WorkflowRun, WorkflowRunDelegationReadback, WorkflowRunGraphConsole,
     WorkflowScheduledStepActivationRun, WorkflowStepRun, WorkflowTransition,
     WorkflowTransitionQuery, activate_due_workflow_steps_for_run,
     advance_workflow_graph_after_step_update, append_user_message_event,
@@ -35,10 +35,10 @@ use crate::{
     normalize_task_grant_risk_level, normalize_workflow_execution_strategy,
     normalize_workflow_release_state, normalize_workflow_run_status,
     normalize_workflow_trigger_type, principal_from_request, record_task_grant_issued,
-    record_workflow_step_run_created, record_workflow_step_run_updated,
-    record_workflow_step_worker_started, require_non_empty, run_session_loop_with_lease_renewal,
-    run_workflow_compensation_adapter_step, run_workflow_delegated_runtime_step,
-    set_managed_session_status, task_grant_session_matches,
+    record_workflow_run_foundry_trace_correlation, record_workflow_step_run_created,
+    record_workflow_step_run_updated, record_workflow_step_worker_started, require_non_empty,
+    run_session_loop_with_lease_renewal, run_workflow_compensation_adapter_step,
+    run_workflow_delegated_runtime_step, set_managed_session_status, task_grant_session_matches,
     validate_retired_materialization_provenance_update, validate_task_grant_scope_objects,
     validate_workflow_execution_binding, validate_workflow_graph_definition,
     visible_session_ids_for_principal, visible_work_items_for_principal,
@@ -75,6 +75,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(get_workflow_run_delegation),
         )
         .route("/api/workflow-runs/{id}/cancel", post(cancel_workflow_run))
+        .route(
+            "/api/workflow-runs/{id}/foundry-trace-correlation",
+            post(record_workflow_run_foundry_trace_correlation_handler),
+        )
         .route(
             "/api/workflow-runs/{id}/transitions",
             get(list_workflow_transitions),
@@ -1824,4 +1828,49 @@ async fn get_agent_inbox(
     Ok(Json(
         build_agent_inbox_snapshot(&state, id, Some(&visible_work_item_ids)).await?,
     ))
+}
+
+async fn record_workflow_run_foundry_trace_correlation_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<RecordFoundryTraceCorrelationRequest>,
+) -> Result<Json<FoundryTraceCorrelationReceipt>, AppError> {
+    authorize_request(
+        &state,
+        &headers,
+        Permission::SessionsRun,
+        "workflow_run",
+        Some(id),
+    )
+    .await?;
+    let principal = principal_from_request(&state, &headers).await?;
+    let run = state.get_workflow_run(id).await?;
+    let session = state.get_session(run.primary_session_id).await?;
+    let agent = state.get_agent(session.agent_id).await?;
+    let required_mcp_permission = if agent.team_id.is_some() {
+        Permission::SessionsRun
+    } else {
+        Permission::Admin
+    };
+    authorize_request(
+        &state,
+        &headers,
+        required_mcp_permission,
+        "mcp_server",
+        Some(input.mcp_server_id),
+    )
+    .await?;
+    let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
+    if let Some(agent_team_id) = agent.team_id
+        && agent_team_id != server.team_id
+    {
+        return Err(AppError::forbidden(
+            "workflow run agent team does not match MCP server team",
+        ));
+    }
+    let receipt =
+        record_workflow_run_foundry_trace_correlation(&state, &principal, &run, &server, input)
+            .await?;
+    Ok(Json(receipt))
 }

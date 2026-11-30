@@ -324,12 +324,6 @@ pub(crate) fn reject_plaintext_secret_keys_in_value(value: &Value) -> Result<(),
         Value::Object(map) => {
             for (key, child) in map {
                 let normalized = normalize_key_for_security(key);
-                if matches!(
-                    normalized.as_str(),
-                    "secretref" | "secretrefs" | "authsecretref"
-                ) {
-                    continue;
-                }
                 if FORBIDDEN_PLAINTEXT_SECRET_KEYS_NORMALIZED.contains(&normalized.as_str()) {
                     return Err(AppError::bad_request(format!(
                         "MCP server config cannot contain plaintext secret field '{key}'; use vault:path#key in auth_secret_ref or secret_refs"
@@ -1471,6 +1465,34 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
         protocol_version,
         deadline,
     })
+}
+
+pub(crate) async fn teardown_prepared_streamable_http_mcp_call(
+    prepared: PreparedStreamableHttpMcpCall,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+) {
+    teardown_streamable_http_mcp_session(
+        &prepared.client,
+        &prepared.endpoint,
+        bearer_token,
+        prepared.mcp_session_id.as_deref(),
+        &prepared.protocol_version,
+        trace,
+    )
+    .await;
+}
+
+pub(crate) async fn call_streamable_http_mcp_tool(
+    cfg: StreamableHttpMcpServerConfig,
+    tool_name: &str,
+    args: &Value,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+) -> Result<McpCallResponse, AppError> {
+    let prepared =
+        prepare_streamable_http_mcp_call(cfg, tool_name, args, bearer_token, trace).await?;
+    execute_prepared_streamable_http_mcp_call(prepared, bearer_token, trace).await
 }
 
 pub(crate) async fn execute_prepared_streamable_http_mcp_call(

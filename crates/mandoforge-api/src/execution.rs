@@ -22,6 +22,7 @@ use crate::mcp_gateway::{
     MCP_TRANSPORT_STREAMABLE_HTTP, McpCallRequest, StreamableHttpMcpServerConfig,
     StreamableHttpMcpTraceContext, execute_prepared_streamable_http_mcp_call,
     is_streamable_http_transport, prepare_streamable_http_mcp_call,
+    teardown_prepared_streamable_http_mcp_call,
 };
 use crate::process_control::{
     configure_process_group, signal_process_group_term, terminate_process_group,
@@ -1114,10 +1115,21 @@ async fn execute_approved_mcp_call(
             &trace,
         )
         .await?;
-        commit.begin().await?;
-        let token =
-            crate::consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
-                .await?;
+        if let Err(err) = commit.begin().await {
+            teardown_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
+            return Err(err);
+        }
+        let token = match crate::consume_valid_approval_commit_token_for_tool_call(
+            state, approval, tool_call,
+        )
+        .await
+        {
+            Ok(token) => token,
+            Err(err) => {
+                teardown_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
+                return Err(err);
+            }
+        };
         let response =
             execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await?;
         let result = json!({

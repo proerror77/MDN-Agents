@@ -340,6 +340,39 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn get_active_semantic_object_by_key(
+        &self,
+        object_key: &str,
+    ) -> Result<Option<SemanticObject>, AppError> {
+        let key = object_key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        match &self.store {
+            StoreBackend::Memory(inner) => Ok(inner
+                .read()
+                .await
+                .semantic_objects
+                .values()
+                .find(|object| {
+                    object.archived_at.is_none() && object.object_key.eq_ignore_ascii_case(key)
+                })
+                .cloned()),
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT id, source_id, object_type, object_key, title, summary, content, semantic_scopes, source_uri, provenance, trust_level, freshness, status, created_at, updated_at, archived_at
+                     FROM semantic_objects
+                     WHERE tenant_id = $1 AND lower(object_key) = lower($2) AND archived_at IS NULL",
+                )
+                .bind(self.current_tenant_id())
+                .bind(key)
+                .fetch_optional(pool)
+                .await?;
+                row.map(semantic_object_from_row).transpose()
+            }
+        }
+    }
+
     pub(crate) async fn create_semantic_object(
         &self,
         input: CreateSemanticObject,
@@ -844,7 +877,7 @@ fn normalize_semantic_source_status(value: &str) -> Result<String, AppError> {
     }
 }
 
-fn normalize_semantic_object_type(value: &str) -> Result<String, AppError> {
+pub(crate) fn normalize_semantic_object_type(value: &str) -> Result<String, AppError> {
     let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
         "action" | "agent" | "connector" | "decision" | "eval" | "profile" | "release_gate"
