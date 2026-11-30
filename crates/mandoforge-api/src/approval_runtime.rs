@@ -104,7 +104,13 @@ async fn maybe_issue_approval_commit_token(
     {
         return Ok(None);
     }
-    let binding = approval_commit_binding_for_args(&tool_call.tool_name, &tool_call.args)?;
+    let binding = approval_commit_binding_for_session_tool(
+        state,
+        approval.session_id,
+        &tool_call.tool_name,
+        &tool_call.args,
+    )
+    .await?;
     if tool_call.normalized_args_hash.as_deref() != Some(binding.normalized_args_hash.as_str())
         || tool_call.target_binding != binding.target_binding
     {
@@ -267,7 +273,13 @@ pub(crate) async fn validate_approval_commit_token_for_tool_call(
     {
         return Err(AppError::forbidden(reason));
     }
-    let binding = approval_commit_binding_for_args(&tool_call.tool_name, &tool_call.args)?;
+    let binding = approval_commit_binding_for_session_tool(
+        state,
+        approval.session_id,
+        &tool_call.tool_name,
+        &tool_call.args,
+    )
+    .await?;
     if token.normalized_args_hash != binding.normalized_args_hash
         || token.target_binding != binding.target_binding
     {

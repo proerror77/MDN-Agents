@@ -2269,10 +2269,10 @@ impl ToolExecutor for McpCallTool {
     async fn execute(
         &self,
         state: &AppState,
-        _input: &ExecuteTool,
-        _tool_call: &ToolCall,
+        input: &ExecuteTool,
+        tool_call: &ToolCall,
     ) -> Result<Value, AppError> {
-        if let Some(task_grant_id) = _input.task_grant_id {
+        if let Some(task_grant_id) = input.task_grant_id {
             let grant = state.get_task_grant(task_grant_id).await?;
             if task_grant_requires_approval_commit_token(&grant, "mcp.call") {
                 return Err(AppError::forbidden(
@@ -2280,16 +2280,52 @@ impl ToolExecutor for McpCallTool {
                 ));
             }
         }
+        let request: McpCallRequest = serde_json::from_value(input.args.clone())?;
+        let scoped_server = state
+            .mcp_server_for_session_tool(input.session_id, &request.server, &request.tool)
+            .await?;
+        if let Some(server) = scoped_server
+            .as_ref()
+            .filter(|server| is_streamable_http_transport(&server.transport))
+        {
+            let server_cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
+            let pinned_ontology = server_cfg.pinned_ontology.clone();
+            let pinned_organization_id = server_cfg.pinned_organization_id.clone();
+            let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+            let bearer_token = secrets
+                .bearer_token
+                .as_ref()
+                .map(crate::secrets::SecretValue::expose_for_provider_use);
+            let trace = StreamableHttpMcpTraceContext {
+                tenant_id: Some(state.current_tenant_id()),
+                session_id: Some(input.session_id),
+                tool_call_id: Some(tool_call.id),
+            };
+            let prepared = prepare_streamable_http_mcp_call(
+                server_cfg,
+                &request.tool,
+                &request.args,
+                bearer_token,
+                &trace,
+            )
+            .await?;
+            let response =
+                execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await?;
+            return Ok(json!({
+                "status": "called",
+                "transport": MCP_TRANSPORT_STREAMABLE_HTTP,
+                "pinned_ontology": pinned_ontology,
+                "pinned_organization_id": pinned_organization_id,
+                "secret_refs_resolved_count": secrets.resolved_count,
+                "result": response.result,
+            }));
+        }
         let config = state
             .mcp_gateway_config
             .as_ref()
             .ok_or_else(|| AppError::bad_request("MCP gateway is not configured"))?;
-        let request: McpCallRequest = serde_json::from_value(_input.args.clone())?;
-        let scoped_server = state
-            .mcp_server_for_session_tool(_input.session_id, &request.server, &request.tool)
-            .await?;
         let secret_refs_resolved = if let Some(server) = scoped_server.as_ref() {
-            resolve_mcp_runtime_secret_refs(server).await?
+            resolve_mcp_runtime_secret_refs(state, server).await?
         } else {
             0
         };
@@ -2858,7 +2894,65 @@ pub(crate) fn task_grant_requires_approval_commit_token(
             || json_string_array_contains(grant.tool_scope.get("external_write"), tool_name))
 }
 
-pub(crate) fn approval_commit_binding_for_invocation(
+pub(crate) async fn streamable_http_mcp_target_overlay_for_session_args(
+    state: &AppState,
+    session_id: Uuid,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Option<serde_json::Map<String, Value>>, AppError> {
+    if tool_name != "mcp.call" {
+        return Ok(None);
+    }
+    let Ok(request) = serde_json::from_value::<McpCallRequest>(args.clone()) else {
+        return Ok(None);
+    };
+    let Ok(Some(server)) = state
+        .mcp_server_for_session_tool(session_id, &request.server, &request.tool)
+        .await
+    else {
+        return Ok(None);
+    };
+    if !is_streamable_http_transport(&server.transport) {
+        return Ok(None);
+    }
+    let cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
+    let mut overlay = serde_json::Map::new();
+    overlay.insert(
+        "transport".to_string(),
+        json!(MCP_TRANSPORT_STREAMABLE_HTTP),
+    );
+    overlay.insert("endpoint".to_string(), json!(cfg.endpoint));
+    if let Some(ontology) = cfg.pinned_ontology {
+        overlay.insert("pinned_ontology".to_string(), json!(ontology));
+    }
+    if let Some(org) = cfg.pinned_organization_id {
+        overlay.insert("pinned_organization_id".to_string(), json!(org));
+    }
+    Ok(Some(overlay))
+}
+
+pub(crate) async fn approval_commit_binding_for_session_tool(
+    state: &AppState,
+    session_id: Uuid,
+    tool_name: &str,
+    args: &Value,
+) -> Result<ApprovalCommitBinding, AppError> {
+    let mut binding = approval_commit_binding_for_args(tool_name, args)?;
+    if let Some(overlay) =
+        streamable_http_mcp_target_overlay_for_session_args(state, session_id, tool_name, args)
+            .await?
+        && let Some(target_map) = binding.target_binding.as_object_mut()
+    {
+        for (key, value) in overlay {
+            target_map.insert(key, value);
+        }
+    }
+    Ok(binding)
+}
+
+pub(crate) async fn approval_commit_binding_for_session_invocation(
+    state: &AppState,
+    session_id: Uuid,
     tool_name: &str,
     args: &Value,
     grant: Option<&TaskGrant>,
@@ -2869,7 +2963,9 @@ pub(crate) fn approval_commit_binding_for_invocation(
     if !task_grant_requires_approval_commit_token(grant, tool_name) {
         return Ok(None);
     }
-    Ok(Some(approval_commit_binding_for_args(tool_name, args)?))
+    Ok(Some(
+        approval_commit_binding_for_session_tool(state, session_id, tool_name, args).await?,
+    ))
 }
 
 pub(crate) fn approval_commit_binding_for_args(
@@ -3035,8 +3131,14 @@ pub(crate) async fn execute_tool_invocation_with_id(
     let policy = state.policy_for_session(input.session_id).await?;
     let mut policy_decision =
         policy.evaluate_tool_for_agent_version_with_args(name, &input.args, &agent_version);
-    let commit_binding =
-        approval_commit_binding_for_invocation(name, &input.args, task_grant.as_ref())?;
+    let commit_binding = approval_commit_binding_for_session_invocation(
+        state,
+        input.session_id,
+        name,
+        &input.args,
+        task_grant.as_ref(),
+    )
+    .await?;
     if commit_binding.is_some() && policy_decision.decision != "denied" {
         policy_decision.decision = "requires_approval";
         policy_decision.risk_level = "critical".to_string();

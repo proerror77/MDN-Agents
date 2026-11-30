@@ -207,8 +207,11 @@ use execution_queue::ExecutionJobRequest;
 use execution_queue::{ExecutionJobStatus, ExecutionQueue};
 pub(crate) use http_shell::{api_cors_layer, security_headers_middleware};
 use mcp_gateway::{
-    HttpMcpGatewayClient, McpCallRequest, McpGatewayClient, McpGatewayConfig,
-    ReservedMcpGatewayClient,
+    HttpMcpGatewayClient, MCP_TRANSPORT_STREAMABLE_HTTP, McpCallRequest, McpGatewayClient,
+    McpGatewayConfig, ReservedMcpGatewayClient, StreamableHttpMcpServerConfig,
+    StreamableHttpMcpTraceContext, execute_prepared_streamable_http_mcp_call,
+    is_streamable_http_transport, prepare_streamable_http_mcp_call,
+    reject_plaintext_secret_keys_in_value, streamable_http_mcp_health_check,
 };
 use observability::{
     HttpTelemetryExporter, ObservabilityConfig, ReservedTelemetryExporter, TelemetryEvent,

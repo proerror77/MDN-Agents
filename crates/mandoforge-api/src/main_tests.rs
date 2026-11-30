@@ -101,6 +101,8 @@ mod runtime_bridge_tests;
 mod scheduler_deployment_tests;
 #[path = "main_tests/scheduler_due_run_tests.rs"]
 mod scheduler_due_run_tests;
+#[path = "main_tests/streamable_http_mcp_tests.rs"]
+mod streamable_http_mcp_tests;
 #[path = "main_tests/tenant_worker_controller_tests.rs"]
 mod tenant_worker_controller_tests;
 #[path = "main_tests/worker_readiness_tests.rs"]
@@ -24171,6 +24173,7 @@ impl McpGatewayClient for RecordingMcpGatewayClient {
         Ok(vec![mcp_gateway::McpToolDescriptor {
             name: "search".to_string(),
             description: Some("Search governed docs".to_string()),
+            annotations: None,
         }])
     }
 }

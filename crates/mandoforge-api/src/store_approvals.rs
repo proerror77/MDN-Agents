@@ -17,13 +17,14 @@ use crate::store_workflows::TASK_GRANT_COLUMNS;
 use crate::{
     AppError, AppState, Approval, ApprovalCommitToken, AuditLog, SessionEvent, ToolCall,
     approval_commit_binding_for_args, deterministic_record_id, new_audit_log,
-    task_grant_requires_approval_commit_token,
+    streamable_http_mcp_target_overlay_for_session_args, task_grant_requires_approval_commit_token,
 };
 
 fn validate_modified_tool_args(
     tool_call: &ToolCall,
     args: &Value,
     commit_binding_required: bool,
+    streamable_overlay: Option<&serde_json::Map<String, Value>>,
 ) -> Result<(Option<String>, Value), AppError> {
     if tool_call.status != "waiting_approval" {
         return Err(AppError::bad_request(
@@ -31,7 +32,14 @@ fn validate_modified_tool_args(
         ));
     }
     if commit_binding_required {
-        let binding = approval_commit_binding_for_args(&tool_call.tool_name, args)?;
+        let mut binding = approval_commit_binding_for_args(&tool_call.tool_name, args)?;
+        if let Some(overlay) = streamable_overlay
+            && let Some(target_map) = binding.target_binding.as_object_mut()
+        {
+            for (key, value) in overlay {
+                target_map.insert(key.clone(), value.clone());
+            }
+        }
         Ok((Some(binding.normalized_args_hash), binding.target_binding))
     } else {
         Ok((None, tool_call.target_binding.clone()))
@@ -901,6 +909,27 @@ impl AppState {
             "modified_args": modified_args,
             "comment": comment,
         });
+        let precomputed_streamable_overlay = match self.get_approval(approval_id).await {
+            Ok(existing) => {
+                if let Some(tc_id) = existing.tool_call_id {
+                    match self.get_tool_call(tc_id).await {
+                        Ok(tc) => {
+                            streamable_http_mcp_target_overlay_for_session_args(
+                                self,
+                                existing.session_id,
+                                &tc.tool_name,
+                                &modified_args,
+                            )
+                            .await?
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -943,6 +972,7 @@ impl AppState {
                         &current_tool_call,
                         &modified_args,
                         commit_binding_required,
+                        precomputed_streamable_overlay.as_ref(),
                     )?;
                     let tool_call = store
                         .tool_calls
@@ -1020,6 +1050,7 @@ impl AppState {
                         &tool_call,
                         &modified_args,
                         commit_binding_required,
+                        precomputed_streamable_overlay.as_ref(),
                     )?;
                     sqlx::query(
                         "UPDATE tool_calls

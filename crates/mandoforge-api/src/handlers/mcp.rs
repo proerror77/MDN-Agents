@@ -14,16 +14,23 @@ use crate::{
     McpServerRolloutDueRun, McpServerRolloutResponse, McpServerRolloutRunSummary,
     McpServerRolloutSummary, McpServerScheduledHealthRun, Permission, RequestMcpServerRollout,
     UpdateMcpServerRecord, UpdateMcpServerStatus, apply_mcp_server_rollout_inner,
-    authorize_request, build_mcp_server_rollout, build_mcp_server_rollout_run_summary,
-    build_mcp_server_rollout_summary, enforce_resource_scope, execute_due_mcp_server_health_checks,
-    execute_due_mcp_server_rollouts, execute_mcp_server_deployment_controller,
-    execute_mcp_server_rollout_rollback_controller, mcp_config_without_rollout_metadata,
+    authorize_mcp_secret_refs_for_team, authorize_request, build_mcp_server_rollout,
+    build_mcp_server_rollout_run_summary, build_mcp_server_rollout_summary, enforce_resource_scope,
+    execute_due_mcp_server_health_checks, execute_due_mcp_server_rollouts,
+    execute_mcp_server_deployment_controller, execute_mcp_server_rollout_rollback_controller,
+    mcp_config_without_rollout_metadata,
+    mcp_gateway::{
+        StreamableHttpMcpServerConfig, StreamableHttpMcpTraceContext,
+        discover_streamable_http_mcp_tools, is_streamable_http_transport,
+    },
     mcp_pending_rollout, mcp_server_deployment_controller_configured,
     mcp_server_deployment_controller_required, mcp_server_health,
     mcp_server_rollout_rollback_controller_configured,
-    mcp_server_rollout_rollback_controller_required, new_audit_log, normalize_mcp_config,
-    normalize_mcp_name, normalize_mcp_status, normalize_mcp_tool_allowlist,
-    normalize_mcp_transport, principal_from_request,
+    mcp_server_rollout_rollback_controller_required, new_audit_log,
+    normalize_mcp_config_for_transport, normalize_mcp_name, normalize_mcp_status,
+    normalize_mcp_tool_allowlist, normalize_mcp_transport, principal_from_request,
+    resolve_mcp_runtime_secrets,
+    secrets::SecretValue,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -104,7 +111,11 @@ async fn create_mcp_server(
     authorize_request(&state, &headers, Permission::Admin, "team", Some(id)).await?;
     input.name = normalize_mcp_name(&input.name)?;
     input.transport = normalize_mcp_transport(&input.transport)?;
-    input.config = normalize_mcp_config(input.config)?;
+    let sanitized_config = mcp_config_without_rollout_metadata(&input.config);
+    input.config = normalize_mcp_config_for_transport(&input.transport, sanitized_config)?;
+    if is_streamable_http_transport(&input.transport) {
+        authorize_mcp_secret_refs_for_team(&state, id, &input.config).await?;
+    }
     input.tool_allowlist = normalize_mcp_tool_allowlist(input.tool_allowlist)?;
     let server = state.create_mcp_server(id, input).await?;
     state
@@ -134,11 +145,41 @@ async fn update_mcp_server(
     Json(mut input): Json<UpdateMcpServerRecord>,
 ) -> Result<Json<McpServerRecord>, AppError> {
     authorize_request(&state, &headers, Permission::Admin, "team", Some(team_id)).await?;
+    let existing = state.get_mcp_server(team_id, server_id).await?;
     if let Some(transport) = input.transport.as_deref() {
         input.transport = Some(normalize_mcp_transport(transport)?);
     }
+    let effective_transport = input
+        .transport
+        .as_deref()
+        .unwrap_or(&existing.transport)
+        .to_string();
+    let preserve_managed_metadata = |normalized: Value| -> Value {
+        let mut map = normalized.as_object().cloned().unwrap_or_default();
+        for key in ["pending_rollout", "last_rollout"] {
+            if let Some(value) = existing.config.get(key) {
+                map.insert(key.to_string(), value.clone());
+            }
+        }
+        if !map.contains_key("health_check")
+            && let Some(health_check) = existing.config.get("health_check")
+        {
+            map.insert("health_check".to_string(), health_check.clone());
+        }
+        Value::Object(map)
+    };
     if let Some(config) = input.config.take() {
-        input.config = Some(normalize_mcp_config(config)?);
+        let stripped = mcp_config_without_rollout_metadata(&config);
+        let normalized = normalize_mcp_config_for_transport(&effective_transport, stripped)?;
+        if is_streamable_http_transport(&effective_transport) {
+            authorize_mcp_secret_refs_for_team(&state, team_id, &normalized).await?;
+        }
+        input.config = Some(preserve_managed_metadata(normalized));
+    } else if is_streamable_http_transport(&effective_transport) {
+        let stripped = mcp_config_without_rollout_metadata(&existing.config);
+        let normalized = normalize_mcp_config_for_transport(&effective_transport, stripped)?;
+        authorize_mcp_secret_refs_for_team(&state, team_id, &normalized).await?;
+        input.config = Some(preserve_managed_metadata(normalized));
     }
     if let Some(tool_allowlist) = input.tool_allowlist.take() {
         input.tool_allowlist = Some(normalize_mcp_tool_allowlist(tool_allowlist)?);
@@ -579,11 +620,34 @@ async fn rollback_mcp_server_rollout(
         .get("previous_snapshot")
         .cloned()
         .ok_or_else(|| AppError::bad_request("MCP server rollout missing previous snapshot"))?;
+    let target_transport = normalize_mcp_transport(
+        snapshot
+            .get("transport")
+            .and_then(Value::as_str)
+            .unwrap_or(server.transport.as_str()),
+    )?;
     let mut config = snapshot
         .get("config")
         .cloned()
         .ok_or_else(|| AppError::bad_request("MCP server rollout snapshot missing config"))?;
     config = mcp_config_without_rollout_metadata(&config);
+    config = normalize_mcp_config_for_transport(&target_transport, config)?;
+    if is_streamable_http_transport(&target_transport) {
+        authorize_mcp_secret_refs_for_team(&state, team_id, &config).await?;
+    }
+    let target_tool_allowlist = normalize_mcp_tool_allowlist(
+        snapshot
+            .get("tool_allowlist")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_else(|| server.tool_allowlist.clone()),
+    )?;
+    let target_status = normalize_mcp_status(
+        snapshot
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::bad_request("MCP server rollout snapshot missing status"))?,
+    )?;
     let mut last_rollout = last_rollout;
     last_rollout["status"] = json!("rolled_back");
     last_rollout["rolled_back_by"] = json!(principal.subject_id.clone());
@@ -593,35 +657,19 @@ async fn rollback_mcp_server_rollout(
     last_rollout["rollback_controller_execution"] = controller_execution.clone();
     let mut config_map = config.as_object().cloned().unwrap_or_default();
     config_map.insert("last_rollout".to_string(), last_rollout.clone());
-    let target_status = snapshot
-        .get("status")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::bad_request("MCP server rollout snapshot missing status"))?;
     state
         .update_mcp_server(
             team_id,
             server_id,
             UpdateMcpServerRecord {
-                transport: Some(
-                    snapshot
-                        .get("transport")
-                        .and_then(Value::as_str)
-                        .unwrap_or(server.transport.as_str())
-                        .to_string(),
-                ),
+                transport: Some(target_transport),
                 config: Some(Value::Object(config_map)),
-                tool_allowlist: Some(
-                    snapshot
-                        .get("tool_allowlist")
-                        .cloned()
-                        .and_then(|value| serde_json::from_value(value).ok())
-                        .unwrap_or_else(|| server.tool_allowlist.clone()),
-                ),
+                tool_allowlist: Some(target_tool_allowlist),
             },
         )
         .await?;
     let updated = state
-        .update_mcp_server_status(team_id, server_id, target_status)
+        .update_mcp_server_status(team_id, server_id, &target_status)
         .await?;
     state
         .append_audit_log(new_audit_log(
@@ -656,25 +704,69 @@ async fn discover_mcp_server_tools(
     headers: HeaderMap,
 ) -> Result<Json<McpServerRecord>, AppError> {
     authorize_request(&state, &headers, Permission::Admin, "team", Some(team_id)).await?;
-    let config = state
-        .mcp_gateway_config
-        .as_ref()
-        .ok_or_else(|| AppError::bad_request("MCP gateway is not configured"))?;
     let server = state.get_mcp_server(team_id, server_id).await?;
-    let tools = state
-        .mcp_gateway_client
-        .discover_tools(config, &server.name)
+    let (tools, discovery_mode) = if is_streamable_http_transport(&server.transport) {
+        if server.status != "active" {
+            return Err(AppError::bad_request(format!(
+                "MCP server status is {}; only active streamable_http servers can run discovery",
+                server.status
+            )));
+        }
+        let cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
+        let mode = cfg.discovery_mode.as_str().to_string();
+        let secrets = resolve_mcp_runtime_secrets(&state, &server).await?;
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: None,
+            tool_call_id: None,
+        };
+        let discovered = discover_streamable_http_mcp_tools(
+            &cfg,
+            secrets
+                .bearer_token
+                .as_ref()
+                .map(SecretValue::expose_for_provider_use),
+            &trace,
+        )
         .await?;
-    let mut tool_allowlist: Vec<_> = tools
-        .into_iter()
-        .map(|tool| tool.name)
-        .filter(|name| !name.trim().is_empty())
-        .collect();
-    tool_allowlist.sort();
-    tool_allowlist.dedup();
-    Ok(Json(
-        state
-            .update_mcp_server_tool_allowlist(team_id, server_id, tool_allowlist)
-            .await?,
-    ))
+        (discovered, mode)
+    } else {
+        let config = state
+            .mcp_gateway_config
+            .as_ref()
+            .ok_or_else(|| AppError::bad_request("MCP gateway is not configured"))?;
+        let discovered = state
+            .mcp_gateway_client
+            .discover_tools(config, &server.name)
+            .await?;
+        (discovered, "gateway_proxy".to_string())
+    };
+    let tool_allowlist = normalize_mcp_tool_allowlist(
+        tools
+            .into_iter()
+            .map(|tool| tool.name)
+            .filter(|name| !name.trim().is_empty())
+            .collect(),
+    )?;
+    let updated = state
+        .update_mcp_server_tool_allowlist(team_id, server_id, tool_allowlist)
+        .await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "system",
+            None,
+            "mcp.server_tools_discovered",
+            "mcp_server",
+            Some(updated.id),
+            json!({
+                "team_id": team_id,
+                "name": updated.name,
+                "transport": updated.transport,
+                "discovery_mode": discovery_mode,
+                "discovered_count": updated.tool_allowlist.len(),
+            }),
+        ))
+        .await?;
+    Ok(Json(updated))
 }

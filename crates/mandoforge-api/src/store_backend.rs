@@ -28,7 +28,7 @@ pub(crate) struct MemoryStore {
     pub(crate) environments: HashMap<Uuid, Environment>,
     pub(crate) agent_releases: HashMap<Uuid, AgentRelease>,
     pub(crate) policy_revisions: HashMap<(Uuid, Uuid), PolicyRevision>,
-    pub(crate) secret_records: HashMap<Uuid, SecretRecord>,
+    pub(crate) secret_records: HashMap<(Uuid, Uuid), SecretRecord>,
     pub(crate) agent_versions: HashMap<Uuid, Vec<AgentVersion>>,
     pub(crate) sessions: HashMap<Uuid, Session>,
     pub(crate) events: HashMap<Uuid, Vec<SessionEvent>>,
