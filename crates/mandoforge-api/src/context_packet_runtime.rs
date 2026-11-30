@@ -118,16 +118,35 @@ pub(crate) async fn build_context_packet_for_task_grant(
         .and_then(|(profile_id, result)| result.as_ref().err().map(|error| (*profile_id, error)));
     let version = state.next_context_packet_version(session_id).await?;
     let mut retrieved_objects = if let Some((parent, _)) = parent_packet {
-        parent
-            .retrieved_objects
-            .iter()
-            .filter(|object| {
-                semantic_scopes_value_matches(&object.semantic_scopes, &effective_semantic_scopes)
-            })
-            .cloned()
-            .collect()
+        let source_scopes = semantic_source_scope_cache(state).await?;
+        let mut inherited = Vec::new();
+        for object in &parent.retrieved_objects {
+            if !semantic_scopes_value_matches(&object.semantic_scopes, &effective_semantic_scopes) {
+                continue;
+            }
+            if !context_packet_semantic_object_visible_to_session_agent(
+                state,
+                object,
+                &source_scopes,
+                session_id,
+                agent.team_id,
+                agent.project_id,
+            )
+            .await?
+            {
+                continue;
+            }
+            inherited.push(object.clone());
+        }
+        inherited
     } else {
-        retrieve_context_packet_semantic_objects(state, &effective_semantic_scopes).await?
+        retrieve_context_packet_semantic_objects(
+            state,
+            session_id,
+            &agent,
+            &effective_semantic_scopes,
+        )
+        .await?
     };
     if let Some(grant) = context_task_grant.as_ref() {
         retrieved_objects = apply_task_grant_memory_scope_to_context_objects(
@@ -746,8 +765,30 @@ pub(crate) fn build_context_packet_source_refs(
     source_refs
 }
 
+async fn context_packet_semantic_object_visible_to_session_agent(
+    state: &AppState,
+    object: &ContextPacketSemanticObject,
+    source_scopes: &HashMap<Uuid, ResourceScope>,
+    session_id: Uuid,
+    agent_team_id: Option<Uuid>,
+    agent_project_id: Option<Uuid>,
+) -> Result<bool, AppError> {
+    semantic_fields_visible_to_session_agent(
+        state,
+        object.source_id,
+        &object.semantic_scopes,
+        Some(source_scopes),
+        session_id,
+        agent_team_id,
+        agent_project_id,
+    )
+    .await
+}
+
 pub(crate) async fn retrieve_context_packet_semantic_objects(
     state: &AppState,
+    session_id: Uuid,
+    agent: &Agent,
     semantic_scopes: &Value,
 ) -> Result<Vec<ContextPacketSemanticObject>, AppError> {
     let registry = semantic_retrieval_backend_registry_from_env();
@@ -757,14 +798,30 @@ pub(crate) async fn retrieve_context_packet_semantic_objects(
             registry.effective_backend
         )));
     }
-    let mut objects = state
+    let source_scopes = semantic_source_scope_cache(state).await?;
+    let mut objects = Vec::new();
+    for object in state
         .list_semantic_objects()
         .await?
         .into_iter()
         .filter(|object| object.status == "active")
         .filter(|object| semantic_object_matches_scope(object, semantic_scopes))
-        .map(context_packet_semantic_object_from_store_object)
-        .collect::<Vec<_>>();
+    {
+        if !semantic_fields_visible_to_session_agent(
+            state,
+            object.source_id,
+            &object.semantic_scopes,
+            Some(&source_scopes),
+            session_id,
+            agent.team_id,
+            agent.project_id,
+        )
+        .await?
+        {
+            continue;
+        }
+        objects.push(context_packet_semantic_object_from_store_object(object));
+    }
     objects.sort_by(|left, right| {
         semantic_object_rank(right)
             .cmp(&semantic_object_rank(left))
@@ -1284,6 +1341,22 @@ pub(crate) async fn fetch_semantic_object_for_context(
 ) -> Result<FetchSemanticObjectResponse, AppError> {
     ensure_context_packet_allows_semantic_object(packet, object_id)?;
     let object = state.get_semantic_object(object_id).await?;
+    let agent = state.get_agent(packet.agent_id).await?;
+    if !semantic_fields_visible_to_session_agent(
+        state,
+        object.source_id,
+        &object.semantic_scopes,
+        None,
+        packet.session_id,
+        agent.team_id,
+        agent.project_id,
+    )
+    .await?
+    {
+        return Err(AppError::forbidden(
+            "semantic object is outside the session agent's team/project scope",
+        ));
+    }
     let response = FetchSemanticObjectResponse {
         context_packet_id: packet.id,
         object: FetchableSemanticObject {
@@ -1348,17 +1421,34 @@ pub(crate) async fn search_semantic_objects_for_context(
                 "semantic scoped lookup requires an active TaskGrant",
             ));
         };
-        let mut objects = state
+        let agent = state.get_agent(packet.agent_id).await?;
+        let source_scopes = semantic_source_scope_cache(state).await?;
+        let mut objects = Vec::new();
+        for object in state
             .list_semantic_objects()
             .await?
             .into_iter()
             .filter(|object| object.status == "active")
             .filter(|object| semantic_object_matches_scope(object, &packet.semantic_scopes))
-            .map(context_packet_semantic_object_from_store_object)
-            .filter(|object| {
-                context_semantic_object_satisfies_memory_scope(object, &grant.memory_scope)
-            })
-            .collect::<Vec<_>>();
+        {
+            if !semantic_fields_visible_to_session_agent(
+                state,
+                object.source_id,
+                &object.semantic_scopes,
+                Some(&source_scopes),
+                packet.session_id,
+                agent.team_id,
+                agent.project_id,
+            )
+            .await?
+            {
+                continue;
+            }
+            let context_obj = context_packet_semantic_object_from_store_object(object);
+            if context_semantic_object_satisfies_memory_scope(&context_obj, &grant.memory_scope) {
+                objects.push(context_obj);
+            }
+        }
         objects.sort_by(|left, right| {
             semantic_object_rank(right)
                 .cmp(&semantic_object_rank(left))
@@ -1666,6 +1756,7 @@ pub(crate) async fn evaluate_semantic_context_gate(
         })));
     }
 
+    let source_scopes = semantic_source_scope_cache(state).await?;
     for object in state
         .list_semantic_objects()
         .await?
@@ -1673,6 +1764,19 @@ pub(crate) async fn evaluate_semantic_context_gate(
         .filter(|object| object.status == "active")
         .filter(|object| semantic_object_matches_agent_scope(object, agent))
     {
+        if !semantic_fields_visible_to_session_agent(
+            state,
+            object.source_id,
+            &object.semantic_scopes,
+            Some(&source_scopes),
+            input.session_id,
+            agent.team_id,
+            agent.project_id,
+        )
+        .await?
+        {
+            continue;
+        }
         evaluated_object_count += 1;
         append_semantic_context_gate_blocker(&mut blockers, &object);
     }

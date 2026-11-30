@@ -324,12 +324,6 @@ pub(crate) fn reject_plaintext_secret_keys_in_value(value: &Value) -> Result<(),
         Value::Object(map) => {
             for (key, child) in map {
                 let normalized = normalize_key_for_security(key);
-                if matches!(
-                    normalized.as_str(),
-                    "secretref" | "secretrefs" | "authsecretref"
-                ) {
-                    continue;
-                }
                 if FORBIDDEN_PLAINTEXT_SECRET_KEYS_NORMALIZED.contains(&normalized.as_str()) {
                     return Err(AppError::bad_request(format!(
                         "MCP server config cannot contain plaintext secret field '{key}'; use vault:path#key in auth_secret_ref or secret_refs"
@@ -1473,6 +1467,131 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
     })
 }
 
+pub(crate) async fn teardown_prepared_streamable_http_mcp_call(
+    prepared: PreparedStreamableHttpMcpCall,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+) {
+    teardown_streamable_http_mcp_session(
+        &prepared.client,
+        &prepared.endpoint,
+        bearer_token,
+        prepared.mcp_session_id.as_deref(),
+        &prepared.protocol_version,
+        trace,
+    )
+    .await;
+}
+
+pub(crate) struct StreamableHttpMcpSession {
+    cfg: StreamableHttpMcpServerConfig,
+    endpoint: reqwest::Url,
+    client: reqwest::Client,
+    mcp_session_id: Option<String>,
+    protocol_version: String,
+    deadline: tokio::time::Instant,
+    next_request_id: u64,
+}
+
+impl StreamableHttpMcpSession {
+    pub(crate) async fn open(
+        cfg: StreamableHttpMcpServerConfig,
+        bearer_token: Option<&str>,
+        trace: &StreamableHttpMcpTraceContext,
+    ) -> Result<Self, AppError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
+        let _ = build_streamable_http_headers(bearer_token, None, None, trace)?;
+        let (endpoint, client) = build_pinned_streamable_http_client(
+            &cfg.endpoint,
+            "config.endpoint",
+            cfg.timeout_seconds,
+        )
+        .await?;
+        let (mcp_session_id, protocol_version) = initialize_streamable_http_mcp_session(
+            &client,
+            &endpoint,
+            bearer_token,
+            trace,
+            deadline,
+        )
+        .await?;
+        Ok(Self {
+            cfg,
+            endpoint,
+            client,
+            mcp_session_id,
+            protocol_version,
+            deadline,
+            next_request_id: 2,
+        })
+    }
+
+    pub(crate) async fn call_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+        bearer_token: Option<&str>,
+        trace: &StreamableHttpMcpTraceContext,
+    ) -> Result<McpCallResponse, AppError> {
+        let effective_args = apply_streamable_http_scope_pinning(&self.cfg, tool_name, args)?;
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let call_payload = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": effective_args
+            }
+        });
+        let (result, _) = post_streamable_http_jsonrpc(
+            &self.client,
+            &self.endpoint,
+            bearer_token,
+            self.mcp_session_id.as_deref(),
+            Some(&self.protocol_version),
+            trace,
+            &call_payload,
+            Some(request_id),
+            self.deadline,
+        )
+        .await?;
+        let result =
+            result.ok_or_else(|| AppError::bad_request("MCP tools/call returned empty result"))?;
+        let normalized = extract_mcp_tool_call_result(tool_name, result, bearer_token)?;
+        Ok(McpCallResponse { result: normalized })
+    }
+
+    pub(crate) async fn teardown(
+        self,
+        bearer_token: Option<&str>,
+        trace: &StreamableHttpMcpTraceContext,
+    ) {
+        teardown_streamable_http_mcp_session(
+            &self.client,
+            &self.endpoint,
+            bearer_token,
+            self.mcp_session_id.as_deref(),
+            &self.protocol_version,
+            trace,
+        )
+        .await;
+    }
+}
+
+pub(crate) async fn call_streamable_http_mcp_tool(
+    cfg: StreamableHttpMcpServerConfig,
+    tool_name: &str,
+    args: &Value,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+) -> Result<McpCallResponse, AppError> {
+    let prepared =
+        prepare_streamable_http_mcp_call(cfg, tool_name, args, bearer_token, trace).await?;
+    execute_prepared_streamable_http_mcp_call(prepared, bearer_token, trace).await
+}
+
 pub(crate) async fn execute_prepared_streamable_http_mcp_call(
     prepared: PreparedStreamableHttpMcpCall,
     bearer_token: Option<&str>,
@@ -1517,6 +1636,43 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
     Ok(McpCallResponse { result: normalized })
 }
 
+fn redact_exact_bearer_in_json_value(value: Value, bearer_token: Option<&str>) -> Value {
+    let Some(token) = bearer_token
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return value;
+    };
+    fn scrub(value: Value, token: &str) -> Value {
+        match value {
+            Value::String(text) => {
+                if text.contains(token) {
+                    Value::String(text.replace(token, "<redacted>"))
+                } else {
+                    Value::String(text)
+                }
+            }
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(|item| scrub(item, token)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| {
+                        let key = if k.contains(token) {
+                            k.replace(token, "<redacted>")
+                        } else {
+                            k
+                        };
+                        (key, scrub(v, token))
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    scrub(value, token)
+}
+
 fn extract_mcp_tool_call_result(
     tool_name: &str,
     result: Value,
@@ -1547,22 +1703,22 @@ fn extract_mcp_tool_call_result(
         );
     }
 
-    if let Some(structured) = result.get("structuredContent")
+    let extracted = if let Some(structured) = result.get("structuredContent")
         && !structured.is_null()
     {
-        return Ok(structured.clone());
-    }
-
-    if let Some(content) = result.get("content").and_then(Value::as_array)
+        structured.clone()
+    } else if let Some(content) = result.get("content").and_then(Value::as_array)
         && content.len() == 1
         && content[0].get("type").and_then(Value::as_str) == Some("text")
         && let Some(text) = content[0].get("text").and_then(Value::as_str)
         && let Ok(parsed) = serde_json::from_str::<Value>(text)
     {
-        return Ok(parsed);
-    }
+        parsed
+    } else {
+        result
+    };
 
-    Ok(result)
+    Ok(redact_exact_bearer_in_json_value(extracted, bearer_token))
 }
 
 #[allow(dead_code)]

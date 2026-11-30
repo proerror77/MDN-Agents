@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::*;
 
 #[derive(Clone)]
-enum ResourceScope {
+pub(crate) enum ResourceScope {
     Tenant,
     ScopedUnknown,
     TeamProject {
@@ -150,7 +150,7 @@ async fn organization_exists(state: &AppState, organization_id: Uuid) -> Result<
     state.get_organization(organization_id).await.map(|_| ())
 }
 
-async fn find_project_by_scope_label(
+pub(crate) async fn find_project_by_scope_label(
     state: &AppState,
     label: &str,
 ) -> Result<Option<Project>, AppError> {
@@ -176,7 +176,10 @@ async fn find_project_by_scope_label(
     Ok((matches.len() == 1).then(|| matches.remove(0)))
 }
 
-async fn find_team_by_scope_label(state: &AppState, label: &str) -> Result<Option<Team>, AppError> {
+pub(crate) async fn find_team_by_scope_label(
+    state: &AppState,
+    label: &str,
+) -> Result<Option<Team>, AppError> {
     let normalized = label.trim();
     if normalized.is_empty() {
         return Ok(None);
@@ -213,7 +216,7 @@ fn text_from_semantic_scope<'a>(scopes: &'a serde_json::Value, key: &str) -> Opt
         .filter(|value| !value.is_empty())
 }
 
-async fn semantic_scopes_scope(
+pub(crate) async fn semantic_scopes_scope(
     state: &AppState,
     scopes: &serde_json::Value,
 ) -> Result<ResourceScope, AppError> {
@@ -321,21 +324,33 @@ async fn semantic_source_scope(
     }
 }
 
-async fn semantic_object_scope(
+pub(crate) async fn semantic_object_scope(
     state: &AppState,
     object: &SemanticObject,
 ) -> Result<ResourceScope, AppError> {
     if let Some(source_id) = object.source_id {
-        let source = state.get_semantic_source(source_id).await?;
+        let source = match state.get_semantic_source(source_id).await {
+            Ok(source) => source,
+            Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                return Ok(ResourceScope::ScopedUnknown);
+            }
+            Err(error) => return Err(error),
+        };
         let scope = semantic_source_scope(state, &source, None).await?;
         if !matches!(scope, ResourceScope::Tenant) {
             return Ok(scope);
         }
     }
-    semantic_scopes_scope(state, &object.semantic_scopes).await
+    match semantic_scopes_scope(state, &object.semantic_scopes).await {
+        Ok(scope) => Ok(scope),
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+            Ok(ResourceScope::ScopedUnknown)
+        }
+        Err(error) => Err(error),
+    }
 }
 
-async fn semantic_object_scope_with_source_scopes(
+pub(crate) async fn semantic_object_scope_with_source_scopes(
     state: &AppState,
     object: &SemanticObject,
     source_scopes: &HashMap<Uuid, ResourceScope>,
@@ -343,16 +358,199 @@ async fn semantic_object_scope_with_source_scopes(
     if let Some(source_id) = object.source_id {
         let scope = match source_scopes.get(&source_id) {
             Some(scope) => scope.clone(),
-            None => {
-                let source = state.get_semantic_source(source_id).await?;
-                semantic_source_scope(state, &source, None).await?
-            }
+            None => match state.get_semantic_source(source_id).await {
+                Ok(source) => semantic_source_scope(state, &source, None).await?,
+                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                    return Ok(ResourceScope::ScopedUnknown);
+                }
+                Err(error) => return Err(error),
+            },
         };
         if !matches!(scope, ResourceScope::Tenant) {
             return Ok(scope);
         }
     }
-    semantic_scopes_scope(state, &object.semantic_scopes).await
+    match semantic_scopes_scope(state, &object.semantic_scopes).await {
+        Ok(scope) => Ok(scope),
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+            Ok(ResourceScope::ScopedUnknown)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn resource_scope_visible_to_session_agent(
+    scope: &ResourceScope,
+    session_id: Uuid,
+    agent_team_id: Option<Uuid>,
+    agent_project_id: Option<Uuid>,
+) -> bool {
+    match scope {
+        ResourceScope::Tenant => true,
+        ResourceScope::ScopedUnknown => false,
+        ResourceScope::Session(obj_session_id) => *obj_session_id == session_id,
+        ResourceScope::TeamProject {
+            team_id: obj_team_id,
+            project_id: obj_project_id,
+        } => {
+            if let Some(required_team) = obj_team_id
+                && agent_team_id != Some(*required_team)
+            {
+                return false;
+            }
+            if let Some(required_project) = obj_project_id
+                && agent_project_id != Some(*required_project)
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+pub(crate) async fn semantic_fields_visible_to_session_agent(
+    state: &AppState,
+    source_id: Option<Uuid>,
+    semantic_scopes: &serde_json::Value,
+    source_scopes: Option<&HashMap<Uuid, ResourceScope>>,
+    session_id: Uuid,
+    agent_team_id: Option<Uuid>,
+    agent_project_id: Option<Uuid>,
+) -> Result<bool, AppError> {
+    if let Some(source_id) = source_id {
+        let source_scope = match source_scopes.and_then(|cache| cache.get(&source_id)) {
+            Some(scope) => scope.clone(),
+            None => match state.get_semantic_source(source_id).await {
+                Ok(source) => semantic_source_scope(state, &source, None).await?,
+                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        if !matches!(source_scope, ResourceScope::Tenant)
+            && !resource_scope_visible_to_session_agent(
+                &source_scope,
+                session_id,
+                agent_team_id,
+                agent_project_id,
+            )
+        {
+            return Ok(false);
+        }
+    }
+
+    let Some(map) = semantic_scopes.as_object() else {
+        return Ok(true);
+    };
+    for (key, value) in map {
+        let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match key.as_str() {
+            "team_id" => {
+                let Ok(team_id) = Uuid::parse_str(raw) else {
+                    return Ok(false);
+                };
+                if agent_team_id != Some(team_id) {
+                    return Ok(false);
+                }
+            }
+            "project_id" => {
+                let Ok(project_id) = Uuid::parse_str(raw) else {
+                    return Ok(false);
+                };
+                let scope = match project_scope(state, project_id).await {
+                    Ok(scope) => scope,
+                    Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if !resource_scope_visible_to_session_agent(
+                    &scope,
+                    session_id,
+                    agent_team_id,
+                    agent_project_id,
+                ) {
+                    return Ok(false);
+                }
+            }
+            "session_id" => {
+                let Ok(scoped_session_id) = Uuid::parse_str(raw) else {
+                    return Ok(false);
+                };
+                if scoped_session_id != session_id {
+                    return Ok(false);
+                }
+            }
+            "agent_id" => {
+                let Ok(scoped_agent_id) = Uuid::parse_str(raw) else {
+                    return Ok(false);
+                };
+                let agent = match state.get_agent(scoped_agent_id).await {
+                    Ok(agent) => agent,
+                    Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let scope = ResourceScope::TeamProject {
+                    team_id: agent.team_id,
+                    project_id: agent.project_id,
+                };
+                if !resource_scope_visible_to_session_agent(
+                    &scope,
+                    session_id,
+                    agent_team_id,
+                    agent_project_id,
+                ) {
+                    return Ok(false);
+                }
+            }
+            "work_item_id" => {
+                let Ok(work_item_id) = Uuid::parse_str(raw) else {
+                    return Ok(false);
+                };
+                let work_item = match state.get_work_item(work_item_id).await {
+                    Ok(work_item) => work_item,
+                    Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let scope = ResourceScope::TeamProject {
+                    team_id: work_item.team_id,
+                    project_id: work_item.project_id,
+                };
+                if !resource_scope_visible_to_session_agent(
+                    &scope,
+                    session_id,
+                    agent_team_id,
+                    agent_project_id,
+                ) {
+                    return Ok(false);
+                }
+            }
+            "team_scope" | "team_slug" => {
+                if let Some(team) = find_team_by_scope_label(state, raw).await?
+                    && agent_team_id != Some(team.id)
+                {
+                    return Ok(false);
+                }
+            }
+            "project_scope" | "project_slug" => {
+                if let Some(project) = find_project_by_scope_label(state, raw).await?
+                    && (agent_team_id != Some(project.team_id)
+                        || agent_project_id != Some(project.id))
+                {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
 }
 
 async fn semantic_link_endpoint_scope(
@@ -606,7 +804,7 @@ pub(crate) async fn visible_semantic_links_for_principal(
     Ok(visible)
 }
 
-async fn semantic_source_scope_cache(
+pub(crate) async fn semantic_source_scope_cache(
     state: &AppState,
 ) -> Result<HashMap<Uuid, ResourceScope>, AppError> {
     let sources = state.list_semantic_sources().await?;

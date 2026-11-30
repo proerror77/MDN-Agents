@@ -16,15 +16,16 @@ use crate::{
     CreateEvalJudgeProfile, CreateEvalRun, CreateProviderRecord,
     DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonMatrix, EvalDataset,
     EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest,
-    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, Permission,
-    PreActionInterceptionMode, Principal, ProviderRecord, RejectEvalEvolveProposal,
+    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, FoundryBundleEvaluationReceipt,
+    Permission, PreActionInterceptionMode, Principal, ProviderRecord,
+    RecordFoundryBundleEvaluationRequest, RejectEvalEvolveProposal,
     RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry, RuntimeCapabilityContract,
     VerifyEvalEvolveProposal, authorize_request, build_eval_comparison_matrix,
     build_eval_drift_decision, build_eval_gate_decision, build_eval_threshold_gate_decision,
     enforce_resource_scope, eval_run_detail_f64, eval_run_detail_i64, new_audit_log,
     normalize_provider_api_key_ref, optional_trimmed, principal_from_request,
-    redact_bridge_secret_fragments, required_trimmed, stage2_regression_suite_cases,
-    synthesize_evolve_proposed_changes,
+    record_evolve_proposal_foundry_bundle_evaluation, redact_bridge_secret_fragments,
+    required_trimmed, stage2_regression_suite_cases, synthesize_evolve_proposed_changes,
 };
 
 async fn authorize_eval_admin(
@@ -149,6 +150,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/eval/evolve-proposals/{id}/request-release",
             post(request_release_from_evolve_proposal),
+        )
+        .route(
+            "/api/eval/evolve-proposals/{id}/foundry-bundle-evaluation",
+            post(record_evolve_proposal_foundry_bundle_evaluation_handler),
         )
 }
 
@@ -1392,4 +1397,31 @@ async fn request_release_from_evolve_proposal(
         .await?;
 
     Ok(Json(requested))
+}
+
+async fn record_evolve_proposal_foundry_bundle_evaluation_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<RecordFoundryBundleEvaluationRequest>,
+) -> Result<Json<FoundryBundleEvaluationReceipt>, AppError> {
+    let principal =
+        authorize_eval_admin(&state, &headers, "eval_evolve_proposal", Some(id)).await?;
+    let proposal = state.get_eval_evolve_proposal(id).await?;
+    authorize_eval_admin(&state, &headers, "agent", Some(proposal.agent_id)).await?;
+    authorize_eval_admin(&state, &headers, "mcp_server", Some(input.mcp_server_id)).await?;
+    let agent = state.get_agent(proposal.agent_id).await?;
+    let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
+    if let Some(agent_team_id) = agent.team_id
+        && agent_team_id != server.team_id
+    {
+        return Err(AppError::forbidden(
+            "eval evolve proposal agent team does not match MCP server team",
+        ));
+    }
+    let receipt = record_evolve_proposal_foundry_bundle_evaluation(
+        &state, &principal, &proposal, &server, input,
+    )
+    .await?;
+    Ok(Json(receipt))
 }
