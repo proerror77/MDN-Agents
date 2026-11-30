@@ -2980,6 +2980,7 @@ async fn foundry_impact_plan_and_evolve_auto_routes_affected_agents_and_records_
     );
 
     // 3. Fail-closed: zero matched targets refuses to attest bundle evaluation (409 Conflict)
+    // even if caller attempts to pass require_matched_targets: false
     let (empty_status, _) = request_value(
         app.clone(),
         Request::builder()
@@ -2994,7 +2995,8 @@ async fn foundry_impact_plan_and_evolve_auto_routes_affected_agents_and_records_
                     "changed_functions": ["NoMatchingFn"],
                     "bundle_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                     "policy": "agent_regression_gate",
-                    "record_bundle_evaluation": true
+                    "record_bundle_evaluation": true,
+                    "require_matched_targets": false
                 })
                 .to_string(),
             ))
@@ -3256,6 +3258,31 @@ async fn stage2_unified_bundle_and_proposal_only_ai_fde_orchestrate_end_to_end()
         .as_object()
         .expect("external_artifacts object");
     assert_eq!(artifacts.len(), 2);
+
+    // Negative: extra_artifacts cannot spoof reserved 'agent:' or 'policy:' aliases (400 Bad Request)
+    let (spoof_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/foundry-unified-bundle",
+            json!({
+                "mcp_server_id": server.id,
+                "name": "spoof-attempt",
+                "ontology_release": "rel-catalog-v1",
+                "agent_ids": [agent.id],
+                "extra_artifacts": [{
+                    "alias": format!("agent:{}", agent.id),
+                    "rid": "rid.mdn.foundry.main.compute-endpoint.00000000-0000-4000-8000-000000000099",
+                    "kind": "compute_endpoint",
+                    "version": "1.0.0",
+                    "digest": "1111111111111111111111111111111111111111111111111111111111111111"
+                }]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(spoof_status, StatusCode::BAD_REQUEST);
 
     // 2. Proposal-Only AI FDE end-to-end: Catalog -> Impact -> Sample Diff -> Unified Bundle -> Evolve Gate -> awaiting_human_approval
     let (fde_status, fde_body) = request_value(

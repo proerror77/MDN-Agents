@@ -171,8 +171,8 @@ pub(crate) fn forge_policy_revision_rid(policy_revision_id: Uuid) -> String {
     format!("{MDN_RID_PREFIX}.forge.{DEFAULT_RID_INSTANCE}.policy-revision.{policy_revision_id}")
 }
 
-pub(crate) fn foundry_candidate_bundle_rid(bundle_digest: &str) -> String {
-    format!("{MDN_RID_PREFIX}.foundry.{DEFAULT_RID_INSTANCE}.candidate-bundle.{bundle_digest}")
+pub(crate) fn foundry_candidate_bundle_rid(bundle_digest: &str) -> Option<String> {
+    foundry_id_rid("candidate-bundle", bundle_digest)
 }
 
 pub(crate) fn forge_eval_dataset_rid(dataset_id: Uuid) -> String {

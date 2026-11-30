@@ -1452,7 +1452,7 @@ async fn plan_foundry_impact_evolve_handler(
     headers: HeaderMap,
     Json(input): Json<FoundryImpactQueryInput>,
 ) -> Result<Json<FoundryImpactEvolvePlan>, AppError> {
-    authorize_eval_admin(&state, &headers, "eval_datasets", None).await?;
+    let principal = authorize_eval_admin(&state, &headers, "eval_datasets", None).await?;
     authorize_eval_admin(&state, &headers, "mcp_server", Some(input.mcp_server_id)).await?;
     if let Some(ref agent_ids) = input.target_agent_ids {
         for &agent_id in agent_ids {
@@ -1460,7 +1460,7 @@ async fn plan_foundry_impact_evolve_handler(
         }
     }
     let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
-    let plan = plan_foundry_impact_evolve(&state, &server, &input).await?;
+    let plan = plan_foundry_impact_evolve(&state, &principal, &server, &input).await?;
     Ok(Json(plan))
 }
 
