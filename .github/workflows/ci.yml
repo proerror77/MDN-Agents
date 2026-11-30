@@ -55,6 +55,8 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           node --check scripts/stage2-mock-controller.js
+          node --check scripts/lib/mdn-foundry-e2e-harness.mjs
+      - run: STATIC_ONLY=1 scripts/verify-three-repo-foundry-live-e2e.sh
       - run: scripts/verify-static-ui-assets.sh
       - run: node scripts/verify-ui-api-truth-gate.mjs
       - run: STATIC_ONLY=1 scripts/product-surfaces-production-gate.sh
