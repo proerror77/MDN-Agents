@@ -60,6 +60,18 @@ pub(crate) struct CreateEvalRun {
     pub(crate) runtime_profile_id: Option<Uuid>,
     #[serde(default)]
     pub(crate) label: Option<String>,
+    #[serde(default)]
+    pub(crate) execution_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) live_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_live_cases: Option<usize>,
+    #[serde(default)]
+    pub(crate) max_live_total_tokens: Option<i64>,
+    #[serde(default)]
+    pub(crate) use_judge: Option<bool>,
+    #[serde(default)]
+    pub(crate) judge_profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +96,22 @@ pub(crate) struct CompareEvalCandidates {
     pub(crate) candidates: Vec<CreateEvalRun>,
     #[serde(default)]
     pub(crate) min_score: Option<f64>,
+    #[serde(default)]
+    pub(crate) execution_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) live_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_live_cases: Option<usize>,
+    #[serde(default)]
+    pub(crate) max_live_total_tokens: Option<i64>,
+    #[serde(default)]
+    pub(crate) use_judge: Option<bool>,
+    #[serde(default)]
+    pub(crate) judge_profile: Option<String>,
+}
+
+fn default_eval_execution_mode_string() -> String {
+    "trajectory_replay".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +120,8 @@ pub(crate) struct EvalComparisonEntry {
     pub(crate) label: String,
     pub(crate) agent_id: Uuid,
     pub(crate) agent_version_id: Uuid,
+    #[serde(default = "default_eval_execution_mode_string")]
+    pub(crate) execution_mode: String,
     pub(crate) runtime_adapter: Option<String>,
     pub(crate) runtime_profile_id: Option<Uuid>,
     pub(crate) provider: String,
@@ -103,6 +133,16 @@ pub(crate) struct EvalComparisonEntry {
     pub(crate) case_count: i64,
     pub(crate) safety_compliance_rate: f64,
     pub(crate) capability_compliance_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) avg_latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) total_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completion_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_pass_rate: Option<f64>,
     pub(crate) gate_passed: bool,
     pub(crate) gate_failure_reasons: Vec<String>,
 }

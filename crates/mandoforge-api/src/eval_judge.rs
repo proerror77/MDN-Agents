@@ -94,16 +94,12 @@ impl EvalJudgeClient for ReservedEvalJudgeClient {
 }
 
 #[allow(dead_code)]
-pub(crate) struct HttpEvalJudgeClient {
-    client: reqwest::Client,
-}
+pub(crate) struct HttpEvalJudgeClient;
 
 #[allow(dead_code)]
 impl HttpEvalJudgeClient {
     pub(crate) fn new() -> Result<Self, AppError> {
-        Ok(Self {
-            client: reqwest::Client::builder().build()?,
-        })
+        Ok(Self)
     }
 
     fn grade_url(config: &EvalJudgeConfig) -> String {
@@ -118,12 +114,17 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
         config: &EvalJudgeConfig,
         request: EvalJudgeRequest,
     ) -> Result<EvalJudgeResponse, AppError> {
+        let grade_url = Self::grade_url(config);
+        let (_, client) = crate::mcp_gateway::build_pinned_http_client_for_allowlist_env(
+            &grade_url,
+            "eval_judge.endpoint",
+            "MANDOFORGE_EVAL_ALLOWED_HOSTS",
+            config.timeout_seconds,
+        )
+        .await?;
         let response = tokio::time::timeout(
             Duration::from_secs(config.timeout_seconds),
-            self.client
-                .post(Self::grade_url(config))
-                .json(&request)
-                .send(),
+            client.post(&grade_url).json(&request).send(),
         )
         .await??;
         let status = response.status();

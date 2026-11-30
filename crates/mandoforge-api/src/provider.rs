@@ -236,6 +236,18 @@ impl OpenAiCompatibleProviderClient {
         api_key: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self, AppError> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?;
+        Self::from_parts_with_client(base_url, api_key, model, client)
+    }
+
+    pub(crate) fn from_parts_with_client(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+        client: reqwest::Client,
+    ) -> Result<Self, AppError> {
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         let api_key = api_key.into();
         let model = model.into();
@@ -244,9 +256,6 @@ impl OpenAiCompatibleProviderClient {
                 "openai-compatible provider requires base_url, api key, and model",
             ));
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?;
         Ok(Self {
             base_url,
             api_key,

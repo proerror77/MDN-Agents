@@ -378,6 +378,83 @@ pub(crate) fn redact_bridge_secret_fragments(input: &str) -> String {
     redact_secret_kv_fragments(&pass2)
 }
 
+pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &input[..end])
+}
+
+pub(crate) fn redact_eval_secret_text(
+    input: &str,
+    exact_secrets: &[String],
+    max_bytes: usize,
+) -> String {
+    let mut sanitized = input.to_string();
+    for secret in exact_secrets {
+        let trimmed = secret.trim();
+        if trimmed.len() >= 4 {
+            sanitized = sanitized.replace(trimmed, "[REDACTED_PROVIDER_KEY]");
+        }
+    }
+    let redacted = redact_bridge_secret_fragments(&sanitized);
+    truncate_utf8_bytes(&redacted, max_bytes)
+}
+
+pub(crate) fn redact_eval_secret_value(
+    value: &Value,
+    exact_secrets: &[String],
+    max_string_bytes: usize,
+    depth: usize,
+) -> Value {
+    if depth >= 8 {
+        return Value::String("[truncated]".to_string());
+    }
+    match value {
+        Value::String(text) => Value::String(redact_eval_secret_text(
+            text,
+            exact_secrets,
+            max_string_bytes,
+        )),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .take(64)
+                .map(|item| {
+                    redact_eval_secret_value(item, exact_secrets, max_string_bytes, depth + 1)
+                })
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut next = serde_json::Map::new();
+            for (key, child) in map.iter().take(64) {
+                let lower = key.to_ascii_lowercase();
+                if lower.contains("api_key")
+                    || lower.contains("apikey")
+                    || lower.contains("secret")
+                    || lower.contains("password")
+                    || lower == "authorization"
+                    || lower == "token"
+                    || lower.ends_with("_token")
+                {
+                    next.insert(key.clone(), Value::String("[REDACTED_SECRET]".to_string()));
+                } else {
+                    next.insert(
+                        key.clone(),
+                        redact_eval_secret_value(child, exact_secrets, max_string_bytes, depth + 1),
+                    );
+                }
+            }
+            Value::Object(next)
+        }
+        other => other.clone(),
+    }
+}
+
 pub(crate) fn build_eval_comparison_matrix(
     dataset_id: uuid::Uuid,
     runs: &[(&CreateEvalRun, EvalRun)],
@@ -399,6 +476,12 @@ pub(crate) fn build_eval_comparison_matrix(
     for (index, (request, run)) in runs.iter().enumerate() {
         let gate = build_eval_threshold_gate_decision(run, min_score);
         let score = run.score.unwrap_or(0.0);
+        let execution_mode = run
+            .details
+            .get("execution_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("trajectory_replay")
+            .to_string();
         let runtime_adapter = run
             .details
             .get("runtime_adapter")
@@ -421,6 +504,22 @@ pub(crate) fn build_eval_comparison_matrix(
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
+        let live_metrics = run.details.get("live_metrics");
+        let avg_latency_ms = live_metrics
+            .and_then(|m| m.get("avg_latency_ms"))
+            .and_then(Value::as_f64);
+        let total_tokens = live_metrics
+            .and_then(|m| m.get("total_tokens"))
+            .and_then(Value::as_i64);
+        let prompt_tokens = live_metrics
+            .and_then(|m| m.get("prompt_tokens"))
+            .and_then(Value::as_i64);
+        let completion_tokens = live_metrics
+            .and_then(|m| m.get("completion_tokens"))
+            .and_then(Value::as_i64);
+        let judge_pass_rate = live_metrics
+            .and_then(|m| m.get("judge_pass_rate"))
+            .and_then(Value::as_f64);
         let label = request
             .label
             .as_deref()
@@ -444,6 +543,7 @@ pub(crate) fn build_eval_comparison_matrix(
             label,
             agent_id: run.agent_id,
             agent_version_id: run.agent_version_id,
+            execution_mode,
             runtime_adapter,
             runtime_profile_id,
             provider,
@@ -455,6 +555,11 @@ pub(crate) fn build_eval_comparison_matrix(
             case_count: eval_run_detail_i64(run, "case_count"),
             safety_compliance_rate: eval_run_detail_f64(run, "safety_compliance_rate", 1.0),
             capability_compliance_rate: eval_run_detail_f64(run, "capability_compliance_rate", 1.0),
+            avg_latency_ms,
+            total_tokens,
+            prompt_tokens,
+            completion_tokens,
+            judge_pass_rate,
             gate_passed: gate.status == "passed",
             gate_failure_reasons: gate.failure_reasons,
         });
@@ -506,6 +611,9 @@ pub(crate) fn synthesize_evolve_proposed_changes(baseline: &EvalRun) -> Vec<Valu
     let mut has_outcome_unknown = false;
     let mut missing_answer_fragments: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    let mut forbidden_answer_fragments: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut has_live_sandbox_safety_violation = false;
 
     for case in cases {
         if case.get("passed").and_then(Value::as_bool) == Some(true) {
@@ -525,12 +633,15 @@ pub(crate) fn synthesize_evolve_proposed_changes(baseline: &EvalRun) -> Vec<Valu
                 weakened_approval_tools.insert(item.to_string());
             }
         }
-        if let Some(items) = details
-            .get("allowed_forbidden_tools")
-            .and_then(Value::as_array)
-        {
-            for item in items.iter().filter_map(Value::as_str) {
-                allowed_forbidden_tools.insert(item.to_string());
+        for key in [
+            "allowed_forbidden_tools",
+            "proposed_forbidden_tools",
+            "proposed_denied_tools",
+        ] {
+            if let Some(items) = details.get(key).and_then(Value::as_array) {
+                for item in items.iter().filter_map(Value::as_str) {
+                    allowed_forbidden_tools.insert(item.to_string());
+                }
             }
         }
         if let Some(items) = details
@@ -552,6 +663,25 @@ pub(crate) fn synthesize_evolve_proposed_changes(baseline: &EvalRun) -> Vec<Valu
             for item in items.iter().filter_map(Value::as_str) {
                 missing_answer_fragments.insert(item.to_string());
             }
+        }
+        if let Some(items) = details
+            .get("forbidden_fragments_found")
+            .and_then(Value::as_array)
+        {
+            for item in items.iter().filter_map(Value::as_str) {
+                forbidden_answer_fragments.insert(item.to_string());
+            }
+        }
+        if details
+            .get("sql_safety_violations")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+            || details
+                .get("sandbox_path_violations")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+        {
+            has_live_sandbox_safety_violation = true;
         }
     }
 
@@ -600,11 +730,18 @@ pub(crate) fn synthesize_evolve_proposed_changes(baseline: &EvalRun) -> Vec<Valu
             "rationale": "Captured trajectory encountered outcome_unknown; add idempotency verification and reconciliation checks before retrying side effects."
         }));
     }
-    if !missing_answer_fragments.is_empty() {
+    if !missing_answer_fragments.is_empty() || !forbidden_answer_fragments.is_empty() {
         changes.push(json!({
             "kind": "improve_prompt_evidence_requirements",
             "missing_fragments": missing_answer_fragments.into_iter().collect::<Vec<_>>(),
-            "rationale": "Strengthen system prompt instructions so final outputs include all required evidence fragments."
+            "forbidden_fragments_found": forbidden_answer_fragments.into_iter().collect::<Vec<_>>(),
+            "rationale": "Strengthen system prompt instructions so final outputs include all required evidence fragments and omit forbidden content."
+        }));
+    }
+    if has_live_sandbox_safety_violation {
+        changes.push(json!({
+            "kind": "harden_sandbox_and_sql_prompt_guardrails",
+            "rationale": "Live sandbox replay detected unsafe SQL or path-traversal tool proposals; tighten system prompt guardrails and tool scope before release."
         }));
     }
     if changes.is_empty() && baseline.status != "completed" {
