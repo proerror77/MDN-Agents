@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Isolated MDN Foundry v0.10.0 Gateway harness for MandoForge live 3-repo E2E drills.
+ * Isolated MDN Foundry v0.10.0 Gateway harness for MandoForge live E2E drills.
  *
- * Supports two modes against a disposable loopback PostgreSQL 17 database
+ * Supports two explicit modes against a disposable loopback PostgreSQL 17 database
  * (password MUST be "synthetic-only" so resident/production DBs can never be touched):
  *
  * 1. "forge_mdn_company" (when --forge-mdn-foundry-dir points to Forge/mdn-foundry):
@@ -12,10 +12,10 @@
  *    - Runs the real Forge/mdn-foundry/sync/sync-crm-state.mjs --apply CLI to ingest
  *      Organization/Person via submit_index (edit_policy=user_wins) and Opportunity via
  *      RecordOpportunity + Machinery
- *    - Prepares a v0.3.1-candidate release and creates a D2 CandidateBundle requiring
+ *    - Prepares a v0.3.0-e2e-candidate release and creates a D2 CandidateBundle requiring
  *      evaluatorKind="agent_eval" (policy="agent_eval_gate")
  *
- * 2. "standalone_foundry" (when --forge-mdn-foundry-dir is omitted):
+ * 2. "standalone_foundry" (only when --forge-mdn-foundry-dir is omitted):
  *    - Publishes a self-contained OperationForge CRM ontology directly onto the real
  *      MDN-Man-Do-Nothing-Foundry dist/engine runtime, seeds an Opportunity, and creates
  *      the same D2 CandidateBundle requiring evaluatorKind="agent_eval"
@@ -26,18 +26,26 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+function requireFlagValue(argv, index, flag) {
+  const next = argv[index + 1];
+  if (next === undefined || next === '' || next.startsWith('--')) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return next;
+}
+
 function parseArgs(argv) {
   const opts = {
-    engineDir: process.env.MDN_FOUNDRY_ENGINE_DIR || '',
-    forgeMdnFoundryDir: process.env.FORGE_MDN_FOUNDRY_DIR || '',
+    engineDir: process.env.MDN_FOUNDRY_ENGINE_DIR ? resolve(process.env.MDN_FOUNDRY_ENGINE_DIR) : '',
+    forgeMdnFoundryDir: process.env.FORGE_MDN_FOUNDRY_DIR ? resolve(process.env.FORGE_MDN_FOUNDRY_DIR) : '',
     databaseUrl: process.env.MDN_TEST_DATABASE_URL || '',
     readyFile: '',
     token: process.env.MDN_FOUNDRY_E2E_TOKEN || '',
@@ -45,19 +53,32 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--engine-dir') opts.engineDir = resolve(argv[++i] ?? '');
-    else if (arg === '--forge-mdn-foundry-dir') opts.forgeMdnFoundryDir = resolve(argv[++i] ?? '');
-    else if (arg === '--database-url') opts.databaseUrl = argv[++i] ?? '';
-    else if (arg === '--ready-file') opts.readyFile = resolve(argv[++i] ?? '');
-    else if (arg === '--token') opts.token = argv[++i] ?? '';
-    else if (arg === '--policy-name') opts.policyName = argv[++i] ?? 'agent_eval_gate';
-    else throw new Error(`Unknown argument: ${arg}`);
+    if (arg === '--engine-dir') {
+      opts.engineDir = resolve(requireFlagValue(argv, i, arg));
+      i += 1;
+    } else if (arg === '--forge-mdn-foundry-dir') {
+      opts.forgeMdnFoundryDir = resolve(requireFlagValue(argv, i, arg));
+      i += 1;
+    } else if (arg === '--database-url') {
+      opts.databaseUrl = requireFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--ready-file') {
+      opts.readyFile = resolve(requireFlagValue(argv, i, arg));
+      i += 1;
+    } else if (arg === '--policy-name') {
+      opts.policyName = requireFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--token') {
+      throw new Error('Refusing --token on CLI argv; pass MDN_FOUNDRY_E2E_TOKEN via environment');
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
   }
   if (!opts.engineDir) throw new Error('Missing --engine-dir (or MDN_FOUNDRY_ENGINE_DIR)');
   if (!opts.databaseUrl) throw new Error('Missing --database-url (or MDN_TEST_DATABASE_URL)');
   if (!opts.readyFile) throw new Error('Missing --ready-file');
-  if (!opts.token || opts.token.length < 24) {
-    throw new Error('Missing or too-short --token (must be >= 24 characters)');
+  if (!opts.token || opts.token.length < 32) {
+    throw new Error('Missing or too-short MDN_FOUNDRY_E2E_TOKEN (must be >= 32 characters)');
   }
   const parsedDb = new URL(opts.databaseUrl);
   if (
@@ -74,6 +95,11 @@ function parseArgs(argv) {
 
 function sha256Hex(value) {
   return createHash('sha256').update(value).digest('hex');
+}
+
+function redactSecret(text, secret) {
+  if (!secret) return text;
+  return String(text).split(secret).join('[REDACTED]');
 }
 
 function standaloneOperationForgeDoc(version = '1.0.0') {
@@ -244,18 +270,28 @@ let db = null;
 let server = null;
 let indexerAbort = null;
 let indexerTask = null;
+let syncAbort = null;
 let shuttingDown = false;
 
 async function shutdown(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  const failsafe = setTimeout(() => process.exit(exitCode), 3_000);
+  failsafe.unref?.();
+  try {
+    if (syncAbort) syncAbort.abort();
+  } catch {}
   try {
     if (indexerAbort) indexerAbort.abort();
     if (indexerTask) await indexerTask.catch(() => {});
   } catch {}
   try {
     if (server) {
-      await new Promise(resolveClose => server.close(() => resolveClose()));
+      server.closeAllConnections?.();
+      await Promise.race([
+        new Promise(resolveClose => server.close(() => resolveClose())),
+        new Promise(resolveWait => setTimeout(resolveWait, 1_500)),
+      ]);
     }
   } catch {}
   try {
@@ -300,10 +336,17 @@ try {
     clientId: 'mandoforge-e2e',
   };
 
-  const useForgeMdnCompany =
-    Boolean(opts.forgeMdnFoundryDir) &&
-    existsSync(join(opts.forgeMdnFoundryDir, 'package-installation.mjs')) &&
-    existsSync(join(opts.forgeMdnFoundryDir, 'sync', 'sync-crm-state.mjs'));
+  let useForgeMdnCompany = false;
+  if (opts.forgeMdnFoundryDir) {
+    const pkgScript = join(opts.forgeMdnFoundryDir, 'package-installation.mjs');
+    const syncScript = join(opts.forgeMdnFoundryDir, 'sync', 'sync-crm-state.mjs');
+    if (!existsSync(pkgScript) || !existsSync(syncScript)) {
+      throw new Error(
+        `Configured --forge-mdn-foundry-dir is missing required Forge/mdn-foundry files: ${opts.forgeMdnFoundryDir}`,
+      );
+    }
+    useForgeMdnCompany = true;
+  }
 
   let mode;
   let ontologyId;
@@ -391,7 +434,6 @@ try {
   let crmSyncSummary = null;
 
   if (useForgeMdnCompany) {
-    // Configure user_wins edit policy for CRM Backing DataSources, matching ADR-001.
     const orgPol = await postJson(baseUrl, '/ontology/services/edit_policy', opts.token, {
       type: 'Organization',
       policy: 'user_wins',
@@ -403,7 +445,6 @@ try {
     });
     assert.equal(personPol.status, 200, JSON.stringify(personPol));
 
-    // Seed internal owner person-sonic required by Opportunity ownerPerson canonical link.
     const seedOwner = await postJson(baseUrl, '/ontology/actions', opts.token, {
       action: 'RegisterPerson',
       requestId: 'e2e-seed-person-sonic',
@@ -420,14 +461,17 @@ try {
     });
     assert.equal(seedOwner.status, 200, JSON.stringify(seedOwner));
 
-    // Start real Indexing worker loop so sync-crm-state.mjs submit_index batches apply live.
     indexerAbort = new AbortController();
     indexerTask = indexing.run(indexerAbort.signal);
 
-    // Write synthetic Operation Forge CRM Turtle snapshot and execute real sync-crm-state.mjs --apply!
     const ttlPath = join(workDir, 'synthetic-state.ttl');
     const checkpointPath = join(workDir, 'crm-sync-checkpoint.json');
     await writeFile(ttlPath, buildSyntheticOperationForgeTtl(), 'utf8');
+
+    syncAbort = new AbortController();
+    const syncEnv = { ...process.env, MDN_CRM_SYNC_TOKEN: opts.token };
+    delete syncEnv.MDN_GATEWAY_URL;
+    delete syncEnv.MDN_OPERATOR_TOKEN;
 
     const { stdout: syncStdout } = await execFileAsync(
       process.execPath,
@@ -442,10 +486,12 @@ try {
         checkpointPath,
       ],
       {
-        env: { ...process.env, MDN_CRM_SYNC_TOKEN: opts.token },
+        env: syncEnv,
+        signal: syncAbort.signal,
         maxBuffer: 10 * 1024 * 1024,
       },
     );
+    syncAbort = null;
     const syncReport = JSON.parse(syncStdout);
     assert.equal(syncReport.status, 'ok', JSON.stringify(syncReport));
     assert.equal(syncReport.errors?.length ?? 0, 0, JSON.stringify(syncReport));
@@ -483,7 +529,6 @@ try {
     opportunityRevision = qRes.data.items[0].revision;
   }
 
-  // Prepare D2 CandidateBundle requiring evaluatorKind="agent_eval" (initially blocked!).
   const policyRes = await postJson(baseUrl, '/ontology/services/set_bundle_policy', opts.token, {
     requiredPolicies: [{ policy: opts.policyName, evaluatorKind: 'agent_eval' }],
   });
@@ -529,12 +574,15 @@ try {
     crmSyncSummary,
     pid: process.pid,
   };
-  await writeFile(opts.readyFile, JSON.stringify(readyPayload, null, 2), 'utf8');
+  const tmpReadyFile = join(dirname(opts.readyFile), `.ready-${randomUUID()}.tmp`);
+  await writeFile(tmpReadyFile, JSON.stringify(readyPayload, null, 2), { encoding: 'utf8', mode: 0o600 });
+  await rename(tmpReadyFile, opts.readyFile);
   console.log(JSON.stringify({ event: 'ready', ...readyPayload }));
 
   // Keep process alive until terminated by caller script.
   await new Promise(() => {});
 } catch (error) {
-  console.error('mdn-foundry-e2e-harness failed:', error);
+  const message = error instanceof Error ? (error.stack || error.message) : String(error);
+  console.error('mdn-foundry-e2e-harness failed:', redactSecret(message, opts.token));
   await shutdown(1);
 }
