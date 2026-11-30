@@ -1106,6 +1106,8 @@ pub struct ApiState<T> {
     pub status: LoadStatus,
     pub error: Option<String>,
     pub updated_at_ms: f64,
+    pub last_started_at_ms: f64,
+    pub loaded: bool,
     pub in_flight: bool,
 }
 
@@ -1116,6 +1118,8 @@ impl<T: Default> Default for ApiState<T> {
             status: LoadStatus::Idle,
             error: None,
             updated_at_ms: 0.0,
+            last_started_at_ms: 0.0,
+            loaded: false,
             in_flight: false,
         }
     }

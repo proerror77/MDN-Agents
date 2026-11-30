@@ -233,29 +233,6 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
         *mcp_polling_enabled && !effective_team_id.is_empty(),
     );
 
-    {
-        let mcp_polling_enabled = mcp_polling_enabled.clone();
-        let mcp_auth_denied = is_auth_denied_error(orgs.error.as_deref())
-            || is_auth_denied_error(teams.error.as_deref())
-            || is_auth_denied_error(servers.error.as_deref());
-        use_effect_with(mcp_auth_denied, move |denied| {
-            if *denied && *mcp_polling_enabled {
-                mcp_polling_enabled.set(false);
-            }
-            || ()
-        });
-    }
-    {
-        let sources_polling_enabled = sources_polling_enabled.clone();
-        let sources_auth_denied = is_auth_denied_error(semantic_sources.error.as_deref());
-        use_effect_with(sources_auth_denied, move |denied| {
-            if *denied && *sources_polling_enabled {
-                sources_polling_enabled.set(false);
-            }
-            || ()
-        });
-    }
-
     // Timestamped authoritative readbacks populated ONLY after API confirmation and cleared on newer polls.
     let fresh_servers = use_state(|| None::<(f64, String, Vec<McpServerInfo>)>);
     let server_health_map = use_state(BTreeMap::<String, McpServerHealthInfo>::new);
@@ -264,18 +241,53 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
     let last_sync_receipt = use_state(|| None::<SyncFoundryResultInfo>);
 
     {
+        let mcp_polling_enabled = mcp_polling_enabled.clone();
+        let fresh_servers = fresh_servers.clone();
+        let mcp_auth_denied = is_auth_denied_error(orgs.error.as_deref())
+            || is_auth_denied_error(teams.error.as_deref())
+            || is_auth_denied_error(servers.error.as_deref());
+        use_effect_with(mcp_auth_denied, move |denied| {
+            if *denied {
+                if *mcp_polling_enabled {
+                    mcp_polling_enabled.set(false);
+                }
+                if fresh_servers.is_some() {
+                    fresh_servers.set(None);
+                }
+            }
+            || ()
+        });
+    }
+    {
+        let sources_polling_enabled = sources_polling_enabled.clone();
+        let fresh_sources = fresh_sources.clone();
+        let sources_auth_denied = is_auth_denied_error(semantic_sources.error.as_deref());
+        use_effect_with(sources_auth_denied, move |denied| {
+            if *denied {
+                if *sources_polling_enabled {
+                    sources_polling_enabled.set(false);
+                }
+                if fresh_sources.is_some() {
+                    fresh_sources.set(None);
+                }
+            }
+            || ()
+        });
+    }
+
+    {
         let fresh_servers = fresh_servers.clone();
         use_effect_with(
             (
                 effective_team_id.clone(),
                 servers.status,
-                servers.updated_at_ms.to_bits(),
+                servers.last_started_at_ms.to_bits(),
             ),
             move |(team_id, status, ts_bits)| {
-                let updated_at_ms = f64::from_bits(*ts_bits);
+                let started_at_ms = f64::from_bits(*ts_bits);
                 if let Some((ts, stored_team_id, _)) = fresh_servers.as_ref()
                     && (stored_team_id != team_id
-                        || (*status == LoadStatus::Ready && updated_at_ms > *ts))
+                        || (*status == LoadStatus::Ready && started_at_ms > *ts))
                 {
                     fresh_servers.set(None);
                 }
@@ -288,13 +300,13 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
         use_effect_with(
             (
                 semantic_sources.status,
-                semantic_sources.updated_at_ms.to_bits(),
+                semantic_sources.last_started_at_ms.to_bits(),
             ),
             move |(status, ts_bits)| {
-                let updated_at_ms = f64::from_bits(*ts_bits);
+                let started_at_ms = f64::from_bits(*ts_bits);
                 if *status == LoadStatus::Ready
                     && let Some((ts, _)) = fresh_sources.as_ref()
-                    && updated_at_ms > *ts
+                    && started_at_ms > *ts
                 {
                     fresh_sources.set(None);
                 }
@@ -335,11 +347,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
         .as_ref()
         .filter(|(_, team_id, _)| team_id == &effective_team_id)
         .map(|(_, _, list)| list.clone());
-    let servers_ready = servers_fresh_for_team.is_some() || servers.status == LoadStatus::Ready;
+    let servers_ready = servers_fresh_for_team.is_some() || servers.loaded;
     let visible_servers: Vec<McpServerInfo> =
         servers_fresh_for_team.unwrap_or_else(|| servers.data.clone());
 
-    let sources_ready = fresh_sources.is_some() || semantic_sources.status == LoadStatus::Ready;
+    let sources_ready = fresh_sources.is_some() || semantic_sources.loaded;
     let raw_sources: Vec<SemanticSourceInfo> = fresh_sources
         .as_ref()
         .map(|(_, list)| list.clone())
@@ -392,11 +404,19 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
 
     let on_retry_mcp_auth = {
         let mcp_polling_enabled = mcp_polling_enabled.clone();
-        Callback::from(move |_| mcp_polling_enabled.set(true))
+        let fresh_servers = fresh_servers.clone();
+        Callback::from(move |_| {
+            fresh_servers.set(None);
+            mcp_polling_enabled.set(true);
+        })
     };
     let on_retry_sources_auth = {
         let sources_polling_enabled = sources_polling_enabled.clone();
-        Callback::from(move |_| sources_polling_enabled.set(true))
+        let fresh_sources = fresh_sources.clone();
+        Callback::from(move |_| {
+            fresh_sources.set(None);
+            sources_polling_enabled.set(true);
+        })
     };
 
     let on_create_mcp = {
@@ -466,10 +486,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             created.name,
                             short_id(&created.id)
                         ));
+                        let refresh_ts = crate::api::now_ms();
                         let refreshed = api_get::<Vec<McpServerInfo>>(&path)
                             .await
                             .unwrap_or_else(|_| upsert_server_in_list(&fallback_list, created));
-                        fresh_servers.set(Some((crate::api::now_ms(), team_id, refreshed)));
+                        fresh_servers.set(Some((refresh_ts, team_id, refreshed)));
                     }
                     Err(error) => mcp_feedback.set(format!(
                         "{} {error}",
@@ -559,10 +580,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             short_id(&created.id)
                         ));
                         selected_source_id.set(created.id.clone());
+                        let refresh_ts = crate::api::now_ms();
                         let refreshed = api_get::<Vec<SemanticSourceInfo>>("/api/semantic-sources")
                             .await
                             .unwrap_or_else(|_| upsert_source_in_list(&fallback_sources, created));
-                        fresh_sources.set(Some((crate::api::now_ms(), refreshed)));
+                        fresh_sources.set(Some((refresh_ts, refreshed)));
                     }
                     Err(error) => sync_feedback.set(format!(
                         "{} {error}",
@@ -657,12 +679,13 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             receipt.marked_stale_count,
                             receipt.pages_fetched,
                         ));
+                        let refresh_ts = crate::api::now_ms();
                         let refreshed = api_get::<Vec<SemanticSourceInfo>>("/api/semantic-sources")
                             .await
                             .unwrap_or_else(|_| {
                                 upsert_source_in_list(&fallback_sources, receipt.source.clone())
                             });
-                        fresh_sources.set(Some((crate::api::now_ms(), refreshed)));
+                        fresh_sources.set(Some((refresh_ts, refreshed)));
                         last_sync_receipt.set(Some(receipt));
                     }
                     Err(error) => sync_feedback.set(format!(
@@ -736,7 +759,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                     })
                                 }}
                             >
-                                if orgs.status != LoadStatus::Ready && orgs.data.is_empty() {
+                                if !orgs.loaded && orgs.status != LoadStatus::Error && orgs.data.is_empty() {
                                     <option value="">{ lang.text("Loading organizations…", "正在加载组织…") }</option>
                                 } else if orgs.data.is_empty() {
                                     <option value="">{ lang.text("No organizations", "暂无组织") }</option>
@@ -763,7 +786,7 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                     })
                                 }}
                             >
-                                if !effective_org_id.is_empty() && teams.status != LoadStatus::Ready && teams.data.is_empty() {
+                                if !effective_org_id.is_empty() && !teams.loaded && teams.status != LoadStatus::Error && teams.data.is_empty() {
                                     <option value="">{ lang.text("Loading teams…", "正在加载团队…") }</option>
                                 } else if teams.data.is_empty() {
                                     <option value="">{ lang.text("No teams", "暂无团队") }</option>
@@ -891,7 +914,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                             <p role="status" aria-live="polite">{ &*mcp_feedback }</p>
                         }
 
-                        if !effective_team_id.is_empty() && !servers_ready && mcp_non_auth_error.is_none() {
+                        if (!orgs.loaded
+                            || (!effective_org_id.is_empty() && !teams.loaded)
+                            || (!effective_team_id.is_empty() && !servers_ready))
+                            && mcp_non_auth_error.is_none()
+                        {
                             <p class="empty">{ lang.text("Loading team MCP servers…", "正在加载团队 MCP 服务器…") }</p>
                         } else if visible_servers.is_empty() && mcp_non_auth_error.is_none() {
                             <p class="empty">{ lang.text("No MCP servers registered for this team.", "当前团队尚未注册 MCP 服务器。") }</p>
@@ -953,12 +980,13 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                                             updated.tool_allowlist.len()
                                                         ));
                                                         let mut drafts = (*allowlist_drafts).clone();
-                                                        drafts.insert(updated.id.clone(), updated.tool_allowlist.join(", "));
+                                                        drafts.remove(&updated.id);
                                                         allowlist_drafts.set(drafts);
+                                                        let refresh_ts = crate::api::now_ms();
                                                         let refreshed = api_get::<Vec<McpServerInfo>>(&list_path)
                                                             .await
                                                             .unwrap_or_else(|_| upsert_server_in_list(&fallback_list, updated));
-                                                        fresh_servers.set(Some((crate::api::now_ms(), team_id_key, refreshed)));
+                                                        fresh_servers.set(Some((refresh_ts, team_id_key, refreshed)));
                                                     }
                                                     Err(error) => mcp_feedback.set(format!(
                                                         "{} {error}",
@@ -1065,10 +1093,11 @@ fn ExternalOntologyMcpPanel(props: &ExternalOntologyMcpPanelProps) -> Html {
                                                         let mut drafts = (*allowlist_drafts).clone();
                                                         drafts.remove(&updated.id);
                                                         allowlist_drafts.set(drafts);
+                                                        let refresh_ts = crate::api::now_ms();
                                                         let refreshed = api_get::<Vec<McpServerInfo>>(&list_path)
                                                             .await
                                                             .unwrap_or_else(|_| upsert_server_in_list(&fallback_list, updated));
-                                                        fresh_servers.set(Some((crate::api::now_ms(), team_id_key, refreshed)));
+                                                        fresh_servers.set(Some((refresh_ts, team_id_key, refreshed)));
                                                     }
                                                     Err(error) => mcp_feedback.set(format!(
                                                         "{} {error}",

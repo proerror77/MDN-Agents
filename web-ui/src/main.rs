@@ -734,7 +734,7 @@ fn url_component(value: &str) -> String {
 pub enum PollAction<T> {
     Reset,
     Start,
-    Ready(T, f64),
+    Ready(T, f64, f64),
     Error(String, f64),
 }
 
@@ -749,20 +749,28 @@ impl<T: Clone + Default> Reducible for ApiState<T> {
                 status: LoadStatus::Loading,
                 error: None,
                 updated_at_ms: self.updated_at_ms,
+                last_started_at_ms: self.last_started_at_ms,
+                loaded: self.loaded,
                 in_flight: true,
             }),
-            PollAction::Ready(data, updated_at_ms) => std::rc::Rc::new(ApiState {
-                data,
-                status: LoadStatus::Ready,
-                error: None,
-                updated_at_ms,
-                in_flight: false,
-            }),
+            PollAction::Ready(data, last_started_at_ms, updated_at_ms) => {
+                std::rc::Rc::new(ApiState {
+                    data,
+                    status: LoadStatus::Ready,
+                    error: None,
+                    updated_at_ms,
+                    last_started_at_ms,
+                    loaded: true,
+                    in_flight: false,
+                })
+            }
             PollAction::Error(error, updated_at_ms) => std::rc::Rc::new(ApiState {
                 data: self.data.clone(),
                 status: LoadStatus::Error,
                 error: Some(error),
                 updated_at_ms,
+                last_started_at_ms: self.last_started_at_ms,
+                loaded: self.loaded,
                 in_flight: false,
             }),
         }
@@ -841,6 +849,7 @@ fn fetch_into_reducer<T>(
         ctrl.in_flight = true;
         ctrl.generation
     };
+    let started_at_ms = now_ms();
     state.dispatch(PollAction::Start);
     spawn_local(async move {
         let result = api_get::<T>(&path).await;
@@ -852,7 +861,7 @@ fn fetch_into_reducer<T>(
             ctrl.in_flight = false;
         }
         match result {
-            Ok(data) => state.dispatch(PollAction::Ready(data, now_ms())),
+            Ok(data) => state.dispatch(PollAction::Ready(data, started_at_ms, now_ms())),
             Err(error) => state.dispatch(PollAction::Error(error, now_ms())),
         }
     });
@@ -1552,4 +1561,41 @@ pub(crate) fn json_object_count(value: &Value) -> usize {
 
 fn main() {
     yew::Renderer::<App>::new().render();
+}
+
+#[cfg(test)]
+mod poll_reducer_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn poll_reducer_preserves_loaded_flag_and_started_timestamp_across_refreshes() {
+        let initial = Rc::new(ApiState::<Vec<String>>::default());
+        assert!(!initial.loaded);
+
+        let loading = initial.reduce(PollAction::Start);
+        assert!(!loading.loaded);
+        assert_eq!(loading.status, LoadStatus::Loading);
+
+        let ready = loading.reduce(PollAction::Ready(vec!["a".to_string()], 1000.0, 1050.0));
+        assert!(ready.loaded);
+        assert_eq!(ready.last_started_at_ms, 1000.0);
+        assert_eq!(ready.updated_at_ms, 1050.0);
+
+        // Background poll start must keep loaded=true so active panels/inputs do not unmount.
+        let refreshing = ready.reduce(PollAction::Start);
+        assert!(refreshing.loaded);
+        assert_eq!(refreshing.status, LoadStatus::Loading);
+        assert_eq!(refreshing.last_started_at_ms, 1000.0);
+        assert_eq!(refreshing.data, vec!["a".to_string()]);
+
+        // Transient error preserves loaded=true; Reset clears loaded=false.
+        let errored = refreshing.reduce(PollAction::Error("500: boom".to_string(), 1100.0));
+        assert!(errored.loaded);
+        assert_eq!(errored.status, LoadStatus::Error);
+
+        let reset = errored.reduce(PollAction::Reset);
+        assert!(!reset.loaded);
+        assert_eq!(reset.last_started_at_ms, 0.0);
+    }
 }
