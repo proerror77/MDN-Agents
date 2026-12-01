@@ -122,6 +122,7 @@ impl AppState {
         &self,
         session_id: Uuid,
     ) -> Result<Vec<ContextPacket>, AppError> {
+        let now = chrono::Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut packets: Vec<_> = inner
@@ -131,6 +132,7 @@ impl AppState {
                     .values()
                     .filter(|packet| packet.session_id == session_id)
                     .cloned()
+                    .map(|packet| crate::apply_effective_context_packet_freshness(packet, now))
                     .collect();
                 packets.sort_by_key(|packet| packet.version);
                 Ok(packets)
@@ -146,12 +148,19 @@ impl AppState {
                 .bind(session_id)
                 .fetch_all(pool)
                 .await?;
-                rows.into_iter().map(context_packet_from_row).collect()
+                rows.into_iter()
+                    .map(|row| {
+                        context_packet_from_row(row).map(|packet| {
+                            crate::apply_effective_context_packet_freshness(packet, now)
+                        })
+                    })
+                    .collect()
             }
         }
     }
 
     pub(crate) async fn get_context_packet(&self, id: Uuid) -> Result<ContextPacket, AppError> {
+        let now = chrono::Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => inner
                 .read()
@@ -159,6 +168,7 @@ impl AppState {
                 .context_packets
                 .get(&id)
                 .cloned()
+                .map(|packet| crate::apply_effective_context_packet_freshness(packet, now))
                 .ok_or_else(|| AppError::not_found("context packet not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
@@ -171,7 +181,8 @@ impl AppState {
                 .fetch_optional(pool)
                 .await?
                 .ok_or_else(|| AppError::not_found("context packet not found"))?;
-                context_packet_from_row(row)
+                let packet = context_packet_from_row(row)?;
+                Ok(crate::apply_effective_context_packet_freshness(packet, now))
             }
         }
     }

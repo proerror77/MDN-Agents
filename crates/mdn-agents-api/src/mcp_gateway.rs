@@ -77,13 +77,23 @@ pub(crate) struct McpGatewayConfig {
     pub(crate) allowed_servers: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[allow(dead_code)]
 pub(crate) struct McpCallRequest {
     pub(crate) server: String,
     pub(crate) tool: String,
     #[serde(default)]
     pub(crate) args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_packet_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dependency_object_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_source_revisions: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_release_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verify_live_foundry: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2054,6 +2064,7 @@ mod tests {
                         server: "browser".to_string(),
                         tool: "open".to_string(),
                         args: json!({}),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -2067,6 +2078,7 @@ mod tests {
                         server: "warehouse".to_string(),
                         tool: "query".to_string(),
                         args: json!({}),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -2104,6 +2116,7 @@ mod tests {
                     server: "warehouse".to_string(),
                     tool: "query".to_string(),
                     args: json!({"sql": "select 1"}),
+                    ..Default::default()
                 },
             )
             .await
@@ -2144,6 +2157,7 @@ mod tests {
                         server: "browser".to_string(),
                         tool: "open".to_string(),
                         args: json!({}),
+                        ..Default::default()
                     },
                 )
                 .await

@@ -87,6 +87,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0087_eval_evolve_proposal_links.sql"));
     assert!(names.contains(&"0088_tenant_policy_runtime_state.sql"));
     assert!(names.contains(&"0089_foundry_ontology_dependencies.sql"));
+    assert!(names.contains(&"0090_fde_proposals.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1300,6 +1301,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0086_eval_evolve_proposals.sql"),
         include_str!("../../../../db/migrations/0088_tenant_policy_runtime_state.sql"),
         include_str!("../../../../db/migrations/0089_foundry_ontology_dependencies.sql"),
+        include_str!("../../../../db/migrations/0090_fde_proposals.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

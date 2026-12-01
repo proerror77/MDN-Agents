@@ -1,0 +1,444 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{Row, postgres::PgRow};
+use uuid::Uuid;
+
+use crate::store_backend::StoreBackend;
+use crate::{AppError, AppState};
+
+pub(crate) const FDE_PROPOSAL_STATUSES: &[&str] = &[
+    "blocked_by_gate",
+    "awaiting_human_approval",
+    "approved",
+    "completed",
+    "cancelled",
+    "rejected",
+];
+
+const FDE_PROPOSAL_COLUMNS: &str = "id, tenant_id, team_id, project_id, mcp_server_id, work_item_id, approval_id, agent_release_id, title, goal, status, approval_required, blocking_reasons, input_samples, generated_changes, catalog_resource_count, impact_plan, sample_diff_digest, sample_diff_response, unified_bundle, evolve_result, approved_by, approved_at, approval_comment, rejected_by, rejected_at, rejection_reason, cancelled_by, cancelled_at, cancel_reason, delivery_readback, created_by, created_at, updated_at";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FdeProposalRecord {
+    pub(crate) id: Uuid,
+    pub(crate) proposal_id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) team_id: Uuid,
+    pub(crate) project_id: Option<Uuid>,
+    pub(crate) mcp_server_id: Uuid,
+    pub(crate) work_item_id: Option<Uuid>,
+    pub(crate) approval_id: Option<Uuid>,
+    pub(crate) agent_release_id: Option<Uuid>,
+    pub(crate) title: String,
+    pub(crate) goal: String,
+    pub(crate) status: String,
+    pub(crate) approval_required: bool,
+    pub(crate) blocking_reasons: Vec<String>,
+    pub(crate) input_samples: Value,
+    pub(crate) generated_changes: Value,
+    pub(crate) catalog_resource_count: i64,
+    pub(crate) impact_plan: Value,
+    pub(crate) sample_diff_digest: Option<String>,
+    pub(crate) sample_diff_response: Option<Value>,
+    pub(crate) unified_bundle: Option<Value>,
+    pub(crate) evolve_result: Option<Value>,
+    pub(crate) approved_by: Option<String>,
+    pub(crate) approved_at: Option<DateTime<Utc>>,
+    pub(crate) approval_comment: Option<String>,
+    pub(crate) rejected_by: Option<String>,
+    pub(crate) rejected_at: Option<DateTime<Utc>>,
+    pub(crate) rejection_reason: Option<String>,
+    pub(crate) cancelled_by: Option<String>,
+    pub(crate) cancelled_at: Option<DateTime<Utc>>,
+    pub(crate) cancel_reason: Option<String>,
+    pub(crate) delivery_readback: Option<Value>,
+    pub(crate) created_by: String,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct FdeProposalFilter {
+    #[serde(default)]
+    pub(crate) team_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) mcp_server_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FdeProposalTransitionUpdate {
+    pub(crate) new_status: String,
+    pub(crate) approved_by: Option<String>,
+    pub(crate) approved_at: Option<DateTime<Utc>>,
+    pub(crate) approval_comment: Option<String>,
+    pub(crate) rejected_by: Option<String>,
+    pub(crate) rejected_at: Option<DateTime<Utc>>,
+    pub(crate) rejection_reason: Option<String>,
+    pub(crate) cancelled_by: Option<String>,
+    pub(crate) cancelled_at: Option<DateTime<Utc>>,
+    pub(crate) cancel_reason: Option<String>,
+    pub(crate) delivery_readback: Option<Value>,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+fn fde_proposal_from_row(row: PgRow) -> Result<FdeProposalRecord, AppError> {
+    let id: Uuid = row.try_get("id")?;
+    let blocking_reasons_val: Value = row.try_get("blocking_reasons")?;
+    let blocking_reasons: Vec<String> =
+        serde_json::from_value(blocking_reasons_val).map_err(|err| {
+            AppError::internal(format!("invalid fde_proposals.blocking_reasons: {err}"))
+        })?;
+    Ok(FdeProposalRecord {
+        id,
+        proposal_id: id,
+        tenant_id: row.try_get("tenant_id")?,
+        team_id: row.try_get("team_id")?,
+        project_id: row.try_get("project_id")?,
+        mcp_server_id: row.try_get("mcp_server_id")?,
+        work_item_id: row.try_get("work_item_id")?,
+        approval_id: row.try_get("approval_id")?,
+        agent_release_id: row.try_get("agent_release_id")?,
+        title: row.try_get("title")?,
+        goal: row.try_get("goal")?,
+        status: row.try_get("status")?,
+        approval_required: row.try_get("approval_required")?,
+        blocking_reasons,
+        input_samples: row.try_get("input_samples")?,
+        generated_changes: row.try_get("generated_changes")?,
+        catalog_resource_count: row.try_get("catalog_resource_count")?,
+        impact_plan: row.try_get("impact_plan")?,
+        sample_diff_digest: row.try_get("sample_diff_digest")?,
+        sample_diff_response: row.try_get("sample_diff_response")?,
+        unified_bundle: row.try_get("unified_bundle")?,
+        evolve_result: row.try_get("evolve_result")?,
+        approved_by: row.try_get("approved_by")?,
+        approved_at: row.try_get("approved_at")?,
+        approval_comment: row.try_get("approval_comment")?,
+        rejected_by: row.try_get("rejected_by")?,
+        rejected_at: row.try_get("rejected_at")?,
+        rejection_reason: row.try_get("rejection_reason")?,
+        cancelled_by: row.try_get("cancelled_by")?,
+        cancelled_at: row.try_get("cancelled_at")?,
+        cancel_reason: row.try_get("cancel_reason")?,
+        delivery_readback: row.try_get("delivery_readback")?,
+        created_by: row.try_get("created_by")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+pub(crate) fn validate_fde_proposal_status(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if FDE_PROPOSAL_STATUSES.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(AppError::bad_request(format!(
+            "status must be one of: {}",
+            FDE_PROPOSAL_STATUSES.join(", ")
+        )))
+    }
+}
+
+impl AppState {
+    pub(crate) async fn create_fde_proposal(
+        &self,
+        mut proposal: FdeProposalRecord,
+    ) -> Result<FdeProposalRecord, AppError> {
+        proposal.proposal_id = proposal.id;
+        proposal.status = validate_fde_proposal_status(&proposal.status)?;
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut guard = inner.write().await;
+                guard.fde_proposals.insert(proposal.id, proposal.clone());
+                Ok(proposal)
+            }
+            StoreBackend::Postgres(pool) => {
+                let blocking_reasons_json = serde_json::to_value(&proposal.blocking_reasons)?;
+                let sql = format!(
+                    "INSERT INTO fde_proposals
+                        ({FDE_PROPOSAL_COLUMNS})
+                     VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                        $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                        $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
+                        $31, $32, $33, $34
+                     )
+                     RETURNING {FDE_PROPOSAL_COLUMNS}"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(proposal.id)
+                    .bind(proposal.tenant_id)
+                    .bind(proposal.team_id)
+                    .bind(proposal.project_id)
+                    .bind(proposal.mcp_server_id)
+                    .bind(proposal.work_item_id)
+                    .bind(proposal.approval_id)
+                    .bind(proposal.agent_release_id)
+                    .bind(&proposal.title)
+                    .bind(&proposal.goal)
+                    .bind(&proposal.status)
+                    .bind(proposal.approval_required)
+                    .bind(blocking_reasons_json)
+                    .bind(&proposal.input_samples)
+                    .bind(&proposal.generated_changes)
+                    .bind(proposal.catalog_resource_count)
+                    .bind(&proposal.impact_plan)
+                    .bind(&proposal.sample_diff_digest)
+                    .bind(&proposal.sample_diff_response)
+                    .bind(&proposal.unified_bundle)
+                    .bind(&proposal.evolve_result)
+                    .bind(&proposal.approved_by)
+                    .bind(proposal.approved_at)
+                    .bind(&proposal.approval_comment)
+                    .bind(&proposal.rejected_by)
+                    .bind(proposal.rejected_at)
+                    .bind(&proposal.rejection_reason)
+                    .bind(&proposal.cancelled_by)
+                    .bind(proposal.cancelled_at)
+                    .bind(&proposal.cancel_reason)
+                    .bind(&proposal.delivery_readback)
+                    .bind(&proposal.created_by)
+                    .bind(proposal.created_at)
+                    .bind(proposal.updated_at)
+                    .fetch_one(pool)
+                    .await?;
+                fde_proposal_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn list_fde_proposals(
+        &self,
+        filter: &FdeProposalFilter,
+    ) -> Result<Vec<FdeProposalRecord>, AppError> {
+        let tenant_id = self.current_tenant_id();
+        let status_filter = filter
+            .status
+            .as_deref()
+            .map(validate_fde_proposal_status)
+            .transpose()?;
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut rows: Vec<FdeProposalRecord> = inner
+                    .read()
+                    .await
+                    .fde_proposals
+                    .values()
+                    .filter(|p| p.tenant_id == tenant_id)
+                    .filter(|p| filter.team_id.is_none_or(|tid| p.team_id == tid))
+                    .filter(|p| {
+                        filter
+                            .mcp_server_id
+                            .is_none_or(|sid| p.mcp_server_id == sid)
+                    })
+                    .filter(|p| status_filter.as_deref().is_none_or(|st| p.status == st))
+                    .cloned()
+                    .collect();
+                rows.sort_by(|left, right| {
+                    right
+                        .created_at
+                        .cmp(&left.created_at)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                Ok(rows)
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {FDE_PROPOSAL_COLUMNS}
+                     FROM fde_proposals
+                     WHERE tenant_id = $1
+                       AND ($2::uuid IS NULL OR team_id = $2)
+                       AND ($3::uuid IS NULL OR mcp_server_id = $3)
+                       AND ($4::text IS NULL OR status = $4)
+                     ORDER BY created_at DESC, id ASC"
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(filter.team_id)
+                    .bind(filter.mcp_server_id)
+                    .bind(status_filter)
+                    .fetch_all(pool)
+                    .await?;
+                rows.into_iter().map(fde_proposal_from_row).collect()
+            }
+        }
+    }
+
+    pub(crate) async fn get_fde_proposal(&self, id: Uuid) -> Result<FdeProposalRecord, AppError> {
+        let tenant_id = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => inner
+                .read()
+                .await
+                .fde_proposals
+                .get(&id)
+                .filter(|p| p.tenant_id == tenant_id)
+                .cloned()
+                .ok_or_else(|| AppError::not_found("FDE proposal not found")),
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {FDE_PROPOSAL_COLUMNS}
+                     FROM fde_proposals
+                     WHERE tenant_id = $1 AND id = $2"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("FDE proposal not found"))?;
+                fde_proposal_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn transition_fde_proposal(
+        &self,
+        id: Uuid,
+        allowed_from_statuses: &[&str],
+        update: FdeProposalTransitionUpdate,
+    ) -> Result<FdeProposalRecord, AppError> {
+        let tenant_id = self.current_tenant_id();
+        let target_status = validate_fde_proposal_status(&update.new_status)?;
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut guard = inner.write().await;
+                let existing = guard
+                    .fde_proposals
+                    .get_mut(&id)
+                    .filter(|p| p.tenant_id == tenant_id)
+                    .ok_or_else(|| AppError::not_found("FDE proposal not found"))?;
+                if !allowed_from_statuses.contains(&existing.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "FDE proposal in status '{}' cannot transition to '{}'",
+                        existing.status, target_status
+                    )));
+                }
+                existing.status = target_status;
+                if update.approved_by.is_some() {
+                    existing.approved_by = update.approved_by;
+                }
+                if update.approved_at.is_some() {
+                    existing.approved_at = update.approved_at;
+                }
+                if update.approval_comment.is_some() {
+                    existing.approval_comment = update.approval_comment;
+                }
+                if update.rejected_by.is_some() {
+                    existing.rejected_by = update.rejected_by;
+                }
+                if update.rejected_at.is_some() {
+                    existing.rejected_at = update.rejected_at;
+                }
+                if update.rejection_reason.is_some() {
+                    existing.rejection_reason = update.rejection_reason;
+                }
+                if update.cancelled_by.is_some() {
+                    existing.cancelled_by = update.cancelled_by;
+                }
+                if update.cancelled_at.is_some() {
+                    existing.cancelled_at = update.cancelled_at;
+                }
+                if update.cancel_reason.is_some() {
+                    existing.cancel_reason = update.cancel_reason;
+                }
+                if update.delivery_readback.is_some() {
+                    existing.delivery_readback = update.delivery_readback;
+                }
+                existing.updated_at = update.updated_at;
+                Ok(existing.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let select_sql = format!(
+                    "SELECT {FDE_PROPOSAL_COLUMNS}
+                     FROM fde_proposals
+                     WHERE tenant_id = $1 AND id = $2
+                     FOR UPDATE"
+                );
+                let current_row = sqlx::query(&select_sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("FDE proposal not found"))?;
+                let mut current = fde_proposal_from_row(current_row)?;
+                if !allowed_from_statuses.contains(&current.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "FDE proposal in status '{}' cannot transition to '{}'",
+                        current.status, target_status
+                    )));
+                }
+                if update.approved_by.is_some() {
+                    current.approved_by = update.approved_by;
+                }
+                if update.approved_at.is_some() {
+                    current.approved_at = update.approved_at;
+                }
+                if update.approval_comment.is_some() {
+                    current.approval_comment = update.approval_comment;
+                }
+                if update.rejected_by.is_some() {
+                    current.rejected_by = update.rejected_by;
+                }
+                if update.rejected_at.is_some() {
+                    current.rejected_at = update.rejected_at;
+                }
+                if update.rejection_reason.is_some() {
+                    current.rejection_reason = update.rejection_reason;
+                }
+                if update.cancelled_by.is_some() {
+                    current.cancelled_by = update.cancelled_by;
+                }
+                if update.cancelled_at.is_some() {
+                    current.cancelled_at = update.cancelled_at;
+                }
+                if update.cancel_reason.is_some() {
+                    current.cancel_reason = update.cancel_reason;
+                }
+                if update.delivery_readback.is_some() {
+                    current.delivery_readback = update.delivery_readback;
+                }
+                let update_sql = format!(
+                    "UPDATE fde_proposals
+                     SET status = $3,
+                         approved_by = $4,
+                         approved_at = $5,
+                         approval_comment = $6,
+                         rejected_by = $7,
+                         rejected_at = $8,
+                         rejection_reason = $9,
+                         cancelled_by = $10,
+                         cancelled_at = $11,
+                         cancel_reason = $12,
+                         delivery_readback = $13,
+                         updated_at = $14
+                     WHERE tenant_id = $1 AND id = $2
+                     RETURNING {FDE_PROPOSAL_COLUMNS}"
+                );
+                let updated_row = sqlx::query(&update_sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .bind(&target_status)
+                    .bind(&current.approved_by)
+                    .bind(current.approved_at)
+                    .bind(&current.approval_comment)
+                    .bind(&current.rejected_by)
+                    .bind(current.rejected_at)
+                    .bind(&current.rejection_reason)
+                    .bind(&current.cancelled_by)
+                    .bind(current.cancelled_at)
+                    .bind(&current.cancel_reason)
+                    .bind(&current.delivery_readback)
+                    .bind(update.updated_at)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let updated = fde_proposal_from_row(updated_row)?;
+                tx.commit().await?;
+                Ok(updated)
+            }
+        }
+    }
+}

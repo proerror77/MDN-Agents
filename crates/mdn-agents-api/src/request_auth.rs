@@ -633,7 +633,7 @@ async fn semantic_link_endpoint_resource_scope(
     }
 }
 
-async fn scope_visible_to_principal(
+pub(crate) async fn scope_visible_to_principal(
     state: &AppState,
     principal: &Principal,
     scope: ResourceScope,
@@ -933,6 +933,13 @@ async fn resource_scope(
             Ok(ResourceScope::TeamProject {
                 team_id: Some(dep.team_id),
                 project_id: None,
+            })
+        }
+        "fde_proposal" => {
+            let proposal = state.get_fde_proposal(resource_id).await?;
+            Ok(ResourceScope::TeamProject {
+                team_id: Some(proposal.team_id),
+                project_id: proposal.project_id,
             })
         }
         "execution_job" => {

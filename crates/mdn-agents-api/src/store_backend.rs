@@ -9,7 +9,7 @@ use crate::{
     AgentTeammate, AgentVersion, Approval, ApprovalCommitToken, ApprovalEscalationRule,
     ApprovalGroup, ApprovalNotificationChannelPolicy, Artifact, AuditLog, CodexAppServerRun,
     ContextPacket, CostAlertRoute, Environment, EvalCase, EvalDataset, EvalEvolveProposal, EvalRun,
-    FoundryOntologyDependency, ManagerAgentPlan, McpServerRecord, Membership,
+    FdeProposalRecord, FoundryOntologyDependency, ManagerAgentPlan, McpServerRecord, Membership,
     MemoryWritebackCandidate, Organization, PolicyRevision, Project, ProjectGitHubBinding,
     ProviderAccess, ProviderRecord, RemoteComputer, RemoteComputerAttachment,
     RemoteComputerJobAssignment, RemoteComputerLease, RemoteComputerSidecarHeartbeat,
@@ -92,6 +92,7 @@ pub(crate) struct MemoryStore {
     pub(crate) runtime_bridge_tokens: HashMap<Uuid, RuntimeBridgeToken>,
     pub(crate) runtime_delegated_actions: HashMap<Uuid, RuntimeDelegatedAction>,
     pub(crate) foundry_ontology_dependencies: HashMap<Uuid, FoundryOntologyDependency>,
+    pub(crate) fde_proposals: HashMap<Uuid, FdeProposalRecord>,
 }
 
 #[derive(Clone)]

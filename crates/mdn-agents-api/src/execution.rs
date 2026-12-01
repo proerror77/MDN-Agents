@@ -1086,6 +1086,44 @@ async fn execute_approved_mcp_call(
     commit: &mut ExecutionCommit<'_>,
 ) -> Result<(), AppError> {
     let request: McpCallRequest = serde_json::from_value(tool_call.args.clone())?;
+    let session = state.get_session(approval.session_id).await?;
+    let agent = state.get_agent(session.agent_id).await?;
+    let task_grant = if let Some(grant_id) = tool_call.task_grant_id {
+        Some(state.get_task_grant(grant_id).await?)
+    } else {
+        None
+    };
+    if let Some(pre_gate) = crate::evaluate_pre_action_dependency_gate_for_tool(
+        state,
+        approval.session_id,
+        &agent,
+        task_grant.as_ref(),
+        &tool_call.tool_name,
+        &tool_call.args,
+    )
+    .await?
+        && pre_gate.get("status").and_then(Value::as_str) == Some("blocked")
+    {
+        let reason = crate::semantic_context_gate_block_reason(&pre_gate);
+        commit.begin().await?;
+        state
+            .append_audit_log(new_audit_log(
+                Some(approval.session_id),
+                "worker",
+                Some(tool_call.id),
+                "semantic_context.gate_failed",
+                "tool_call",
+                Some(tool_call.id),
+                json!({
+                    "tool": tool_call.tool_name,
+                    "approval_id": approval.id,
+                    "resumed_after_approval": true,
+                    "semantic_context_gate": pre_gate,
+                }),
+            ))
+            .await?;
+        return Err(AppError::forbidden(reason).with_known_execution_outcome());
+    }
     let scoped_server = state
         .mcp_server_for_session_tool(approval.session_id, &request.server, &request.tool)
         .await?;

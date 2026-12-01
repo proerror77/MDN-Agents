@@ -13,11 +13,10 @@ use uuid::Uuid;
 use crate::{
     AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CaptureWorkflowRunEvalCase,
     CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
-    CreateEvalJudgeProfile, CreateEvalRun, CreateFdeChangeProposalRequest,
-    CreateFoundryUnifiedBundleRequest, CreateProviderRecord, DraftPolicyRevisionFromEvolveProposal,
-    EvalCase, EvalComparisonMatrix, EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft,
-    EvalEvolveProposal, EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun,
-    EvalSuiteBootstrap, FdeChangeProposalReceipt, FoundryBundleEvaluationReceipt,
+    CreateEvalJudgeProfile, CreateEvalRun, CreateFoundryUnifiedBundleRequest, CreateProviderRecord,
+    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonMatrix, EvalDataset,
+    EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest,
+    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, FoundryBundleEvaluationReceipt,
     FoundryImpactEvolvePlan, FoundryImpactEvolveResult, FoundryImpactQueryInput,
     FoundryUnifiedBundleReceipt, Permission, PreActionInterceptionMode, Principal, ProviderRecord,
     RecordFoundryBundleEvaluationRequest, RejectEvalEvolveProposal,
@@ -29,8 +28,8 @@ use crate::{
     execute_foundry_impact_evolve, new_audit_log, normalize_provider_api_key_ref, optional_trimmed,
     plan_foundry_impact_evolve, principal_from_request,
     record_evolve_proposal_foundry_bundle_evaluation, redact_bridge_secret_fragments,
-    required_trimmed, stage2_regression_suite_cases, synthesize_evolve_proposed_changes,
-    synthesize_fde_change_proposal,
+    required_trimmed, stage2_regression_suite_cases, stateful_business_replay_suite_cases,
+    synthesize_evolve_proposed_changes,
 };
 
 async fn authorize_eval_admin(
@@ -133,6 +132,10 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/eval/suites/stage2-regression",
             post(bootstrap_stage2_eval_suite),
         )
+        .route(
+            "/api/eval/suites/stateful-business-replay",
+            post(bootstrap_stateful_business_replay_suite),
+        )
         .route("/api/eval/runs", get(list_eval_runs))
         .route("/api/eval/runs/{id}/gate", post(gate_eval_run))
         .route("/api/eval/runs/{id}/drift", get(get_eval_run_drift))
@@ -171,10 +174,6 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/eval/foundry-unified-bundle",
             post(create_foundry_unified_bundle_handler),
-        )
-        .route(
-            "/api/fde/proposals",
-            post(create_fde_change_proposal_handler),
         )
 }
 
@@ -389,6 +388,67 @@ async fn bootstrap_stage2_eval_suite(
             "user",
             None,
             "eval.suite_bootstrapped",
+            "eval_dataset",
+            Some(dataset.id),
+            json!({
+                "subject": principal.subject_id,
+                "dataset": dataset.name,
+                "case_count": cases.len(),
+                "judge_profile": judge_profile,
+            }),
+        ))
+        .await?;
+    Ok(Json(EvalSuiteBootstrap { dataset, cases }))
+}
+
+async fn bootstrap_stateful_business_replay_suite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<BootstrapEvalSuite>,
+) -> Result<Json<EvalSuiteBootstrap>, AppError> {
+    let principal = principal_from_request(&state, &headers).await?;
+    let request = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission: Permission::Admin,
+        resource_type: "eval_datasets".to_string(),
+        resource_id: None,
+    };
+    state.authorizer.authorize(&principal, &request).await?;
+    enforce_resource_scope(&state, &principal, &request).await?;
+    let judge_profile = optional_trimmed(input.judge_profile.as_deref());
+    if let Some(profile_name) = judge_profile.as_deref() {
+        let profile = state
+            .provider_by_name(profile_name)
+            .await?
+            .ok_or_else(|| AppError::bad_request("eval judge profile not found"))?;
+        if profile.provider_type != "eval_judge" || profile.status != "active" {
+            return Err(AppError::bad_request(
+                "eval judge profile must be an active eval_judge provider",
+            ));
+        }
+    }
+    let dataset = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: optional_trimmed(input.name.as_deref())
+                .unwrap_or_else(|| "Stateful multi-turn business replay suite".to_string()),
+            description: optional_trimmed(input.description.as_deref()).or_else(|| {
+                Some(
+                    "Multi-turn ephemeral sandbox replay covering post-approval terms drift, worker restart reconciliation, duplicate/out-of-order callbacks, mid-flight cancellation, authorization revocation, and mid-flight release upgrade"
+                        .to_string(),
+                )
+            }),
+        })
+        .await?;
+    let mut cases = Vec::new();
+    for case in stateful_business_replay_suite_cases(judge_profile.as_deref()) {
+        cases.push(state.create_eval_case(dataset.id, case).await?);
+    }
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.stateful_suite_bootstrapped",
             "eval_dataset",
             Some(dataset.id),
             json!({
@@ -1586,30 +1646,5 @@ async fn create_foundry_unified_bundle_handler(
     let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
     let receipt =
         create_foundry_unified_candidate_bundle(&state, &principal, &server, input).await?;
-    Ok(Json(receipt))
-}
-
-async fn create_fde_change_proposal_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<CreateFdeChangeProposalRequest>,
-) -> Result<Json<FdeChangeProposalReceipt>, AppError> {
-    let principal = authorize_eval_admin(&state, &headers, "eval_datasets", None).await?;
-    authorize_eval_admin(
-        &state,
-        &headers,
-        "mcp_server",
-        Some(input.query.mcp_server_id),
-    )
-    .await?;
-    if let Some(ref agent_ids) = input.query.target_agent_ids {
-        for &agent_id in agent_ids {
-            authorize_eval_admin(&state, &headers, "agent", Some(agent_id)).await?;
-        }
-    }
-    let server = state
-        .get_mcp_server_by_id(input.query.mcp_server_id)
-        .await?;
-    let receipt = synthesize_fde_change_proposal(&state, &principal, &server, input).await?;
     Ok(Json(receipt))
 }

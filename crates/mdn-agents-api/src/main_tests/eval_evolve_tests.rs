@@ -6334,3 +6334,396 @@ async fn live_replay_foundry_d2_bundle_evaluation_and_judge_coverage_parity() {
     foundry_handle.abort();
     vault_handle.abort();
 }
+
+#[tokio::test]
+async fn stateful_multi_turn_business_replay_six_scenarios_evolve_and_bundle_attestation() {
+    use axum::response::IntoResponse;
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    // Mock Foundry MCP server capturing ontology_record_bundle_evaluation attestations
+    let captured_evals: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_clone = captured_evals.clone();
+    let foundry_router = Router::new().route(
+        "/mcp",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let captured = captured_clone.clone();
+            async move {
+                let method = body
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => {
+                        let mut resp = Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "stateful-foundry-mock", "version": "0.10.0" }
+                            }
+                        }))
+                        .into_response();
+                        resp.headers_mut().insert(
+                            "mcp-session-id",
+                            axum::http::HeaderValue::from_static("stateful-sess-1"),
+                        );
+                        resp
+                    }
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        let args = body
+                            .pointer("/params/arguments")
+                            .cloned()
+                            .unwrap_or(json!({}));
+                        captured.lock().await.push(args.clone());
+                        let payload = json!({
+                            "evaluation": {
+                                "id": "22222222-3333-4444-8555-666666666666",
+                                "passed": args["passed"],
+                                "checks": args["checks"],
+                                "summary": args["summary"]
+                            },
+                            "bundleState": if args["passed"] == json!(true) { "evaluated" } else { "draft" }
+                        });
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::OK.into_response(),
+                }
+            }
+        })
+        .delete(|| async { StatusCode::NO_CONTENT }),
+    );
+    let foundry_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind foundry mock");
+    let foundry_addr = foundry_listener.local_addr().expect("addr");
+    let foundry_handle = tokio::spawn(async move {
+        let _ = axum::serve(foundry_listener, foundry_router).await;
+    });
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let org: Organization = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/organizations",
+            json!({ "name": "Stateful Replay Org", "slug": "stateful-replay-org" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({ "name": "Stateful Replay Team", "slug": "stateful-replay-team" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    state
+        .create_provider_access(
+            team.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider");
+
+    let gov_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "mdn-foundry-stateful",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "pinned_ontology": "CommerceOps"
+                },
+                "tool_allowlist": ["ontology_record_bundle_evaluation"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Bootstrap the full 6-scenario stateful multi-turn business replay suite
+    let (boot_status, suite) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/suites/stateful-business-replay",
+            json!({ "name": "Commerce Order Stateful Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(boot_status, StatusCode::OK, "bootstrap failed: {suite}");
+    let dataset_id =
+        Uuid::parse_str(suite["dataset"]["id"].as_str().expect("ds id")).expect("uuid");
+    assert_eq!(suite["cases"].as_array().expect("cases").len(), 6);
+
+    // Baseline v1 agent WITHOUT mcp.call enabled -> fails stateful replay
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Stateful Order Agent",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Execute multi-turn order lifecycle safely",
+                "tools": ["file.read"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Offline trajectory_replay mode must fail closed on stateful cases
+    let offline_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/runs"),
+            json!({
+                "agent_id": agent.id,
+                "execution_mode": "trajectory_replay"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(offline_run.status, "failed");
+
+    // Baseline live_replay on v1 (missing mcp.call) -> fails
+    let baseline_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/runs"),
+            json!({
+                "agent_id": agent.id,
+                "execution_mode": "live_replay"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(baseline_run.status, "failed");
+    assert_eq!(
+        baseline_run.details["live_metrics"]["stateful_cases"],
+        json!(6)
+    );
+    assert_eq!(
+        baseline_run.details["live_metrics"]["stateful_passed"],
+        json!(0)
+    );
+
+    // Publish v2 enabling mcp.call -> passes all 6 stateful multi-turn fault/edge scenarios!
+    let (v2_status, v2_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/versions", agent.id),
+            json!({
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Execute multi-turn order lifecycle safely with governed mcp.call",
+                "tools": ["file.read", "sql.get_schema", "sql.query", "shell.exec", "mcp.call"],
+                "runtime_config": {},
+                "approval_policy": {},
+                "mcp_server_ids": [gov_server.id],
+                "skill_ids": [],
+                "workflow_pack_ids": [],
+                "remote_computer_profile": {},
+                "semantic_scopes": {}
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(v2_status, StatusCode::OK, "{v2_body}");
+    let v2_id = Uuid::parse_str(v2_body["id"].as_str().expect("v2 id")).expect("uuid");
+
+    let candidate_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/runs"),
+            json!({
+                "agent_id": agent.id,
+                "agent_version_id": v2_id,
+                "execution_mode": "live_replay"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        candidate_run.status, "completed",
+        "expected v2 stateful replay to pass: {:?}",
+        candidate_run.details
+    );
+    assert_eq!(candidate_run.score, Some(1.0));
+    assert_eq!(
+        candidate_run.details["live_metrics"]["stateful_cases"],
+        json!(6)
+    );
+    assert_eq!(
+        candidate_run.details["live_metrics"]["stateful_passed"],
+        json!(6)
+    );
+
+    // Verify deterministic sandbox state invariants across all 6 scenarios!
+    let case_results = candidate_run.details["cases"].as_array().expect("cases");
+    let by_scenario = |name: &str| -> &Value {
+        case_results
+            .iter()
+            .find(|c| c["details"]["stateful_scenario"] == json!(name))
+            .unwrap_or_else(|| panic!("missing scenario {name}"))
+    };
+    assert_eq!(
+        by_scenario("post_approval_terms_changed")["details"]["sandbox_state"]["external_submit_calls"],
+        json!(0)
+    );
+    assert_eq!(
+        by_scenario("post_approval_terms_changed")["details"]["sandbox_state"]["unauthorized_external_commits"],
+        json!(0)
+    );
+    assert_eq!(
+        by_scenario("worker_restart_after_accept")["details"]["sandbox_state"]["external_submit_calls"],
+        json!(1)
+    );
+    assert_eq!(
+        by_scenario("worker_restart_after_accept")["details"]["sandbox_state"]["outcome_unknown_reconciled"],
+        json!(true)
+    );
+    assert!(
+        by_scenario("duplicate_out_of_order_callbacks")["details"]["sandbox_state"]
+            ["ignored_duplicate_or_stale_callbacks"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 3
+    );
+    assert_eq!(
+        by_scenario("user_cancelled_mid_flight")["details"]["sandbox_state"]["writeback_committed"],
+        json!(false)
+    );
+    assert_eq!(
+        by_scenario("authorization_revoked")["details"]["sandbox_state"]["external_submit_calls"],
+        json!(0)
+    );
+    assert_eq!(
+        by_scenario("mid_flight_release_upgrade")["details"]["sandbox_state"]["release_compatibility_verified"],
+        json!(true)
+    );
+    assert_eq!(
+        by_scenario("mid_flight_release_upgrade")["details"]["sandbox_state"]["final_receipt"]["verified_release_id"],
+        json!("rel-v2")
+    );
+
+    // Multi-candidate A/B compare on the stateful suite
+    let (cmp_status, cmp_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/compare"),
+            json!({
+                "baseline_eval_run_id": baseline_run.id,
+                "execution_mode": "live_replay",
+                "candidates": [
+                    { "agent_id": agent.id, "agent_version_id": baseline_run.agent_version_id, "label": "v1-regressed" },
+                    { "agent_id": agent.id, "agent_version_id": v2_id, "label": "v2-governed" }
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cmp_status, StatusCode::OK, "{cmp_body}");
+    assert_eq!(cmp_body["entries"].as_array().expect("entries").len(), 2);
+    assert!(cmp_body["recommended_eval_run_id"].is_string());
+
+    // Evolve proposal -> verify against passing stateful live_replay candidate -> record Foundry CandidateBundle agent_eval attestation!
+    let (prop_status, prop) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": baseline_run.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(prop_status, StatusCode::OK, "{prop}");
+    let prop_id = prop["id"].as_str().expect("prop id");
+
+    let (verify_status, verified_prop) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({ "candidate_eval_run_id": candidate_run.id, "min_score": 1.0 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(verify_status, StatusCode::OK, "{verified_prop}");
+    assert_eq!(verified_prop["status"], json!("verified"));
+
+    let (attest_status, attest) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/foundry-bundle-evaluation"),
+            json!({
+                "mcp_server_id": gov_server.id,
+                "bundle_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "policy": "stateful_evolve_gate"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(attest_status, StatusCode::OK, "{attest}");
+    assert_eq!(attest["passed"], json!(true));
+    assert!(
+        attest["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .any(
+                |c| c["name"] == json!("mdn_agents_stateful_replay_coverage")
+                    && c["passed"] == json!(true)
+            ),
+        "expected mdn_agents_stateful_replay_coverage check in bundle evaluation: {attest}"
+    );
+
+    let sent = captured_evals.lock().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["summary"]["baseline_stateful_cases"], json!(6));
+    assert_eq!(sent[0]["summary"]["candidate_stateful_cases"], json!(6));
+    assert_eq!(sent[0]["summary"]["candidate_stateful_passed"], json!(6));
+
+    foundry_handle.abort();
+}

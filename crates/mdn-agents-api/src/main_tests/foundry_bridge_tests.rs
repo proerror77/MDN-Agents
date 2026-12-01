@@ -537,6 +537,21 @@ async fn mock_bridge_foundry_mcp(
                     }))
                     .into_response()
                 }
+                "apply_ontology_action" => {
+                    let payload = json!({
+                        "applied": true,
+                        "action": arguments.get("action").cloned().unwrap_or(json!("ApproveOrder")),
+                        "requestId": arguments.get("requestId").cloned().unwrap_or(json!("req-1")),
+                    });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": payload.to_string() }]
+                        }
+                    }))
+                    .into_response()
+                }
                 other => Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -4201,4 +4216,986 @@ async fn postgres_foundry_ontology_dependencies_enforce_tenant_rls() {
     .await
     .expect("pg_class rls check");
     assert!(rls_enabled && rls_forced);
+}
+
+#[tokio::test]
+async fn semantic_projection_ttl_expiry_and_dependent_quote_revision_drift_gate_actions() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let bearer = "foundry-jwt-p28-ttl-drift-secret".to_string();
+    let initial_objects = vec![
+        json!({
+            "ref": { "type": "Order", "id": "ord-1" },
+            "revision": 1,
+            "ontologyRelease": "rel-catalog-v1",
+            "properties": { "name": "Enterprise Order #1", "quoteId": "quote-1", "total": 120000 }
+        }),
+        json!({
+            "ref": { "type": "Quote", "id": "quote-1" },
+            "revision": 2,
+            "ontologyRelease": "rel-catalog-v1",
+            "properties": { "name": "Enterprise Quote #1", "discountBps": 500, "total": 120000 }
+        }),
+    ];
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(Some(bearer.clone()), initial_objects).await;
+    let (vault_addr, vault_handle) =
+        spawn_mock_bridge_vault("vault-p28-token".to_string(), bearer.clone()).await;
+
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_addr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &format!("http://{vault_addr}"));
+    let _g_mount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_token = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-p28-token");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team_a = create_bridge_test_team(app.clone(), None, "P28 Team A", "p28-team-a").await;
+    state
+        .create_provider_access(
+            team_a.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider access");
+
+    let (sec_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/vault/secrets",
+            json!({
+                "name": "p28-foundry-jwt",
+                "path": "mcp/foundry-p28",
+                "key": "bearer_token",
+                "scope_type": "team",
+                "scope_id": team_a.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sec_status, StatusCode::OK);
+
+    let foundry_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "mdn-foundry-p28",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/foundry-p28#bearer_token",
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology", "apply_ontology_action"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "mcp_source",
+                "source_uri": "mcp://mdn-foundry/OperationForge/Commerce",
+                "display_name": "Commerce Projections",
+                "owner_type": "team",
+                "owner_id": team_a.id,
+                "freshness": { "max_staleness_secs": 1800 },
+                "metadata": {
+                    "mcp_server_id": foundry_server.id,
+                    "default_semantic_scopes": { "domain_scope": "commerce" }
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Sync Order + Quote with configured max_staleness_secs (inherited from source.freshness = 1800s)
+    let (sync_status, sync_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "object_type": "Order",
+                "limit_per_page": 10
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sync_status, StatusCode::OK, "sync failed: {sync_body}");
+    assert_eq!(sync_body["max_staleness_secs"], json!(1800));
+    assert_eq!(
+        sync_body["source"]["freshness"]["max_staleness_secs"],
+        json!(1800)
+    );
+    assert!(sync_body["source"]["freshness"]["observed_at"].is_string());
+    assert!(sync_body["source"]["freshness"]["valid_until"].is_string());
+
+    let synced_objs = sync_body["objects"].as_array().expect("synced objects");
+    let order_obj = synced_objs
+        .iter()
+        .find(|o| o["content"]["foundry_ref"]["id"] == json!("ord-1"))
+        .expect("ord-1 synced");
+    let quote_obj = synced_objs
+        .iter()
+        .find(|o| o["content"]["foundry_ref"]["id"] == json!("quote-1"))
+        .expect("quote-1 synced");
+
+    let order_id = Uuid::parse_str(order_obj["id"].as_str().expect("order id")).expect("uuid");
+    let quote_id = Uuid::parse_str(quote_obj["id"].as_str().expect("quote id")).expect("uuid");
+
+    assert_eq!(order_obj["provenance"]["source_revision"], json!("1"));
+    assert_eq!(quote_obj["provenance"]["source_revision"], json!("2"));
+    assert_eq!(
+        quote_obj["provenance"]["release_id"],
+        json!("rel-catalog-v1")
+    );
+    assert_eq!(quote_obj["provenance"]["max_staleness_secs"], json!(1800));
+    assert!(quote_obj["provenance"]["observed_at"].is_string());
+    assert!(quote_obj["provenance"]["valid_until"].is_string());
+
+    // Link Order --depends_on--> Quote
+    let (link_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-links",
+            json!({
+                "from_entity_type": "semantic_object",
+                "from_entity_id": order_id.to_string(),
+                "relation_type": "depends_on",
+                "to_entity_type": "semantic_object",
+                "to_entity_id": quote_id.to_string()
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(link_status, StatusCode::OK);
+
+    // Pre-action check passes when both Order and dependent Quote are fresh and revisions match live Foundry
+    let (pre_ok_status, pre_ok) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/pre-action-check",
+            json!({
+                "mcp_server_id": foundry_server.id,
+                "action_name": "ApproveOrder",
+                "dependency_object_ids": [order_id]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(pre_ok_status, StatusCode::OK, "pre_ok failed: {pre_ok}");
+    assert_eq!(pre_ok["status"], json!("passed"));
+    assert_eq!(pre_ok["evaluated_object_count"], json!(2));
+    assert_eq!(pre_ok["live_verified_object_count"], json!(2));
+
+    // Create agent & session bound to foundry_server
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Commerce Order Agent",
+                "team_id": team_a.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Execute governed commerce actions",
+                "semantic_scopes": { "domain_scope": "commerce" },
+                "tools": ["mcp.call"],
+                "mcp_server_ids": [foundry_server.id]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let env: Environment = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/environments",
+            json!({ "name": "p28-env", "kind": "local", "config": {} }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "environment_id": env.id,
+                "title": "Approve Order Session"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // -------------------------------------------------------------------------
+    // Case A: Dependent Quote revision changes in Foundry (2 -> 3) while Order
+    // revision stays 1 -> blocks pre-action check AND mcp.call apply_ontology_action!
+    // -------------------------------------------------------------------------
+    {
+        let mut objs = foundry_state.objects.lock().await;
+        *objs = vec![
+            json!({
+                "ref": { "type": "Order", "id": "ord-1" },
+                "revision": 1,
+                "ontologyRelease": "rel-catalog-v1",
+                "properties": { "name": "Enterprise Order #1", "quoteId": "quote-1", "total": 120000 }
+            }),
+            json!({
+                "ref": { "type": "Quote", "id": "quote-1" },
+                "revision": 3,
+                "ontologyRelease": "rel-catalog-v1",
+                "properties": { "name": "Enterprise Quote #1 (Repriced)", "discountBps": 0, "total": 140000 }
+            }),
+        ];
+    }
+
+    let (pre_drift_status, pre_drift) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/pre-action-check",
+            json!({
+                "mcp_server_id": foundry_server.id,
+                "action_name": "ApproveOrder",
+                "dependency_object_ids": [order_id]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(pre_drift_status, StatusCode::CONFLICT);
+    assert_eq!(pre_drift["status"], json!("blocked"));
+    assert_eq!(pre_drift["blocked_object_count"], json!(1));
+    assert_eq!(pre_drift["blockers"][0]["id"], json!(quote_id));
+    assert_eq!(
+        pre_drift["blockers"][0]["expected_source_revision"],
+        json!("2")
+    );
+    assert_eq!(
+        pre_drift["blockers"][0]["actual_source_revision"],
+        json!("3")
+    );
+    assert!(
+        pre_drift["blockers"][0]["reasons"]
+            .as_array()
+            .expect("reasons")
+            .contains(&json!("source_revision_drift"))
+    );
+
+    let (drift_exec_status, drift_exec_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/tools/mcp.call/execute",
+            json!({
+                "session_id": session.id,
+                "args": {
+                    "server": "mdn-foundry-p28",
+                    "tool": "apply_ontology_action",
+                    "args": {
+                        "action": "ApproveOrder",
+                        "requestId": "req-drift-blocked",
+                        "input": {
+                            "order": { "type": "Order", "id": "ord-1" }
+                        }
+                    }
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        drift_exec_status,
+        StatusCode::FORBIDDEN,
+        "expected dependent Quote revision drift to block apply_ontology_action: {drift_exec_err}"
+    );
+    assert!(
+        drift_exec_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("source_revision_drift"),
+        "expected source_revision_drift in error: {drift_exec_err}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Case B: Re-sync so revisions match (Quote rev 3), then expire Quote's
+    // valid_until while stored DB column remains 'current' and sync stops!
+    // -------------------------------------------------------------------------
+    let (resync_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "object_type": "Order",
+                "max_staleness_secs": 600
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(resync_status, StatusCode::OK);
+
+    // Build a ContextPacket BEFORE TTL expires so packet snapshot has stored freshness='current'
+    let (pkt_status, pkt_before) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{}/context-packet", session.id))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .expect("context packet req"),
+    )
+    .await;
+    assert_eq!(pkt_status, StatusCode::OK);
+    let pkt_id = Uuid::parse_str(pkt_before["id"].as_str().expect("pkt id")).expect("uuid");
+
+    // Simulate wall-clock passing beyond valid_until WITHOUT touching stored freshness ('current')
+    let expired_valid_until = (Utc::now() - ChronoDuration::seconds(45)).to_rfc3339();
+    if let StoreBackend::Memory(inner) = &state.store {
+        let mut guard = inner.write().await;
+        let stored_quote = guard
+            .semantic_objects
+            .get_mut(&quote_id)
+            .expect("quote in memory store");
+        assert_eq!(stored_quote.freshness, "current");
+        stored_quote.provenance["valid_until"] = json!(expired_valid_until);
+        if let Some(pkt) = guard.context_packets.get_mut(&pkt_id) {
+            for ro in &mut pkt.retrieved_objects {
+                if ro.id == quote_id {
+                    assert_eq!(ro.freshness, "current");
+                    ro.provenance["valid_until"] = json!(expired_valid_until);
+                }
+            }
+        }
+    }
+
+    // Readback on SemanticObject dynamically degrades freshness to 'stale'!
+    let (read_quote_status, read_quote) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/semantic-objects/{quote_id}"))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .expect("get quote"),
+    )
+    .await;
+    assert_eq!(read_quote_status, StatusCode::OK);
+    assert_eq!(
+        read_quote["freshness"],
+        json!("stale"),
+        "SemanticObject readback must dynamically surface stale when valid_until <= now"
+    );
+
+    // ContextPacket gate blocks with freshness_ttl_expired!
+    let gate_after_ttl = crate::evaluate_semantic_context_gate(
+        &state,
+        &agent,
+        None,
+        &ExecuteTool {
+            session_id: session.id,
+            args: json!({}),
+            task_grant_id: None,
+        },
+        "high",
+        "requires_approval",
+    )
+    .await
+    .expect("gate eval")
+    .expect("gate value");
+    assert_eq!(gate_after_ttl["status"], json!("blocked"));
+    let quote_blocker = gate_after_ttl["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .find(|b| b["id"] == json!(quote_id))
+        .expect("quote blocker");
+    assert_eq!(quote_blocker["freshness"], json!("stale"));
+    assert!(
+        quote_blocker["reasons"]
+            .as_array()
+            .expect("reasons")
+            .contains(&json!("freshness_ttl_expired"))
+    );
+
+    // Executing apply_ontology_action on Order also fails closed due to expired dependent Quote!
+    let (ttl_exec_status, ttl_exec_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/tools/mcp.call/execute",
+            json!({
+                "session_id": session.id,
+                "args": {
+                    "server": "mdn-foundry-p28",
+                    "tool": "apply_ontology_action",
+                    "dependency_object_ids": [order_id],
+                    "args": {
+                        "action": "ApproveOrder",
+                        "requestId": "req-ttl-blocked",
+                        "input": { "orderId": "ord-1" }
+                    }
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ttl_exec_status, StatusCode::FORBIDDEN);
+    assert!(
+        ttl_exec_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("freshness_ttl_expired"),
+        "expected freshness_ttl_expired in error: {ttl_exec_err}"
+    );
+
+    // Verify ZERO apply_ontology_action calls ever reached MDN Foundry!
+    let action_calls = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|c| c.tool_name.as_deref() == Some("apply_ontology_action"))
+        .count();
+    assert_eq!(action_calls, 0);
+
+    foundry_handle.abort();
+    vault_handle.abort();
+}
+
+#[tokio::test]
+async fn persistent_fde_proposals_crud_four_eyes_approve_continue_reject_and_cancel() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let bearer = "foundry-jwt-iv2-fde-lifecycle-secret".to_string();
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(Some(bearer.clone()), Vec::new()).await;
+    let (vault_addr, vault_handle) =
+        spawn_mock_bridge_vault("vault-iv2-token".to_string(), bearer.clone()).await;
+
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_addr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &format!("http://{vault_addr}"));
+    let _g_mount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_token = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-iv2-token");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let org: Organization = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/organizations",
+            json!({ "name": "FDE Lifecycle Org", "slug": "fde-lifecycle-org" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_a: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({ "name": "FDE Team A", "slug": "fde-team-a" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_b: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({ "name": "FDE Team B", "slug": "fde-team-b" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let proj_a: Project = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/projects", team_a.id),
+            json!({ "name": "FDE Project A", "slug": "fde-proj-a" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Enroll team-scoped approver in team_a and viewer in team_b
+    for (sub, role, tid) in [
+        ("fde-approver-bob", "approver", team_a.id),
+        ("fde-op-alice", "operator", team_a.id),
+        ("fde-viewer-other", "viewer", team_b.id),
+    ] {
+        let (ms, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/organizations/{}/memberships", org.id),
+                json!({ "user_id": sub, "role": role, "team_id": tid }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(ms, StatusCode::OK);
+    }
+
+    state
+        .create_provider_access(
+            team_a.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider");
+
+    let (sec_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/vault/secrets",
+            json!({
+                "name": "iv2-foundry-jwt",
+                "path": "mcp/foundry-iv2",
+                "key": "bearer_token",
+                "scope_type": "team",
+                "scope_id": team_a.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sec_status, StatusCode::OK);
+
+    let server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "mdn-foundry-fde",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/foundry-iv2#bearer_token",
+                    "pinned_ontology": "CatalogOps",
+                    "pinned_organization_id": "acme-corp"
+                },
+                "tool_allowlist": [
+                    "ontology_list_resources",
+                    "ontology_analyze_change_impact",
+                    "ontology_compare_sample_builds",
+                    "ontology_create_candidate_bundle",
+                    "ontology_record_bundle_evaluation"
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Dispatch Coordinator Agent",
+                "team_id": team_a.id,
+                "project_id": proj_a.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Coordinate dispatch reroutes",
+                "semantic_scopes": {
+                    "domain_scope": "logistics",
+                    "foundry_rids": ["rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk"]
+                },
+                "tools": ["file.read", "mcp.call"],
+                "mcp_server_ids": [server.id]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "Dispatch Regression Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let _: EvalCase = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", dataset.id),
+            json!({
+                "input": { "task": "verify dispatch tools" },
+                "expected": { "required_tools": ["file.read", "mcp.call"] },
+                "grading_policy": { "kind": "tool_selection" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let _: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({ "agent_id": agent.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let env: Environment = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/environments",
+            json!({ "name": "fde-env", "kind": "local", "config": {} }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "environment_id": env.id,
+                "title": "FDE Synthesis Session"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Create persistent FDE proposal as 'fde-author-alice' with create_work_item + session artifact
+    let (create_status, created) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "project_id": proj_a.id,
+                "create_work_item": true,
+                "session_id": session.id,
+                "title": "Harden ScoreDelayRisk threshold and verify Dispatch agent",
+                "goal": "Stage unified CandidateBundle and require four-eyes human approval before continuation",
+                "changed_functions": ["ScoreDelayRisk"],
+                "target_agent_ids": [agent.id],
+                "dataset_ids": [dataset.id],
+                "input_samples": { "sample_shipment_ids": ["shp-101", "shp-102"] },
+                "generated_changes": { "ontology_patch": "ScoreDelayRisk v2" },
+                "sample_diff": {
+                    "baseline_pipeline_id": Uuid::new_v4(),
+                    "candidate_pipeline_id": Uuid::new_v4(),
+                    "input_snapshots": { "shipments": Uuid::new_v4() }
+                },
+                "create_candidate_bundle": true,
+                "run_impact_evolve": true,
+                "policy": "fde_agent_gate",
+                "min_score": 1.0
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "fde-author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::OK, "create failed: {created}");
+    let prop_id = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+    assert_eq!(created["proposal_id"], json!(prop_id));
+    assert_eq!(created["status"], json!("awaiting_human_approval"));
+    assert_eq!(created["approval_required"], json!(true));
+    assert!(created["work_item_id"].is_string());
+    assert!(created["generated_changes"]["session_artifact_id"].is_string());
+
+    // 2. List & Get readback + cross-team RBAC isolation
+    let (list_status, listed) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/fde/proposals?team_id={}&status=awaiting_human_approval",
+                team_a.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "fde-approver-bob")
+            .body(Body::empty())
+            .expect("list fde"),
+    )
+    .await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(listed.as_array().expect("list").len(), 1);
+
+    let (other_team_list_status, other_team_listed) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/proposals")
+            .header("x-mdn-agents-roles", "viewer")
+            .header("x-mdn-agents-subject", "fde-viewer-other")
+            .body(Body::empty())
+            .expect("list other"),
+    )
+    .await;
+    assert_eq!(other_team_list_status, StatusCode::OK);
+    assert!(other_team_listed.as_array().expect("empty").is_empty());
+
+    let (other_get_status, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/fde/proposals/{prop_id}"))
+            .header("x-mdn-agents-roles", "viewer")
+            .header("x-mdn-agents-subject", "fde-viewer-other")
+            .body(Body::empty())
+            .expect("get other"),
+    )
+    .await;
+    assert_eq!(other_get_status, StatusCode::FORBIDDEN);
+
+    // 3. Cannot continue BEFORE approval (409) & creator self-approval fails closed under four-eyes (403)!
+    let (premature_cont_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/continue"),
+            json!({}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(premature_cont_status, StatusCode::CONFLICT);
+
+    let (self_approve_status, self_approve_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/approve"),
+            json!({ "comment": "trying to self-approve" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "fde-author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(self_approve_status, StatusCode::FORBIDDEN);
+    assert!(
+        self_approve_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("four-eyes")
+    );
+
+    // 4. Separate human approver ('fde-approver-bob') approves -> status == 'approved'
+    let (approve_status, approved) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/approve"),
+            json!({ "comment": "Reviewed impact & sample diff; approved for verified continuation" }),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "fde-approver-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(approve_status, StatusCode::OK, "approve failed: {approved}");
+    assert_eq!(approved["status"], json!("approved"));
+    assert_eq!(approved["approved_by"], json!("fde-approver-bob"));
+
+    // 5. Continue verifies unified CandidateBundle + live Foundry readback -> status == 'completed'
+    let (cont_status, completed) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/continue"),
+            json!({ "note": "Finalize staged delivery verification" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "fde-release-eng"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(cont_status, StatusCode::OK, "continue failed: {completed}");
+    assert_eq!(completed["status"], json!("completed"));
+    assert_eq!(completed["delivery_readback"]["verified"], json!(true));
+    assert_eq!(
+        completed["delivery_readback"]["auto_activated"],
+        json!(false)
+    );
+    assert_eq!(
+        completed["delivery_readback"]["customer_grade"],
+        json!(false)
+    );
+    assert_eq!(
+        completed["delivery_readback"]["bundle_digest"],
+        json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    );
+    assert_eq!(
+        completed["delivery_readback"]["live_foundry_release"],
+        json!("rel-catalog-v1")
+    );
+    assert!(
+        !completed["delivery_readback"]["eval_suite_digests"]
+            .as_array()
+            .expect("eval_suite_digests")
+            .is_empty()
+    );
+
+    // Terminal completed proposal rejects cancel with 409
+    let (cancel_completed_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/cancel"),
+            json!({ "cancel_reason": "too late" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cancel_completed_status, StatusCode::CONFLICT);
+
+    // 6. Reject lifecycle (awaiting_human_approval -> rejected) & Cancel lifecycle (awaiting_human_approval -> cancelled)
+    let (_, prop_to_reject) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Proposal to reject",
+                "goal": "Test rejection transition",
+                "changed_functions": ["ScoreDelayRisk"],
+                "run_impact_evolve": false
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "fde-author-alice"),
+            ],
+        ),
+    )
+    .await;
+    let reject_id = prop_to_reject["id"].as_str().expect("reject_id");
+    let (rej_status, rejected) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{reject_id}/reject"),
+            json!({ "reason": "Sample build threshold needs recalibration" }),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "fde-approver-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rej_status, StatusCode::OK);
+    assert_eq!(rejected["status"], json!("rejected"));
+    assert_eq!(rejected["rejected_by"], json!("fde-approver-bob"));
+
+    let (_, prop_to_cancel) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Proposal to cancel",
+                "goal": "Test operator cancellation",
+                "changed_functions": ["ScoreDelayRisk"],
+                "run_impact_evolve": false
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "fde-author-alice"),
+            ],
+        ),
+    )
+    .await;
+    let cancel_id = prop_to_cancel["id"].as_str().expect("cancel_id");
+    let (canc_status, cancelled) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{cancel_id}/cancel"),
+            json!({ "cancel_reason": "Superseded by newer ontology revision" }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("x-mdn-agents-subject", "fde-op-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(canc_status, StatusCode::OK);
+    assert_eq!(cancelled["status"], json!("cancelled"));
+    assert_eq!(
+        cancelled["cancel_reason"],
+        json!("Superseded by newer ontology revision")
+    );
+
+    // Ensure zero activate/publish tools were called across the entire lifecycle
+    let called_tools: Vec<String> = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|c| c.tool_name.clone())
+        .collect();
+    assert!(
+        called_tools
+            .iter()
+            .all(|t| !t.contains("activate") && !t.contains("publish"))
+    );
+
+    foundry_handle.abort();
+    vault_handle.abort();
 }
