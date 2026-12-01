@@ -376,6 +376,8 @@ pub struct EvalComparisonEntry {
     #[serde(default)]
     pub agent_version_id: String,
     #[serde(default)]
+    pub execution_mode: String,
+    #[serde(default)]
     pub runtime_adapter: Option<String>,
     #[serde(default)]
     pub provider: String,
@@ -396,9 +398,34 @@ pub struct EvalComparisonEntry {
     #[serde(default)]
     pub capability_compliance_rate: f64,
     #[serde(default)]
+    pub avg_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub total_tokens: Option<i64>,
+    #[serde(default)]
+    pub prompt_tokens: Option<i64>,
+    #[serde(default)]
+    pub completion_tokens: Option<i64>,
+    #[serde(default)]
+    pub judge_pass_rate: Option<f64>,
+    #[serde(default)]
     pub gate_passed: bool,
     #[serde(default)]
     pub gate_failure_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalJudgeProfileInfo {
+    pub id: String,
+    #[serde(default)]
+    pub provider_type: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -620,6 +647,16 @@ pub struct FoundryTraceCorrelationReceiptInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryBundleEvaluationCheckInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct FoundryBundleEvaluationReceiptInfo {
     #[serde(default)]
     pub proposal_id: String,
@@ -638,6 +675,8 @@ pub struct FoundryBundleEvaluationReceiptInfo {
     #[serde(default)]
     pub passed: bool,
     #[serde(default)]
+    pub checks: Vec<FoundryBundleEvaluationCheckInfo>,
+    #[serde(default)]
     pub pinned_ontology: Option<String>,
     #[serde(default)]
     pub pinned_organization_id: Option<String>,
@@ -645,6 +684,299 @@ pub struct FoundryBundleEvaluationReceiptInfo {
     pub foundry_response: Value,
     #[serde(default)]
     pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryOntologyDependencyInfo {
+    pub id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub mcp_server_id: String,
+    #[serde(default)]
+    pub ontology_name: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target_id: String,
+    #[serde(default)]
+    pub resource_kind: String,
+    #[serde(default)]
+    pub resource_ref: String,
+    #[serde(default)]
+    pub required_for_gate: bool,
+    #[serde(default)]
+    pub policy_name: Option<String>,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryImpactBlastRadiusInfo {
+    #[serde(default)]
+    pub affected_object_types: Vec<String>,
+    #[serde(default)]
+    pub affected_interfaces: Vec<String>,
+    #[serde(default)]
+    pub affected_functions: Vec<String>,
+    #[serde(default)]
+    pub affected_actions: Vec<String>,
+    #[serde(default)]
+    pub affected_rids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct ImpactedWorkflowEntryInfo {
+    #[serde(default)]
+    pub workflow_definition_id: String,
+    #[serde(default)]
+    pub workflow_rid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub release_state: String,
+    #[serde(default)]
+    pub default_agent_id: String,
+    #[serde(default)]
+    pub matched_resources: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RequiredEvalDatasetEntryInfo {
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub dataset_rid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub required_for_gate: bool,
+    #[serde(default)]
+    pub match_reasons: Vec<String>,
+    #[serde(default)]
+    pub latest_eval_status: Option<String>,
+    #[serde(default)]
+    pub latest_eval_score: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct TriggeredImpactEvalRunInfo {
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub dataset_name: String,
+    #[serde(default)]
+    pub eval_run_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct ImpactEvalGateSummaryInfo {
+    #[serde(default)]
+    pub min_score: f64,
+    #[serde(default)]
+    pub impacted_workflow_count: usize,
+    #[serde(default)]
+    pub required_dataset_count: usize,
+    #[serde(default)]
+    pub advisory_dataset_count: usize,
+    #[serde(default)]
+    pub triggered_count: usize,
+    #[serde(default)]
+    pub passed_count: usize,
+    #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
+    pub missing_count: usize,
+    #[serde(default)]
+    pub all_required_evals_passed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryCrossRepoImpactReportInfo {
+    #[serde(default)]
+    pub mcp_server_id: String,
+    #[serde(default)]
+    pub mcp_server_name: String,
+    #[serde(default)]
+    pub ontology_name: String,
+    #[serde(default)]
+    pub ontology_release: Option<String>,
+    #[serde(default)]
+    pub bundle_digest: Option<String>,
+    #[serde(default)]
+    pub impact_digest: String,
+    #[serde(default)]
+    pub foundry_impact: FoundryImpactBlastRadiusInfo,
+    #[serde(default)]
+    pub impacted_workflows: Vec<ImpactedWorkflowEntryInfo>,
+    #[serde(default)]
+    pub required_eval_datasets: Vec<RequiredEvalDatasetEntryInfo>,
+    #[serde(default)]
+    pub triggered_eval_runs: Vec<TriggeredImpactEvalRunInfo>,
+    #[serde(default)]
+    pub gate_summary: ImpactEvalGateSummaryInfo,
+    #[serde(default)]
+    pub analyzed_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryImpactMatchedTargetInfo {
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub agent_rid: String,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub dataset_name: String,
+    #[serde(default)]
+    pub dataset_rid: String,
+    #[serde(default)]
+    pub matched_rids: Vec<String>,
+    #[serde(default)]
+    pub matched_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryImpactEvolvePlanInfo {
+    #[serde(default)]
+    pub mcp_server_id: String,
+    #[serde(default)]
+    pub mcp_server_name: String,
+    #[serde(default)]
+    pub mcp_server_rid: String,
+    #[serde(default)]
+    pub ontology: Option<String>,
+    #[serde(default)]
+    pub ontology_release: Option<String>,
+    #[serde(default)]
+    pub impact_digest: String,
+    #[serde(default)]
+    pub affected_rids: Vec<String>,
+    #[serde(default)]
+    pub matched_targets: Vec<FoundryImpactMatchedTargetInfo>,
+    #[serde(default)]
+    pub generated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryImpactTargetExecutionInfo {
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_rid: String,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub dataset_rid: String,
+    #[serde(default)]
+    pub candidate_eval_run_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub checks: Vec<FoundryBundleEvaluationCheckInfo>,
+    #[serde(default)]
+    pub matched_rids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryImpactEvolveResultInfo {
+    #[serde(default)]
+    pub plan: FoundryImpactEvolvePlanInfo,
+    #[serde(default)]
+    pub min_score: f64,
+    #[serde(default)]
+    pub overall_passed: bool,
+    #[serde(default)]
+    pub eval_suite_digest: String,
+    #[serde(default)]
+    pub executions: Vec<FoundryImpactTargetExecutionInfo>,
+    #[serde(default)]
+    pub bundle_evaluation_recorded: bool,
+    #[serde(default)]
+    pub bundle_digest: Option<String>,
+    #[serde(default)]
+    pub policy: Option<String>,
+    #[serde(default)]
+    pub executed_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryExternalArtifactBindingInfo {
+    #[serde(default)]
+    pub rid: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FoundryUnifiedBundleReceiptInfo {
+    #[serde(default)]
+    pub bundle_digest: String,
+    #[serde(default)]
+    pub bundle_rid: String,
+    #[serde(default)]
+    pub mcp_server_id: String,
+    #[serde(default)]
+    pub mcp_server_name: String,
+    #[serde(default)]
+    pub ontology_release: String,
+    #[serde(default)]
+    pub agent_config_digest: String,
+    #[serde(default)]
+    pub staged_agent_versions: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub external_artifacts: std::collections::BTreeMap<String, FoundryExternalArtifactBindingInfo>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeChangeProposalReceiptInfo {
+    #[serde(default)]
+    pub proposal_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub approval_required: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    #[serde(default)]
+    pub catalog_resource_count: Option<usize>,
+    #[serde(default)]
+    pub impact_plan: FoundryImpactEvolvePlanInfo,
+    #[serde(default)]
+    pub unified_bundle: Option<FoundryUnifiedBundleReceiptInfo>,
+    #[serde(default)]
+    pub evolve_result: Option<FoundryImpactEvolveResultInfo>,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1239,6 +1571,30 @@ where
         .map_err(|error| format!("json decode failed: {error}"))
 }
 
+pub async fn api_delete<T>(path: &str) -> Result<T, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let mut request = Request::delete(path);
+    let token = get_admin_token();
+    if !token.is_empty() {
+        request = request.header("authorization", &format!("Bearer {token}"));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("request failed: {error}"))?;
+    if !response.ok() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("{status}: {body}"));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| format!("json decode failed: {error}"))
+}
+
 pub fn parse_tool_allowlist_csv(raw: &str) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut tools = Vec::new();
@@ -1431,6 +1787,482 @@ pub fn parse_canary_rollout_percent(raw: &str) -> Result<u8, String> {
         return Err("Rollout percent must be between 1 and 100.".to_string());
     }
     Ok(parsed)
+}
+
+pub const FOUNDRY_DEPENDENCY_TARGET_KINDS: &[&str] = &["workflow_definition", "eval_dataset"];
+
+pub const FOUNDRY_DEPENDENCY_RESOURCE_KINDS: &[&str] = &[
+    "object_type",
+    "property",
+    "derived_property",
+    "interface",
+    "function",
+    "action",
+    "data_source",
+    "pipeline",
+    "compute_endpoint",
+    "process",
+    "agent_profile",
+    "decision_policy",
+    "automation_rule",
+];
+
+fn validate_optional_sha256_hex(raw: &str, field: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{field} must be a 64-character hex SHA-256 digest."
+        ));
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+fn parse_optional_score(raw: &str, field: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let score = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("{field} must be a number between 0.0 and 1.0."))?;
+    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+        return Err(format!("{field} must be between 0.0 and 1.0."));
+    }
+    Ok(Some(score))
+}
+
+pub fn parse_changed_properties_csv(raw: &str) -> Result<Vec<Value>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut items = Vec::new();
+    for part in raw.split([',', '\n']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((object_type, property)) = trimmed.split_once('.') else {
+            return Err(format!(
+                "Changed property '{trimmed}' must use ObjectType.property format."
+            ));
+        };
+        let object_type = object_type.trim();
+        let property = property.trim();
+        if object_type.is_empty() || property.is_empty() || property.contains('.') {
+            return Err(format!(
+                "Changed property '{trimmed}' must use exact ObjectType.property format."
+            ));
+        }
+        let key = format!("{object_type}.{property}");
+        if seen.insert(key) {
+            items.push(json!({
+                "object_type": object_type,
+                "property": property,
+            }));
+        }
+    }
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_eval_compare_body(
+    agent_id: &str,
+    adapter_a: &str,
+    adapter_b: &str,
+    execution_mode: &str,
+    min_score_raw: &str,
+    live_timeout_raw: &str,
+    max_live_cases_raw: &str,
+    max_live_tokens_raw: &str,
+    use_judge: bool,
+    judge_profile: &str,
+) -> Result<Value, String> {
+    let agent_id = agent_id.trim();
+    let adapter_a = adapter_a.trim();
+    let adapter_b = adapter_b.trim();
+    if agent_id.is_empty() || adapter_a.is_empty() || adapter_b.is_empty() {
+        return Err("Agent and both baseline/candidate adapters are required.".to_string());
+    }
+    let mode = match execution_mode.trim() {
+        "" | "trajectory_replay" => "trajectory_replay",
+        "live_replay" => "live_replay",
+        other => {
+            return Err(format!(
+                "Unsupported execution_mode '{other}'; choose trajectory_replay or live_replay."
+            ));
+        }
+    };
+    let min_score = parse_optional_score(min_score_raw, "min_score")?.unwrap_or(1.0);
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "candidates".to_string(),
+        json!([
+            {
+                "agent_id": agent_id,
+                "runtime_adapter": adapter_a,
+                "label": format!("baseline:{adapter_a}"),
+            },
+            {
+                "agent_id": agent_id,
+                "runtime_adapter": adapter_b,
+                "label": format!("candidate:{adapter_b}"),
+            }
+        ]),
+    );
+    body.insert("min_score".to_string(), json!(min_score));
+    body.insert("execution_mode".to_string(), json!(mode));
+
+    if mode == "live_replay" {
+        if !live_timeout_raw.trim().is_empty() {
+            let timeout = live_timeout_raw.trim().parse::<u64>().map_err(|_| {
+                "live_timeout_seconds must be an integer between 1 and 300.".to_string()
+            })?;
+            if !(1..=300).contains(&timeout) {
+                return Err("live_timeout_seconds must be between 1 and 300.".to_string());
+            }
+            body.insert("live_timeout_seconds".to_string(), json!(timeout));
+        }
+        if !max_live_cases_raw.trim().is_empty() {
+            let max_cases = max_live_cases_raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "max_live_cases must be an integer between 1 and 100.".to_string())?;
+            if !(1..=100).contains(&max_cases) {
+                return Err("max_live_cases must be between 1 and 100.".to_string());
+            }
+            body.insert("max_live_cases".to_string(), json!(max_cases));
+        }
+        if !max_live_tokens_raw.trim().is_empty() {
+            let max_tokens = max_live_tokens_raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "max_live_total_tokens must be a positive integer.".to_string())?;
+            if max_tokens < 1 {
+                return Err("max_live_total_tokens must be at least 1.".to_string());
+            }
+            body.insert("max_live_total_tokens".to_string(), json!(max_tokens));
+        }
+        if use_judge {
+            body.insert("use_judge".to_string(), json!(true));
+            if !judge_profile.trim().is_empty() {
+                body.insert("judge_profile".to_string(), json!(judge_profile.trim()));
+            }
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_foundry_dependency_body(
+    mcp_server_id: &str,
+    ontology_name: &str,
+    target_kind: &str,
+    target_id: &str,
+    resource_kind: &str,
+    resource_ref: &str,
+    required_for_gate: bool,
+    policy_name: &str,
+) -> Result<Value, String> {
+    let mcp_server_id = mcp_server_id.trim();
+    let target_kind = target_kind.trim();
+    let target_id = target_id.trim();
+    let resource_kind = resource_kind.trim();
+    let resource_ref = resource_ref.trim();
+    if mcp_server_id.is_empty() {
+        return Err("MCP server ID is required.".to_string());
+    }
+    if !FOUNDRY_DEPENDENCY_TARGET_KINDS.contains(&target_kind) {
+        return Err("target_kind must be workflow_definition or eval_dataset.".to_string());
+    }
+    if target_id.is_empty() {
+        return Err("Target workflow definition or eval dataset ID is required.".to_string());
+    }
+    if !FOUNDRY_DEPENDENCY_RESOURCE_KINDS.contains(&resource_kind) {
+        return Err(format!("Unsupported resource_kind '{resource_kind}'."));
+    }
+    if resource_ref.is_empty() || resource_ref.len() > 256 {
+        return Err("resource_ref is required (1..=256 chars).".to_string());
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("mcp_server_id".to_string(), json!(mcp_server_id));
+    if !ontology_name.trim().is_empty() {
+        body.insert("ontology_name".to_string(), json!(ontology_name.trim()));
+    }
+    body.insert("target_kind".to_string(), json!(target_kind));
+    body.insert("target_id".to_string(), json!(target_id));
+    body.insert("resource_kind".to_string(), json!(resource_kind));
+    body.insert("resource_ref".to_string(), json!(resource_ref));
+    body.insert("required_for_gate".to_string(), json!(required_for_gate));
+    if !policy_name.trim().is_empty() {
+        body.insert("policy_name".to_string(), json!(policy_name.trim()));
+    }
+    Ok(Value::Object(body))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_foundry_impact_query_fields(
+    body: &mut serde_json::Map<String, Value>,
+    mcp_server_id: &str,
+    changed_properties_csv: &str,
+    changed_interfaces_csv: &str,
+    changed_functions_csv: &str,
+    changed_actions_csv: &str,
+    ontology_release: &str,
+) -> Result<(), String> {
+    let mcp_server_id = mcp_server_id.trim();
+    if mcp_server_id.is_empty() {
+        return Err("MCP server ID is required.".to_string());
+    }
+    let changed_properties = parse_changed_properties_csv(changed_properties_csv)?;
+    let changed_interfaces = parse_tool_allowlist_csv(changed_interfaces_csv);
+    let changed_functions = parse_tool_allowlist_csv(changed_functions_csv);
+    let changed_actions = parse_tool_allowlist_csv(changed_actions_csv);
+    if changed_properties.is_empty()
+        && changed_interfaces.is_empty()
+        && changed_functions.is_empty()
+        && changed_actions.is_empty()
+    {
+        return Err(
+            "Provide at least one ontology change signal (changed property, interface, function, or action)."
+                .to_string(),
+        );
+    }
+    body.insert("mcp_server_id".to_string(), json!(mcp_server_id));
+    if !changed_properties.is_empty() {
+        body.insert("changed_properties".to_string(), json!(changed_properties));
+    }
+    if !changed_interfaces.is_empty() {
+        body.insert("changed_interfaces".to_string(), json!(changed_interfaces));
+    }
+    if !changed_functions.is_empty() {
+        body.insert("changed_functions".to_string(), json!(changed_functions));
+    }
+    if !changed_actions.is_empty() {
+        body.insert("changed_actions".to_string(), json!(changed_actions));
+    }
+    if !ontology_release.trim().is_empty() {
+        body.insert(
+            "ontology_release".to_string(),
+            json!(ontology_release.trim()),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_foundry_impact_analysis_body(
+    mcp_server_id: &str,
+    changed_properties_csv: &str,
+    changed_interfaces_csv: &str,
+    changed_functions_csv: &str,
+    changed_actions_csv: &str,
+    ontology_release: &str,
+    bundle_digest: &str,
+    min_score_raw: &str,
+    trigger_evals: bool,
+    default_agent_id: &str,
+) -> Result<Value, String> {
+    let mut body = serde_json::Map::new();
+    populate_foundry_impact_query_fields(
+        &mut body,
+        mcp_server_id,
+        changed_properties_csv,
+        changed_interfaces_csv,
+        changed_functions_csv,
+        changed_actions_csv,
+        ontology_release,
+    )?;
+    if let Some(digest) = validate_optional_sha256_hex(bundle_digest, "bundle_digest")? {
+        body.insert("bundle_digest".to_string(), json!(digest));
+    }
+    if let Some(min_score) = parse_optional_score(min_score_raw, "min_score")? {
+        body.insert("min_score".to_string(), json!(min_score));
+    }
+    body.insert("trigger_evals".to_string(), json!(trigger_evals));
+    if !default_agent_id.trim().is_empty() {
+        body.insert(
+            "default_agent_id".to_string(),
+            json!(default_agent_id.trim()),
+        );
+    }
+    Ok(Value::Object(body))
+}
+
+pub fn build_foundry_impact_plan_body(
+    mcp_server_id: &str,
+    changed_properties_csv: &str,
+    changed_interfaces_csv: &str,
+    changed_functions_csv: &str,
+    changed_actions_csv: &str,
+    ontology_release: &str,
+) -> Result<Value, String> {
+    let mut body = serde_json::Map::new();
+    populate_foundry_impact_query_fields(
+        &mut body,
+        mcp_server_id,
+        changed_properties_csv,
+        changed_interfaces_csv,
+        changed_functions_csv,
+        changed_actions_csv,
+        ontology_release,
+    )?;
+    Ok(Value::Object(body))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_foundry_impact_evolve_body(
+    mcp_server_id: &str,
+    changed_properties_csv: &str,
+    changed_interfaces_csv: &str,
+    changed_functions_csv: &str,
+    changed_actions_csv: &str,
+    ontology_release: &str,
+    min_score_raw: &str,
+    bundle_digest: &str,
+    policy: &str,
+    record_bundle_evaluation: bool,
+    require_matched_targets: bool,
+) -> Result<Value, String> {
+    let mut body = serde_json::Map::new();
+    populate_foundry_impact_query_fields(
+        &mut body,
+        mcp_server_id,
+        changed_properties_csv,
+        changed_interfaces_csv,
+        changed_functions_csv,
+        changed_actions_csv,
+        ontology_release,
+    )?;
+    if let Some(min_score) = parse_optional_score(min_score_raw, "min_score")? {
+        body.insert("min_score".to_string(), json!(min_score));
+    }
+    let digest = validate_optional_sha256_hex(bundle_digest, "bundle_digest")?;
+    let policy_trimmed = policy.trim();
+    if record_bundle_evaluation && (digest.is_none() || policy_trimmed.is_empty()) {
+        return Err(
+            "Recording Foundry bundle evaluation requires both 64-hex bundle_digest and policy."
+                .to_string(),
+        );
+    }
+    if let Some(digest) = digest {
+        body.insert("bundle_digest".to_string(), json!(digest));
+    }
+    if !policy_trimmed.is_empty() {
+        body.insert("policy".to_string(), json!(policy_trimmed));
+    }
+    body.insert(
+        "record_bundle_evaluation".to_string(),
+        json!(record_bundle_evaluation),
+    );
+    body.insert(
+        "require_matched_targets".to_string(),
+        json!(require_matched_targets),
+    );
+    Ok(Value::Object(body))
+}
+
+pub fn build_foundry_unified_bundle_body(
+    mcp_server_id: &str,
+    name: &str,
+    ontology_release: &str,
+    base_bundle_digest: &str,
+    agent_ids_csv: &str,
+    policy_revision_ids_csv: &str,
+) -> Result<Value, String> {
+    let mcp_server_id = mcp_server_id.trim();
+    let name = name.trim();
+    let ontology_release = ontology_release.trim();
+    if mcp_server_id.is_empty() {
+        return Err("MCP server ID is required.".to_string());
+    }
+    if name.is_empty() {
+        return Err("Unified CandidateBundle name is required.".to_string());
+    }
+    if ontology_release.is_empty() {
+        return Err("ontology_release is required to stage a unified CandidateBundle.".to_string());
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("mcp_server_id".to_string(), json!(mcp_server_id));
+    body.insert("name".to_string(), json!(name));
+    body.insert("ontology_release".to_string(), json!(ontology_release));
+    if let Some(digest) = validate_optional_sha256_hex(base_bundle_digest, "base_bundle_digest")? {
+        body.insert("base_bundle_digest".to_string(), json!(digest));
+    }
+    let agent_ids = parse_tool_allowlist_csv(agent_ids_csv);
+    if !agent_ids.is_empty() {
+        body.insert("agent_ids".to_string(), json!(agent_ids));
+    }
+    let policy_revision_ids = parse_tool_allowlist_csv(policy_revision_ids_csv);
+    if !policy_revision_ids.is_empty() {
+        body.insert(
+            "policy_revision_ids".to_string(),
+            json!(policy_revision_ids),
+        );
+    }
+    Ok(Value::Object(body))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_fde_proposal_body(
+    mcp_server_id: &str,
+    title: &str,
+    goal: &str,
+    changed_properties_csv: &str,
+    changed_interfaces_csv: &str,
+    changed_functions_csv: &str,
+    changed_actions_csv: &str,
+    ontology_release: &str,
+    bundle_name: &str,
+    base_bundle_digest: &str,
+    policy: &str,
+    min_score_raw: &str,
+    create_candidate_bundle: bool,
+    run_impact_evolve: bool,
+) -> Result<Value, String> {
+    let title = title.trim();
+    let goal = goal.trim();
+    if title.is_empty() {
+        return Err("Proposal title is required.".to_string());
+    }
+    if goal.is_empty() {
+        return Err("Proposal goal is required.".to_string());
+    }
+    if create_candidate_bundle && ontology_release.trim().is_empty() {
+        return Err(
+            "ontology_release is required when create_candidate_bundle is enabled.".to_string(),
+        );
+    }
+    let mut body = serde_json::Map::new();
+    populate_foundry_impact_query_fields(
+        &mut body,
+        mcp_server_id,
+        changed_properties_csv,
+        changed_interfaces_csv,
+        changed_functions_csv,
+        changed_actions_csv,
+        ontology_release,
+    )?;
+    body.insert("title".to_string(), json!(title));
+    body.insert("goal".to_string(), json!(goal));
+    if !bundle_name.trim().is_empty() {
+        body.insert("bundle_name".to_string(), json!(bundle_name.trim()));
+    }
+    if let Some(digest) = validate_optional_sha256_hex(base_bundle_digest, "base_bundle_digest")? {
+        body.insert("base_bundle_digest".to_string(), json!(digest));
+    }
+    if !policy.trim().is_empty() {
+        body.insert("policy".to_string(), json!(policy.trim()));
+    }
+    if let Some(min_score) = parse_optional_score(min_score_raw, "min_score")? {
+        body.insert("min_score".to_string(), json!(min_score));
+    }
+    body.insert(
+        "create_candidate_bundle".to_string(),
+        json!(create_candidate_bundle),
+    );
+    body.insert("run_impact_evolve".to_string(), json!(run_impact_evolve));
+    Ok(Value::Object(body))
 }
 
 pub fn render_context_body(
@@ -1957,5 +2789,241 @@ mod task_flow_tests {
         }))
         .unwrap();
         assert_eq!(rb.active_revision_id, "rev-1");
+    }
+
+    #[test]
+    fn phase9_10_and_live_replay_builders_and_deserialization() {
+        assert!(
+            build_eval_compare_body(
+                "ag-1",
+                "codex_cli",
+                "pi",
+                "invalid",
+                "1.0",
+                "",
+                "",
+                "",
+                false,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            build_eval_compare_body(
+                "ag-1",
+                "codex_cli",
+                "pi",
+                "live_replay",
+                "1.5",
+                "",
+                "",
+                "",
+                false,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            build_eval_compare_body(
+                "ag-1",
+                "codex_cli",
+                "pi",
+                "live_replay",
+                "0.9",
+                "999",
+                "",
+                "",
+                false,
+                ""
+            )
+            .is_err()
+        );
+        let live_cmp = build_eval_compare_body(
+            "ag-1",
+            "codex_cli",
+            "pi",
+            "live_replay",
+            "0.85",
+            "45",
+            "10",
+            "20000",
+            true,
+            "judge-prod",
+        )
+        .unwrap();
+        assert_eq!(live_cmp["execution_mode"], "live_replay");
+        assert_eq!(live_cmp["live_timeout_seconds"], 45);
+        assert_eq!(live_cmp["max_live_cases"], 10);
+        assert_eq!(live_cmp["max_live_total_tokens"], 20000);
+        assert_eq!(live_cmp["use_judge"], true);
+        assert_eq!(live_cmp["judge_profile"], "judge-prod");
+
+        assert!(
+            build_foundry_dependency_body(
+                "srv-1",
+                "",
+                "bad_kind",
+                "wf-1",
+                "object_type",
+                "Opportunity",
+                true,
+                ""
+            )
+            .is_err()
+        );
+        let dep_body = build_foundry_dependency_body(
+            "srv-1",
+            "MDNCompany",
+            "workflow_definition",
+            "wf-1",
+            "property",
+            "Opportunity.stage",
+            true,
+            "agent_eval_gate",
+        )
+        .unwrap();
+        assert_eq!(dep_body["target_kind"], "workflow_definition");
+        assert_eq!(dep_body["resource_ref"], "Opportunity.stage");
+
+        assert!(parse_changed_properties_csv("MalformedWithoutDot").is_err());
+        assert!(
+            build_foundry_impact_analysis_body("srv-1", "", "", "", "", "", "", "", false, "")
+                .is_err()
+        );
+        let impact_body = build_foundry_impact_analysis_body(
+            "srv-1",
+            "Opportunity.stage, Opportunity.amount",
+            "CommercialEntity",
+            "",
+            "AdvanceStage",
+            "0.3.0",
+            &"b".repeat(64),
+            "0.8",
+            true,
+            "ag-1",
+        )
+        .unwrap();
+        assert_eq!(
+            impact_body["changed_properties"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(impact_body["trigger_evals"], true);
+
+        assert!(
+            build_foundry_impact_evolve_body(
+                "srv-1",
+                "Opportunity.stage",
+                "",
+                "",
+                "",
+                "",
+                "0.9",
+                "",
+                "",
+                true,
+                true
+            )
+            .is_err()
+        );
+        let evolve_body = build_foundry_impact_evolve_body(
+            "srv-1",
+            "Opportunity.stage",
+            "",
+            "",
+            "",
+            "0.3.0",
+            "0.9",
+            &"c".repeat(64),
+            "agent_eval_gate",
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(evolve_body["record_bundle_evaluation"], true);
+        assert_eq!(evolve_body["policy"], "agent_eval_gate");
+
+        assert!(build_foundry_unified_bundle_body("srv-1", "rel-1", "", "", "", "").is_err());
+        let bundle_body = build_foundry_unified_bundle_body(
+            "srv-1",
+            "mdn-release-candidate",
+            "0.3.0",
+            &"d".repeat(64),
+            "ag-1, ag-2",
+            "rev-1",
+        )
+        .unwrap();
+        assert_eq!(bundle_body["agent_ids"], json!(["ag-1", "ag-2"]));
+
+        assert!(
+            build_fde_proposal_body(
+                "srv-1",
+                "Tighten CRM stage",
+                "Validate Opportunity.stage",
+                "Opportunity.stage",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                true,
+                true,
+            )
+            .is_err()
+        );
+        let fde_body = build_fde_proposal_body(
+            "srv-1",
+            "Tighten CRM stage",
+            "Validate Opportunity.stage rollout",
+            "Opportunity.stage",
+            "",
+            "",
+            "",
+            "0.3.0",
+            "crm-bundle",
+            "",
+            "agent_eval_gate",
+            "0.9",
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fde_body["create_candidate_bundle"], true);
+        assert_eq!(fde_body["run_impact_evolve"], true);
+
+        let entry: EvalComparisonEntry = serde_json::from_value(json!({
+            "eval_run_id": "run-1",
+            "label": "candidate:pi",
+            "execution_mode": "live_replay",
+            "score": 0.95,
+            "avg_latency_ms": 142.5,
+            "total_tokens": 512,
+            "judge_pass_rate": 1.0,
+            "gate_passed": true
+        }))
+        .unwrap();
+        assert_eq!(entry.execution_mode, "live_replay");
+        assert_eq!(entry.total_tokens, Some(512));
+
+        let fde_receipt: FdeChangeProposalReceiptInfo = serde_json::from_value(json!({
+            "proposal_id": "prop-fde-1",
+            "title": "Tighten CRM stage",
+            "goal": "Validate Opportunity.stage rollout",
+            "approval_required": true,
+            "status": "ready_for_approval",
+            "blocking_reasons": [],
+            "impact_plan": {
+                "mcp_server_id": "srv-1",
+                "mcp_server_name": "mdn-foundry",
+                "impact_digest": "e".repeat(64),
+                "affected_rids": ["rid.mdn.foundry.main.object-type.opportunity"],
+                "matched_targets": []
+            }
+        }))
+        .unwrap();
+        assert!(fde_receipt.approval_required);
+        assert_eq!(fde_receipt.status, "ready_for_approval");
     }
 }

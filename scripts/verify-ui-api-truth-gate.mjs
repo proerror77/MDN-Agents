@@ -39,6 +39,8 @@ const LIVE_CHECKS = [
   ["GET", "/api/eval/datasets"],
   ["GET", "/api/eval/runs"],
   ["GET", "/api/eval/evolve-proposals"],
+  ["GET", "/api/eval/judge-profiles"],
+  ["GET", "/api/foundry/dependencies"],
   ["GET", "/api/organizations"],
   ["GET", "/api/policy/runtime"],
   ["GET", "/api/policy/revisions"],
