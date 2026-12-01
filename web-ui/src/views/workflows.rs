@@ -1798,6 +1798,20 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         .map(|item| item.id.clone())
         .collect();
 
+    let active_judge_profiles: Vec<&EvalJudgeProfileInfo> = eval_judge_profiles
+        .data
+        .iter()
+        .filter(|profile| profile.status == "active")
+        .collect();
+    let effective_judge_profile = if active_judge_profiles
+        .iter()
+        .any(|profile| profile.name == *judge_profile)
+    {
+        (*judge_profile).clone()
+    } else {
+        String::new()
+    };
+
     let effective_dataset = resolve_selected_option(&dataset_id, &dataset_options);
     let effective_agent = resolve_selected_option(&agent_id, &agent_options);
     let effective_adapter_a =
@@ -1816,7 +1830,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         let max_live_cases_input = max_live_cases_input.clone();
         let max_live_tokens_input = max_live_tokens_input.clone();
         let use_judge = use_judge.clone();
-        let judge_profile = judge_profile.clone();
+        let effective_judge_profile = effective_judge_profile.clone();
         let comparing = comparing.clone();
         let compare_pending = compare_pending.clone();
         let compare_feedback = compare_feedback.clone();
@@ -1841,7 +1855,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                 &max_live_cases_input,
                 &max_live_tokens_input,
                 *use_judge,
-                &judge_profile,
+                &effective_judge_profile,
             ) {
                 Ok(body) => body,
                 Err(error) => {
@@ -1878,7 +1892,10 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             .recommended_eval_run_id
                             .as_deref()
                             .map(short_id)
-                            .unwrap_or_else(|| "none (gate blocked)".to_string());
+                            .unwrap_or_else(|| {
+                                lang.text("none (gate blocked)", "无（门禁拦截）")
+                                    .to_string()
+                            });
                         compare_feedback.set(format!(
                             "{} {} · mode={mode_label} · ds:{} · recommended={rec}",
                             lang.text("Comparison confirmed:", "API 已确认对比结果："),
@@ -1964,19 +1981,19 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                 "mode={mode} · score={score:.2} ({passed}/{total}) · safety={safety:.2} · ds:{}",
                 short_id(&run.dataset_id)
             );
-            if let Some(latency) = run.details["live_replay"]["avg_latency_ms"]
+            if let Some(latency) = run.details["live_metrics"]["avg_latency_ms"]
                 .as_f64()
                 .or_else(|| run.details["avg_latency_ms"].as_f64())
             {
                 detail.push_str(&format!(" · latency={latency:.0}ms"));
             }
-            if let Some(tokens) = run.details["live_replay"]["total_tokens"]
+            if let Some(tokens) = run.details["live_metrics"]["total_tokens"]
                 .as_i64()
                 .or_else(|| run.details["total_tokens"].as_i64())
             {
                 detail.push_str(&format!(" · tokens={tokens}"));
             }
-            if let Some(judge_rate) = run.details["live_replay"]["judge_pass_rate"]
+            if let Some(judge_rate) = run.details["live_metrics"]["judge_pass_rate"]
                 .as_f64()
                 .or_else(|| run.details["judge_pass_rate"].as_f64())
             {
@@ -2210,7 +2227,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 <input
                                     aria-label={lang.text("Timeout seconds", "超时秒数")}
                                     value={(*live_timeout_input).clone()}
-                                    placeholder={lang.text("Timeout (s, 1-300)", "超时秒数（1-300）")}
+                                    placeholder={lang.text("Timeout (s, 1-60)", "超时秒数（1-60）")}
                                     oninput={{
                                         let live_timeout_input = live_timeout_input.clone();
                                         Callback::from(move |e: InputEvent| {
@@ -2224,7 +2241,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 <input
                                     aria-label={lang.text("Max live cases", "最大实时用例数")}
                                     value={(*max_live_cases_input).clone()}
-                                    placeholder={lang.text("Max cases (1-100)", "最大用例数（1-100）")}
+                                    placeholder={lang.text("Max cases (1-50)", "最大用例数（1-50）")}
                                     oninput={{
                                         let max_live_cases_input = max_live_cases_input.clone();
                                         Callback::from(move |e: InputEvent| {
@@ -2238,7 +2255,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 <input
                                     aria-label={lang.text("Max total tokens", "最大 Token 预算")}
                                     value={(*max_live_tokens_input).clone()}
-                                    placeholder={lang.text("Max total tokens", "总 Token 上限")}
+                                    placeholder={lang.text("Max total tokens (1-1,000,000)", "总 Token 上限（1-1,000,000）")}
                                     oninput={{
                                         let max_live_tokens_input = max_live_tokens_input.clone();
                                         Callback::from(move |e: InputEvent| {
@@ -2264,11 +2281,14 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 />
                                 { lang.text("Enable HTTP EvalJudge grading", "启用 HTTP EvalJudge 评分") }
                             </label>
+                            if let Some(error) = eval_judge_profiles.error.as_ref() {
+                                <p role="alert">{ error }</p>
+                            }
                             if *use_judge {
                                 <label for="eval-compare-judge-profile">{ lang.text("Judge profile", "Judge 配置") }</label>
                                 <select
                                     id="eval-compare-judge-profile"
-                                    value={(*judge_profile).clone()}
+                                    value={effective_judge_profile.clone()}
                                     onchange={{
                                         let judge_profile = judge_profile.clone();
                                         Callback::from(move |event: Event| {
@@ -2277,14 +2297,14 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                     }}
                                     disabled={*comparing}
                                 >
-                                    <option value="" selected={judge_profile.is_empty()}>
+                                    <option value="" selected={effective_judge_profile.is_empty()}>
                                         { lang.text("Default server judge profile", "服务端默认 Judge 配置") }
                                     </option>
-                                    { for eval_judge_profiles.data.iter().map(|profile| html! {
+                                    { for active_judge_profiles.iter().map(|profile| html! {
                                         <option
                                             key={profile.id.clone()}
                                             value={profile.name.clone()}
-                                            selected={*judge_profile == profile.name}
+                                            selected={effective_judge_profile == profile.name}
                                         >
                                             { format!(
                                                 "{} ({})",
@@ -2781,8 +2801,17 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
         crate::use_polling::<Vec<OrganizationInfo>>("/api/organizations", 30_000, *polling_enabled);
     let admin_denied = is_admin_auth_error(dependencies_poll.error.as_deref())
         || is_admin_auth_error(orgs_poll.error.as_deref());
+    let foundry_servers = use_state(Vec::<McpServerInfo>::new);
+    let server_discovery_error = use_state(|| None::<String>);
+    let server_refresh_nonce = use_state(|| 0u64);
+    let server_fetch_gen = use_mut_ref(|| 0u64);
+    // Authoritative override with timestamp guard so stale background polls never revert fresh writes.
+    let deps_override = use_state(|| None::<(f64, Vec<FoundryOntologyDependencyInfo>)>);
     {
         let polling_enabled = polling_enabled.clone();
+        let foundry_servers = foundry_servers.clone();
+        let server_discovery_error = server_discovery_error.clone();
+        let deps_override = deps_override.clone();
         use_effect_with(
             (
                 admin_denied,
@@ -2792,50 +2821,94 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
             move |(denied, _, _)| {
                 if *denied {
                     polling_enabled.set(false);
+                    foundry_servers.set(Vec::new());
+                    server_discovery_error.set(None);
+                    deps_override.set(None);
                 }
                 || ()
             },
         );
     }
 
-    let foundry_servers = use_state(Vec::<McpServerInfo>::new);
     {
         let foundry_servers = foundry_servers.clone();
+        let server_discovery_error = server_discovery_error.clone();
+        let server_fetch_gen = server_fetch_gen.clone();
         let org_ids: Vec<String> = orgs_poll.data.iter().map(|org| org.id.clone()).collect();
         let enabled = *polling_enabled && !admin_denied;
-        use_effect_with((org_ids, enabled), move |(org_ids, enabled)| {
-            if *enabled && !org_ids.is_empty() {
+        let nonce = *server_refresh_nonce;
+        use_effect_with((org_ids, enabled, nonce), move |(org_ids, enabled, _)| {
+            let fetch_gen = {
+                let mut g = server_fetch_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+                *g
+            };
+            if !*enabled || org_ids.is_empty() {
+                foundry_servers.set(Vec::new());
+                server_discovery_error.set(None);
+            } else {
                 let org_ids = org_ids.clone();
                 let foundry_servers = foundry_servers.clone();
+                let server_discovery_error = server_discovery_error.clone();
+                let server_fetch_gen = server_fetch_gen.clone();
                 spawn_local(async move {
                     let mut discovered = Vec::new();
+                    let mut first_error = None::<String>;
                     for org_id in org_ids {
+                        if *server_fetch_gen.borrow() != fetch_gen {
+                            return;
+                        }
                         let teams_path = "/api/organizations/{id}/teams".replace("{id}", &org_id);
-                        if let Ok(teams) = api_get::<Vec<TeamInfo>>(&teams_path).await {
-                            for team in teams {
-                                let mcp_path =
-                                    "/api/teams/{id}/mcp-servers".replace("{id}", &team.id);
-                                if let Ok(servers) = api_get::<Vec<McpServerInfo>>(&mcp_path).await
-                                {
-                                    for srv in servers {
-                                        if srv.transport == "streamable_http" {
-                                            discovered.push(srv);
+                        match api_get::<Vec<TeamInfo>>(&teams_path).await {
+                            Ok(teams) => {
+                                for team in teams {
+                                    if *server_fetch_gen.borrow() != fetch_gen {
+                                        return;
+                                    }
+                                    let mcp_path =
+                                        "/api/teams/{id}/mcp-servers".replace("{id}", &team.id);
+                                    match api_get::<Vec<McpServerInfo>>(&mcp_path).await {
+                                        Ok(servers) => {
+                                            for srv in servers {
+                                                if srv.status == "active"
+                                                    && srv
+                                                        .transport
+                                                        .trim()
+                                                        .eq_ignore_ascii_case("streamable_http")
+                                                {
+                                                    discovered.push(srv);
+                                                }
+                                            }
                                         }
+                                        Err(error) if first_error.is_none() => {
+                                            first_error = Some(error);
+                                        }
+                                        Err(_) => {}
                                     }
                                 }
                             }
+                            Err(error) if first_error.is_none() => {
+                                first_error = Some(error);
+                            }
+                            Err(_) => {}
                         }
+                    }
+                    if *server_fetch_gen.borrow() != fetch_gen {
+                        return;
                     }
                     discovered.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
                     foundry_servers.set(discovered);
+                    server_discovery_error.set(first_error);
                 });
             }
-            || ()
+            let server_fetch_gen = server_fetch_gen.clone();
+            move || {
+                let mut g = server_fetch_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+            }
         });
     }
 
-    // Authoritative override with timestamp guard so stale background polls never revert fresh writes.
-    let deps_override = use_state(|| None::<(f64, Vec<FoundryOntologyDependencyInfo>)>);
     let effective_dependencies: Vec<FoundryOntologyDependencyInfo> = match deps_override.as_ref() {
         Some((override_ts, items)) if *override_ts >= dependencies_poll.last_started_at_ms => {
             items.clone()
@@ -2860,6 +2933,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
     let dep_feedback = use_state(String::new);
 
     // Section B: Cross-repo Impact Analysis & Impact-Driven Evolve state.
+    let impact_ontology_name = use_state(String::new);
     let changed_properties = use_state(String::new);
     let changed_interfaces = use_state(String::new);
     let changed_functions = use_state(String::new);
@@ -2893,6 +2967,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
     let fde_goal = use_state(String::new);
     let fde_create_bundle = use_state(|| false);
     let fde_run_evolve = use_state(|| true);
+    let fde_record_d2_gate = use_state(|| false);
     let fde_busy = use_state(|| false);
     let fde_pending = use_mut_ref(|| false);
     let fde_feedback = use_state(String::new);
@@ -2962,6 +3037,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
         let dep_pending = dep_pending.clone();
         let dep_feedback = dep_feedback.clone();
         let deps_override = deps_override.clone();
+        let effective_dependencies_for_add = effective_dependencies.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
             if *dep_pending.borrow() {
@@ -2997,6 +3073,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
             let dep_feedback = dep_feedback.clone();
             let deps_override = deps_override.clone();
             let dep_resource_ref = dep_resource_ref.clone();
+            let current_deps = effective_dependencies_for_add.clone();
             spawn_local(async move {
                 match api_post::<FoundryOntologyDependencyInfo, _>(
                     "/api/foundry/dependencies",
@@ -3006,12 +3083,18 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                 {
                     Ok(created) => {
                         let ts = js_sys::Date::now();
-                        if let Ok(refreshed) = api_get::<Vec<FoundryOntologyDependencyInfo>>(
+                        match api_get::<Vec<FoundryOntologyDependencyInfo>>(
                             "/api/foundry/dependencies",
                         )
                         .await
                         {
-                            deps_override.set(Some((ts, refreshed)));
+                            Ok(refreshed) => deps_override.set(Some((ts, refreshed))),
+                            Err(_) => {
+                                let mut fallback = current_deps;
+                                fallback.retain(|item| item.id != created.id);
+                                fallback.insert(0, created.clone());
+                                deps_override.set(Some((ts, fallback)));
+                            }
                         }
                         dep_resource_ref.set(String::new());
                         dep_feedback.set(format!(
@@ -3037,6 +3120,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
 
     let on_analyze_impact = {
         let effective_server_id = effective_server_id.clone();
+        let impact_ontology_name = impact_ontology_name.clone();
         let changed_properties = changed_properties.clone();
         let changed_interfaces = changed_interfaces.clone();
         let changed_functions = changed_functions.clone();
@@ -3045,6 +3129,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
         let impact_bundle_digest = impact_bundle_digest.clone();
         let impact_min_score = impact_min_score.clone();
         let impact_trigger_evals = impact_trigger_evals.clone();
+        let impact_require_matched = impact_require_matched.clone();
         let impact_default_agent = impact_default_agent.clone();
         let impact_busy = impact_busy.clone();
         let impact_pending = impact_pending.clone();
@@ -3056,6 +3141,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
             }
             let body = match build_foundry_impact_analysis_body(
                 &effective_server_id,
+                &impact_ontology_name,
                 &changed_properties,
                 &changed_interfaces,
                 &changed_functions,
@@ -3064,6 +3150,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                 &impact_bundle_digest,
                 &impact_min_score,
                 *impact_trigger_evals,
+                *impact_require_matched,
                 &impact_default_agent,
             ) {
                 Ok(body) => body,
@@ -3323,7 +3410,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                 "统一 CandidateBundle 已暂存："
                             ),
                             confirmed.bundle_rid,
-                            short_id(&confirmed.bundle_digest),
+                            confirmed.bundle_digest,
                             confirmed.staged_agent_versions.len(),
                         ));
                         bundle_receipt.set(Some(confirmed));
@@ -3357,6 +3444,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
         let impact_min_score = impact_min_score.clone();
         let fde_create_bundle = fde_create_bundle.clone();
         let fde_run_evolve = fde_run_evolve.clone();
+        let fde_record_d2_gate = fde_record_d2_gate.clone();
         let fde_busy = fde_busy.clone();
         let fde_pending = fde_pending.clone();
         let fde_feedback = fde_feedback.clone();
@@ -3366,6 +3454,31 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
             if *fde_pending.borrow() {
                 return;
             }
+            let effective_fde_policy = if *fde_record_d2_gate {
+                if !*fde_create_bundle || !*fde_run_evolve {
+                    fde_feedback.set(
+                        lang.text(
+                            "Recording a Foundry D2 gate attestation requires both 'Stage CandidateBundle draft' and 'Run impact Evolve checks'.",
+                            "写入 Foundry D2 门禁认证需同时勾选「同步暂存 CandidateBundle 草案」和「执行影响面 Evolve 检查」。",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                if impact_policy.trim().is_empty() {
+                    fde_feedback.set(
+                        lang.text(
+                            "Set a policy name in the Impact panel before enabling Foundry D2 gate attestation.",
+                            "启用 Foundry D2 门禁认证前，请先在影响面面板填写策略名（policy）。",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                impact_policy.trim()
+            } else {
+                ""
+            };
             let body = match build_fde_proposal_body(
                 &effective_server_id,
                 &fde_title,
@@ -3377,7 +3490,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                 &ontology_release,
                 &bundle_name,
                 &bundle_base_digest,
-                &impact_policy,
+                effective_fde_policy,
                 &impact_min_score,
                 *fde_create_bundle,
                 *fde_run_evolve,
@@ -3431,23 +3544,31 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
             <Panel title={lang.text("MDN Foundry Control Plane (Dependencies, Impact Evolve, Unified Bundle & AI FDE)", "MDN Foundry 联动控制面（依赖绑定、影响面 Evolve、统一 Bundle 与 AI FDE）")}>
                 <p class="row-action-note">
                     { lang.text(
-                        "Select a governed Streamable HTTP MDN Foundry MCP server shared across dependency bindings, cross-repo impact analysis, unified CandidateBundle staging, and proposal-only AI FDE.",
-                        "选择受治理的 Streamable HTTP MDN Foundry MCP 服务器，用于下方的依赖绑定、跨仓影响面分析、统一 CandidateBundle 暂存与仅提案模式 AI FDE。",
+                        "Select an active governed Streamable HTTP MDN Foundry MCP server shared across dependency bindings, cross-repo impact analysis, unified CandidateBundle staging, and proposal-only AI FDE.",
+                        "选择受治理且处于 active 状态的 Streamable HTTP MDN Foundry MCP 服务器，用于下方的依赖绑定、跨仓影响面分析、统一 CandidateBundle 暂存与仅提案模式 AI FDE。",
                     ) }
                 </p>
+                if let Some(error) = orgs_poll.error.as_ref() {
+                    <p role="alert">{ error }</p>
+                }
+                if let Some(error) = server_discovery_error.as_ref() {
+                    <p role="alert">{ error }</p>
+                }
                 <div class="row-actions">
                     <select
                         aria-label={lang.text("Foundry MCP server", "Foundry MCP 服务器")}
                         value={resolve_selected_option(&selected_server_id, &server_options)}
                         onchange={{
                             let selected_server_id = selected_server_id.clone();
+                            let custom_server_id = custom_server_id.clone();
                             Callback::from(move |e: Event| {
                                 selected_server_id.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                                custom_server_id.set(String::new());
                             })
                         }}
                     >
                         if foundry_servers.is_empty() {
-                            <option value="">{ lang.text("No streamable_http MCP servers discovered", "未发现 streamable_http MCP 服务器") }</option>
+                            <option value="">{ lang.text("No active streamable_http MCP servers discovered", "未发现 active 的 streamable_http MCP 服务器") }</option>
                         } else {
                             { for foundry_servers.iter().map(|srv| html! {
                                 <option
@@ -3458,7 +3579,9 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                     { format!(
                                         "{} · {} ({})",
                                         label_or(&srv.name, &srv.id),
-                                        srv.config["pinned_ontology"].as_str().unwrap_or("unpinned"),
+                                        srv.config["pinned_ontology"]
+                                            .as_str()
+                                            .unwrap_or(lang.text("unpinned", "未固定本体")),
                                         short_id(&srv.id)
                                     ) }
                                 </option>
@@ -3477,6 +3600,18 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                             })
                         }}
                     />
+                    <button
+                        type="button"
+                        class="secondary"
+                        onclick={{
+                            let server_refresh_nonce = server_refresh_nonce.clone();
+                            Callback::from(move |_| {
+                                server_refresh_nonce.set((*server_refresh_nonce).wrapping_add(1));
+                            })
+                        }}
+                    >
+                        { lang.text("Refresh servers", "刷新服务器列表") }
+                    </button>
                 </div>
             </Panel>
 
@@ -3613,6 +3748,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                 let dep_pending = dep_pending.clone();
                                 let dep_feedback = dep_feedback.clone();
                                 let deps_override = deps_override.clone();
+                                let current_deps = effective_dependencies.clone();
                                 Callback::from(move |_| {
                                     if *dep_pending.borrow() {
                                         return;
@@ -3625,17 +3761,24 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                     let dep_pending = dep_pending.clone();
                                     let dep_feedback = dep_feedback.clone();
                                     let deps_override = deps_override.clone();
+                                    let current_deps = current_deps.clone();
                                     spawn_local(async move {
                                         match api_delete::<FoundryOntologyDependencyInfo>(&path).await {
                                             Ok(deleted) => {
                                                 let ts = js_sys::Date::now();
-                                                if let Ok(refreshed) =
-                                                    api_get::<Vec<FoundryOntologyDependencyInfo>>(
-                                                        "/api/foundry/dependencies",
-                                                    )
-                                                    .await
+                                                match api_get::<Vec<FoundryOntologyDependencyInfo>>(
+                                                    "/api/foundry/dependencies",
+                                                )
+                                                .await
                                                 {
-                                                    deps_override.set(Some((ts, refreshed)));
+                                                    Ok(refreshed) => {
+                                                        deps_override.set(Some((ts, refreshed)));
+                                                    }
+                                                    Err(_) => {
+                                                        let mut fallback = current_deps;
+                                                        fallback.retain(|item| item.id != deleted.id);
+                                                        deps_override.set(Some((ts, fallback)));
+                                                    }
                                                 }
                                                 dep_feedback.set(format!(
                                                     "{} {}",
@@ -3735,6 +3878,19 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                         </div>
                         <div class="row-actions">
                             <input
+                                value={(*impact_ontology_name).clone()}
+                                placeholder={lang.text("Ontology name (required for unpinned server)", "本体名称（未固定本体的服务器必填）")}
+                                oninput={{
+                                    let impact_ontology_name = impact_ontology_name.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            impact_ontology_name.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                            <input
                                 value={(*ontology_release).clone()}
                                 placeholder={lang.text("Ontology release (e.g. 0.3.0)", "本体发布版本（如 0.3.0）")}
                                 oninput={{
@@ -3747,6 +3903,8 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                 }}
                                 disabled={*impact_busy}
                             />
+                        </div>
+                        <div class="row-actions">
                             <input
                                 value={(*impact_min_score).clone()}
                                 placeholder="0.8"
@@ -3867,11 +4025,13 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                         }
                         if let Some(report) = impact_report.as_ref() {
                             <p class="row-action-note">{ format!(
-                                "Impact Report ({}) · affected_rids={} · workflows={} · required_datasets={} · all_passed={}",
+                                "{} ({}) · affected_rids={} · workflows={} · required_datasets={} · advisory_datasets={} · all_passed={}",
+                                lang.text("Impact Report", "影响面报告"),
                                 report.ontology_name,
                                 report.foundry_impact.affected_rids.len(),
-                                report.impacted_workflows.len(),
-                                report.required_eval_datasets.len(),
+                                report.gate_summary.impacted_workflow_count,
+                                report.gate_summary.required_dataset_count,
+                                report.gate_summary.advisory_dataset_count,
                                 report.gate_summary.all_required_evals_passed
                             ) }</p>
                             <Rows
@@ -3882,10 +4042,45 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                     format!("matched=[{}]", wf.matched_resources.join(", "))
                                 )).collect::<Vec<_>>()}
                             />
+                            if !report.required_eval_datasets.is_empty() {
+                                <Rows
+                                    empty={lang.text("No linked eval datasets.", "无关联评测数据集。")}
+                                    rows={report.required_eval_datasets.iter().map(|ds| (
+                                        if ds.required_for_gate { "required".to_string() } else { "advisory".to_string() },
+                                        format!("{} ({})", ds.name, ds.dataset_rid),
+                                        format!(
+                                            "latest={} ({}) · reasons=[{}]",
+                                            ds.latest_eval_status.as_deref().unwrap_or("-"),
+                                            ds.latest_eval_score.map(|s| format!("{s:.2}")).unwrap_or_else(|| "-".to_string()),
+                                            ds.match_reasons.join(", ")
+                                        )
+                                    )).collect::<Vec<_>>()}
+                                />
+                            }
+                            if !report.triggered_eval_runs.is_empty() {
+                                <Rows
+                                    empty={lang.text("No triggered eval runs.", "无触发评测运行。")}
+                                    rows={report.triggered_eval_runs.iter().map(|run| (
+                                        if run.passed { "verified".to_string() } else { run.status.clone() },
+                                        format!(
+                                            "{} · run:{}",
+                                            run.dataset_name,
+                                            run.eval_run_id.as_deref().map(short_id).unwrap_or_else(|| "-".to_string())
+                                        ),
+                                        format!(
+                                            "score={} · passed={}{}",
+                                            run.score.map(|s| format!("{s:.2}")).unwrap_or_else(|| "-".to_string()),
+                                            run.passed,
+                                            run.reason.as_deref().map(|r| format!(" · reason={r}")).unwrap_or_default()
+                                        )
+                                    )).collect::<Vec<_>>()}
+                                />
+                            }
                         }
                         if let Some(plan) = impact_plan.as_ref() {
                             <p class="row-action-note">{ format!(
-                                "Evolve Plan · server={} · affected_rids={} · matched_targets={}",
+                                "{} · server={} · affected_rids={} · matched_targets={}",
+                                lang.text("Evolve Plan", "Evolve 计划"),
                                 plan.mcp_server_rid,
                                 plan.affected_rids.len(),
                                 plan.matched_targets.len()
@@ -3901,7 +4096,8 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                         }
                         if let Some(res) = impact_evolve_result.as_ref() {
                             <p class="row-action-note">{ format!(
-                                "Evolve Result · overall_passed={} · min_score={:.2} · suite_digest={} · bundle_recorded={}",
+                                "{} · overall_passed={} · min_score={:.2} · suite_digest={} · bundle_recorded={}",
+                                lang.text("Evolve Result", "Evolve 结果"),
                                 res.overall_passed,
                                 res.min_score,
                                 short_id(&res.eval_suite_digest),
@@ -3956,7 +4152,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                         />
                         <input
                             value={(*bundle_agent_ids).clone()}
-                            placeholder={lang.text("Agent IDs (optional CSV)", "关联 Agent ID（可选，逗号分隔）")}
+                            placeholder={lang.text("Agent IDs CSV (provide Agent IDs and/or Policy Revision IDs)", "关联 Agent ID（逗号分隔；与策略修订 ID 至少填一项）")}
                             oninput={{
                                 let bundle_agent_ids = bundle_agent_ids.clone();
                                 Callback::from(move |e: InputEvent| {
@@ -3969,7 +4165,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                         />
                         <input
                             value={(*bundle_policy_rev_ids).clone()}
-                            placeholder={lang.text("Policy revision IDs (optional CSV)", "关联策略修订 ID（可选，逗号分隔）")}
+                            placeholder={lang.text("Policy revision IDs CSV (provide Agent IDs and/or Policy Revision IDs)", "关联策略修订 ID（逗号分隔；与 Agent ID 至少填一项）")}
                             oninput={{
                                 let bundle_policy_rev_ids = bundle_policy_rev_ids.clone();
                                 Callback::from(move |e: InputEvent| {
@@ -3982,9 +4178,10 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                         />
                         <p class="row-action-note">
                             { format!(
-                                "{} {}",
+                                "{} {} · {}",
                                 lang.text("Uses ontology_release from Impact panel:", "使用影响面面板中的 ontology_release："),
-                                if ontology_release.trim().is_empty() { "-" } else { ontology_release.trim() }
+                                if ontology_release.trim().is_empty() { "-" } else { ontology_release.trim() },
+                                lang.text("Requires at least one Agent ID or Policy Revision ID.", "至少需要提供一个 Agent ID 或策略修订 ID。")
                             ) }
                         </p>
                         <div>
@@ -3999,7 +4196,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                             <p class="row-action-note">{ format!(
                                 "bundle_rid={} · digest={} · agent_cfg={} · staged_agents={} · external_artifacts={}",
                                 receipt.bundle_rid,
-                                short_id(&receipt.bundle_digest),
+                                receipt.bundle_digest,
                                 short_id(&receipt.agent_config_digest),
                                 receipt.staged_agent_versions.len(),
                                 receipt.external_artifacts.len()
@@ -4011,8 +4208,8 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                 <Panel title={lang.text("Proposal-Only AI FDE", "AI FDE 变更提案（仅提案模式）")}>
                     <p class="row-action-note">
                         { lang.text(
-                            "Proposal-only boundary: AI FDE always returns approval_required=true drafts and never auto-activates policies or deploys bundles.",
-                            "仅提案安全边界：AI FDE 始终输出 approval_required=true 草案，绝不自动激活策略或自动部署发布。",
+                            "Proposal-only boundary: AI FDE always returns approval_required=true drafts and never auto-activates policies or deploys bundles. Inherits change signals, ontology_release, and min_score from Impact panel (plus bundle name/base digest when staging a CandidateBundle).",
+                            "仅提案安全边界：AI FDE 始终输出 approval_required=true 草案，绝不自动激活策略或自动部署发布。将复用影响面面板中的变更信号、ontology_release 与 min_score（若暂存 CandidateBundle 也会复用名称与基线摘要）。",
                         ) }
                     </p>
                     <form class="form-stack" onsubmit={on_create_fde_proposal}>
@@ -4050,8 +4247,13 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                     checked={*fde_run_evolve}
                                     onchange={{
                                         let fde_run_evolve = fde_run_evolve.clone();
+                                        let fde_record_d2_gate = fde_record_d2_gate.clone();
                                         Callback::from(move |e: Event| {
-                                            fde_run_evolve.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                            let checked = e.target_unchecked_into::<HtmlInputElement>().checked();
+                                            fde_run_evolve.set(checked);
+                                            if !checked {
+                                                fde_record_d2_gate.set(false);
+                                            }
                                         })
                                     }}
                                     disabled={*fde_busy}
@@ -4064,13 +4266,32 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                                     checked={*fde_create_bundle}
                                     onchange={{
                                         let fde_create_bundle = fde_create_bundle.clone();
+                                        let fde_record_d2_gate = fde_record_d2_gate.clone();
                                         Callback::from(move |e: Event| {
-                                            fde_create_bundle.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                            let checked = e.target_unchecked_into::<HtmlInputElement>().checked();
+                                            fde_create_bundle.set(checked);
+                                            if !checked {
+                                                fde_record_d2_gate.set(false);
+                                            }
                                         })
                                     }}
                                     disabled={*fde_busy}
                                 />
                                 { lang.text("Stage CandidateBundle draft", "同步暂存 CandidateBundle 草案") }
+                            </label>
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*fde_record_d2_gate}
+                                    onchange={{
+                                        let fde_record_d2_gate = fde_record_d2_gate.clone();
+                                        Callback::from(move |e: Event| {
+                                            fde_record_d2_gate.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                        })
+                                    }}
+                                    disabled={*fde_busy || !*fde_create_bundle || !*fde_run_evolve}
+                                />
+                                { lang.text("Also record Foundry D2 gate attestation (uses Impact policy)", "同时写入 Foundry D2 门禁认证（使用影响面策略名）") }
                             </label>
                         </div>
                         <div>
@@ -4093,9 +4314,10 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                             }
                             if let Some(bundle) = receipt.unified_bundle.as_ref() {
                                 <p class="row-action-note">{ format!(
-                                    "Staged bundle: {} ({})",
+                                    "{} {} ({})",
+                                    lang.text("Staged bundle:", "已暂存 Bundle："),
                                     bundle.bundle_rid,
-                                    short_id(&bundle.bundle_digest)
+                                    bundle.bundle_digest
                                 ) }</p>
                             }
                         }

@@ -1916,10 +1916,10 @@ pub fn build_eval_compare_body(
     if mode == "live_replay" {
         if !live_timeout_raw.trim().is_empty() {
             let timeout = live_timeout_raw.trim().parse::<u64>().map_err(|_| {
-                "live_timeout_seconds must be an integer between 1 and 300.".to_string()
+                "live_timeout_seconds must be an integer between 1 and 60.".to_string()
             })?;
-            if !(1..=300).contains(&timeout) {
-                return Err("live_timeout_seconds must be between 1 and 300.".to_string());
+            if !(1..=60).contains(&timeout) {
+                return Err("live_timeout_seconds must be between 1 and 60.".to_string());
             }
             body.insert("live_timeout_seconds".to_string(), json!(timeout));
         }
@@ -1927,19 +1927,18 @@ pub fn build_eval_compare_body(
             let max_cases = max_live_cases_raw
                 .trim()
                 .parse::<usize>()
-                .map_err(|_| "max_live_cases must be an integer between 1 and 100.".to_string())?;
-            if !(1..=100).contains(&max_cases) {
-                return Err("max_live_cases must be between 1 and 100.".to_string());
+                .map_err(|_| "max_live_cases must be an integer between 1 and 50.".to_string())?;
+            if !(1..=50).contains(&max_cases) {
+                return Err("max_live_cases must be between 1 and 50.".to_string());
             }
             body.insert("max_live_cases".to_string(), json!(max_cases));
         }
         if !max_live_tokens_raw.trim().is_empty() {
-            let max_tokens = max_live_tokens_raw
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| "max_live_total_tokens must be a positive integer.".to_string())?;
-            if max_tokens < 1 {
-                return Err("max_live_total_tokens must be at least 1.".to_string());
+            let max_tokens = max_live_tokens_raw.trim().parse::<i64>().map_err(|_| {
+                "max_live_total_tokens must be an integer between 1 and 1,000,000.".to_string()
+            })?;
+            if !(1..=1_000_000).contains(&max_tokens) {
+                return Err("max_live_total_tokens must be between 1 and 1,000,000.".to_string());
             }
             body.insert("max_live_total_tokens".to_string(), json!(max_tokens));
         }
@@ -2053,6 +2052,7 @@ fn populate_foundry_impact_query_fields(
 #[allow(clippy::too_many_arguments)]
 pub fn build_foundry_impact_analysis_body(
     mcp_server_id: &str,
+    ontology_name: &str,
     changed_properties_csv: &str,
     changed_interfaces_csv: &str,
     changed_functions_csv: &str,
@@ -2061,6 +2061,7 @@ pub fn build_foundry_impact_analysis_body(
     bundle_digest: &str,
     min_score_raw: &str,
     trigger_evals: bool,
+    require_matched_targets: bool,
     default_agent_id: &str,
 ) -> Result<Value, String> {
     let mut body = serde_json::Map::new();
@@ -2073,6 +2074,9 @@ pub fn build_foundry_impact_analysis_body(
         changed_actions_csv,
         ontology_release,
     )?;
+    if !ontology_name.trim().is_empty() {
+        body.insert("ontology_name".to_string(), json!(ontology_name.trim()));
+    }
     if let Some(digest) = validate_optional_sha256_hex(bundle_digest, "bundle_digest")? {
         body.insert("bundle_digest".to_string(), json!(digest));
     }
@@ -2080,6 +2084,10 @@ pub fn build_foundry_impact_analysis_body(
         body.insert("min_score".to_string(), json!(min_score));
     }
     body.insert("trigger_evals".to_string(), json!(trigger_evals));
+    body.insert(
+        "require_matched_targets".to_string(),
+        json!(require_matched_targets),
+    );
     if !default_agent_id.trim().is_empty() {
         body.insert(
             "default_agent_id".to_string(),
@@ -2190,10 +2198,16 @@ pub fn build_foundry_unified_bundle_body(
         body.insert("base_bundle_digest".to_string(), json!(digest));
     }
     let agent_ids = parse_tool_allowlist_csv(agent_ids_csv);
+    let policy_revision_ids = parse_tool_allowlist_csv(policy_revision_ids_csv);
+    if agent_ids.is_empty() && policy_revision_ids.is_empty() {
+        return Err(
+            "Provide at least one agent_id or policy_revision_id for a unified CandidateBundle."
+                .to_string(),
+        );
+    }
     if !agent_ids.is_empty() {
         body.insert("agent_ids".to_string(), json!(agent_ids));
     }
-    let policy_revision_ids = parse_tool_allowlist_csv(policy_revision_ids_csv);
     if !policy_revision_ids.is_empty() {
         body.insert(
             "policy_revision_ids".to_string(),
@@ -2830,9 +2844,39 @@ mod task_flow_tests {
                 "pi",
                 "live_replay",
                 "0.9",
-                "999",
+                "61",
                 "",
                 "",
+                false,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            build_eval_compare_body(
+                "ag-1",
+                "codex_cli",
+                "pi",
+                "live_replay",
+                "0.9",
+                "30",
+                "51",
+                "",
+                false,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            build_eval_compare_body(
+                "ag-1",
+                "codex_cli",
+                "pi",
+                "live_replay",
+                "0.9",
+                "30",
+                "10",
+                "1000001",
                 false,
                 ""
             )
@@ -2887,11 +2931,14 @@ mod task_flow_tests {
 
         assert!(parse_changed_properties_csv("MalformedWithoutDot").is_err());
         assert!(
-            build_foundry_impact_analysis_body("srv-1", "", "", "", "", "", "", "", false, "")
-                .is_err()
+            build_foundry_impact_analysis_body(
+                "srv-1", "", "", "", "", "", "", "", "", false, true, ""
+            )
+            .is_err()
         );
         let impact_body = build_foundry_impact_analysis_body(
             "srv-1",
+            "MDNCompany",
             "Opportunity.stage, Opportunity.amount",
             "CommercialEntity",
             "",
@@ -2900,14 +2947,17 @@ mod task_flow_tests {
             &"b".repeat(64),
             "0.8",
             true,
+            true,
             "ag-1",
         )
         .unwrap();
+        assert_eq!(impact_body["ontology_name"], "MDNCompany");
         assert_eq!(
             impact_body["changed_properties"].as_array().unwrap().len(),
             2
         );
         assert_eq!(impact_body["trigger_evals"], true);
+        assert_eq!(impact_body["require_matched_targets"], true);
 
         assert!(
             build_foundry_impact_evolve_body(
@@ -2942,7 +2992,8 @@ mod task_flow_tests {
         assert_eq!(evolve_body["record_bundle_evaluation"], true);
         assert_eq!(evolve_body["policy"], "agent_eval_gate");
 
-        assert!(build_foundry_unified_bundle_body("srv-1", "rel-1", "", "", "", "").is_err());
+        assert!(build_foundry_unified_bundle_body("srv-1", "rel-1", "", "", "ag-1", "").is_err());
+        assert!(build_foundry_unified_bundle_body("srv-1", "rel-1", "0.3.0", "", "", "").is_err());
         let bundle_body = build_foundry_unified_bundle_body(
             "srv-1",
             "mdn-release-candidate",
@@ -2984,7 +3035,7 @@ mod task_flow_tests {
             "0.3.0",
             "crm-bundle",
             "",
-            "agent_eval_gate",
+            "",
             "0.9",
             true,
             true,
@@ -2992,6 +3043,7 @@ mod task_flow_tests {
         .unwrap();
         assert_eq!(fde_body["create_candidate_bundle"], true);
         assert_eq!(fde_body["run_impact_evolve"], true);
+        assert!(fde_body.get("policy").is_none());
 
         let entry: EvalComparisonEntry = serde_json::from_value(json!({
             "eval_run_id": "run-1",
@@ -3012,7 +3064,7 @@ mod task_flow_tests {
             "title": "Tighten CRM stage",
             "goal": "Validate Opportunity.stage rollout",
             "approval_required": true,
-            "status": "ready_for_approval",
+            "status": "awaiting_human_approval",
             "blocking_reasons": [],
             "impact_plan": {
                 "mcp_server_id": "srv-1",
@@ -3024,6 +3076,6 @@ mod task_flow_tests {
         }))
         .unwrap();
         assert!(fde_receipt.approval_required);
-        assert_eq!(fde_receipt.status, "ready_for_approval");
+        assert_eq!(fde_receipt.status, "awaiting_human_approval");
     }
 }
