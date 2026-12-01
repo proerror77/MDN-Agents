@@ -69,6 +69,7 @@ mod eval_runtime;
 mod execution;
 mod execution_queue;
 mod foundry_bridge;
+mod foundry_impact;
 mod handlers;
 mod http_shell;
 mod mcp_gateway;
@@ -122,6 +123,7 @@ mod store_entities;
 mod store_environments;
 mod store_eval;
 mod store_events;
+mod store_foundry_dependencies;
 mod store_github_bindings;
 mod store_governance;
 mod store_manager_plans;
@@ -209,6 +211,7 @@ use execution::{codex_jsonl_event_type, parse_codex_jsonl, run_agent_cli, run_ex
 use execution_queue::ExecutionJobRequest;
 use execution_queue::{ExecutionJobStatus, ExecutionQueue};
 pub(crate) use foundry_bridge::*;
+pub(crate) use foundry_impact::*;
 pub(crate) use http_shell::{api_cors_layer, security_headers_middleware};
 use mcp_gateway::{
     HttpMcpGatewayClient, MCP_TRANSPORT_STREAMABLE_HTTP, McpCallRequest, McpGatewayClient,
@@ -719,6 +722,7 @@ fn build_router(state: AppState) -> Router {
         .merge(handlers::packs::router())
         .merge(handlers::github::router())
         .merge(handlers::eval::router())
+        .merge(handlers::foundry::router())
         .merge(handlers::usage::router())
         .merge(handlers::scheduler::router())
         .merge(handlers::observability::router())

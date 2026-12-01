@@ -26,12 +26,13 @@ pub(crate) const FOUNDRY_RID_TYPES: &[&str] = &[
     "solution-installation",
 ];
 
-pub(crate) const FORGE_RID_TYPES: &[&str] = &[
+pub(crate) const AGENTS_RID_TYPES: &[&str] = &[
     "agent",
     "agent-version",
     "eval-dataset",
     "eval-run",
     "evolve-proposal",
+    "workflow-definition",
     "workflow-run",
     "mcp-server",
     "policy-revision",
@@ -41,14 +42,14 @@ pub(crate) const FORGE_RID_TYPES: &[&str] = &[
 #[serde(rename_all = "lowercase")]
 pub(crate) enum MdnRidService {
     Foundry,
-    Forge,
+    Agents,
 }
 
 impl MdnRidService {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Foundry => "foundry",
-            Self::Forge => "forge",
+            Self::Agents => "agents",
         }
     }
 }
@@ -104,7 +105,7 @@ pub(crate) fn build_mdn_rid(
     }
     let valid_types = match service {
         MdnRidService::Foundry => FOUNDRY_RID_TYPES,
-        MdnRidService::Forge => FORGE_RID_TYPES,
+        MdnRidService::Agents => AGENTS_RID_TYPES,
     };
     if !valid_types.contains(&resource_type) {
         return Err(AppError::bad_request(format!(
@@ -130,7 +131,7 @@ pub(crate) fn parse_mdn_rid(raw: &str) -> Option<ParsedMdnRid> {
     let (service_str, after_service) = rest.split_once('.')?;
     let service = match service_str {
         "foundry" => MdnRidService::Foundry,
-        "forge" => MdnRidService::Forge,
+        "agents" => MdnRidService::Agents,
         _ => return None,
     };
     let (instance, after_instance) = after_service.split_once('.')?;
@@ -140,7 +141,7 @@ pub(crate) fn parse_mdn_rid(raw: &str) -> Option<ParsedMdnRid> {
     let (resource_type, locator) = after_instance.split_once('.')?;
     let valid_types = match service {
         MdnRidService::Foundry => FOUNDRY_RID_TYPES,
-        MdnRidService::Forge => FORGE_RID_TYPES,
+        MdnRidService::Agents => AGENTS_RID_TYPES,
     };
     if !valid_types.contains(&resource_type) || !is_valid_locator(locator) {
         return None;
@@ -159,32 +160,38 @@ pub(crate) fn is_valid_mdn_rid(raw: &str) -> bool {
     parse_mdn_rid(raw).is_some()
 }
 
-pub(crate) fn forge_agent_rid(agent_id: Uuid) -> String {
-    format!("{MDN_RID_PREFIX}.forge.{DEFAULT_RID_INSTANCE}.agent.{agent_id}")
+pub(crate) fn agents_agent_rid(agent_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.agent.{agent_id}")
 }
 
-pub(crate) fn forge_agent_version_rid(version_id: Uuid) -> String {
-    format!("{MDN_RID_PREFIX}.forge.{DEFAULT_RID_INSTANCE}.agent-version.{version_id}")
+pub(crate) fn agents_agent_version_rid(version_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.agent-version.{version_id}")
 }
 
-pub(crate) fn forge_policy_revision_rid(policy_revision_id: Uuid) -> String {
-    format!("{MDN_RID_PREFIX}.forge.{DEFAULT_RID_INSTANCE}.policy-revision.{policy_revision_id}")
+pub(crate) fn agents_policy_revision_rid(policy_revision_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.policy-revision.{policy_revision_id}")
 }
 
 pub(crate) fn foundry_candidate_bundle_rid(bundle_digest: &str) -> Option<String> {
     foundry_id_rid("candidate-bundle", bundle_digest)
 }
 
-pub(crate) fn forge_eval_dataset_rid(dataset_id: Uuid) -> String {
-    format!("{MDN_RID_PREFIX}.forge.{DEFAULT_RID_INSTANCE}.eval-dataset.{dataset_id}")
+pub(crate) fn agents_eval_dataset_rid(dataset_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.eval-dataset.{dataset_id}")
 }
 
-pub(crate) fn forge_eval_run_rid(eval_run_id: Uuid) -> String {
-    format!("{MDN_RID_PREFIX}.forge.{DEFAULT_RID_INSTANCE}.eval-run.{eval_run_id}")
+pub(crate) fn agents_eval_run_rid(eval_run_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.eval-run.{eval_run_id}")
 }
 
-pub(crate) fn forge_mcp_server_rid(server_id: Uuid) -> String {
-    format!("{MDN_RID_PREFIX}.forge.{DEFAULT_RID_INSTANCE}.mcp-server.{server_id}")
+pub(crate) fn agents_workflow_definition_rid(workflow_definition_id: Uuid) -> String {
+    format!(
+        "{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.workflow-definition.{workflow_definition_id}"
+    )
+}
+
+pub(crate) fn agents_mcp_server_rid(server_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.mcp-server.{server_id}")
 }
 
 pub(crate) fn foundry_scoped_rid(
@@ -254,19 +261,22 @@ mod tests {
         assert_eq!(parsed.locator, "CatalogOps.ScoreDelayRisk");
 
         let agent_id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
-        let agent_rid = forge_agent_rid(agent_id);
+        let agent_rid = agents_agent_rid(agent_id);
         assert_eq!(
             agent_rid,
-            "rid.mdn.forge.main.agent.00000000-0000-4000-8000-000000000001"
+            "rid.mdn.agents.main.agent.00000000-0000-4000-8000-000000000001"
         );
         assert_eq!(
             parse_mdn_rid(&agent_rid).unwrap().service,
-            MdnRidService::Forge
+            MdnRidService::Agents
         );
 
         assert!(!is_valid_mdn_rid("rid.mdn.foundry.main.agent.abc"));
         assert!(!is_valid_mdn_rid(
-            "rid.mdn.forge.main.function.CatalogOps.Fn"
+            "rid.mdn.agents.main.function.CatalogOps.Fn"
+        ));
+        assert!(!is_valid_mdn_rid(
+            "rid.mdn.forge.main.agent.00000000-0000-4000-8000-000000000001"
         ));
         assert!(!is_valid_mdn_rid(
             "rid.mdn.foundry.main.function.CatalogOps..Bad"

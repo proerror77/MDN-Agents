@@ -928,6 +928,13 @@ async fn resource_scope(
             let thread = state.get_session_thread(resource_id).await?;
             Ok(ResourceScope::Session(thread.session_id))
         }
+        "foundry_ontology_dependency" => {
+            let dep = state.get_foundry_ontology_dependency(resource_id).await?;
+            Ok(ResourceScope::TeamProject {
+                team_id: Some(dep.team_id),
+                project_id: None,
+            })
+        }
         "execution_job" => {
             let job = state.execution_queue.get(resource_id).await?;
             Ok(ResourceScope::Session(job.session_id))

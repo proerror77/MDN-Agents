@@ -9,6 +9,7 @@ pub(crate) mod collaboration;
 pub(crate) mod deployment;
 pub(crate) mod eval;
 pub(crate) mod execution_jobs;
+pub(crate) mod foundry;
 pub(crate) mod github;
 pub(crate) mod manager_plans;
 pub(crate) mod mcp;

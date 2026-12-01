@@ -86,6 +86,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0086_eval_evolve_proposals.sql"));
     assert!(names.contains(&"0087_eval_evolve_proposal_links.sql"));
     assert!(names.contains(&"0088_tenant_policy_runtime_state.sql"));
+    assert!(names.contains(&"0089_foundry_ontology_dependencies.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -180,6 +181,18 @@ fn tenant_policy_runtime_state_migration_enforces_rls_and_rollout_bounds() {
             .contains("CHECK ((staged_revision_id IS NULL) = (staged_rollout_percent IS NULL))")
     );
     assert!(migration.contains("tenant_isolation_tenant_policy_runtime_state"));
+    assert!(migration.contains("FORCE ROW LEVEL SECURITY"));
+}
+
+#[test]
+fn foundry_ontology_dependencies_migration_enforces_rls_and_constraints() {
+    let migration =
+        include_str!("../../../../db/migrations/0089_foundry_ontology_dependencies.sql");
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS foundry_ontology_dependencies"));
+    assert!(migration.contains("CHECK (target_kind IN ('workflow_definition', 'eval_dataset'))"));
+    assert!(migration.contains("uq_foundry_ontology_dependencies_binding"));
+    assert!(migration.contains("tenant_isolation_foundry_ontology_dependencies"));
+    assert!(migration.contains("ENABLE ROW LEVEL SECURITY"));
     assert!(migration.contains("FORCE ROW LEVEL SECURITY"));
 }
 
@@ -1286,6 +1299,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0085_runtime_bridge_and_delegation_actions.sql"),
         include_str!("../../../../db/migrations/0086_eval_evolve_proposals.sql"),
         include_str!("../../../../db/migrations/0088_tenant_policy_runtime_state.sql"),
+        include_str!("../../../../db/migrations/0089_foundry_ontology_dependencies.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

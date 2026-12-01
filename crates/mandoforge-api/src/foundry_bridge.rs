@@ -9,11 +9,12 @@ use uuid::Uuid;
 use crate::{
     Agent, AppError, AppState, AuthorizationRequest, CreateEvalRun, EvalCase, EvalDataset,
     EvalEvolveProposal, EvalRun, McpServerRecord, Permission, Principal, SemanticObject,
-    SemanticSource, WorkflowRun, build_eval_drift_decision, build_eval_threshold_gate_decision,
+    SemanticSource, WorkflowRun, agents_agent_rid, agents_agent_version_rid,
+    agents_eval_dataset_rid, agents_eval_run_rid, agents_mcp_server_rid,
+    agents_policy_revision_rid, build_eval_drift_decision, build_eval_threshold_gate_decision,
     enforce_resource_scope, eval_run_detail_f64, eval_run_detail_i64, find_project_by_scope_label,
-    find_team_by_scope_label, forge_agent_rid, forge_agent_version_rid, forge_eval_dataset_rid,
-    forge_eval_run_rid, forge_mcp_server_rid, forge_policy_revision_rid,
-    foundry_candidate_bundle_rid, foundry_id_rid, foundry_property_rid, foundry_scoped_rid,
+    find_team_by_scope_label, foundry_candidate_bundle_rid, foundry_id_rid, foundry_property_rid,
+    foundry_scoped_rid,
     mcp_gateway::{
         StreamableHttpMcpServerConfig, StreamableHttpMcpSession, StreamableHttpMcpTraceContext,
         call_streamable_http_mcp_tool, is_streamable_http_transport,
@@ -205,7 +206,7 @@ struct ProjectedFoundryObject {
     source_uri: String,
 }
 
-fn validate_foundry_bounded_text(
+pub(crate) fn validate_foundry_bounded_text(
     raw: &str,
     label: &str,
     max_len: usize,
@@ -224,7 +225,7 @@ fn validate_foundry_bounded_text(
     Ok(trimmed.to_string())
 }
 
-fn validate_foundry_ontology_name(raw: &str, label: &str) -> Result<String, AppError> {
+pub(crate) fn validate_foundry_ontology_name(raw: &str, label: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty()
@@ -239,7 +240,7 @@ fn validate_foundry_ontology_name(raw: &str, label: &str) -> Result<String, AppE
     Ok(trimmed.to_string())
 }
 
-fn validate_foundry_policy_name(raw: &str) -> Result<String, AppError> {
+pub(crate) fn validate_foundry_policy_name(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty()
@@ -272,7 +273,7 @@ fn truncate_clean_text(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn validate_governed_foundry_server(
+pub(crate) fn validate_governed_foundry_server(
     server: &McpServerRecord,
     required_tool: &str,
 ) -> Result<StreamableHttpMcpServerConfig, AppError> {
@@ -2329,12 +2330,12 @@ pub(crate) async fn plan_foundry_impact_evolve(
             matched_targets.push(FoundryImpactMatchedTarget {
                 agent_id: agent.id,
                 agent_name: agent.name.clone(),
-                agent_rid: forge_agent_rid(agent.id),
+                agent_rid: agents_agent_rid(agent.id),
                 dataset_id: ds.id,
                 dataset_name: ds.name.clone(),
-                dataset_rid: forge_eval_dataset_rid(ds.id),
+                dataset_rid: agents_eval_dataset_rid(ds.id),
                 baseline_eval_run_id: latest_baseline.map(|r| r.id),
-                baseline_eval_run_rid: latest_baseline.map(|r| forge_eval_run_rid(r.id)),
+                baseline_eval_run_rid: latest_baseline.map(|r| agents_eval_run_rid(r.id)),
                 matched_rids: combined_rids.into_iter().collect(),
                 matched_reasons: combined_reasons.into_iter().collect(),
             });
@@ -2344,7 +2345,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
     Ok(FoundryImpactEvolvePlan {
         mcp_server_id: server.id,
         mcp_server_name: server.name.clone(),
-        mcp_server_rid: forge_mcp_server_rid(server.id),
+        mcp_server_rid: agents_mcp_server_rid(server.id),
         tool_name: FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT.to_string(),
         pinned_ontology,
         pinned_organization_id,
@@ -2527,7 +2528,7 @@ async fn execute_foundry_impact_evolve_with_plan(
             dataset_rid: target.dataset_rid.clone(),
             baseline_eval_run_id: target.baseline_eval_run_id,
             candidate_eval_run_id: candidate.id,
-            candidate_eval_run_rid: forge_eval_run_rid(candidate.id),
+            candidate_eval_run_rid: agents_eval_run_rid(candidate.id),
             status: candidate.status,
             score: candidate.score,
             passed: target_passed,
@@ -2816,7 +2817,7 @@ pub(crate) async fn create_foundry_unified_candidate_bundle(
         external_artifacts.insert(
             alias,
             FoundryExternalArtifactBinding {
-                rid: forge_agent_version_rid(latest.id),
+                rid: agents_agent_version_rid(latest.id),
                 kind: "agent_version".to_string(),
                 version: format!("v{}", latest.version),
                 digest: version_digest,
@@ -2849,7 +2850,7 @@ pub(crate) async fn create_foundry_unified_candidate_bundle(
         external_artifacts.insert(
             alias,
             FoundryExternalArtifactBinding {
-                rid: forge_policy_revision_rid(rev.id),
+                rid: agents_policy_revision_rid(rev.id),
                 kind: "policy_revision".to_string(),
                 version: rev.status.clone(),
                 digest: rev_digest,

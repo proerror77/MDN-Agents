@@ -11,6 +11,7 @@ struct MockBridgeFoundryState {
     objects: Arc<tokio::sync::Mutex<Vec<Value>>>,
     force_loop_cursor: Arc<std::sync::atomic::AtomicBool>,
     echo_bearer_in_trace_response: Arc<std::sync::atomic::AtomicBool>,
+    impact_response: Arc<tokio::sync::Mutex<Option<Value>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,7 +288,40 @@ async fn mock_bridge_foundry_mcp(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let payload = if changed_fns.iter().any(|f| f == "ScoreDelayRisk") {
+                    let payload = if let Some(custom) = state.impact_response.lock().await.clone() {
+                        custom
+                    } else if ontology == "OperationForge" {
+                        let echo = if state
+                            .echo_bearer_in_trace_response
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            format!(
+                                "calcRisk-{}",
+                                state.expected_bearer.as_deref().unwrap_or("")
+                            )
+                        } else {
+                            "calcRisk".to_string()
+                        };
+                        json!({
+                            "affectedProperties": [
+                                { "objectType": "Order", "property": "totalAmount" }
+                            ],
+                            "affectedObjectTypes": ["Order"],
+                            "affectedDataSources": ["orders_sync"],
+                            "affectedDerivedProperties": [
+                                { "objectType": "Order", "property": "riskTier" }
+                            ],
+                            "affectedInterfaces": ["Billable"],
+                            "affectedFunctions": [echo],
+                            "affectedActions": ["approveOrder"],
+                            "affectedAgentProfiles": ["OrderCopilot"],
+                            "affectedProcesses": ["OrderFulfillmentLog"],
+                            "affectedDecisionPolicies": ["HighValueOrderPolicy"],
+                            "affectedAutomationRules": [
+                                { "id": "rule-1", "name": "EscalateHighRiskOrder", "enabled": true }
+                            ]
+                        })
+                    } else if changed_fns.iter().any(|f| f == "ScoreDelayRisk") {
                         json!({
                             "ontology": ontology,
                             "ontologyRelease": "rel-catalog-v1",
@@ -535,6 +569,7 @@ async fn spawn_mock_bridge_foundry(
         objects: Arc::new(tokio::sync::Mutex::new(initial_objects)),
         force_loop_cursor: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         echo_bearer_in_trace_response: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        impact_response: Arc::new(tokio::sync::Mutex::new(None)),
     };
     let app = Router::new()
         .route(
@@ -2920,7 +2955,7 @@ async fn foundry_impact_plan_and_evolve_auto_routes_affected_agents_and_records_
     assert_eq!(targets[0]["agent_id"], json!(agent_affected.id));
     assert_eq!(
         targets[0]["agent_rid"],
-        json!(forge_agent_rid(agent_affected.id))
+        json!(agents_agent_rid(agent_affected.id))
     );
     assert_eq!(targets[0]["dataset_id"], json!(dataset_pass.id));
     assert_eq!(targets[0]["baseline_eval_run_id"], json!(baseline_run.id));
@@ -2976,7 +3011,7 @@ async fn foundry_impact_plan_and_evolve_auto_routes_affected_agents_and_records_
     );
     assert_eq!(
         eval_args["summary"]["matched_agent_rids"],
-        json!([forge_agent_rid(agent_affected.id)])
+        json!([agents_agent_rid(agent_affected.id)])
     );
 
     // 3. Fail-closed: zero matched targets refuses to attest bundle evaluation (409 Conflict)
@@ -3370,4 +3405,800 @@ async fn stage2_unified_bundle_and_proposal_only_ai_fde_orchestrate_end_to_end()
 
     server_handle.abort();
     vault_handle.abort();
+}
+
+#[tokio::test]
+async fn foundry_dependency_crud_and_cross_repo_impact_eval_linkage_end_to_end() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let bearer = "foundry-jwt-impact-secret-phase1".to_string();
+
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(Some(bearer.clone()), Vec::new()).await;
+    let (vault_addr, vault_handle) =
+        spawn_mock_bridge_vault("vault-impact-token".to_string(), bearer.clone()).await;
+
+    let _g_provider = EnvVarGuard::set("MANDOFORGE_SECRET_PROVIDER", "vault");
+    let _g_addr = EnvVarGuard::set("MANDOFORGE_VAULT_ADDR", &format!("http://{vault_addr}"));
+    let _g_mount = EnvVarGuard::set("MANDOFORGE_VAULT_MOUNT", "secret");
+    let _g_token = EnvVarGuard::set("MANDOFORGE_VAULT_TOKEN", "vault-impact-token");
+    let _g_hosts = EnvVarGuard::set("MANDOFORGE_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team_a = create_bridge_test_team(app.clone(), None, "Impact Alpha", "impact-alpha").await;
+    let team_b = create_bridge_test_team(app.clone(), None, "Impact Beta", "impact-beta").await;
+
+    for tid in [team_a.id, team_b.id] {
+        state
+            .create_provider_access(
+                tid,
+                CreateProviderAccess {
+                    provider_name: "mock".to_string(),
+                    model_allowlist: vec!["mock-1".to_string()],
+                },
+            )
+            .await
+            .expect("grant mock provider access");
+    }
+
+    let (sec_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/vault/secrets",
+            json!({
+                "name": "foundry-impact-jwt",
+                "path": "mcp/foundry-impact",
+                "key": "bearer_token",
+                "scope_type": "team",
+                "scope_id": team_a.id
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sec_status, StatusCode::OK);
+
+    // Server WITH ontology_analyze_change_impact allowlisted
+    let gov_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "mdn-foundry-impact",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/foundry-impact#bearer_token",
+                    "pinned_ontology": "OperationForge",
+                    "pinned_organization_id": "acme-corp"
+                },
+                "tool_allowlist": ["ontology_analyze_change_impact"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Server WITHOUT ontology_analyze_change_impact allowlisted
+    let unallowlisted_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            json!({
+                "name": "mdn-foundry-no-impact",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/foundry-impact#bearer_token",
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent_a: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Order Risk Agent",
+                "team_id": team_a.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Evaluate order risks",
+                "tools": ["mcp.call"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent_b: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Other Team Agent",
+                "team_id": team_b.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Other team",
+                "tools": ["mcp.call"]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let wf_impacted: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Order Risk Review Workflow",
+                "entrypoint": "review_order",
+                "default_agent_id": agent_a.id,
+                "eval_gate_refs": ["Order Gate Suite"],
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let wf_other_team: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Team B Workflow",
+                "entrypoint": "run",
+                "default_agent_id": agent_b.id,
+                "release_state": "released"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Fail-closed validations on dependency registration
+    let (bad_pin_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "ontology_name": "WrongOntology",
+                "target_kind": "workflow_definition",
+                "target_id": wf_impacted.id,
+                "resource_kind": "function",
+                "resource_ref": "calcRisk"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(bad_pin_status, StatusCode::BAD_REQUEST);
+
+    let (bad_prop_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "target_kind": "workflow_definition",
+                "target_id": wf_impacted.id,
+                "resource_kind": "property",
+                "resource_ref": "MissingDotProperty"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(bad_prop_status, StatusCode::BAD_REQUEST);
+
+    let (cross_team_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "target_kind": "workflow_definition",
+                "target_id": wf_other_team.id,
+                "resource_kind": "function",
+                "resource_ref": "calcRisk"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cross_team_status, StatusCode::FORBIDDEN);
+
+    // 2. Create 4 EvalDatasets covering every linkage path + 1 unrelated control dataset
+    let create_passing_dataset = |name: &'static str, extra_input: Value| {
+        let app = app.clone();
+        async move {
+            let ds: EvalDataset = request_json(
+                app.clone(),
+                json_request_with_headers(
+                    "POST",
+                    "/api/eval/datasets",
+                    json!({ "name": name }),
+                    &[("x-mandoforge-roles", "admin")],
+                ),
+            )
+            .await;
+            let (case_status, _) = request_value(
+                app,
+                json_request_with_headers(
+                    "POST",
+                    &format!("/api/eval/datasets/{}/cases", ds.id),
+                    json!({
+                        "input": extra_input,
+                        "expected": { "required_tools": ["mcp.call"] },
+                        "grading_policy": { "kind": "tool_selection" }
+                    }),
+                    &[("x-mandoforge-roles", "admin")],
+                ),
+            )
+            .await;
+            assert_eq!(case_status, StatusCode::OK);
+            ds
+        }
+    };
+
+    let ds_gate = create_passing_dataset("Order Gate Suite", json!({ "tool": "mcp.call" })).await;
+    let ds_traj = create_passing_dataset(
+        "Captured Order Trajectories",
+        json!({
+            "tool": "mcp.call",
+            "source": { "workflow_definition_id": wf_impacted.id }
+        }),
+    )
+    .await;
+    let ds_direct =
+        create_passing_dataset("ApproveOrder Direct Eval", json!({ "tool": "mcp.call" })).await;
+    let ds_advisory =
+        create_passing_dataset("RiskTier Advisory Eval", json!({ "tool": "mcp.call" })).await;
+    let ds_unrelated = create_passing_dataset(
+        "ShippingAddress Unrelated Eval",
+        json!({ "tool": "mcp.call" }),
+    )
+    .await;
+
+    // Register dependencies (omitting ontology_name defaults to pinned_ontology "OperationForge")
+    let dep_wf: FoundryOntologyDependency = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "target_kind": "workflow_definition",
+                "target_id": wf_impacted.id,
+                "resource_kind": "function",
+                "resource_ref": "calcRisk"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dep_wf.ontology_name, "OperationForge");
+
+    // Duplicate binding rejected with 409 Conflict
+    let (dup_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "target_kind": "workflow_definition",
+                "target_id": wf_impacted.id,
+                "resource_kind": "function",
+                "resource_ref": "calcRisk"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dup_status, StatusCode::CONFLICT);
+
+    let dep_direct: FoundryOntologyDependency = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "target_kind": "eval_dataset",
+                "target_id": ds_direct.id,
+                "resource_kind": "action",
+                "resource_ref": "approveOrder",
+                "required_for_gate": true,
+                "policy_name": "agent_regression"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let dep_advisory: FoundryOntologyDependency = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "target_kind": "eval_dataset",
+                "target_id": ds_advisory.id,
+                "resource_kind": "property",
+                "resource_ref": "Order.riskTier",
+                "required_for_gate": false
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let dep_unrelated: FoundryOntologyDependency = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "target_kind": "eval_dataset",
+                "target_id": ds_unrelated.id,
+                "resource_kind": "property",
+                "resource_ref": "Order.shippingAddress",
+                "required_for_gate": true
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // List with filters
+    let listed: Vec<FoundryOntologyDependency> = request_json(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/foundry/dependencies?mcp_server_id={}&ontology_name=OperationForge&target_kind=eval_dataset",
+                gov_server.id
+            ))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("list deps req"),
+    )
+    .await;
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().any(|d| d.id == dep_direct.id));
+    assert!(listed.iter().any(|d| d.id == dep_advisory.id));
+    assert!(listed.iter().any(|d| d.id == dep_unrelated.id));
+
+    // 3. Unallowlisted server is rejected fail-closed
+    let (denied_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": unallowlisted_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }]
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(denied_status, StatusCode::FORBIDDEN);
+
+    // 4. Dry-run cross-repo impact analysis (trigger_evals = false)
+    let (impact_status, impact) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "source_fields": ["orders.amount_cents"],
+                "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(impact_status, StatusCode::OK, "impact failed: {impact}");
+    assert_eq!(impact["ontology_name"], json!("OperationForge"));
+    assert_eq!(impact["pinned_organization_id"], json!("acme-corp"));
+    assert_eq!(impact["impacted_workflows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        impact["impacted_workflows"][0]["workflow_definition_id"],
+        json!(wf_impacted.id)
+    );
+
+    let matched_ds = impact["required_eval_datasets"].as_array().unwrap();
+    let matched_ids: Vec<String> = matched_ds
+        .iter()
+        .map(|d| d["dataset_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(matched_ids.contains(&ds_gate.id.to_string()));
+    assert!(matched_ids.contains(&ds_traj.id.to_string()));
+    assert!(matched_ids.contains(&ds_direct.id.to_string()));
+    assert!(matched_ids.contains(&ds_advisory.id.to_string()));
+    assert!(
+        !matched_ids.contains(&ds_unrelated.id.to_string()),
+        "unrelated Order.shippingAddress dependency must NOT match"
+    );
+
+    let direct_entry = matched_ds
+        .iter()
+        .find(|d| d["dataset_id"] == json!(ds_direct.id))
+        .unwrap();
+    assert_eq!(direct_entry["required_for_gate"], json!(true));
+    assert_eq!(direct_entry["policy_names"], json!(["agent_regression"]));
+
+    assert_eq!(impact["gate_summary"]["impacted_workflow_count"], json!(1));
+    assert_eq!(impact["gate_summary"]["required_dataset_count"], json!(3));
+    assert_eq!(impact["gate_summary"]["advisory_dataset_count"], json!(1));
+    assert_eq!(impact["gate_summary"]["missing_count"], json!(3));
+    assert_eq!(
+        impact["gate_summary"]["all_required_evals_passed"],
+        json!(false)
+    );
+
+    // Verify wire call carried pinned _ontology and _organization
+    let calls = foundry_state.calls.lock().await.clone();
+    let impact_call = calls
+        .iter()
+        .find(|c| c.tool_name.as_deref() == Some("ontology_analyze_change_impact"))
+        .expect("impact call recorded");
+    let call_args = impact_call.arguments.as_ref().unwrap();
+    assert_eq!(call_args["_ontology"], json!("OperationForge"));
+    assert_eq!(call_args["_organization"], json!("acme-corp"));
+    assert_eq!(
+        call_args["changedProperties"],
+        json!([{ "objectType": "Order", "property": "totalAmount" }])
+    );
+
+    // 5. trigger_evals = true WITHOUT default_agent_id: workflow-linked datasets use wf.default_agent_id,
+    //    but direct-only dataset ds_direct fails closed as skipped_missing_agent!
+    let (partial_status, partial) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "trigger_evals": true
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        partial_status,
+        StatusCode::OK,
+        "partial trigger failed: {partial}"
+    );
+    assert_eq!(partial["gate_summary"]["triggered_count"], json!(3));
+    assert_eq!(partial["gate_summary"]["passed_count"], json!(2));
+    assert_eq!(partial["gate_summary"]["missing_count"], json!(1));
+    assert_eq!(
+        partial["gate_summary"]["all_required_evals_passed"],
+        json!(false)
+    );
+    let skipped = partial["triggered_eval_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["dataset_id"] == json!(ds_direct.id))
+        .unwrap();
+    assert_eq!(skipped["status"], json!("skipped_missing_agent"));
+    assert_eq!(skipped["passed"], json!(false));
+
+    // 6. trigger_evals = true WITH default_agent_id + Bearer echo redaction check
+    foundry_state
+        .echo_bearer_in_trace_response
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (full_status, full) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "trigger_evals": true,
+                "default_agent_id": agent_a.id,
+                "min_score": 0.8
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(full_status, StatusCode::OK, "full trigger failed: {full}");
+    assert!(
+        !full.to_string().contains(&bearer),
+        "bearer token leaked in impact response!"
+    );
+    // When echo_bearer is true, affectedFunctions has "calcRisk-<redacted>", so direct action:approveOrder still matches!
+    assert!(
+        full["foundry_impact"]["affected_functions"]
+            .to_string()
+            .contains("<redacted>")
+    );
+    assert_eq!(full["gate_summary"]["required_dataset_count"], json!(1));
+    assert_eq!(full["gate_summary"]["triggered_count"], json!(1));
+    assert_eq!(full["gate_summary"]["passed_count"], json!(1));
+    assert_eq!(
+        full["gate_summary"]["all_required_evals_passed"],
+        json!(true)
+    );
+
+    // Reset echo flag and run full trigger with all 3 required datasets passing
+    foundry_state
+        .echo_bearer_in_trace_response
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (all_pass_status, all_pass) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "trigger_evals": true,
+                "default_agent_id": agent_a.id,
+                "min_score": 0.8
+            }),
+            &[("x-mandoforge-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        all_pass_status,
+        StatusCode::OK,
+        "all_pass failed: {all_pass}"
+    );
+    assert_eq!(all_pass["gate_summary"]["required_dataset_count"], json!(3));
+    assert_eq!(all_pass["gate_summary"]["triggered_count"], json!(3));
+    assert_eq!(all_pass["gate_summary"]["passed_count"], json!(3));
+    assert_eq!(all_pass["gate_summary"]["failed_count"], json!(0));
+    assert_eq!(all_pass["gate_summary"]["missing_count"], json!(0));
+    assert_eq!(
+        all_pass["gate_summary"]["all_required_evals_passed"],
+        json!(true)
+    );
+
+    // 7. Delete dependency and verify audit logs
+    let (del_status, deleted) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/foundry/dependencies/{}", dep_wf.id))
+            .header("x-mandoforge-roles", "admin")
+            .body(Body::empty())
+            .expect("delete dep req"),
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK, "delete failed: {deleted}");
+    assert_eq!(deleted["id"], json!(dep_wf.id));
+
+    let audits = state.list_audit_logs(None).await.expect("list audit logs");
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "foundry.dependency_registered")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "foundry.dependency_deleted")
+    );
+    assert!(audits.iter().any(|a| a.action == "foundry.impact_analyzed"));
+
+    foundry_handle.abort();
+    vault_handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires live postgres MANDOFORGE_TEST_POSTGRES_URL"]
+async fn postgres_foundry_ontology_dependencies_enforce_tenant_rls() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _insecure_auth = EnvVarGuard::set("MANDOFORGE_INSECURE_DEV_AUTH", "1");
+    let database_url = std::env::var("MANDOFORGE_TEST_POSTGRES_URL")
+        .expect("MANDOFORGE_TEST_POSTGRES_URL is required");
+    let bootstrap_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect bootstrap postgres");
+    run_migrations(&bootstrap_pool)
+        .await
+        .expect("run migrations");
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    for (tid, label) in [(tenant_a, "imp-a"), (tenant_b, "imp-b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tid)
+            .bind(format!("Impact Tenant {label}"))
+            .bind(format!("impact-{label}-{}", tid.simple()))
+            .execute(&bootstrap_pool)
+            .await
+            .expect("insert tenant");
+    }
+    drop(bootstrap_pool);
+
+    let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_a}'");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |connection, _| {
+            let tenant_setting = tenant_setting.clone();
+            Box::pin(async move {
+                connection.execute(tenant_setting.as_str()).await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |connection, _| {
+            Box::pin(async move {
+                let active_tenant = current_request_tenant_id(tenant_a);
+                connection
+                    .execute(format!("SET mandoforge.tenant_id = '{active_tenant}'").as_str())
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect tenant-routed postgres");
+
+    let build_pg_state = |default_tenant: Uuid| {
+        let mut s = test_state_with_worker(Arc::new(InlineExecutionWorker));
+        s.store = StoreBackend::Postgres(pool.clone());
+        s.execution_queue = ExecutionQueue::postgres(pool.clone(), default_tenant);
+        s.tenant_id = default_tenant;
+        s.tenant_runtime_mode = TenantRuntimeMode::TenantRouted;
+        s.mcp_gateway_config = None;
+        s
+    };
+
+    let state = build_pg_state(tenant_a);
+    let app = build_router(state.clone());
+
+    let req = |method: &str, uri: &str, tid: Uuid, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "pg-impact-admin")
+            .header("x-mandoforge-tenant-id", tid.to_string())
+            .body(Body::from(body.to_string()))
+            .expect("pg req")
+    };
+
+    let team_a =
+        create_bridge_test_team(app.clone(), Some(tenant_a), "PG Impact A", "pg-imp-a").await;
+    let server_a: McpServerRecord = request_json(
+        app.clone(),
+        req(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            tenant_a,
+            json!({
+                "name": "pg-foundry-imp-a",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": "https://foundry.example.internal/mcp",
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["ontology_analyze_change_impact"]
+            }),
+        ),
+    )
+    .await;
+    let ds_a: EvalDataset = request_json(
+        app.clone(),
+        req(
+            "POST",
+            "/api/eval/datasets",
+            tenant_a,
+            json!({ "name": "PG Impact Eval A" }),
+        ),
+    )
+    .await;
+
+    let dep_a: FoundryOntologyDependency = request_json(
+        app.clone(),
+        req(
+            "POST",
+            "/api/foundry/dependencies",
+            tenant_a,
+            json!({
+                "mcp_server_id": server_a.id,
+                "target_kind": "eval_dataset",
+                "target_id": ds_a.id,
+                "resource_kind": "action",
+                "resource_ref": "approveOrder"
+            }),
+        ),
+    )
+    .await;
+
+    // Duplicate rejected by Postgres unique index (23505 -> 409)
+    let (dup_status, _) = request_value(
+        app.clone(),
+        req(
+            "POST",
+            "/api/foundry/dependencies",
+            tenant_a,
+            json!({
+                "mcp_server_id": server_a.id,
+                "target_kind": "eval_dataset",
+                "target_id": ds_a.id,
+                "resource_kind": "action",
+                "resource_ref": "approveOrder"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(dup_status, StatusCode::CONFLICT);
+
+    // Tenant B cannot see or delete Tenant A's dependency
+    let list_b: Vec<FoundryOntologyDependency> = request_json(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/foundry/dependencies")
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "pg-impact-admin")
+            .header("x-mandoforge-tenant-id", tenant_b.to_string())
+            .body(Body::empty())
+            .expect("list b"),
+    )
+    .await;
+    assert!(list_b.is_empty());
+
+    let (del_b_status, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/foundry/dependencies/{}", dep_a.id))
+            .header("x-mandoforge-roles", "admin")
+            .header("x-mandoforge-subject", "pg-impact-admin")
+            .header("x-mandoforge-tenant-id", tenant_b.to_string())
+            .body(Body::empty())
+            .expect("del b"),
+    )
+    .await;
+    assert_eq!(del_b_status, StatusCode::NOT_FOUND);
+
+    // Verify FORCE ROW LEVEL SECURITY at the Postgres catalog level
+    let (rls_enabled, rls_forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'foundry_ontology_dependencies'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("pg_class rls check");
+    assert!(rls_enabled && rls_forced);
 }
