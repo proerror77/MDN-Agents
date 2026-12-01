@@ -27,6 +27,18 @@ on:
         options:
           - "true"
           - "false"
+      deploy_ecs:
+        description: SSH to Alibaba Cloud ECS (mdn-agents-tokyo) and deploy this image
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      ecs_remote_root:
+        description: ECS deployment root
+        required: false
+        default: /opt/mdn-agents
       deploy_whiskey:
         description: SSH to Whiskey and restart the adoption stack with this image
         required: false
@@ -126,13 +138,13 @@ jobs:
             -t "$IMAGE_NAME:$IMAGE_TAG" \
             .
       - name: Login to GHCR
-        if: inputs.runtime_only == 'true' || inputs.publish_image == 'true' || inputs.deploy_whiskey == 'true'
+        if: inputs.runtime_only == 'true' || inputs.publish_image == 'true' || inputs.deploy_ecs == 'true' || inputs.deploy_whiskey == 'true'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USERNAME: ${{ github.actor }}
         run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
       - name: Push image
-        if: inputs.runtime_only != 'true' && (inputs.publish_image == 'true' || inputs.deploy_whiskey == 'true')
+        if: inputs.runtime_only != 'true' && (inputs.publish_image == 'true' || inputs.deploy_ecs == 'true' || inputs.deploy_whiskey == 'true')
         run: docker push "$IMAGE_NAME:$IMAGE_TAG"
       - name: Push Agent Sandbox runtime image
         if: inputs.runtime_only == 'true' || inputs.publish_image == 'true'
@@ -197,3 +209,56 @@ jobs:
             MDN_AGENTS_GIT_SHA="${{ github.sha }}" \
             MDN_AGENTS_BUILD_TIME="${MDN_AGENTS_BUILD_TIME:-}" \
             scripts/whiskey-adoption-deploy.sh
+
+  deploy-ecs:
+    name: Deploy ECS (Tokyo)
+    if: github.ref == 'refs/heads/main' && inputs.runtime_only != 'true' && inputs.deploy_ecs == 'true'
+    needs: build-image
+    runs-on: ubuntu-latest
+    environment: stage2-production
+    permissions:
+      contents: read
+    env:
+      IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+      MDN_AGENTS_BUILD_TIME: ${{ needs.build-image.outputs.build_time }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Deploy ECS
+        env:
+          ECS_REMOTE_HOST: ${{ secrets.MDN_AGENTS_ECS_HOST }}
+          ECS_REMOTE_USER: ${{ secrets.MDN_AGENTS_ECS_USER }}
+          ECS_REMOTE_ROOT: ${{ inputs.ecs_remote_root }}
+          ECS_SSH_PRIVATE_KEY: ${{ secrets.MDN_AGENTS_ECS_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          remote_user="${ECS_REMOTE_USER:-root}"
+          remote_root="${ECS_REMOTE_ROOT:-/opt/mdn-agents}"
+          if [[ -z "${ECS_REMOTE_HOST:-}" ]]; then
+            echo "ECS deploy requires secret MDN_AGENTS_ECS_HOST" >&2
+            exit 1
+          fi
+          if [[ -z "${ECS_SSH_PRIVATE_KEY:-}" ]]; then
+            echo "ECS deploy requires secret MDN_AGENTS_ECS_SSH_PRIVATE_KEY" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$ECS_SSH_PRIVATE_KEY" > ~/.ssh/ecs_deploy_key
+          chmod 600 ~/.ssh/ecs_deploy_key
+          ssh-keyscan -T 10 -H "$ECS_REMOTE_HOST" >> ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host mdn-agents-ecs-ci
+            HostName $ECS_REMOTE_HOST
+            User $remote_user
+            IdentityFile ~/.ssh/ecs_deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+          MDN_AGENTS_ECS_HOST=mdn-agents-ecs-ci \
+            MDN_AGENTS_ECS_ROOT="$remote_root" \
+            MDN_AGENTS_IMAGE_TAG="$IMAGE_TAG" \
+            MDN_AGENTS_GIT_SHA="${{ github.sha }}" \
+            MDN_AGENTS_BUILD_TIME="${MDN_AGENTS_BUILD_TIME:-}" \
+            scripts/ecs-deploy.sh

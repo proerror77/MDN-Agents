@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${MDN_AGENTS_POSTGRES_USER:-mdn_agents}
+      POSTGRES_PASSWORD: ${MDN_AGENTS_POSTGRES_PASSWORD:?MDN_AGENTS_POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${MDN_AGENTS_POSTGRES_DB:-mdn_agents}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MDN_AGENTS_POSTGRES_USER:-mdn_agents} -d ${MDN_AGENTS_POSTGRES_DB:-mdn_agents}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    image: ghcr.io/proerror77/mdn-agents/mdn-agents-api:${MDN_AGENTS_IMAGE_TAG:?MDN_AGENTS_IMAGE_TAG must be set}
+    environment:
+      MDN_AGENTS_PROCESS_ROLE: api
+      MDN_AGENTS_ADDR: 0.0.0.0:8787
+      MDN_AGENTS_TENANT_ID: ${MDN_AGENTS_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      MDN_AGENTS_IMAGE_TAG: ${MDN_AGENTS_IMAGE_TAG:?MDN_AGENTS_IMAGE_TAG must be set}
+      MDN_AGENTS_GIT_SHA: ${MDN_AGENTS_GIT_SHA:?MDN_AGENTS_GIT_SHA must be set}
+      MDN_AGENTS_BUILD_TIME: ${MDN_AGENTS_BUILD_TIME:-}
+      MDN_AGENTS_WORKSPACE_ROOT: /var/lib/mdn-agents/workspaces
+      MDN_AGENTS_MIGRATIONS_DIR: /app/db/migrations
+      DATABASE_URL: postgres://${MDN_AGENTS_POSTGRES_USER:-mdn_agents}:${MDN_AGENTS_POSTGRES_PASSWORD:?MDN_AGENTS_POSTGRES_PASSWORD must be set}@postgres:5432/${MDN_AGENTS_POSTGRES_DB:-mdn_agents}
+      MDN_AGENTS_EXECUTION_WORKER: queue
+      MDN_AGENTS_DEV_ADMIN_TOKEN: ${MDN_AGENTS_DEV_ADMIN_TOKEN:?MDN_AGENTS_DEV_ADMIN_TOKEN must be set}
+      MDN_AGENTS_WORKER_SUBJECT: ${MDN_AGENTS_WORKER_SUBJECT:-mdn-agents-tokyo-worker}
+      MDN_AGENTS_SCHEDULER_TOKEN: ${MDN_AGENTS_SCHEDULER_TOKEN:?MDN_AGENTS_SCHEDULER_TOKEN must be set}
+      MDN_AGENTS_TENANT_ROUTING_MODE: single_runtime_tenant
+      MDN_AGENTS_SERVICE_NAME: mdn-agents-api
+      MDN_AGENTS_ALLOW_HOST_SHELL_EXEC: "false"
+      MDN_AGENTS_PROVIDER_BASE_URL: ${MDN_AGENTS_PROVIDER_BASE_URL:-}
+      MDN_AGENTS_PROVIDER_API_KEY: ${MDN_AGENTS_PROVIDER_API_KEY:-}
+      MDN_AGENTS_PROVIDER_MODEL: ${MDN_AGENTS_PROVIDER_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    ports:
+      - "127.0.0.1:8787:8787"
+      - "${MDN_AGENTS_API_BIND_IP:?MDN_AGENTS_API_BIND_IP must be set to private VPC IP}:8787:8787"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - workspace-data:/var/lib/mdn-agents/workspaces
+    restart: unless-stopped
+
+  worker:
+    image: ghcr.io/proerror77/mdn-agents/mdn-agents-api:${MDN_AGENTS_IMAGE_TAG:?MDN_AGENTS_IMAGE_TAG must be set}
+    command: ["mdn-agents-api"]
+    environment:
+      MDN_AGENTS_PROCESS_ROLE: worker
+      MDN_AGENTS_TENANT_ID: ${MDN_AGENTS_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      MDN_AGENTS_IMAGE_TAG: ${MDN_AGENTS_IMAGE_TAG:?MDN_AGENTS_IMAGE_TAG must be set}
+      MDN_AGENTS_GIT_SHA: ${MDN_AGENTS_GIT_SHA:?MDN_AGENTS_GIT_SHA must be set}
+      MDN_AGENTS_BUILD_TIME: ${MDN_AGENTS_BUILD_TIME:-}
+      MDN_AGENTS_WORKSPACE_ROOT: /var/lib/mdn-agents/workspaces
+      MDN_AGENTS_MIGRATIONS_DIR: /app/db/migrations
+      DATABASE_URL: postgres://${MDN_AGENTS_POSTGRES_USER:-mdn_agents}:${MDN_AGENTS_POSTGRES_PASSWORD:?MDN_AGENTS_POSTGRES_PASSWORD must be set}@postgres:5432/${MDN_AGENTS_POSTGRES_DB:-mdn_agents}
+      MDN_AGENTS_EXECUTION_WORKER: queue
+      MDN_AGENTS_WORKER_TOKEN: ${MDN_AGENTS_WORKER_TOKEN:?MDN_AGENTS_WORKER_TOKEN must be set}
+      MDN_AGENTS_WORKER_SUBJECT: ${MDN_AGENTS_WORKER_SUBJECT:-mdn-agents-tokyo-worker}
+      MDN_AGENTS_TENANT_ROUTING_MODE: single_runtime_tenant
+      MDN_AGENTS_SERVICE_NAME: mdn-agents-worker
+      MDN_AGENTS_ALLOW_HOST_SHELL_EXEC: "false"
+      MDN_AGENTS_PROVIDER_BASE_URL: ${MDN_AGENTS_PROVIDER_BASE_URL:-}
+      MDN_AGENTS_PROVIDER_API_KEY: ${MDN_AGENTS_PROVIDER_API_KEY:-}
+      MDN_AGENTS_PROVIDER_MODEL: ${MDN_AGENTS_PROVIDER_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      WORKER_ID: mdn-agents-tokyo-worker-1
+      POLL_INTERVAL_SECONDS: "2"
+      MAX_JOBS: "0"
+      MDN_AGENTS_WORKER_LEASE_SECONDS: "600"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - workspace-data:/var/lib/mdn-agents/workspaces
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  workspace-data:
