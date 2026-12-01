@@ -188,7 +188,7 @@ load_env_file() {
       value=\"\${value:1:\${#value}-2}\"
     fi
     export \"\$name=\$value\"
-    if [[ \"\$name\" == MANDOFORGE_* ]]; then
+    if [[ \"\$name\" == MANDOFORGE_* && \"\$name\" != MANDOFORGE_IMAGE ]]; then
       local migrated_name=\"MDN_AGENTS_\${name#MANDOFORGE_}\"
       if [[ -z \"\${!migrated_name:-}\" ]]; then
         export \"\$migrated_name=\$value\"
@@ -401,6 +401,9 @@ unset_env DEEPSEEK_API_KEY
 unset_env MDN_AGENTS_PROVIDER_BASE_URL
 unset_env MDN_AGENTS_PROVIDER_API_KEY
 unset_env MDN_AGENTS_PROVIDER_MODEL
+unset_env MANDOFORGE_PROVIDER_BASE_URL
+unset_env MANDOFORGE_PROVIDER_API_KEY
+unset_env MANDOFORGE_PROVIDER_MODEL
 ensure_env MDN_AGENTS_APPROVAL_WEBHOOK_URL http://host.docker.internal:$APPROVAL_NOTIFICATION_CONTROLLER_PORT/approval/webhook
 ensure_env MDN_AGENTS_APPROVAL_NOTIFICATION_DEPLOYMENT_CONTROLLER_REQUIRED true
 ensure_env MDN_AGENTS_APPROVAL_NOTIFICATION_DEPLOYMENT_CONTROLLER_URL http://host.docker.internal:$APPROVAL_NOTIFICATION_CONTROLLER_PORT/approval-notification/deployment/validate

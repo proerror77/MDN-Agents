@@ -96,9 +96,9 @@ jobs:
             ~/.cargo/bin/trunk
             target
             web-ui/target
-          key: deploy-yew-${{ runner.os }}-${{ hashFiles('web-ui/Cargo.toml') }}
+          key: deploy-yew-mdn-agents-${{ runner.os }}-${{ hashFiles('web-ui/Cargo.toml') }}
           restore-keys: |
-            deploy-yew-${{ runner.os }}-
+            deploy-yew-mdn-agents-${{ runner.os }}-
       - name: Install Trunk
         if: inputs.runtime_only != 'true'
         run: |

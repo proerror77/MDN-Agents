@@ -34,9 +34,9 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/bin/trunk
             web-ui/target
-          key: static-yew-${{ runner.os }}-${{ hashFiles('web-ui/Cargo.lock') }}
+          key: static-yew-mdn-agents-${{ runner.os }}-${{ hashFiles('web-ui/Cargo.lock') }}
           restore-keys: |
-            static-yew-${{ runner.os }}-
+            static-yew-mdn-agents-${{ runner.os }}-
       - name: Install kubectl
         run: |
           KUBECTL_VERSION="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
@@ -93,10 +93,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/Cargo.toml') }}
+          key: cargo-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-${{ runner.os }}-
+            cargo-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-mdn-agents-${{ runner.os }}-
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
@@ -176,11 +176,11 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/mdn-agents-api/Cargo.toml') }}
+          key: cargo-pg-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/mdn-agents-api/Cargo.toml') }}
           restore-keys: |
-            cargo-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-pg-${{ runner.os }}-
+            cargo-pg-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-pg-mdn-agents-${{ runner.os }}-
       - run: cargo fetch --locked
       - name: Run live Postgres integration suite
         env:

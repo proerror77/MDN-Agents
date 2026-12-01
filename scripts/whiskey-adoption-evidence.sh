@@ -68,6 +68,12 @@ load_env_file() {
       value=\"\${value:1:\${#value}-2}\"
     fi
     export \"\$name=\$value\"
+    if [[ \"\$name\" == MANDOFORGE_* && \"\$name\" != MANDOFORGE_IMAGE ]]; then
+      local migrated_name=\"MDN_AGENTS_\${name#MANDOFORGE_}\"
+      if [[ -z \"\${!migrated_name:-}\" ]]; then
+        export \"\$migrated_name=\$value\"
+      fi
+    fi
   done <\"\$env_file\"
 }
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REMOTE_HOST="${WHISKEY_REMOTE_HOST:-wishky-2-1}"
-REMOTE_ROOT="${WHISKEY_REMOTE_ROOT:-/opt/mdn-agents-adoption}"
+REMOTE_ROOT="${WHISKEY_REMOTE_ROOT:-/opt/mandoforge-adoption}"
 NAMESPACE="${WHISKEY_REMOTE_COMPUTER_NAMESPACE:-agent-os}"
 OUTPUT_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mdn-agents/remote-adoption/whiskey}"
 OUTPUT_MODE="text"
@@ -60,7 +60,7 @@ k3s_verify_json="$(printf '%s\n' "$k3s_verify_output" | sed -n 's/^json=//p' | t
 remote_payload="$(ssh "$REMOTE_HOST" "REMOTE_ROOT='$REMOTE_ROOT' NAMESPACE='$NAMESPACE' bash -s" <<'REMOTE'
 set -euo pipefail
 
-remote_root="${REMOTE_ROOT:-/opt/mdn-agents-adoption}"
+remote_root="${REMOTE_ROOT:-/opt/mandoforge-adoption}"
 namespace="${NAMESPACE:-agent-os}"
 remote_env="$remote_root/whiskey.env"
 
@@ -78,12 +78,18 @@ read_env() {
 
 api_port="$(read_env MDN_AGENTS_API_HOST_PORT)"
 if [[ -z "$api_port" ]]; then
+  api_port="$(read_env MANDOFORGE_API_HOST_PORT)"
+fi
+if [[ -z "$api_port" ]]; then
   api_port="18787"
 fi
 
 api_token="$(read_env MDN_AGENTS_DEV_ADMIN_TOKEN)"
 if [[ -z "$api_token" ]]; then
-  api_token="$(docker inspect mdn-agents-adoption-api-1 --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^MDN_AGENTS_DEV_ADMIN_TOKEN=//p' | head -n 1 || true)"
+  api_token="$(read_env MANDOFORGE_DEV_ADMIN_TOKEN)"
+fi
+if [[ -z "$api_token" ]]; then
+  api_token="$(docker inspect mandoforge-adoption-api-1 --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^MDN_AGENTS_DEV_ADMIN_TOKEN=//p' | head -n 1 || true)"
 fi
 [[ -n "$api_token" ]] || { echo "MDN_AGENTS_DEV_ADMIN_TOKEN is required for state-provider readiness" >&2; exit 1; }
 auth_headers=(-H "authorization: Bearer $api_token")

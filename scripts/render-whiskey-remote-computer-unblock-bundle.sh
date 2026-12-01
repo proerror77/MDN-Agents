@@ -48,7 +48,7 @@ checklist_txt="$OUTPUT_DIR/remote-computer-unblock-checklist.txt"
   echo
   echo "apply_sequence:"
   echo "- review rendered files"
-  echo "- copy rendered runtime env lines into /opt/mdn-agents-adoption/whiskey.env on Whiskey"
+  echo "- copy rendered runtime env lines into /opt/mandoforge-adoption/whiskey.env on Whiskey"
   echo "- apply rendered JuiceFS Secret/PV manifest to the cluster"
   echo "- apply deploy/k8s/remote-computer-state-juicefs-pvc-patch.yaml through the pilot kustomization or equivalent patch path"
   echo "- rerun scripts/whiskey-remote-computer-k3s-cluster-stage.sh --apply-manifests --run-evidence"

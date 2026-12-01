@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REMOTE_HOST="${WHISKEY_REMOTE_HOST:-wishky-2-1}"
-REMOTE_ROOT="${WHISKEY_REMOTE_ROOT:-/opt/mdn-agents-adoption}"
+REMOTE_ROOT="${WHISKEY_REMOTE_ROOT:-/opt/mandoforge-adoption}"
 LOCAL_DEPLOY_DIR="${WHISKEY_REMOTE_COMPUTER_DEPLOY_DIR:-deploy}"
 REMOTE_DEPLOY_DIR="$REMOTE_ROOT/deploy"
 LOCAL_SYNC_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mdn-agents/remote-adoption/whiskey}"
