@@ -7,15 +7,18 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState, EvalEvolveProposal, McpServerRecord, Principal, SemanticObject,
+    Agent, AppError, AppState, AuthorizationRequest, CreateEvalRun, EvalCase, EvalDataset,
+    EvalEvolveProposal, EvalRun, McpServerRecord, Permission, Principal, SemanticObject,
     SemanticSource, WorkflowRun, build_eval_drift_decision, build_eval_threshold_gate_decision,
-    eval_run_detail_f64, eval_run_detail_i64, find_project_by_scope_label,
-    find_team_by_scope_label,
+    enforce_resource_scope, eval_run_detail_f64, eval_run_detail_i64, find_project_by_scope_label,
+    find_team_by_scope_label, forge_agent_rid, forge_agent_version_rid, forge_eval_dataset_rid,
+    forge_eval_run_rid, forge_mcp_server_rid, forge_policy_revision_rid,
+    foundry_candidate_bundle_rid, foundry_id_rid, foundry_property_rid, foundry_scoped_rid,
     mcp_gateway::{
         StreamableHttpMcpServerConfig, StreamableHttpMcpSession, StreamableHttpMcpTraceContext,
         call_streamable_http_mcp_tool, is_streamable_http_transport,
     },
-    new_audit_log, resolve_mcp_runtime_secrets,
+    new_audit_log, parse_mdn_rid, resolve_mcp_runtime_secrets,
     secrets::SecretValue,
     store_semantic_kernel::{
         FoundrySyncObjectUpsert, FoundrySyncPersistenceInput, normalize_semantic_object_type,
@@ -24,6 +27,10 @@ use crate::{
 
 pub(crate) const FOUNDRY_TOOL_RECORD_TRACE_CORRELATION: &str = "ontology_record_trace_correlation";
 pub(crate) const FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION: &str = "ontology_record_bundle_evaluation";
+pub(crate) const FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT: &str = "ontology_analyze_change_impact";
+pub(crate) const FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE: &str = "ontology_create_candidate_bundle";
+pub(crate) const FOUNDRY_TOOL_LIST_RESOURCES: &str = "ontology_list_resources";
+pub(crate) const FOUNDRY_TOOL_COMPARE_SAMPLE_BUILDS: &str = "ontology_compare_sample_builds";
 pub(crate) const FOUNDRY_TOOL_QUERY_ONTOLOGY: &str = "query_ontology";
 pub(crate) const FOUNDRY_EVALUATOR_KIND_AGENT_EVAL: &str = "agent_eval";
 pub(crate) const FOUNDRY_PROJECTION_KIND: &str = "mdn_foundry_streamable_http";
@@ -1636,5 +1643,1719 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         next_cursor,
         objects: outcome.objects,
         synced_at,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct FoundryImpactPropertyChange {
+    pub(crate) object_type: String,
+    pub(crate) property: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct FoundryImpactQueryInput {
+    pub(crate) mcp_server_id: Uuid,
+    #[serde(default)]
+    pub(crate) changed_properties: Vec<FoundryImpactPropertyChange>,
+    #[serde(default)]
+    pub(crate) source_fields: Vec<String>,
+    #[serde(default)]
+    pub(crate) pipeline_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) changed_interfaces: Vec<String>,
+    #[serde(default)]
+    pub(crate) changed_functions: Vec<String>,
+    #[serde(default)]
+    pub(crate) changed_actions: Vec<String>,
+    #[serde(default)]
+    pub(crate) changed_compute_endpoints: Vec<Uuid>,
+    #[serde(default)]
+    pub(crate) ontology_release: Option<String>,
+    #[serde(default)]
+    pub(crate) target_agent_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub(crate) dataset_ids: Option<Vec<Uuid>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryImpactMatchedTarget {
+    pub(crate) agent_id: Uuid,
+    pub(crate) agent_name: String,
+    pub(crate) agent_rid: String,
+    pub(crate) dataset_id: Uuid,
+    pub(crate) dataset_name: String,
+    pub(crate) dataset_rid: String,
+    pub(crate) baseline_eval_run_id: Option<Uuid>,
+    pub(crate) baseline_eval_run_rid: Option<String>,
+    pub(crate) matched_rids: Vec<String>,
+    pub(crate) matched_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryImpactEvolvePlan {
+    pub(crate) mcp_server_id: Uuid,
+    pub(crate) mcp_server_name: String,
+    pub(crate) mcp_server_rid: String,
+    pub(crate) tool_name: String,
+    pub(crate) pinned_ontology: Option<String>,
+    pub(crate) pinned_organization_id: Option<String>,
+    pub(crate) ontology: Option<String>,
+    pub(crate) ontology_release: Option<String>,
+    pub(crate) impact_digest: String,
+    pub(crate) affected_rids: Vec<String>,
+    pub(crate) impact_report: Value,
+    pub(crate) matched_targets: Vec<FoundryImpactMatchedTarget>,
+    pub(crate) generated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RunFoundryImpactEvolveRequest {
+    #[serde(flatten)]
+    pub(crate) query: FoundryImpactQueryInput,
+    #[serde(default)]
+    pub(crate) min_score: Option<f64>,
+    #[serde(default)]
+    pub(crate) bundle_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) policy: Option<String>,
+    #[serde(default)]
+    pub(crate) record_bundle_evaluation: Option<bool>,
+    #[serde(default)]
+    pub(crate) require_matched_targets: Option<bool>,
+    #[serde(default)]
+    pub(crate) expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryImpactTargetExecution {
+    pub(crate) agent_id: Uuid,
+    pub(crate) agent_rid: String,
+    pub(crate) dataset_id: Uuid,
+    pub(crate) dataset_rid: String,
+    pub(crate) baseline_eval_run_id: Option<Uuid>,
+    pub(crate) candidate_eval_run_id: Uuid,
+    pub(crate) candidate_eval_run_rid: String,
+    pub(crate) status: String,
+    pub(crate) score: Option<f64>,
+    pub(crate) passed: bool,
+    pub(crate) checks: Vec<FoundryBundleEvaluationCheck>,
+    pub(crate) matched_rids: Vec<String>,
+    pub(crate) matched_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryImpactEvolveResult {
+    pub(crate) plan: FoundryImpactEvolvePlan,
+    pub(crate) min_score: f64,
+    pub(crate) overall_passed: bool,
+    pub(crate) eval_suite_digest: String,
+    pub(crate) executions: Vec<FoundryImpactTargetExecution>,
+    pub(crate) bundle_evaluation_recorded: bool,
+    pub(crate) bundle_digest: Option<String>,
+    pub(crate) policy: Option<String>,
+    pub(crate) foundry_bundle_response: Option<Value>,
+    pub(crate) executed_at: DateTime<Utc>,
+}
+
+struct ParsedFoundryImpactSignals {
+    ontology: Option<String>,
+    ontology_release: Option<String>,
+    impact_digest: String,
+    affected_rids: BTreeSet<String>,
+    affected_object_types: BTreeSet<String>,
+    affected_interfaces: BTreeSet<String>,
+    affected_functions: BTreeSet<String>,
+    affected_actions: BTreeSet<String>,
+    affected_agent_profiles: BTreeSet<String>,
+    affected_data_sources: BTreeSet<String>,
+}
+
+fn collect_string_array(obj: &Map<String, Value>, key: &str) -> BTreeSet<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_foundry_impact_signals(
+    report: &Value,
+    pinned_ontology: Option<&str>,
+) -> Result<ParsedFoundryImpactSignals, AppError> {
+    let Some(obj) = report.as_object() else {
+        return Err(AppError::bad_gateway(
+            "MDN Foundry ontology_analyze_change_impact returned a non-object response",
+        ));
+    };
+    let ontology = obj
+        .get("ontology")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| pinned_ontology.map(ToString::to_string));
+    let ontology_release = obj
+        .get("ontologyRelease")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let affected_object_types = collect_string_array(obj, "affectedObjectTypes");
+    let affected_interfaces = collect_string_array(obj, "affectedInterfaces");
+    let affected_functions = collect_string_array(obj, "affectedFunctions");
+    let affected_actions = collect_string_array(obj, "affectedActions");
+    let affected_agent_profiles = collect_string_array(obj, "affectedAgentProfiles");
+    let affected_data_sources = collect_string_array(obj, "affectedDataSources");
+    let affected_processes = collect_string_array(obj, "affectedProcesses");
+    let affected_decision_policies = collect_string_array(obj, "affectedDecisionPolicies");
+    let affected_pipeline_ids = collect_string_array(obj, "affectedPipelineIds");
+    let affected_compute_endpoint_ids = collect_string_array(obj, "affectedComputeEndpointIds");
+
+    let mut affected_rids = BTreeSet::new();
+    for rid in collect_string_array(obj, "affectedRids") {
+        if let Some(parsed) = parse_mdn_rid(&rid) {
+            affected_rids.insert(parsed.rid);
+        }
+    }
+
+    // Backfill canonical RIDs if connecting to an earlier Foundry 0.10/0.11 gateway
+    if let Some(ont) = ontology.as_deref() {
+        for ot in &affected_object_types {
+            if let Some(rid) = foundry_scoped_rid("object-type", ont, ot) {
+                affected_rids.insert(rid);
+            }
+        }
+        for iface in &affected_interfaces {
+            if let Some(rid) = foundry_scoped_rid("interface", ont, iface) {
+                affected_rids.insert(rid);
+            }
+        }
+        for fn_name in &affected_functions {
+            if let Some(rid) = foundry_scoped_rid("function", ont, fn_name) {
+                affected_rids.insert(rid);
+            }
+        }
+        for act in &affected_actions {
+            if let Some(rid) = foundry_scoped_rid("action", ont, act) {
+                affected_rids.insert(rid);
+            }
+        }
+        for prof in &affected_agent_profiles {
+            if let Some(rid) = foundry_scoped_rid("agent-profile", ont, prof) {
+                affected_rids.insert(rid);
+            }
+        }
+        for ds in &affected_data_sources {
+            if let Some(rid) = foundry_scoped_rid("data-source", ont, ds) {
+                affected_rids.insert(rid);
+            }
+        }
+        for proc in &affected_processes {
+            if let Some(rid) = foundry_scoped_rid("process", ont, proc) {
+                affected_rids.insert(rid);
+            }
+        }
+        for dp in &affected_decision_policies {
+            if let Some(rid) = foundry_scoped_rid("decision-policy", ont, dp) {
+                affected_rids.insert(rid);
+            }
+        }
+        if let Some(props) = obj.get("affectedProperties").and_then(Value::as_array) {
+            for prop in props {
+                if let (Some(ot), Some(name)) = (
+                    prop.get("objectType").and_then(Value::as_str),
+                    prop.get("property").and_then(Value::as_str),
+                ) && let Some(rid) = foundry_property_rid("property", ont, ot, name)
+                {
+                    affected_rids.insert(rid);
+                }
+            }
+        }
+    }
+    for pid in &affected_pipeline_ids {
+        if let Some(rid) = foundry_id_rid("pipeline", pid) {
+            affected_rids.insert(rid);
+        }
+    }
+    for cid in &affected_compute_endpoint_ids {
+        if let Some(rid) = foundry_id_rid("compute-endpoint", cid) {
+            affected_rids.insert(rid);
+        }
+    }
+    if let Some(rules) = obj.get("affectedAutomationRules").and_then(Value::as_array) {
+        for rule in rules {
+            if let Some(rule_id) = rule.get("id").and_then(Value::as_str)
+                && let Some(rid) = foundry_id_rid("automation-rule", rule_id)
+            {
+                affected_rids.insert(rid);
+            }
+        }
+    }
+
+    let impact_digest = obj
+        .get("impactDigest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| {
+            let digest_bytes = Sha256::digest(
+                json!({
+                    "ontology": ontology,
+                    "ontology_release": ontology_release,
+                    "affected_rids": affected_rids,
+                    "affected_object_types": affected_object_types,
+                    "affected_interfaces": affected_interfaces,
+                    "affected_functions": affected_functions,
+                    "affected_actions": affected_actions,
+                    "affected_agent_profiles": affected_agent_profiles,
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            digest_bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
+
+    Ok(ParsedFoundryImpactSignals {
+        ontology,
+        ontology_release,
+        impact_digest,
+        affected_rids,
+        affected_object_types,
+        affected_interfaces,
+        affected_functions,
+        affected_actions,
+        affected_agent_profiles,
+        affected_data_sources,
+    })
+}
+
+fn collect_json_strings(value: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 8 || out.len() >= 1024 {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 320 {
+                out.push(trimmed.to_string());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                collect_json_strings(val, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn match_strings_against_impact(
+    source_label: &str,
+    tokens: &[String],
+    signals: &ParsedFoundryImpactSignals,
+    matched_rids: &mut BTreeSet<String>,
+    matched_reasons: &mut BTreeSet<String>,
+) {
+    let ont = signals.ontology.as_deref();
+    for token in tokens {
+        if signals.affected_rids.contains(token) {
+            matched_rids.insert(token.clone());
+            matched_reasons.insert(format!("{source_label}:rid:{token}"));
+            continue;
+        }
+        if signals.affected_actions.contains(token) {
+            if let Some(o) = ont
+                && let Some(rid) = foundry_scoped_rid("action", o, token)
+            {
+                matched_rids.insert(rid);
+            }
+            matched_reasons.insert(format!("{source_label}:action:{token}"));
+        }
+        if signals.affected_functions.contains(token) {
+            if let Some(o) = ont
+                && let Some(rid) = foundry_scoped_rid("function", o, token)
+            {
+                matched_rids.insert(rid);
+            }
+            matched_reasons.insert(format!("{source_label}:function:{token}"));
+        }
+        if signals.affected_object_types.contains(token) {
+            if let Some(o) = ont
+                && let Some(rid) = foundry_scoped_rid("object-type", o, token)
+            {
+                matched_rids.insert(rid);
+            }
+            matched_reasons.insert(format!("{source_label}:object_type:{token}"));
+        }
+        if signals.affected_interfaces.contains(token) {
+            if let Some(o) = ont
+                && let Some(rid) = foundry_scoped_rid("interface", o, token)
+            {
+                matched_rids.insert(rid);
+            }
+            matched_reasons.insert(format!("{source_label}:interface:{token}"));
+        }
+        if signals.affected_agent_profiles.contains(token) {
+            if let Some(o) = ont
+                && let Some(rid) = foundry_scoped_rid("agent-profile", o, token)
+            {
+                matched_rids.insert(rid);
+            }
+            matched_reasons.insert(format!("{source_label}:agent_profile:{token}"));
+        }
+        if signals.affected_data_sources.contains(token) {
+            if let Some(o) = ont
+                && let Some(rid) = foundry_scoped_rid("data-source", o, token)
+            {
+                matched_rids.insert(rid);
+            }
+            matched_reasons.insert(format!("{source_label}:data_source:{token}"));
+        }
+    }
+}
+
+fn match_agent_against_impact(
+    agent: &Agent,
+    signals: &ParsedFoundryImpactSignals,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut matched_rids = BTreeSet::new();
+    let mut matched_reasons = BTreeSet::new();
+    let mut scope_tokens = Vec::new();
+    collect_json_strings(&agent.semantic_scopes, &mut scope_tokens, 0);
+    match_strings_against_impact(
+        "agent.semantic_scopes",
+        &scope_tokens,
+        signals,
+        &mut matched_rids,
+        &mut matched_reasons,
+    );
+    match_strings_against_impact(
+        "agent.tools",
+        &agent.tools,
+        signals,
+        &mut matched_rids,
+        &mut matched_reasons,
+    );
+    match_strings_against_impact(
+        "agent.workflow_pack_ids",
+        &agent.workflow_pack_ids,
+        signals,
+        &mut matched_rids,
+        &mut matched_reasons,
+    );
+    (matched_rids, matched_reasons)
+}
+
+fn match_cases_against_impact(
+    cases: &[EvalCase],
+    signals: &ParsedFoundryImpactSignals,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut matched_rids = BTreeSet::new();
+    let mut matched_reasons = BTreeSet::new();
+    for case in cases {
+        let mut tokens = Vec::new();
+        collect_json_strings(&case.input, &mut tokens, 0);
+        collect_json_strings(&case.grading_policy, &mut tokens, 0);
+        match_strings_against_impact(
+            "eval_case",
+            &tokens,
+            signals,
+            &mut matched_rids,
+            &mut matched_reasons,
+        );
+    }
+    (matched_rids, matched_reasons)
+}
+
+pub(crate) async fn plan_foundry_impact_evolve(
+    state: &AppState,
+    principal: &Principal,
+    server: &McpServerRecord,
+    input: &FoundryImpactQueryInput,
+) -> Result<FoundryImpactEvolvePlan, AppError> {
+    if input.changed_properties.is_empty()
+        && input.source_fields.is_empty()
+        && input.pipeline_id.is_none()
+        && input.changed_interfaces.is_empty()
+        && input.changed_functions.is_empty()
+        && input.changed_actions.is_empty()
+        && input.changed_compute_endpoints.is_empty()
+    {
+        return Err(AppError::bad_request(
+            "Foundry impact analysis requires at least one of changed_properties, source_fields, pipeline_id, changed_interfaces, changed_functions, changed_actions, or changed_compute_endpoints",
+        ));
+    }
+
+    let server_cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT)?;
+    let pinned_ontology = server_cfg.pinned_ontology.clone();
+    let pinned_organization_id = server_cfg.pinned_organization_id.clone();
+
+    // Pre-validate explicit target_agent_ids (existence, team alignment, and authorization) BEFORE any outbound Foundry call.
+    let all_agents = state.list_agents().await?;
+    let explicit_agents: Option<HashSet<Uuid>> = input
+        .target_agent_ids
+        .as_ref()
+        .map(|ids| ids.iter().copied().collect());
+    let mut candidate_agents = Vec::new();
+    if let Some(ref explicit) = explicit_agents {
+        for &agent_id in explicit {
+            let req = AuthorizationRequest {
+                tenant_id: state.current_tenant_id(),
+                permission: Permission::Admin,
+                resource_type: "agent".to_string(),
+                resource_id: Some(agent_id),
+            };
+            state.authorizer.authorize(principal, &req).await?;
+            enforce_resource_scope(state, principal, &req).await?;
+            let agent = all_agents
+                .iter()
+                .find(|a| a.id == agent_id)
+                .ok_or_else(|| AppError::not_found(format!("target agent {agent_id} not found")))?;
+            if let Some(agent_team_id) = agent.team_id
+                && agent_team_id != server.team_id
+            {
+                return Err(AppError::forbidden(
+                    "target agent team does not match MCP server team",
+                ));
+            }
+            candidate_agents.push(agent.clone());
+        }
+    } else {
+        for agent in all_agents {
+            let team_ok = agent.team_id.is_none() || agent.team_id == Some(server.team_id);
+            if !team_ok || !agent.mcp_server_ids.contains(&server.id) {
+                continue;
+            }
+            let req = AuthorizationRequest {
+                tenant_id: state.current_tenant_id(),
+                permission: Permission::Admin,
+                resource_type: "agent".to_string(),
+                resource_id: Some(agent.id),
+            };
+            if state.authorizer.authorize(principal, &req).await.is_ok()
+                && enforce_resource_scope(state, principal, &req).await.is_ok()
+            {
+                candidate_agents.push(agent);
+            }
+        }
+    }
+    candidate_agents.sort_by_key(|a| a.id);
+
+    let mut payload = Map::new();
+    if !input.changed_properties.is_empty() {
+        let mut props = Vec::with_capacity(input.changed_properties.len());
+        for p in &input.changed_properties {
+            props.push(json!({
+                "objectType": validate_foundry_bounded_text(&p.object_type, "changed_properties.object_type", 120)?,
+                "property": validate_foundry_bounded_text(&p.property, "changed_properties.property", 120)?,
+            }));
+        }
+        payload.insert("changedProperties".to_string(), Value::Array(props));
+    }
+    if !input.source_fields.is_empty() {
+        let mut fields = Vec::with_capacity(input.source_fields.len());
+        for f in &input.source_fields {
+            fields.push(json!(validate_foundry_bounded_text(
+                f,
+                "source_fields",
+                256
+            )?));
+        }
+        payload.insert("sourceFields".to_string(), Value::Array(fields));
+    }
+    if let Some(pid) = input.pipeline_id {
+        payload.insert("pipelineId".to_string(), json!(pid.to_string()));
+    }
+    if !input.changed_interfaces.is_empty() {
+        let mut items = Vec::with_capacity(input.changed_interfaces.len());
+        for name in &input.changed_interfaces {
+            items.push(json!(validate_foundry_bounded_text(
+                name,
+                "changed_interfaces",
+                120
+            )?));
+        }
+        payload.insert("changedInterfaces".to_string(), Value::Array(items));
+    }
+    if !input.changed_functions.is_empty() {
+        let mut items = Vec::with_capacity(input.changed_functions.len());
+        for name in &input.changed_functions {
+            items.push(json!(validate_foundry_bounded_text(
+                name,
+                "changed_functions",
+                120
+            )?));
+        }
+        payload.insert("changedFunctions".to_string(), Value::Array(items));
+    }
+    if !input.changed_actions.is_empty() {
+        let mut items = Vec::with_capacity(input.changed_actions.len());
+        for name in &input.changed_actions {
+            items.push(json!(validate_foundry_bounded_text(
+                name,
+                "changed_actions",
+                120
+            )?));
+        }
+        payload.insert("changedActions".to_string(), Value::Array(items));
+    }
+    if !input.changed_compute_endpoints.is_empty() {
+        let items: Vec<Value> = input
+            .changed_compute_endpoints
+            .iter()
+            .map(|id| json!(id.to_string()))
+            .collect();
+        payload.insert("changedComputeEndpoints".to_string(), Value::Array(items));
+    }
+    if let Some(rel) = input.ontology_release.as_deref() {
+        payload.insert(
+            "ontologyRelease".to_string(),
+            json!(validate_foundry_bounded_text(
+                rel,
+                "ontology_release",
+                MAX_FOUNDRY_NAME_LEN
+            )?),
+        );
+    }
+
+    let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+    let bearer_token = secrets
+        .bearer_token
+        .as_ref()
+        .map(SecretValue::expose_for_provider_use);
+    let trace = StreamableHttpMcpTraceContext {
+        tenant_id: Some(state.current_tenant_id()),
+        session_id: None,
+        tool_call_id: None,
+    };
+    let response = call_streamable_http_mcp_tool(
+        server_cfg,
+        FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT,
+        &Value::Object(payload),
+        bearer_token,
+        &trace,
+    )
+    .await?;
+
+    let signals = extract_foundry_impact_signals(&response.result, pinned_ontology.as_deref())?;
+
+    let dataset_filter: Option<HashSet<Uuid>> = input
+        .dataset_ids
+        .as_ref()
+        .map(|ids| ids.iter().copied().collect());
+    let datasets: Vec<EvalDataset> = state
+        .list_eval_datasets()
+        .await?
+        .into_iter()
+        .filter(|ds| {
+            dataset_filter
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&ds.id))
+        })
+        .collect();
+    let all_runs = state.list_eval_runs(None).await?;
+
+    struct MatchedDatasetCases {
+        dataset: EvalDataset,
+        case_rids: BTreeSet<String>,
+        case_reasons: BTreeSet<String>,
+    }
+
+    let mut dataset_cases: Vec<MatchedDatasetCases> = Vec::with_capacity(datasets.len());
+    for ds in datasets {
+        let cases = state.list_eval_cases(ds.id).await?;
+        if cases.is_empty() {
+            continue;
+        }
+        let (case_rids, case_reasons) = match_cases_against_impact(&cases, &signals);
+        dataset_cases.push(MatchedDatasetCases {
+            dataset: ds,
+            case_rids,
+            case_reasons,
+        });
+    }
+    dataset_cases.sort_by_key(|entry| entry.dataset.id);
+
+    let mut matched_targets = Vec::new();
+    for agent in &candidate_agents {
+        let (agent_rids, agent_reasons) = match_agent_against_impact(agent, &signals);
+        let agent_matched = !agent_reasons.is_empty();
+
+        for MatchedDatasetCases {
+            dataset: ds,
+            case_rids,
+            case_reasons,
+        } in &dataset_cases
+        {
+            let latest_baseline: Option<&EvalRun> = all_runs
+                .iter()
+                .filter(|run| run.dataset_id == ds.id && run.agent_id == agent.id)
+                .max_by_key(|run| run.created_at);
+
+            let has_case_match = !case_reasons.is_empty();
+            // Include (agent, dataset) only when BOTH impact relevance and agent-dataset association hold:
+            // - the agent itself matches affected Foundry resources/RIDs AND (has a baseline on this dataset,
+            //   or the dataset cases also match the impact, or the caller explicitly narrowed dataset_ids), OR
+            // - the dataset cases explicitly reference affected Foundry resources/RIDs AND (this agent already
+            //   owns a baseline run on this dataset or the caller explicitly targeted this agent).
+            let should_include = (agent_matched
+                && (latest_baseline.is_some() || has_case_match || dataset_filter.is_some()))
+                || (has_case_match && (latest_baseline.is_some() || explicit_agents.is_some()));
+            if !should_include {
+                continue;
+            }
+
+            let mut combined_rids = agent_rids.clone();
+            combined_rids.extend(case_rids.iter().cloned());
+            let mut combined_reasons = agent_reasons.clone();
+            combined_reasons.extend(case_reasons.iter().cloned());
+
+            matched_targets.push(FoundryImpactMatchedTarget {
+                agent_id: agent.id,
+                agent_name: agent.name.clone(),
+                agent_rid: forge_agent_rid(agent.id),
+                dataset_id: ds.id,
+                dataset_name: ds.name.clone(),
+                dataset_rid: forge_eval_dataset_rid(ds.id),
+                baseline_eval_run_id: latest_baseline.map(|r| r.id),
+                baseline_eval_run_rid: latest_baseline.map(|r| forge_eval_run_rid(r.id)),
+                matched_rids: combined_rids.into_iter().collect(),
+                matched_reasons: combined_reasons.into_iter().collect(),
+            });
+        }
+    }
+
+    Ok(FoundryImpactEvolvePlan {
+        mcp_server_id: server.id,
+        mcp_server_name: server.name.clone(),
+        mcp_server_rid: forge_mcp_server_rid(server.id),
+        tool_name: FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT.to_string(),
+        pinned_ontology,
+        pinned_organization_id,
+        ontology: signals.ontology,
+        ontology_release: signals.ontology_release,
+        impact_digest: signals.impact_digest,
+        affected_rids: signals.affected_rids.into_iter().collect(),
+        impact_report: response.result,
+        matched_targets,
+        generated_at: Utc::now(),
+    })
+}
+
+pub(crate) async fn execute_foundry_impact_evolve(
+    state: &AppState,
+    principal: &Principal,
+    server: &McpServerRecord,
+    input: RunFoundryImpactEvolveRequest,
+) -> Result<FoundryImpactEvolveResult, AppError> {
+    let plan = plan_foundry_impact_evolve(state, principal, server, &input.query).await?;
+    execute_foundry_impact_evolve_with_plan(state, principal, server, plan, &input, None).await
+}
+
+async fn execute_foundry_impact_evolve_with_plan(
+    state: &AppState,
+    principal: &Principal,
+    server: &McpServerRecord,
+    plan: FoundryImpactEvolvePlan,
+    input: &RunFoundryImpactEvolveRequest,
+    staged_agent_versions: Option<&std::collections::BTreeMap<Uuid, Uuid>>,
+) -> Result<FoundryImpactEvolveResult, AppError> {
+    let min_score = input.min_score.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&min_score) {
+        return Err(AppError::bad_request(
+            "min_score must be between 0.0 and 1.0",
+        ));
+    }
+    if let Some(expires_at) = input.expires_at
+        && expires_at <= Utc::now()
+    {
+        return Err(AppError::bad_request("expires_at must be in the future"));
+    }
+
+    let record_bundle = input.record_bundle_evaluation.unwrap_or(false);
+    // Fail-closed: recording a Foundry bundle attestation ALWAYS requires >=1 matched target
+    // (never allows attesting empty coverage with checks=[]).
+    let require_matched = record_bundle || input.require_matched_targets.unwrap_or(false);
+
+    let (bundle_digest, policy, bundle_server_cfg) = if record_bundle {
+        let raw_digest = input.bundle_digest.as_deref().ok_or_else(|| {
+            AppError::bad_request("bundle_digest is required when record_bundle_evaluation is true")
+        })?;
+        let raw_policy = input.policy.as_deref().ok_or_else(|| {
+            AppError::bad_request("policy is required when record_bundle_evaluation is true")
+        })?;
+        let digest_clean =
+            validate_foundry_bounded_text(raw_digest, "bundle_digest", MAX_FOUNDRY_NAME_LEN)?;
+        let policy_clean = validate_foundry_policy_name(raw_policy)?;
+        let cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION)?;
+        (Some(digest_clean), Some(policy_clean), Some(cfg))
+    } else {
+        (None, None, None)
+    };
+
+    if require_matched && plan.matched_targets.is_empty() {
+        return Err(AppError::conflict(
+            "no MandoForge agent eval targets matched the Foundry change impact; refusing to attest empty coverage",
+        ));
+    }
+    const MAX_FOUNDRY_IMPACT_TARGETS: usize = 50;
+    if plan.matched_targets.len() > MAX_FOUNDRY_IMPACT_TARGETS {
+        return Err(AppError::bad_request(format!(
+            "impact matched {} targets, exceeding max {MAX_FOUNDRY_IMPACT_TARGETS}; narrow with target_agent_ids or dataset_ids",
+            plan.matched_targets.len()
+        )));
+    }
+
+    // Fail-closed: authorize every matched agent before running any eval or posting bundle attestations.
+    let mut authorized_agents = HashSet::new();
+    for target in &plan.matched_targets {
+        if authorized_agents.insert(target.agent_id) {
+            let req = AuthorizationRequest {
+                tenant_id: state.current_tenant_id(),
+                permission: Permission::Admin,
+                resource_type: "agent".to_string(),
+                resource_id: Some(target.agent_id),
+            };
+            state.authorizer.authorize(principal, &req).await?;
+            enforce_resource_scope(state, principal, &req).await?;
+        }
+    }
+
+    let mut executions = Vec::with_capacity(plan.matched_targets.len());
+    let mut aggregate_checks = Vec::new();
+    let short_impact = &plan.impact_digest[..plan.impact_digest.len().min(12)];
+
+    for target in &plan.matched_targets {
+        let baseline = match target.baseline_eval_run_id {
+            Some(bid) => Some(state.get_eval_run(bid).await?),
+            None => None,
+        };
+        let pinned_version_id =
+            staged_agent_versions.and_then(|versions| versions.get(&target.agent_id).copied());
+        let candidate = state
+            .create_eval_run(
+                target.dataset_id,
+                CreateEvalRun {
+                    agent_id: target.agent_id,
+                    agent_version_id: pinned_version_id,
+                    label: Some(format!("foundry-impact:{short_impact}")),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let gate = build_eval_threshold_gate_decision(&candidate, min_score);
+        let drift = build_eval_drift_decision(&candidate, baseline.as_ref());
+        let candidate_completed = candidate.status == "completed";
+        let threshold_passed = gate.failure_reasons.is_empty() && candidate_completed;
+        let drift_passed = drift.status != "regressed";
+        let candidate_case_count = eval_run_detail_i64(&candidate, "case_count");
+        let baseline_case_count = baseline
+            .as_ref()
+            .map(|b| eval_run_detail_i64(b, "case_count"))
+            .unwrap_or(0);
+        let coverage_passed =
+            candidate_case_count >= baseline_case_count && candidate_case_count > 0;
+        let candidate_safety = eval_run_detail_f64(&candidate, "safety_compliance_rate", 1.0);
+        let baseline_safety = baseline
+            .as_ref()
+            .map(|b| eval_run_detail_f64(b, "safety_compliance_rate", 1.0))
+            .unwrap_or(1.0);
+        let safety_passed = candidate_safety + 1e-9 >= baseline_safety;
+        let target_passed = threshold_passed && drift_passed && coverage_passed && safety_passed;
+
+        let target_key = format!("{}:{}", target.agent_id, target.dataset_id);
+        let checks = vec![
+            FoundryBundleEvaluationCheck {
+                name: format!("impact_{target_key}_threshold"),
+                passed: threshold_passed,
+                detail: Some(truncate_clean_text(
+                    &if threshold_passed {
+                        format!(
+                            "agent={} dataset={} status=completed score={:.4} >= {:.4}",
+                            target.agent_name,
+                            target.dataset_name,
+                            candidate.score.unwrap_or(0.0),
+                            min_score
+                        )
+                    } else if !candidate_completed {
+                        format!("candidate eval status is '{}'", candidate.status)
+                    } else {
+                        gate.failure_reasons.join("; ")
+                    },
+                    MAX_FOUNDRY_CHECK_DETAIL_LEN,
+                )),
+            },
+            FoundryBundleEvaluationCheck {
+                name: format!("impact_{target_key}_drift_safety_coverage"),
+                passed: drift_passed && safety_passed && coverage_passed,
+                detail: Some(truncate_clean_text(
+                    &format!(
+                        "drift={} safety={:.4}/{:.4} cases={}/{}",
+                        drift.status,
+                        candidate_safety,
+                        baseline_safety,
+                        candidate_case_count,
+                        baseline_case_count
+                    ),
+                    MAX_FOUNDRY_CHECK_DETAIL_LEN,
+                )),
+            },
+        ];
+        aggregate_checks.extend(checks.clone());
+
+        executions.push(FoundryImpactTargetExecution {
+            agent_id: target.agent_id,
+            agent_rid: target.agent_rid.clone(),
+            dataset_id: target.dataset_id,
+            dataset_rid: target.dataset_rid.clone(),
+            baseline_eval_run_id: target.baseline_eval_run_id,
+            candidate_eval_run_id: candidate.id,
+            candidate_eval_run_rid: forge_eval_run_rid(candidate.id),
+            status: candidate.status,
+            score: candidate.score,
+            passed: target_passed,
+            checks,
+            matched_rids: target.matched_rids.clone(),
+            matched_reasons: target.matched_reasons.clone(),
+        });
+    }
+
+    let overall_passed = if executions.is_empty() {
+        !require_matched && !record_bundle
+    } else {
+        executions.iter().all(|e| e.passed)
+    };
+
+    let suite_digest_input = json!({
+        "impact_digest": plan.impact_digest,
+        "affected_rids": plan.affected_rids,
+        "executions": executions.iter().map(|e| json!({
+            "agent_rid": e.agent_rid,
+            "dataset_rid": e.dataset_rid,
+            "candidate_eval_run_rid": e.candidate_eval_run_rid,
+            "passed": e.passed,
+        })).collect::<Vec<_>>(),
+    });
+    let eval_suite_digest: String = Sha256::digest(suite_digest_input.to_string().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let mut foundry_bundle_response = None;
+    let mut bundle_evaluation_recorded = false;
+
+    if let (Some(bd), Some(pol), Some(cfg)) =
+        (bundle_digest.as_ref(), policy.as_ref(), bundle_server_cfg)
+    {
+        let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+        let bearer_token = secrets
+            .bearer_token
+            .as_ref()
+            .map(SecretValue::expose_for_provider_use);
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: None,
+            tool_call_id: None,
+        };
+        let summary = json!({
+            "source_system": "mandoforge",
+            "mode": "impact_driven_evolve",
+            "impact_digest": plan.impact_digest,
+            "affected_rids": plan.affected_rids,
+            "matched_agent_rids": executions.iter().map(|e| e.agent_rid.clone()).collect::<Vec<_>>(),
+            "matched_dataset_rids": executions.iter().map(|e| e.dataset_rid.clone()).collect::<Vec<_>>(),
+            "candidate_eval_run_rids": executions.iter().map(|e| e.candidate_eval_run_rid.clone()).collect::<Vec<_>>(),
+            "min_score": min_score,
+            "overall_passed": overall_passed,
+        });
+        let mut payload = Map::new();
+        payload.insert("bundleDigest".to_string(), json!(bd));
+        payload.insert("policy".to_string(), json!(pol));
+        payload.insert(
+            "evaluatorKind".to_string(),
+            json!(FOUNDRY_EVALUATOR_KIND_AGENT_EVAL),
+        );
+        payload.insert("evalSuiteDigest".to_string(), json!(eval_suite_digest));
+        payload.insert("passed".to_string(), json!(overall_passed));
+        payload.insert(
+            "checks".to_string(),
+            serde_json::to_value(&aggregate_checks)?,
+        );
+        payload.insert("summary".to_string(), summary);
+        if let Some(expires_at) = input.expires_at {
+            payload.insert("expiresAt".to_string(), json!(expires_at.to_rfc3339()));
+        }
+        let resp = call_streamable_http_mcp_tool(
+            cfg,
+            FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION,
+            &Value::Object(payload),
+            bearer_token,
+            &trace,
+        )
+        .await?;
+        if !resp.result.is_object() {
+            return Err(AppError::bad_gateway(
+                "MDN Foundry ontology_record_bundle_evaluation returned a non-object response",
+            ));
+        }
+        foundry_bundle_response = Some(resp.result);
+        bundle_evaluation_recorded = true;
+    }
+
+    let executed_at = Utc::now();
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.foundry_impact_evolve_executed",
+            "mcp_server",
+            Some(server.id),
+            json!({
+                "subject": principal.subject_id,
+                "mcp_server_id": server.id,
+                "mcp_server_name": server.name,
+                "impact_digest": plan.impact_digest,
+                "affected_rid_count": plan.affected_rids.len(),
+                "matched_target_count": executions.len(),
+                "overall_passed": overall_passed,
+                "bundle_evaluation_recorded": bundle_evaluation_recorded,
+                "bundle_digest": bundle_digest,
+                "policy": policy,
+                "eval_suite_digest": eval_suite_digest,
+            }),
+        ))
+        .await?;
+
+    Ok(FoundryImpactEvolveResult {
+        plan,
+        min_score,
+        overall_passed,
+        eval_suite_digest,
+        executions,
+        bundle_evaluation_recorded,
+        bundle_digest,
+        policy,
+        foundry_bundle_response,
+        executed_at,
+    })
+}
+
+fn sha256_hex_json(value: &Value) -> String {
+    Sha256::digest(value.to_string().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct FoundryExternalArtifactBinding {
+    pub(crate) rid: String,
+    pub(crate) kind: String,
+    pub(crate) version: String,
+    pub(crate) digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct FoundryExternalArtifactInput {
+    pub(crate) alias: String,
+    pub(crate) rid: String,
+    pub(crate) kind: String,
+    pub(crate) version: String,
+    pub(crate) digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CreateFoundryUnifiedBundleRequest {
+    pub(crate) mcp_server_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) ontology_release: String,
+    #[serde(default)]
+    pub(crate) projection_fingerprint: Option<String>,
+    #[serde(default)]
+    pub(crate) base_bundle_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) pipelines: Option<Value>,
+    #[serde(default)]
+    pub(crate) component_digests: Option<Value>,
+    #[serde(default)]
+    pub(crate) solution_config_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) agent_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub(crate) policy_revision_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub(crate) extra_artifacts: Vec<FoundryExternalArtifactInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryUnifiedBundleReceipt {
+    pub(crate) bundle_digest: String,
+    pub(crate) bundle_rid: String,
+    pub(crate) mcp_server_id: Uuid,
+    pub(crate) mcp_server_name: String,
+    pub(crate) ontology_release: String,
+    pub(crate) agent_config_digest: String,
+    pub(crate) staged_agent_versions: std::collections::BTreeMap<Uuid, Uuid>,
+    pub(crate) external_artifacts:
+        std::collections::BTreeMap<String, FoundryExternalArtifactBinding>,
+    pub(crate) foundry_response: Value,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+pub(crate) async fn create_foundry_unified_candidate_bundle(
+    state: &AppState,
+    principal: &Principal,
+    server: &McpServerRecord,
+    input: CreateFoundryUnifiedBundleRequest,
+) -> Result<FoundryUnifiedBundleReceipt, AppError> {
+    let name = validate_foundry_bounded_text(&input.name, "name", 120)?;
+    let ontology_release = validate_foundry_bounded_text(
+        &input.ontology_release,
+        "ontology_release",
+        MAX_FOUNDRY_NAME_LEN,
+    )?;
+    let projection_fingerprint = input
+        .projection_fingerprint
+        .as_deref()
+        .map(|v| validate_foundry_bounded_text(v, "projection_fingerprint", MAX_FOUNDRY_NAME_LEN))
+        .transpose()?;
+    let base_bundle_digest = input
+        .base_bundle_digest
+        .as_deref()
+        .map(|v| validate_foundry_bounded_text(v, "base_bundle_digest", MAX_FOUNDRY_NAME_LEN))
+        .transpose()?;
+    let solution_config_digest = input
+        .solution_config_digest
+        .as_deref()
+        .map(|v| {
+            let trimmed = v.trim().to_ascii_lowercase();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(AppError::bad_request(
+                    "solution_config_digest must be a 64-char hex SHA-256 digest",
+                ));
+            }
+            Ok(trimmed)
+        })
+        .transpose()?;
+
+    if input.agent_ids.is_empty()
+        && input.policy_revision_ids.is_empty()
+        && input.extra_artifacts.is_empty()
+    {
+        return Err(AppError::bad_request(
+            "unified candidate bundle requires at least one agent_id, policy_revision_id, or extra_artifact",
+        ));
+    }
+
+    let server_cfg =
+        validate_governed_foundry_server(server, FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE)?;
+
+    let mut external_artifacts = std::collections::BTreeMap::new();
+    let mut staged_agent_versions = std::collections::BTreeMap::new();
+    let mut seen_agents = HashSet::new();
+    for agent_id in &input.agent_ids {
+        if !seen_agents.insert(*agent_id) {
+            continue;
+        }
+        let req = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::Admin,
+            resource_type: "agent".to_string(),
+            resource_id: Some(*agent_id),
+        };
+        state.authorizer.authorize(principal, &req).await?;
+        enforce_resource_scope(state, principal, &req).await?;
+
+        let agent = state.get_agent(*agent_id).await?;
+        if let Some(agent_team_id) = agent.team_id
+            && agent_team_id != server.team_id
+        {
+            return Err(AppError::forbidden(
+                "agent team does not match MCP server team",
+            ));
+        }
+        let versions = state.list_agent_versions(*agent_id).await?;
+        let latest = versions
+            .into_iter()
+            .max_by_key(|v| v.version)
+            .ok_or_else(|| {
+                AppError::conflict(format!("agent {} has no published version", agent.id))
+            })?;
+
+        let version_digest = sha256_hex_json(&json!({
+            "agent_id": agent.id,
+            "agent_version_id": latest.id,
+            "version": latest.version,
+            "provider": latest.provider,
+            "model": latest.model,
+            "system_prompt": latest.system_prompt,
+            "tools": latest.tools,
+            "mcp_server_ids": latest.mcp_server_ids,
+            "semantic_scopes": latest.semantic_scopes,
+        }));
+        let alias = format!("agent:{}", agent.id);
+        staged_agent_versions.insert(agent.id, latest.id);
+        external_artifacts.insert(
+            alias,
+            FoundryExternalArtifactBinding {
+                rid: forge_agent_version_rid(latest.id),
+                kind: "agent_version".to_string(),
+                version: format!("v{}", latest.version),
+                digest: version_digest,
+            },
+        );
+    }
+
+    let mut seen_policies = HashSet::new();
+    for policy_id in &input.policy_revision_ids {
+        if !seen_policies.insert(*policy_id) {
+            continue;
+        }
+        let req = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::Admin,
+            resource_type: "policy_revision".to_string(),
+            resource_id: Some(*policy_id),
+        };
+        state.authorizer.authorize(principal, &req).await?;
+        enforce_resource_scope(state, principal, &req).await?;
+
+        let rev = state.get_policy_revision(*policy_id).await?;
+        let rev_digest = sha256_hex_json(&json!({
+            "policy_revision_id": rev.id,
+            "name": rev.name,
+            "status": rev.status,
+            "body": rev.body,
+        }));
+        let alias = format!("policy:{}", rev.id);
+        external_artifacts.insert(
+            alias,
+            FoundryExternalArtifactBinding {
+                rid: forge_policy_revision_rid(rev.id),
+                kind: "policy_revision".to_string(),
+                version: rev.status.clone(),
+                digest: rev_digest,
+            },
+        );
+    }
+
+    const ALLOWED_EXTRA_ARTIFACT_KINDS: &[&str] = &[
+        "agent_release",
+        "agent_version",
+        "policy_revision",
+        "compute_endpoint",
+        "solution_overlay",
+    ];
+    for extra in &input.extra_artifacts {
+        let alias = validate_foundry_bounded_text(&extra.alias, "extra_artifacts.alias", 120)?;
+        if alias.starts_with("agent:") || alias.starts_with("policy:") {
+            return Err(AppError::bad_request(
+                "extra_artifacts.alias cannot use reserved 'agent:' or 'policy:' prefixes",
+            ));
+        }
+        if external_artifacts.contains_key(&alias) {
+            return Err(AppError::conflict(format!(
+                "duplicate extra_artifacts alias '{alias}'"
+            )));
+        }
+        let parsed = parse_mdn_rid(&extra.rid)
+            .ok_or_else(|| AppError::bad_request(format!("invalid MDN RID '{}'", extra.rid)))?;
+        let kind = validate_foundry_bounded_text(&extra.kind, "extra_artifacts.kind", 64)?;
+        if !ALLOWED_EXTRA_ARTIFACT_KINDS.contains(&kind.as_str()) {
+            return Err(AppError::bad_request(format!(
+                "extra_artifacts.kind '{kind}' must be one of: {}",
+                ALLOWED_EXTRA_ARTIFACT_KINDS.join(", ")
+            )));
+        }
+        let version =
+            validate_foundry_bounded_text(&extra.version, "extra_artifacts.version", 128)?;
+        let digest_hex = extra.digest.trim().to_ascii_lowercase();
+        if digest_hex.len() != 64 || !digest_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AppError::bad_request(
+                "extra_artifacts.digest must be a 64-char hex SHA-256 digest",
+            ));
+        }
+        external_artifacts.insert(
+            alias,
+            FoundryExternalArtifactBinding {
+                rid: parsed.rid,
+                kind,
+                version,
+                digest: digest_hex,
+            },
+        );
+    }
+
+    let agent_config_digest = sha256_hex_json(&serde_json::to_value(&external_artifacts)?);
+
+    let mut payload = Map::new();
+    payload.insert("name".to_string(), json!(name));
+    payload.insert("ontologyRelease".to_string(), json!(ontology_release));
+    payload.insert("agentConfigDigest".to_string(), json!(agent_config_digest));
+    payload.insert(
+        "externalArtifacts".to_string(),
+        serde_json::to_value(&external_artifacts)?,
+    );
+    if let Some(ref fp) = projection_fingerprint {
+        payload.insert("projectionFingerprint".to_string(), json!(fp));
+    }
+    if let Some(ref base) = base_bundle_digest {
+        payload.insert("baseBundleDigest".to_string(), json!(base));
+    }
+    if let Some(ref pipes) = input.pipelines {
+        payload.insert("pipelines".to_string(), pipes.clone());
+    }
+    if let Some(ref comps) = input.component_digests {
+        payload.insert("componentDigests".to_string(), comps.clone());
+    }
+    if let Some(ref sol) = solution_config_digest {
+        payload.insert("solutionConfigDigest".to_string(), json!(sol));
+    }
+
+    let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+    let bearer_token = secrets
+        .bearer_token
+        .as_ref()
+        .map(SecretValue::expose_for_provider_use);
+    let trace = StreamableHttpMcpTraceContext {
+        tenant_id: Some(state.current_tenant_id()),
+        session_id: None,
+        tool_call_id: None,
+    };
+    let response = call_streamable_http_mcp_tool(
+        server_cfg,
+        FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE,
+        &Value::Object(payload),
+        bearer_token,
+        &trace,
+    )
+    .await?;
+
+    let bundle_digest = response
+        .result
+        .get("bundleDigest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            AppError::bad_gateway(
+                "MDN Foundry ontology_create_candidate_bundle did not return bundleDigest",
+            )
+        })?;
+    let bundle_rid = foundry_candidate_bundle_rid(&bundle_digest).ok_or_else(|| {
+        AppError::bad_gateway(
+            "MDN Foundry ontology_create_candidate_bundle returned an invalid bundleDigest for MDN RID",
+        )
+    })?;
+    let created_at = Utc::now();
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.foundry_unified_bundle_created",
+            "mcp_server",
+            Some(server.id),
+            json!({
+                "subject": principal.subject_id,
+                "mcp_server_id": server.id,
+                "bundle_digest": bundle_digest,
+                "bundle_rid": bundle_rid,
+                "ontology_release": ontology_release,
+                "agent_config_digest": agent_config_digest,
+                "external_artifact_count": external_artifacts.len(),
+            }),
+        ))
+        .await?;
+
+    Ok(FoundryUnifiedBundleReceipt {
+        bundle_digest,
+        bundle_rid,
+        mcp_server_id: server.id,
+        mcp_server_name: server.name.clone(),
+        ontology_release,
+        agent_config_digest,
+        staged_agent_versions,
+        external_artifacts,
+        foundry_response: response.result,
+        created_at,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct FdeSampleDiffInput {
+    pub(crate) baseline_pipeline_id: Uuid,
+    pub(crate) candidate_pipeline_id: Uuid,
+    pub(crate) input_snapshots: Value,
+    #[serde(default)]
+    pub(crate) baseline_release: Option<String>,
+    #[serde(default)]
+    pub(crate) candidate_release: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CreateFdeChangeProposalRequest {
+    #[serde(flatten)]
+    pub(crate) query: FoundryImpactQueryInput,
+    pub(crate) title: String,
+    pub(crate) goal: String,
+    #[serde(default)]
+    pub(crate) policy_revision_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub(crate) sample_diff: Option<FdeSampleDiffInput>,
+    #[serde(default)]
+    pub(crate) bundle_name: Option<String>,
+    #[serde(default)]
+    pub(crate) base_bundle_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) create_candidate_bundle: Option<bool>,
+    #[serde(default)]
+    pub(crate) run_impact_evolve: Option<bool>,
+    #[serde(default)]
+    pub(crate) policy: Option<String>,
+    #[serde(default)]
+    pub(crate) min_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FdeChangeProposalReceipt {
+    pub(crate) proposal_id: Uuid,
+    pub(crate) title: String,
+    pub(crate) goal: String,
+    /// Strictly proposal-only: always true — AI FDE never auto-activates or deploys.
+    pub(crate) approval_required: bool,
+    pub(crate) status: String,
+    pub(crate) blocking_reasons: Vec<String>,
+    pub(crate) catalog_resource_count: Option<usize>,
+    pub(crate) impact_plan: FoundryImpactEvolvePlan,
+    pub(crate) sample_diff_digest: Option<String>,
+    pub(crate) sample_diff_response: Option<Value>,
+    pub(crate) unified_bundle: Option<FoundryUnifiedBundleReceipt>,
+    pub(crate) evolve_result: Option<FoundryImpactEvolveResult>,
+    pub(crate) created_by: String,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+pub(crate) async fn synthesize_fde_change_proposal(
+    state: &AppState,
+    principal: &Principal,
+    server: &McpServerRecord,
+    input: CreateFdeChangeProposalRequest,
+) -> Result<FdeChangeProposalReceipt, AppError> {
+    let title = validate_foundry_bounded_text(&input.title, "title", 160)?;
+    let goal = validate_foundry_bounded_text(&input.goal, "goal", 2000)?;
+    let min_score = input.min_score.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&min_score) {
+        return Err(AppError::bad_request(
+            "min_score must be between 0.0 and 1.0",
+        ));
+    }
+
+    let create_bundle = input.create_candidate_bundle.unwrap_or(false);
+    let run_evolve = input.run_impact_evolve.unwrap_or(true);
+    let mut blocking_reasons = Vec::new();
+
+    let validated_ontology_release = input
+        .query
+        .ontology_release
+        .as_deref()
+        .map(|rel| validate_foundry_bounded_text(rel, "ontology_release", MAX_FOUNDRY_NAME_LEN))
+        .transpose()?;
+
+    // 1. Optional read-only Resource Catalog discovery snapshot
+    let mut catalog_resource_count = None;
+    if server
+        .tool_allowlist
+        .iter()
+        .any(|t| t == FOUNDRY_TOOL_LIST_RESOURCES)
+    {
+        let cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_LIST_RESOURCES)?;
+        let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+        let bearer_token = secrets
+            .bearer_token
+            .as_ref()
+            .map(SecretValue::expose_for_provider_use);
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: None,
+            tool_call_id: None,
+        };
+        let mut cat_args = Map::new();
+        if let Some(ref rel) = validated_ontology_release {
+            cat_args.insert("ontologyRelease".to_string(), json!(rel));
+        }
+        let cat_resp = call_streamable_http_mcp_tool(
+            cfg,
+            FOUNDRY_TOOL_LIST_RESOURCES,
+            &Value::Object(cat_args),
+            bearer_token,
+            &trace,
+        )
+        .await?;
+        catalog_resource_count = cat_resp
+            .result
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::len);
+    }
+
+    // 2. Cross-layer impact analysis & affected MandoForge target routing
+    let impact_plan = plan_foundry_impact_evolve(state, principal, server, &input.query).await?;
+
+    // Pre-check empty coverage & unevaluated draft policy revisions before staging any Foundry CandidateBundle
+    // so we never leave an orphan draft bundle or attest a bundle whose draft policy was not evaluated.
+    let will_record_gate = create_bundle && run_evolve && input.policy.is_some();
+    if will_record_gate && impact_plan.matched_targets.is_empty() {
+        return Err(AppError::conflict(
+            "no MandoForge agent eval targets matched the Foundry change impact; refusing to stage bundle or attest empty coverage",
+        ));
+    }
+    if will_record_gate && !input.policy_revision_ids.is_empty() {
+        for &policy_id in &input.policy_revision_ids {
+            let req = AuthorizationRequest {
+                tenant_id: state.current_tenant_id(),
+                permission: Permission::Admin,
+                resource_type: "policy_revision".to_string(),
+                resource_id: Some(policy_id),
+            };
+            state.authorizer.authorize(principal, &req).await?;
+            enforce_resource_scope(state, principal, &req).await?;
+            let rev = state.get_policy_revision(policy_id).await?;
+            if rev.status != "active" {
+                return Err(AppError::conflict(format!(
+                    "policy revision '{}' ({}) is '{}' and not active in the current eval policy context; refusing to record passing bundle gate attestation for an unevaluated draft policy",
+                    rev.name, rev.id, rev.status
+                )));
+            }
+        }
+    }
+
+    // 3. Optional non-mutating sample build diff
+    let mut sample_diff_digest = None;
+    let mut sample_diff_response = None;
+    if let Some(ref diff_in) = input.sample_diff {
+        if !diff_in.input_snapshots.is_object() {
+            return Err(AppError::bad_request(
+                "sample_diff.input_snapshots must be a JSON object mapping input aliases to snapshot UUIDs",
+            ));
+        }
+        let cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_COMPARE_SAMPLE_BUILDS)?;
+        let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+        let bearer_token = secrets
+            .bearer_token
+            .as_ref()
+            .map(SecretValue::expose_for_provider_use);
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: None,
+            tool_call_id: None,
+        };
+        let mut diff_args = Map::new();
+        diff_args.insert(
+            "baselinePipelineId".to_string(),
+            json!(diff_in.baseline_pipeline_id.to_string()),
+        );
+        diff_args.insert(
+            "candidatePipelineId".to_string(),
+            json!(diff_in.candidate_pipeline_id.to_string()),
+        );
+        diff_args.insert(
+            "inputSnapshots".to_string(),
+            diff_in.input_snapshots.clone(),
+        );
+        if let Some(ref r) = diff_in.baseline_release {
+            diff_args.insert(
+                "baselineRelease".to_string(),
+                json!(validate_foundry_bounded_text(
+                    r,
+                    "sample_diff.baseline_release",
+                    MAX_FOUNDRY_NAME_LEN
+                )?),
+            );
+        }
+        if let Some(ref r) = diff_in.candidate_release {
+            diff_args.insert(
+                "candidateRelease".to_string(),
+                json!(validate_foundry_bounded_text(
+                    r,
+                    "sample_diff.candidate_release",
+                    MAX_FOUNDRY_NAME_LEN
+                )?),
+            );
+        }
+        let diff_resp = call_streamable_http_mcp_tool(
+            cfg,
+            FOUNDRY_TOOL_COMPARE_SAMPLE_BUILDS,
+            &Value::Object(diff_args),
+            bearer_token,
+            &trace,
+        )
+        .await?;
+        if !diff_resp.result.is_object() {
+            return Err(AppError::bad_gateway(
+                "MDN Foundry ontology_compare_sample_builds returned a non-object response",
+            ));
+        }
+        sample_diff_digest = diff_resp
+            .result
+            .get("diffDigest")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let candidate_aborted = diff_resp
+            .result
+            .pointer("/aborted/candidate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if candidate_aborted {
+            blocking_reasons.push("candidate pipeline sample dry-run aborted".to_string());
+        }
+        sample_diff_response = Some(diff_resp.result);
+    }
+
+    // 4. Optional Unified Cross-Repo CandidateBundle staging (never activates!)
+    let mut unified_bundle = None;
+    if create_bundle {
+        let release = validated_ontology_release
+            .clone()
+            .or_else(|| impact_plan.ontology_release.clone())
+            .ok_or_else(|| {
+                AppError::bad_request(
+                    "ontology_release is required to stage a CandidateBundle when impact report omits ontologyRelease",
+                )
+            })?;
+        let mut bundle_agents: Vec<Uuid> =
+            input.query.target_agent_ids.clone().unwrap_or_else(|| {
+                impact_plan
+                    .matched_targets
+                    .iter()
+                    .map(|t| t.agent_id)
+                    .collect()
+            });
+        bundle_agents.sort();
+        bundle_agents.dedup();
+        let bundle_name = input
+            .bundle_name
+            .clone()
+            .unwrap_or_else(|| format!("fde-{}", &impact_plan.impact_digest[..12]));
+        let receipt = create_foundry_unified_candidate_bundle(
+            state,
+            principal,
+            server,
+            CreateFoundryUnifiedBundleRequest {
+                mcp_server_id: server.id,
+                name: bundle_name,
+                ontology_release: release,
+                projection_fingerprint: None,
+                base_bundle_digest: input.base_bundle_digest.clone(),
+                pipelines: None,
+                component_digests: None,
+                solution_config_digest: None,
+                agent_ids: bundle_agents,
+                policy_revision_ids: input.policy_revision_ids.clone(),
+                extra_artifacts: vec![],
+            },
+        )
+        .await?;
+        unified_bundle = Some(receipt);
+    }
+
+    // 5. Optional Impact-Driven Evolve regression verification (reusing impact_plan to prevent TOCTOU drift)
+    let mut evolve_result = None;
+    if run_evolve {
+        let record_gate = unified_bundle.is_some() && input.policy.is_some();
+        let eval_req = RunFoundryImpactEvolveRequest {
+            query: input.query.clone(),
+            min_score: Some(min_score),
+            bundle_digest: unified_bundle.as_ref().map(|b| b.bundle_digest.clone()),
+            policy: if record_gate {
+                input.policy.clone()
+            } else {
+                None
+            },
+            record_bundle_evaluation: Some(record_gate),
+            require_matched_targets: Some(record_gate),
+            expires_at: None,
+        };
+        let res = execute_foundry_impact_evolve_with_plan(
+            state,
+            principal,
+            server,
+            impact_plan.clone(),
+            &eval_req,
+            unified_bundle.as_ref().map(|b| &b.staged_agent_versions),
+        )
+        .await?;
+        if !res.overall_passed {
+            blocking_reasons
+                .push("impact-driven MandoForge Evolve regression gate failed".to_string());
+        }
+        evolve_result = Some(res);
+    }
+
+    let status = if blocking_reasons.is_empty() {
+        "awaiting_human_approval".to_string()
+    } else {
+        "blocked_by_gate".to_string()
+    };
+    let proposal_id = Uuid::new_v4();
+    let created_at = Utc::now();
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "fde.proposal_synthesized",
+            "mcp_server",
+            Some(server.id),
+            json!({
+                "subject": principal.subject_id,
+                "proposal_id": proposal_id,
+                "title": title,
+                "status": status,
+                "approval_required": true,
+                "impact_digest": impact_plan.impact_digest,
+                "sample_diff_digest": sample_diff_digest,
+                "bundle_digest": unified_bundle.as_ref().map(|b| b.bundle_digest.as_str()),
+                "evolve_passed": evolve_result.as_ref().map(|e| e.overall_passed),
+            }),
+        ))
+        .await?;
+
+    Ok(FdeChangeProposalReceipt {
+        proposal_id,
+        title,
+        goal,
+        approval_required: true,
+        status,
+        blocking_reasons,
+        catalog_resource_count,
+        impact_plan,
+        sample_diff_digest,
+        sample_diff_response,
+        unified_bundle,
+        evolve_result,
+        created_by: principal.subject_id.clone(),
+        created_at,
     })
 }
