@@ -35,7 +35,7 @@ services:
       MDN_AGENTS_ALLOW_HOST_SHELL_EXEC: "false"
     ports:
       - "127.0.0.1:8787:8787"
-      - "${MDN_AGENTS_API_BIND_IP:-127.0.0.1}:8787:8787"
+      - "${MDN_AGENTS_API_BIND_IP:?MDN_AGENTS_API_BIND_IP must be set to private VPC IP}:8787:8787"
     depends_on:
       postgres:
         condition: service_healthy
