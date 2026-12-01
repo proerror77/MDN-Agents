@@ -2,8 +2,8 @@
 set -euo pipefail
 
 env_file="${1:-deploy/stage2-evidence/stage2-production-controllers.env.example}"
-namespace="${MANDOFORGE_K8S_NAMESPACE:-agent-os}"
-secret_name="${MANDOFORGE_STAGE2_CONTROLLER_SECRET_NAME:-mandoforge-stage2-controller-env}"
+namespace="${MDN_AGENTS_K8S_NAMESPACE:-agent-os}"
+secret_name="${MDN_AGENTS_STAGE2_CONTROLLER_SECRET_NAME:-mdn-agents-stage2-controller-env}"
 allow_placeholders="${ALLOW_STAGE2_CONTROLLER_PLACEHOLDERS:-0}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 preflight_script="$script_dir/stage2-production-evidence-preflight.sh"
@@ -24,21 +24,21 @@ if [[ "$allow_placeholders" != "1" ]]; then
     exit 1
   fi
 
-  if grep -E '^(MANDOFORGE_KMS_KEY_ID|MANDOFORGE_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI|EVIDENCE_ARCHIVE_DIGEST|EVIDENCE_RETENTION_POLICY)|.*_TOKEN)=$' "$env_file" >/dev/null; then
+  if grep -E '^(MDN_AGENTS_KMS_KEY_ID|MDN_AGENTS_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI|EVIDENCE_ARCHIVE_DIGEST|EVIDENCE_RETENTION_POLICY)|.*_TOKEN)=$' "$env_file" >/dev/null; then
     echo "Stage 2 controller env file still contains empty KMS key id, token, or target identity values" >&2
-    grep -nE '^(MANDOFORGE_KMS_KEY_ID|MANDOFORGE_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI|EVIDENCE_ARCHIVE_DIGEST|EVIDENCE_RETENTION_POLICY)|.*_TOKEN)=$' "$env_file" >&2
+    grep -nE '^(MDN_AGENTS_KMS_KEY_ID|MDN_AGENTS_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI|EVIDENCE_ARCHIVE_DIGEST|EVIDENCE_RETENTION_POLICY)|.*_TOKEN)=$' "$env_file" >&2
     exit 1
   fi
 
-  if grep -Ei '^(MANDOFORGE_KMS_KEY_ID|MANDOFORGE_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI))=.*(whiskey|pilot|mock|example|sample|demo|local|localhost|sandbox-only|127\.0\.0\.1)' "$env_file" >/dev/null; then
+  if grep -Ei '^(MDN_AGENTS_KMS_KEY_ID|MDN_AGENTS_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI))=.*(whiskey|pilot|mock|example|sample|demo|local|localhost|sandbox-only|127\.0\.0\.1)' "$env_file" >/dev/null; then
     echo "Stage 2 controller env file still contains pilot/mock/local target identity values" >&2
-    grep -nEi '^(MANDOFORGE_KMS_KEY_ID|MANDOFORGE_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI))=.*(whiskey|pilot|mock|example|sample|demo|local|localhost|sandbox-only|127\.0\.0\.1)' "$env_file" >&2
+    grep -nEi '^(MDN_AGENTS_KMS_KEY_ID|MDN_AGENTS_STAGE2_(TENANT_DEPLOYMENT_ID|POLICY_CONTROLLER_ID|KMS_BACKEND_ID|PRODUCTION_CLUSTER_ID|WORKER_POOL|REMOTE_STATE_CLAIM|FINANCE_SYSTEM_ID|MANAGED_SESSION_RUNTIME_TARGET_ID|SUPPORT_OWNER|EVIDENCE_ARCHIVE_URI))=.*(whiskey|pilot|mock|example|sample|demo|local|localhost|sandbox-only|127\.0\.0\.1)' "$env_file" >&2
     exit 1
   fi
 
-  if grep -Ei '^MANDOFORGE_STAGE2_FINANCE_SYSTEM_ID=.*(feishu|lark|drive|file|artifact)' "$env_file" >/dev/null; then
+  if grep -Ei '^MDN_AGENTS_STAGE2_FINANCE_SYSTEM_ID=.*(feishu|lark|drive|file|artifact)' "$env_file" >/dev/null; then
     echo "Stage 2 controller env file still points finance evidence at an artifact store identity" >&2
-    grep -nEi '^MANDOFORGE_STAGE2_FINANCE_SYSTEM_ID=.*(feishu|lark|drive|file|artifact)' "$env_file" >&2
+    grep -nEi '^MDN_AGENTS_STAGE2_FINANCE_SYSTEM_ID=.*(feishu|lark|drive|file|artifact)' "$env_file" >&2
     exit 1
   fi
 

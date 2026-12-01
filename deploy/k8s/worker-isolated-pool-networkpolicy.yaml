@@ -1,11 +1,11 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: mandoforge-worker-isolated
+  name: mdn-agents-worker-isolated
 spec:
   podSelector:
     matchLabels:
-      app: mandoforge-worker-isolated
+      app: mdn-agents-worker-isolated
   policyTypes:
     - Ingress
     - Egress
@@ -14,14 +14,14 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app: mandoforge-postgres
+              app: mdn-agents-postgres
       ports:
         - protocol: TCP
           port: 5432
     - to:
         - podSelector:
             matchLabels:
-              app: mandoforge-otel-collector
+              app: mdn-agents-otel-collector
       ports:
         - protocol: TCP
           port: 4318

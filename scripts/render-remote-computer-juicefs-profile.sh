@@ -46,17 +46,17 @@ load_env_file() {
 
 load_env_file "$env_file"
 
-name="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_NAME:-}"
-metaurl="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_METAURL:-}"
-storage="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_STORAGE:-}"
-bucket="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_BUCKET:-}"
-access_key="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_ACCESS_KEY:-}"
-secret_key="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_SECRET_KEY:-}"
-subpath="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_SUBPATH:-mandoforge/agent-state}"
-volume_handle="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_VOLUME_HANDLE:-$name}"
-pv_name="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_PV_NAME:-mandoforge-remote-computer-state-juicefs-pv}"
-secret_name="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_SECRET_NAME:-mandoforge-remote-computer-juicefs}"
-namespace="${MANDOFORGE_REMOTE_COMPUTER_JUICEFS_NAMESPACE:-agent-os}"
+name="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_NAME:-}"
+metaurl="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_METAURL:-}"
+storage="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_STORAGE:-}"
+bucket="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_BUCKET:-}"
+access_key="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_ACCESS_KEY:-}"
+secret_key="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_SECRET_KEY:-}"
+subpath="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_SUBPATH:-mdn-agents/agent-state}"
+volume_handle="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_VOLUME_HANDLE:-$name}"
+pv_name="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_PV_NAME:-mdn-agents-remote-computer-state-juicefs-pv}"
+secret_name="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_SECRET_NAME:-mdn-agents-remote-computer-juicefs}"
+namespace="${MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_NAMESPACE:-agent-os}"
 
 require_non_empty() {
   local label="$1"
@@ -67,13 +67,13 @@ require_non_empty() {
   fi
 }
 
-require_non_empty MANDOFORGE_REMOTE_COMPUTER_JUICEFS_NAME "$name"
-require_non_empty MANDOFORGE_REMOTE_COMPUTER_JUICEFS_METAURL "$metaurl"
-require_non_empty MANDOFORGE_REMOTE_COMPUTER_JUICEFS_STORAGE "$storage"
-require_non_empty MANDOFORGE_REMOTE_COMPUTER_JUICEFS_BUCKET "$bucket"
-require_non_empty MANDOFORGE_REMOTE_COMPUTER_JUICEFS_ACCESS_KEY "$access_key"
-require_non_empty MANDOFORGE_REMOTE_COMPUTER_JUICEFS_SECRET_KEY "$secret_key"
-require_non_empty MANDOFORGE_REMOTE_COMPUTER_JUICEFS_VOLUME_HANDLE "$volume_handle"
+require_non_empty MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_NAME "$name"
+require_non_empty MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_METAURL "$metaurl"
+require_non_empty MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_STORAGE "$storage"
+require_non_empty MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_BUCKET "$bucket"
+require_non_empty MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_ACCESS_KEY "$access_key"
+require_non_empty MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_SECRET_KEY "$secret_key"
+require_non_empty MDN_AGENTS_REMOTE_COMPUTER_JUICEFS_VOLUME_HANDLE "$volume_handle"
 
 if [[ "$allow_placeholders" != "1" ]]; then
   if [[ "$metaurl" == *"replace-me"* || "$bucket" == *"example.com"* || "$access_key" == "replace-me" || "$secret_key" == "replace-me" ]]; then
@@ -88,8 +88,8 @@ kind: Secret
 metadata:
   name: ${secret_name}
   annotations:
-    mandoforge.io/profile: remote-computer-state
-    mandoforge.io/provider: juicefs
+    mdn-agents.io/profile: remote-computer-state
+    mdn-agents.io/provider: juicefs
 type: Opaque
 stringData:
   name: ${name}
@@ -104,8 +104,8 @@ kind: PersistentVolume
 metadata:
   name: ${pv_name}
   annotations:
-    mandoforge.io/profile: remote-computer-state
-    mandoforge.io/provider: juicefs
+    mdn-agents.io/profile: remote-computer-state
+    mdn-agents.io/provider: juicefs
 spec:
   capacity:
     storage: 20Gi

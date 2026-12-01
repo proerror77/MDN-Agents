@@ -2,14 +2,14 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-stage2-completion-audit-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-${STAGE2_EVIDENCE_DIR:-.mandoforge/stage2-production-evidence}}"
-AUDIT_DIR="${AUDIT_DIR:-.mandoforge/stage2-completion-audit}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-stage2-completion-audit-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-${STAGE2_EVIDENCE_DIR:-.mdn-agents/stage2-production-evidence}}"
+AUDIT_DIR="${AUDIT_DIR:-.mdn-agents/stage2-completion-audit}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 INCLUDE_ENTERPRISE_OPTIONAL="${INCLUDE_ENTERPRISE_OPTIONAL:-0}"
-TEAM_ID="${MANDOFORGE_STAGE2_TEAM_ID:-}"
+TEAM_ID="${MDN_AGENTS_STAGE2_TEAM_ID:-}"
 CONTROLLER_ENV_TEMPLATE="${CONTROLLER_ENV_TEMPLATE:-deploy/stage2-evidence/stage2-production-controllers.env.example}"
 CONTROLLER_SECRET_TEMPLATE="${CONTROLLER_SECRET_TEMPLATE:-deploy/stage2-evidence/stage2-controller-env-secret.example.yaml}"
 MAX_EVIDENCE_AGE_HOURS="${STAGE2_EVIDENCE_MAX_AGE_HOURS:-24}"
@@ -26,8 +26,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -2415,7 +2415,7 @@ if ! health_status="$(curl -sS -o "$health_body" -w "%{http_code}" "$BASE_URL/he
   exit 1
 fi
 if [[ "$health_status" != 2* ]]; then
-  echo "stage2 completion audit gate could not verify MandoForge API health at $BASE_URL/healthz: HTTP $health_status" >&2
+  echo "stage2 completion audit gate could not verify MDN Agents API health at $BASE_URL/healthz: HTTP $health_status" >&2
   sed -n '1,40p' "$health_body" >&2
   rm -f "$health_body"
   exit 1

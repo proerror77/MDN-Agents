@@ -2,7 +2,7 @@
 
 ## Summary
 
-The MandoForge console should be designed around the core product abstraction:
+The MDN Agents console should be designed around the core product abstraction:
 managed agents. It should not become a generic business-process dashboard, and
 it should not expose internal implementation modules as peer top-level pages.
 
@@ -55,7 +55,7 @@ secondary tabs.
 
 ## Non-Goals
 
-- Do not turn MandoForge into a generic business workflow SaaS.
+- Do not turn MDN Agents into a generic business workflow SaaS.
 - Do not remove workflow, dynamic planning, or task-board functionality.
 - Do not make Manager Agent execute high-risk actions by default.
 - Do not hide engineering/debug evidence completely; move it to advanced
@@ -364,7 +364,7 @@ to the new IA.
 - Rust/Yew compile check:
   `cargo check --manifest-path web-ui/Cargo.toml`
 - Backend compile check after static CSP updates:
-  `cargo check --manifest-path crates/mandoforge-api/Cargo.toml`
+  `cargo check --manifest-path crates/mdn-agents-api/Cargo.toml`
 - Static asset build:
   `cd web-ui && env -u NO_COLOR trunk build --release`
 - CSP hash sync for `web/index.html`.

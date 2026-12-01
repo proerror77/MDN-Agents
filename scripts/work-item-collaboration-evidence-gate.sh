@@ -2,14 +2,14 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/work-item-collaboration-evidence}"
-SUBJECT="${MANDOFORGE_WORK_ITEM_VERIFY_SUBJECT:-admin-1}"
-ROLES="${MANDOFORGE_WORK_ITEM_VERIFY_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/work-item-collaboration-evidence}"
+SUBJECT="${MDN_AGENTS_WORK_ITEM_VERIFY_SUBJECT:-admin-1}"
+ROLES="${MDN_AGENTS_WORK_ITEM_VERIFY_ROLES:-admin}"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 
 auth_headers=(
-  -H "x-mandoforge-subject: $SUBJECT"
-  -H "x-mandoforge-roles: $ROLES"
+  -H "x-mdn-agents-subject: $SUBJECT"
+  -H "x-mdn-agents-roles: $ROLES"
 )
 
 require_cmd() {
@@ -103,16 +103,16 @@ api_post /api/work-items "$(
     title: ("Agent OS collaboration intake " + $run_id),
     description: "Evidence that external work can enter the Agent OS as a tracked WorkItem.",
     source: "manual",
-    source_url: ("mandoforge://work-items/" + $run_id),
+    source_url: ("mdn-agents://work-items/" + $run_id),
     priority: "high",
     metadata: {
       gate: "work-item-collaboration-evidence",
       layer: "collaboration",
       runtime_evidence_required: true,
       semantic_scopes: {
-        project_scope: "mandoforge",
-        repo_scope: "mandoforge",
-        service_scope: "mandoforge-api",
+        project_scope: "mdn-agents",
+        repo_scope: "mdn-agents",
+        service_scope: "mdn-agents-api",
         workflow_scope: "work-item-manager-plan",
         policy_scope: "approval-required",
         memory_scope: "engineering"
@@ -164,9 +164,9 @@ api_post /api/agents "$(
     model: "gpt-5.5-mini",
     tools: ["approval.request"],
     semantic_scopes: {
-      project_scope: "mandoforge",
-      repo_scope: "mandoforge",
-      service_scope: "mandoforge-api",
+      project_scope: "mdn-agents",
+      repo_scope: "mdn-agents",
+      service_scope: "mdn-agents-api",
       workflow_scope: "work-item-manager-plan",
       policy_scope: "approval-required",
       memory_scope: "engineering"
@@ -184,9 +184,9 @@ api_post /api/agents "$(
     model: "gpt-5.5-mini",
     tools: ["agent_cli.exec"],
     semantic_scopes: {
-      project_scope: "mandoforge",
-      repo_scope: "mandoforge",
-      service_scope: "mandoforge-api",
+      project_scope: "mdn-agents",
+      repo_scope: "mdn-agents",
+      service_scope: "mdn-agents-api",
       workflow_scope: "work-item-manager-plan",
       policy_scope: "approval-required",
       memory_scope: "engineering"
@@ -393,7 +393,7 @@ jq -e --arg id "$squad_member_id" --arg teammate_id "$teammate_id" '
   and .[0].teammate_id == $teammate_id
 ' "$squad_member_list_file" >/dev/null
 
-jq -e --arg object_key "work_item:$work_item_id" --arg source_uri "mandoforge://work-items/$work_item_id" '
+jq -e --arg object_key "work_item:$work_item_id" --arg source_uri "mdn-agents://work-items/$work_item_id" '
   any(.[]; .object_key == $object_key
     and .object_type == "work_item"
     and .source_uri == $source_uri

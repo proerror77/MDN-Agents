@@ -67,7 +67,7 @@ function validatePayloadType(payload, expectedType) {
 
 async function handleRolloutApply(request, response) {
   const payload = await readJson(request);
-  const typeError = validatePayloadType(payload, "mandoforge.agent_release_rollout");
+  const typeError = validatePayloadType(payload, "mdn-agents.agent_release_rollout");
   if (typeError) {
     writeJson(response, 422, typeError);
     return;
@@ -108,7 +108,7 @@ async function handleDeploymentValidation(request, response) {
   const payload = await readJson(request);
   const typeError = validatePayloadType(
     payload,
-    "mandoforge.agent_release_deployment_validation",
+    "mdn-agents.agent_release_deployment_validation",
   );
   if (typeError) {
     writeJson(response, 422, typeError);
@@ -151,7 +151,7 @@ async function handleOrchestrationValidation(request, response) {
   const payload = await readJson(request);
   const typeError = validatePayloadType(
     payload,
-    "mandoforge.agent_release_orchestration_validation",
+    "mdn-agents.agent_release_orchestration_validation",
   );
   if (typeError) {
     writeJson(response, 422, typeError);
@@ -197,7 +197,7 @@ async function handleOrchestrationValidation(request, response) {
 
 async function handleRollback(request, response) {
   const payload = await readJson(request);
-  const typeError = validatePayloadType(payload, "mandoforge.agent_release_rollback");
+  const typeError = validatePayloadType(payload, "mdn-agents.agent_release_rollback");
   if (typeError) {
     writeJson(response, 422, typeError);
     return;

@@ -1,10 +1,10 @@
-# MandoForge
+# MDN Agents
 
 [English README](README.md)
 
 ## 它是什么？
 
-MandoForge 是一个 **Agent 中台 / Agent 作业系统内核**。
+MDN Agents 是一个 **Agent 中台 / Agent 作业系统内核**。
 
 它不是一个单独的聊天机器人，也不是某个行业的固定 Agent 应用。它更像企业内部运行 Agent 的“操作系统底座”：负责管理 Agent 怎么创建、怎么运行、怎么调用工具、怎么审批高风险动作、怎么留下审计记录、怎么回放整个执行过程。
 
@@ -12,7 +12,7 @@ MandoForge 是一个 **Agent 中台 / Agent 作业系统内核**。
 
 ```text
 业务 Agent 负责解决具体问题。
-MandoForge 负责让这些 Agent 可控、可审计、可扩展地运行。
+MDN Agents 负责让这些 Agent 可控、可审计、可扩展地运行。
 ```
 
 ## 为什么说它是 Agent 中台？
@@ -27,7 +27,7 @@ MandoForge 负责让这些 Agent 可控、可审计、可扩展地运行。
 - 有运行环境：不同 Agent 不能随便污染彼此的 workspace。
 - 有成本和治理：provider、token、预算、发布、回滚、评估都要能管理。
 
-MandoForge 做的就是这一层公共能力。上面可以长出各行各业的 Agent：
+MDN Agents 做的就是这一层公共能力。上面可以长出各行各业的 Agent：
 
 - 电商运营 Agent
 - 金融分析 Agent
@@ -40,7 +40,7 @@ MandoForge 做的就是这一层公共能力。上面可以长出各行各业的
 
 ## Agent OS 分层
 
-MandoForge 的主架构是 Agent OS，不是生产验收证据包：
+MDN Agents 的主架构是 Agent OS，不是生产验收证据包：
 
 ```text
 Existing Work Surfaces
@@ -69,19 +69,19 @@ Enterprise Data Foundation
 
 Claude Managed Agents 的 `Agent -> Environment -> Session -> Events -> Threads`
 只适合作为 Managed Runtime Layer 的参考模型，不是整个 Agent OS 的产品架构。
-上层协作、Manager Agent、Semantic Layer 仍然是 MandoForge 自己的 Agent OS 产品层。
+上层协作、Manager Agent、Semantic Layer 仍然是 MDN Agents 自己的 Agent OS 产品层。
 
 Runtime 边界要固定成：
 
 ```text
-MandoForge Agent Runtime
+MDN Agents Agent Runtime
   -> Codex CLI / Claude Code CLI / Codex App Server runtime adapters
   -> normalized events, tool calls, artifacts, audit logs
 ```
 
-MandoForge 负责 session、context、policy、approval、audit、artifact、resume
+MDN Agents 负责 session、context、policy、approval、audit、artifact、resume
 cursor、streaming 和 worker lease。Codex CLI / Claude Code CLI 是被
-MandoForge 调用和监管的执行后端。Manager Agent 是跑在这个 runtime 上的
+MDN Agents 调用和监管的执行后端。Manager Agent 是跑在这个 runtime 上的
 managed agent，负责 WorkItem / Assignment 协调，不拥有另一套执行栈。
 
 ## 它不是哪些东西？
@@ -130,7 +130,7 @@ Stage 1 已经实现了通用运行时内核：
 
 - Rust + Axum API server。
 - Postgres 持久化存储；本地内存模式必须显式设置
-  `MANDOFORGE_ALLOW_IN_MEMORY_STORE=1`。
+  `MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1`。
 - Agent、Agent Version、Session、Event、Tool Call、Approval、Artifact、Audit Log。
 - Tool Router：统一管理工具调用。
 - Policy Engine：决定工具调用是允许、拒绝还是需要审批。
@@ -189,7 +189,7 @@ Agent / Semantic Layer 都依赖一个可靠的 event-driven runtime：
 - `GET/POST /api/environments` 和 `GET/PATCH/DELETE /api/environments/:id` 管理第一等 Environment 资源。
 - `POST /api/sessions` 接受 `environment_id`，并在 session event log 写入 `session.environment_bound`。
 - `Environment.runtime_profile_id` 是 session 的 canonical managed runtime-adapter 绑定。`agent_cli.exec` 仍是 CLI-backed adapters 的兼容 facade，但请求里的 profile 必须先匹配绑定的 Environment profile，之后才回退到 handoff 或 agent runtime profile；旧的 env-var allowlist 只在没有 managed binding 时生效。
-- `POST /api/sessions/:id/events` 会 enqueue 可被 worker lease claim 的 `session_loop_job`；`mandoforge-worker` 在 API request path 之外执行 runtime session loop。
+- `POST /api/sessions/:id/events` 会 enqueue 可被 worker lease claim 的 `session_loop_job`；`mdn-agents-worker` 在 API request path 之外执行 runtime session loop。
 - session 执行会写入 managed-agent 风格的 `session.status_*`、`span.model_request_*`、`agent.tool_use`、`agent.tool_result` 和 `thread.*` timeline events。
 - `GET /api/sessions/:id/threads` 暴露 durable `session_threads`；Manager 到 Specialist 的 typed handoff 会创建挂在 parent session 下的 child specialist thread。
 - `Environment(type=remote_computer)` 现在负责自动 Remote Computer 分配：approved execution jobs 只会自动 claim 与 session environment contract 匹配的 lease 或 warm-pool resource；绑定 remote environment 但未启用 Remote Computer execution transport 时会 fail closed，不会静默退回本地执行。
@@ -211,10 +211,10 @@ audit evidence；下一步主线应该继续往 UI workflow surfaces、Semantic 
 启动 API：
 
 ```bash
-MANDOFORGE_INSECURE_DEV_AUTH=1 \
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_ALLOW_HOST_SHELL_EXEC=1 \
-cargo run -p mandoforge-api
+MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=1 \
+cargo run -p mdn-agents-api
 ```
 
 打开控制台：
@@ -255,43 +255,43 @@ START_POSTGRES=1 ./scripts/managed-session-restart-resume-core-gate.sh
 
 这个 gate 需要 Docker Desktop 或已有 `DATABASE_URL`。它会把 session event、
 tool call、audit log、restart/resume、cursor、thread lineage 和 runtime turn
-证据写到 `.mandoforge/managed-session-restart-resume-core-evidence/`。
+证据写到 `.mdn-agents/managed-session-restart-resume-core-evidence/`。
 
 仅本地使用的 HTTP worker 兼容路径：
 
 ```bash
-MANDOFORGE_INSECURE_DEV_AUTH=true \
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_EXECUTION_WORKER=queue \
-MANDOFORGE_DEV_ADMIN_TOKEN=local-admin-token \
-MANDOFORGE_WORKER_TOKEN=local-worker-token \
-cargo run -p mandoforge-api
+MDN_AGENTS_INSECURE_DEV_AUTH=true \
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_EXECUTION_WORKER=queue \
+MDN_AGENTS_DEV_ADMIN_TOKEN=local-admin-token \
+MDN_AGENTS_WORKER_TOKEN=local-worker-token \
+cargo run -p mdn-agents-api
 
 BASE_URL=http://127.0.0.1:8787 \
-MANDOFORGE_WORKER_TOKEN=local-worker-token \
+MDN_AGENTS_WORKER_TOKEN=local-worker-token \
 WORKER_POOL=managed-agent \
-cargo run -p mandoforge-api --bin mandoforge-worker
+cargo run -p mdn-agents-api --bin mdn-agents-worker
 ```
 
 HTTP worker 只用于本地兼容，API 进程必须启用
-`MANDOFORGE_INSECURE_DEV_AUTH=true`。生产 worker 使用同一个 API binary 和
+`MDN_AGENTS_INSECURE_DEV_AUTH=true`。生产 worker 使用同一个 API binary 和
 Postgres durable queue，不调用 HTTP `/run`：
 
 ```bash
-DATABASE_URL=postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge \
-MANDOFORGE_PROCESS_ROLE=worker \
-MANDOFORGE_TENANT_ID=00000000-0000-4000-8000-000000000001 \
-MANDOFORGE_WORKER_TOKEN=... \
-MANDOFORGE_WORKER_SUBJECT=mandoforge-worker \
+DATABASE_URL=postgres://mdn-agents:mdn-agents@127.0.0.1:5432/mdn-agents \
+MDN_AGENTS_PROCESS_ROLE=worker \
+MDN_AGENTS_TENANT_ID=00000000-0000-4000-8000-000000000001 \
+MDN_AGENTS_WORKER_TOKEN=... \
+MDN_AGENTS_WORKER_SUBJECT=mdn-agents-worker \
 WORKER_ID=worker-1 \
-cargo run -p mandoforge-api
+cargo run -p mdn-agents-api
 ```
 
 这个 worker 会消费 session-loop jobs 和已批准的 execution jobs。用户从 UI
 或 `/api/sessions/:id/events` 写入任务后，session-loop job 由 worker claim，
 再进入 provider / tool / approval / execution queue 路径。每个 worker 进程只处理
-`MANDOFORGE_TENANT_ID` 指定的租户，worker token 固定映射到稳定的
-`MANDOFORGE_WORKER_SUBJECT`；该主体必须被加入允许执行的 team/project。
+`MDN_AGENTS_TENANT_ID` 指定的租户，worker token 固定映射到稳定的
+`MDN_AGENTS_WORKER_SUBJECT`；该主体必须被加入允许执行的 team/project。
 `WORKER_ID` 只表示临时 lease owner（例如 Pod 名），不参与授权。
 `WORKER_ENVIRONMENT_ID`
 会把 worker 绑定到单个 Environment id；`WORKER_POOL` 或 `WORKER_QUEUE`
@@ -303,8 +303,8 @@ cargo run -p mandoforge-api
 # Codex CLI profile
 curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
   -H 'content-type: application/json' \
-  -H 'x-mandoforge-subject: admin-1' \
-  -H 'x-mandoforge-roles: admin' \
+  -H 'x-mdn-agents-subject: admin-1' \
+  -H 'x-mdn-agents-roles: admin' \
   -d '{
     "name": "codex-cli-worker",
     "runtime_type": "codex_cli",
@@ -316,8 +316,8 @@ curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
 # Claude Code CLI profile
 curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
   -H 'content-type: application/json' \
-  -H 'x-mandoforge-subject: admin-1' \
-  -H 'x-mandoforge-roles: admin' \
+  -H 'x-mdn-agents-subject: admin-1' \
+  -H 'x-mdn-agents-roles: admin' \
   -d '{
     "name": "claude-code-worker",
     "runtime_type": "claude_code",
@@ -328,9 +328,9 @@ curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
 ```
 
 把其中一个 profile 绑定到 Environment、specialist agent 或 handoff assignment
-后，MandoForge Agent Runtime 会通过 session-loop worker path 调用选定的
+后，MDN Agents Agent Runtime 会通过 session-loop worker path 调用选定的
 CLI/runtime adapter。`agent_cli.exec` 仍可以作为兼容 facade，传入匹配的
-`profile` 和 `task`；批准后的 execution job 由 `mandoforge-worker` 消费。
+`profile` 和 `task`；批准后的 execution job 由 `mdn-agents-worker` 消费。
 
 受管 `codex_cli`、`claude_code`、Gemini、OpenCode、Aider profile 会被当作
 runtime adapter：它们的 JSONL 或 stream-json 输出会被写成
@@ -366,7 +366,7 @@ Kubernetes skeleton 在 [deploy/k8s](deploy/k8s)。
 
 ```bash
 kubectl apply -k deploy/k8s
-kubectl -n agent-os port-forward svc/mandoforge-api 8787:8787
+kubectl -n agent-os port-forward svc/mdn-agents-api 8787:8787
 ```
 
 这些 manifest 是自托管 pilot 起点，不是生产加固声明。
@@ -378,7 +378,7 @@ kubectl -n agent-os port-forward svc/mandoforge-api 8787:8787
 - [Stage 1 Completion Audit](docs/stage1-completion-audit.md)
 - [Stage 2 Completion Audit](docs/stage2-completion-audit.md)
 - [Claude Managed Agents Alignment](docs/claude-managed-agents-alignment.md) - 仅作为 runtime-layer 参考
-- [MandoForge Roadmap v2](docs/mandoforge-roadmap-v2.md)
+- [MDN Agents Roadmap v2](docs/mdn-agents-roadmap-v2.md)
 - [Agent OS Product Roadmap](docs/stage2-stage3-roadmap.md)
 - [Workflow Pack Adaptation Plan](docs/workflow-pack-adaptation-plan.md)
 - [WorkflowPack Manifest Contract](docs/workflow-pack-manifest-contract.md)
@@ -387,7 +387,7 @@ kubectl -n agent-os port-forward svc/mandoforge-api 8787:8787
 
 ## 一句话总结
 
-MandoForge 的定位是：
+MDN Agents 的定位是：
 
 ```text
 一个可以被不同行业 Agent 复用的 Agent 中台内核。

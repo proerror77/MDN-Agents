@@ -2,21 +2,21 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-eval-release-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/eval-release-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-eval-release-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/eval-release-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_EVAL_RELEASE_AUTOMATION="${RUN_STAGE2_EVAL_RELEASE_AUTOMATION:-0}"
 RUN_EVAL_RELEASE_ROLLBACK="${RUN_STAGE2_EVAL_RELEASE_ROLLBACK:-0}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=()
 if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -283,7 +283,7 @@ capture_rollback_evidence() {
   local rollback_file="$EVIDENCE_DIR/eval-release-rollback-evidence.json"
   local agent_id
   local release_id
-  local rollback_environment="${MANDOFORGE_EVAL_RELEASE_ROLLBACK_ENVIRONMENT:-}"
+  local rollback_environment="${MDN_AGENTS_EVAL_RELEASE_ROLLBACK_ENVIRONMENT:-}"
 
   jq --arg environment "$rollback_environment" '[
       .latest_promoted_by_environment[]?

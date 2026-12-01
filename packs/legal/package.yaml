@@ -1,4 +1,4 @@
-schema_version: workflowpack.mandoforge.dev/v1
+schema_version: workflowpack.mdn-agents.dev/v1
 kind: DomainPack
 id: legal
 name: Legal Knowledge Work Pack

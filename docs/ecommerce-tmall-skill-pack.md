@@ -1,6 +1,6 @@
 # Tmall Ecommerce Skill Pack
 
-`packs/ecommerce-tmall` is the first Tmall-focused DomainPack for MandoForge.
+`packs/ecommerce-tmall` is the first Tmall-focused DomainPack for MDN Agents.
 It is designed around store operations touchpoints, not generic ecommerce AI
 features.
 
@@ -132,7 +132,7 @@ High-risk or critical actions include:
 - Promising compensation, logistics timing, or product effects.
 
 Those actions are routed through `tmall-executor`, whose manifest grants
-`native.connector.call` only as an external write scope. MandoForge must still
+`native.connector.call` only as an external write scope. MDN Agents must still
 enforce TaskGrant scope and ApprovalCommitToken exact binding at runtime.
 
 ## Onboarding Boundary
@@ -237,14 +237,14 @@ and follow-up requirements before any rollout promotion.
 Run:
 
 ```bash
-cargo test -p mandoforge-api workflow_pack -- --nocapture
+cargo test -p mdn-agents-api workflow_pack -- --nocapture
 scripts/verify-workflow-pack-manifest.sh
 ```
 
 The dedicated validator test is:
 
 ```bash
-cargo test -p mandoforge-api validates_ecommerce_tmall_domain_pack_fixture -- --nocapture
+cargo test -p mdn-agents-api validates_ecommerce_tmall_domain_pack_fixture -- --nocapture
 ```
 
 The ecommerce regression gate uses `packs/ecommerce-tmall/evals/golden_cases.jsonl`

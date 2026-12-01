@@ -3,12 +3,12 @@ set -euo pipefail
 
 GATE_ADDR="${GATE_ADDR:-127.0.0.1:8790}"
 BASE_URL="${BASE_URL:-http://$GATE_ADDR}"
-DATABASE_URL="${DATABASE_URL:-postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge}"
-WORKSPACE_ROOT="${MANDOFORGE_WORKSPACE_ROOT:-.mandoforge/restart-resume-core-workspaces}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/managed-session-restart-resume-core-evidence}"
+DATABASE_URL="${DATABASE_URL:-postgres://mdn-agents:mdn-agents@127.0.0.1:5432/mdn-agents}"
+WORKSPACE_ROOT="${MDN_AGENTS_WORKSPACE_ROOT:-.mdn-agents/restart-resume-core-workspaces}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/managed-session-restart-resume-core-evidence}"
 START_POSTGRES="${START_POSTGRES:-0}"
-SUBJECT="${MANDOFORGE_RESTART_RESUME_SUBJECT:-admin-1}"
-ROLES="${MANDOFORGE_RESTART_RESUME_ROLES:-admin}"
+SUBJECT="${MDN_AGENTS_RESTART_RESUME_SUBJECT:-admin-1}"
+ROLES="${MDN_AGENTS_RESTART_RESUME_ROLES:-admin}"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 QUEUE="restart-resume-core-$RUN_ID"
 TARGET_ID="agent-os-core-local-$RUN_ID"
@@ -16,8 +16,8 @@ API_PID=""
 STARTED_POSTGRES=0
 
 auth_headers=(
-  -H "x-mandoforge-subject: $SUBJECT"
-  -H "x-mandoforge-roles: $ROLES"
+  -H "x-mdn-agents-subject: $SUBJECT"
+  -H "x-mdn-agents-roles: $ROLES"
 )
 
 require_cmd() {
@@ -105,13 +105,13 @@ wait_for_api() {
 start_api() {
   local log_file="$1"
   env \
-    "MANDOFORGE_ADDR=$GATE_ADDR" \
-    "MANDOFORGE_WORKSPACE_ROOT=$WORKSPACE_ROOT" \
-    "MANDOFORGE_INSECURE_DEV_AUTH=1" \
-    "MANDOFORGE_ALLOW_HOST_SHELL_EXEC=1" \
-    "MANDOFORGE_EXECUTION_WORKER=queue" \
+    "MDN_AGENTS_ADDR=$GATE_ADDR" \
+    "MDN_AGENTS_WORKSPACE_ROOT=$WORKSPACE_ROOT" \
+    "MDN_AGENTS_INSECURE_DEV_AUTH=1" \
+    "MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=1" \
+    "MDN_AGENTS_EXECUTION_WORKER=queue" \
     "DATABASE_URL=$DATABASE_URL" \
-    cargo run -p mandoforge-api >"$log_file" 2>&1 &
+    cargo run -p mdn-agents-api >"$log_file" 2>&1 &
   API_PID="$!"
   wait_for_api "$log_file"
 }
@@ -138,12 +138,12 @@ ensure_postgres() {
   fi
   docker compose up -d postgres >/dev/null
   for _ in $(seq 1 60); do
-    if docker compose exec -T postgres pg_isready -U mandoforge -d mandoforge >/dev/null 2>&1; then
+    if docker compose exec -T postgres pg_isready -U mdn-agents -d mdn-agents >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
-  docker compose exec -T postgres pg_isready -U mandoforge -d mandoforge >/dev/null
+  docker compose exec -T postgres pg_isready -U mdn-agents -d mdn-agents >/dev/null
 }
 
 primary_thread_id() {
@@ -191,13 +191,13 @@ run_worker_once() {
     "BASE_URL=$BASE_URL" \
     "WORKER_ID=$worker_id" \
     "WORKER_QUEUE=$QUEUE" \
-    "WORKER_SUBJECT=mandoforge-restart-resume-worker" \
+    "WORKER_SUBJECT=mdn-agents-restart-resume-worker" \
     "WORKER_ROLES=admin" \
-    "MANDOFORGE_INSECURE_DEV_AUTH=1" \
+    "MDN_AGENTS_INSECURE_DEV_AUTH=1" \
     "RUN_ONCE=1" \
     "MAX_JOBS=1" \
     "POLL_INTERVAL_SECONDS=0" \
-    cargo run -p mandoforge-api --bin mandoforge-worker >"$log_file" 2>&1
+    cargo run -p mdn-agents-api --bin mdn-agents-worker >"$log_file" 2>&1
 }
 
 queued_work_count() {
@@ -354,7 +354,7 @@ stale_status="$(
   curl -sS -o "$EVIDENCE_DIR/stale-worker-response.json" -w "%{http_code}" \
     -X POST "$BASE_URL/api/session-loop-jobs/$session_loop_job_id/run" \
     "${auth_headers[@]}" \
-    -H "x-mandoforge-worker-id: $worker_stale_id"
+    -H "x-mdn-agents-worker-id: $worker_stale_id"
 )"
 stale_worker_rejected=false
 if [[ "$stale_status" == "404" || "$stale_status" == "400" ]]; then
@@ -408,7 +408,7 @@ runtime_final_artifact_id="$(
 
 api_restarted=true
 worker_restarted=false
-if [[ "$worker_before_id" != "$worker_after_id" ]] && grep -q "mandoforge worker processed" "$EVIDENCE_DIR/worker-after-restart.log"; then
+if [[ "$worker_before_id" != "$worker_after_id" ]] && grep -q "mdn-agents worker processed" "$EVIDENCE_DIR/worker-after-restart.log"; then
   worker_restarted=true
 fi
 session_state_resumed=false

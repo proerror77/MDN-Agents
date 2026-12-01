@@ -34,9 +34,9 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/bin/trunk
             web-ui/target
-          key: static-yew-${{ runner.os }}-${{ hashFiles('web-ui/Cargo.lock') }}
+          key: static-yew-mdn-agents-${{ runner.os }}-${{ hashFiles('web-ui/Cargo.lock') }}
           restore-keys: |
-            static-yew-${{ runner.os }}-
+            static-yew-mdn-agents-${{ runner.os }}-
       - name: Install kubectl
         run: |
           KUBECTL_VERSION="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
@@ -75,7 +75,7 @@ jobs:
       - run: scripts/verify-observability-k8s-manifests.sh
       - run: scripts/verify-remote-computer-k8s-manifests.sh
       - run: scripts/verify-stage2-evidence-k8s-manifests.sh
-      - run: kubectl kustomize deploy/k8s >/tmp/mandoforge-kustomize.out && wc -l /tmp/mandoforge-kustomize.out
+      - run: kubectl kustomize deploy/k8s >/tmp/mdn-agents-kustomize.out && wc -l /tmp/mdn-agents-kustomize.out
 
   rust:
     name: Rust tests
@@ -93,10 +93,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/Cargo.toml') }}
+          key: cargo-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-${{ runner.os }}-
+            cargo-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-mdn-agents-${{ runner.os }}-
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
@@ -119,23 +119,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build -p mandoforge-api --bin mandoforge-api --locked
-          LOG_FILE="$(mktemp -t mandoforge-agent-os-core-ci.XXXXXX.log)"
-          MANDOFORGE_ADDR=127.0.0.1:8787 \
-            MANDOFORGE_WORKSPACE_ROOT=.mandoforge/ci-agent-os-core-workspaces \
-            MANDOFORGE_INSECURE_DEV_AUTH=1 \
-            MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-            MANDOFORGE_ALLOW_HOST_SHELL_EXEC=1 \
-            target/debug/mandoforge-api >"$LOG_FILE" 2>&1 &
+          cargo build -p mdn-agents-api --bin mdn-agents-api --locked
+          LOG_FILE="$(mktemp -t mdn-agents-agent-os-core-ci.XXXXXX.log)"
+          MDN_AGENTS_ADDR=127.0.0.1:8787 \
+            MDN_AGENTS_WORKSPACE_ROOT=.mdn-agents/ci-agent-os-core-workspaces \
+            MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+            MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+            MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=1 \
+            target/debug/mdn-agents-api >"$LOG_FILE" 2>&1 &
           API_PID="$!"
           trap 'kill "$API_PID" >/dev/null 2>&1 || true; wait "$API_PID" 2>/dev/null || true' EXIT
           for _ in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
               BASE_URL=http://127.0.0.1:8787 \
-                MANDOFORGE_WORKSPACE_ROOT=.mandoforge/ci-agent-os-core-workspaces \
+                MDN_AGENTS_WORKSPACE_ROOT=.mdn-agents/ci-agent-os-core-workspaces \
                 ./scripts/agent-os-core-evidence-gate.sh
               BASE_URL=http://127.0.0.1:8787 \
-                MANDOFORGE_WORKSPACE_ROOT=.mandoforge/ci-agent-os-core-workspaces \
+                MDN_AGENTS_WORKSPACE_ROOT=.mdn-agents/ci-agent-os-core-workspaces \
                 ./scripts/managed-workflow-runtime-evidence-gate.sh
               exit 0
             fi
@@ -155,13 +155,13 @@ jobs:
       postgres:
         image: postgres:17
         env:
-          POSTGRES_USER: mandoforge
-          POSTGRES_PASSWORD: mandoforge
-          POSTGRES_DB: mandoforge
+          POSTGRES_USER: mdn_agents
+          POSTGRES_PASSWORD: mdn_agents
+          POSTGRES_DB: mdn_agents
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U mandoforge -d mandoforge"
+          --health-cmd="pg_isready -U mdn_agents -d mdn_agents"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=12
@@ -176,13 +176,13 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/mandoforge-api/Cargo.toml') }}
+          key: cargo-pg-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/mdn-agents-api/Cargo.toml') }}
           restore-keys: |
-            cargo-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-pg-${{ runner.os }}-
+            cargo-pg-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-pg-mdn-agents-${{ runner.os }}-
       - run: cargo fetch --locked
       - name: Run live Postgres integration suite
         env:
-          MANDOFORGE_TEST_POSTGRES_URL: postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge
-        run: cargo test -p mandoforge-api --bin mandoforge-api --locked -- --ignored --test-threads=1
+          MDN_AGENTS_TEST_POSTGRES_URL: postgres://mdn_agents:mdn_agents@127.0.0.1:5432/mdn_agents
+        run: cargo test -p mdn-agents-api --bin mdn-agents-api --locked -- --ignored --test-threads=1

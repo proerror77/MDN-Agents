@@ -1,11 +1,11 @@
 # Desktop Distribution Hardening
 
-MandoForge Desktop is an operator shell for an API-backed control plane. It does not own governance, approval, audit, connector readiness, or enterprise completion truth.
+MDN Agents Desktop is an operator shell for an API-backed control plane. It does not own governance, approval, audit, connector readiness, or enterprise completion truth.
 
 ## Current Contract
 
-- The desktop crate opens an existing API-backed console from `MANDOFORGE_API_BASE_URL`, defaulting to `http://127.0.0.1:8787`.
-- `MANDOFORGE_DESKTOP_EMBEDDED_API=1` can start a bounded local API process from `MANDOFORGE_DESKTOP_API_COMMAND` on a reserved localhost port.
+- The desktop crate opens an existing API-backed console from `MDN_AGENTS_API_BASE_URL`, defaulting to `http://127.0.0.1:8787`.
+- `MDN_AGENTS_DESKTOP_EMBEDDED_API=1` can start a bounded local API process from `MDN_AGENTS_DESKTOP_API_COMMAND` on a reserved localhost port.
 - Single-instance behavior is enabled. A second launch focuses the existing `main` window instead of creating a duplicate shell.
 - Critical web-console notifications can be forwarded to native OS notifications through `forward_console_notification`.
 - Autostart is available only as explicit operator opt-in through `set_autostart_enabled`. It is not enabled silently or by default.
@@ -35,8 +35,8 @@ Autostart must stay operator controlled:
 Use these gates for the desktop shell:
 
 ```bash
-cargo check -p mandoforge-desktop --locked
-cargo test -p mandoforge-desktop -- --test-threads=1
+cargo check -p mdn-agents-desktop --locked
+cargo test -p mdn-agents-desktop -- --test-threads=1
 ./scripts/verify-desktop-shell-contract.sh
 ./scripts/verify-desktop-runtime-smoke.sh
 ```

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/observability-ops-production-gate}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/observability-ops-production}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/observability-ops-production-gate}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/observability-ops-production}"
 OPS_EVIDENCE_FILE="${OBSERVABILITY_OPS_EVIDENCE_FILE:-$SOURCE_EVIDENCE_DIR/summary.json}"
 STATIC_ONLY="${STATIC_ONLY:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
@@ -49,7 +49,7 @@ static_contract_check() {
 
   grep -q "observability-ops-production-gate.sh" docs/enterprise-product-completion-contract.md \
     || fail "enterprise completion contract must list the observability ops production gate"
-  grep -q "observability-ops-production-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "observability-ops-production-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must list the observability ops production gate"
   grep -q "observability-ops-production-gate.sh" scripts/production-launch-preflight.sh \
     || fail "production launch preflight must run the observability ops production gate"
@@ -59,7 +59,7 @@ static_contract_check() {
     || fail "Stage 2 production evidence bundle must include the observability ops production Job"
   grep -q "observability-collector-remediation-evidence.json" scripts/observability-collector-evidence-gate.sh \
     || fail "collector evidence gate must capture remediation evidence"
-  grep -q "/api/usage/finance-operations/summary" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "/api/usage/finance-operations/summary" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must expose finance operations readiness for observability"
 }
 

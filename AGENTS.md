@@ -1,6 +1,6 @@
-# MandoForge Repository Instructions
+# MDN Agents Repository Instructions
 
-MandoForge is a Rust-native Managed Agents / Enterprise Agent OS.
+MDN Agents is a Rust-native Managed Agents / Enterprise Agent OS.
 
 - Before changing architecture or claiming runtime completion, read the [runtime truth audit](docs/runtime-truth-audit.md) and inspect the relevant implementation.
 - For production completion claims, use the [enterprise product completion contract](docs/enterprise-product-completion-contract.md). The Stage 1 PRD provides historical context and does not limit current scope.
@@ -12,7 +12,7 @@ Before modifying files in a directory, read and apply its local `AGENTS.md` when
 
 | When modifying files under | Read for |
 | --- | --- |
-| `crates/mandoforge-api/` | [API instructions](crates/mandoforge-api/AGENTS.md) for readiness evidence, write permissions, and API checks |
+| `crates/mdn-agents-api/` | [API instructions](crates/mdn-agents-api/AGENTS.md) for readiness evidence, write permissions, and API checks |
 | `web-ui/` | [Web UI instructions](web-ui/AGENTS.md) for API-backed status, controls, and UI checks |
 | `deploy/` | [Deploy instructions](deploy/AGENTS.md) for manifests, secrets, durable storage, and evidence jobs |
 | `packs/` | [Pack instructions](packs/AGENTS.md) for workflow packs, connector manifests, and business skill loading |

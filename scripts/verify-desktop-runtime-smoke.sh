@@ -2,10 +2,10 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SMOKE_EXIT_MS="${MANDOFORGE_DESKTOP_SMOKE_EXIT_AFTER_MS:-1800}"
+SMOKE_EXIT_MS="${MDN_AGENTS_DESKTOP_SMOKE_EXIT_AFTER_MS:-1800}"
 START_API="${START_API:-0}"
 EMBEDDED_API="${EMBEDDED_API:-0}"
-LOG_DIR="${LOG_DIR:-.mandoforge/desktop-smoke}"
+LOG_DIR="${LOG_DIR:-.mdn-agents/desktop-smoke}"
 API_PID=""
 
 require_cmd() {
@@ -37,24 +37,24 @@ if [[ "$START_API" == "1" ]]; then
     echo "desktop runtime smoke cannot use START_API=1 with EMBEDDED_API=1" >&2
     exit 1
   fi
-  MANDOFORGE_INSECURE_DEV_AUTH=1 \
-    MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-    MANDOFORGE_STORE_BACKEND=memory \
-    MANDOFORGE_EXECUTION_QUEUE_BACKEND=memory \
-    cargo run -p mandoforge-api >"$api_log" 2>&1 &
+  MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+    MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+    MDN_AGENTS_STORE_BACKEND=memory \
+    MDN_AGENTS_EXECUTION_QUEUE_BACKEND=memory \
+    cargo run -p mdn-agents-api >"$api_log" 2>&1 &
   API_PID="$!"
 fi
 
 if [[ "$EMBEDDED_API" == "1" ]]; then
-  cargo build -p mandoforge-api >/dev/null
-  if ! MANDOFORGE_DESKTOP_EMBEDDED_API=1 \
-    MANDOFORGE_DESKTOP_API_COMMAND="target/debug/mandoforge-api" \
-    MANDOFORGE_DESKTOP_SMOKE_EXIT_AFTER_MS="$SMOKE_EXIT_MS" \
-    MANDOFORGE_INSECURE_DEV_AUTH=1 \
-    MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-    MANDOFORGE_STORE_BACKEND=memory \
-    MANDOFORGE_EXECUTION_QUEUE_BACKEND=memory \
-    cargo run -p mandoforge-desktop >"$desktop_log" 2>&1; then
+  cargo build -p mdn-agents-api >/dev/null
+  if ! MDN_AGENTS_DESKTOP_EMBEDDED_API=1 \
+    MDN_AGENTS_DESKTOP_API_COMMAND="target/debug/mdn-agents-api" \
+    MDN_AGENTS_DESKTOP_SMOKE_EXIT_AFTER_MS="$SMOKE_EXIT_MS" \
+    MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+    MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+    MDN_AGENTS_STORE_BACKEND=memory \
+    MDN_AGENTS_EXECUTION_QUEUE_BACKEND=memory \
+    cargo run -p mdn-agents-desktop >"$desktop_log" 2>&1; then
     echo "desktop runtime smoke failed to launch embedded API desktop shell" >&2
     tail -120 "$desktop_log" >&2 || true
     exit 1
@@ -78,9 +78,9 @@ else
     exit 1
   fi
 
-  if ! MANDOFORGE_API_BASE_URL="$base_url" \
-    MANDOFORGE_DESKTOP_SMOKE_EXIT_AFTER_MS="$SMOKE_EXIT_MS" \
-    cargo run -p mandoforge-desktop >"$desktop_log" 2>&1; then
+  if ! MDN_AGENTS_API_BASE_URL="$base_url" \
+    MDN_AGENTS_DESKTOP_SMOKE_EXIT_AFTER_MS="$SMOKE_EXIT_MS" \
+    cargo run -p mdn-agents-desktop >"$desktop_log" 2>&1; then
     echo "desktop runtime smoke failed to launch desktop shell" >&2
     tail -120 "$desktop_log" >&2 || true
     exit 1

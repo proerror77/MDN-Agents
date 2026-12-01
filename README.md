@@ -1,10 +1,10 @@
-# MandoForge
+# MDN Agents
 
 [简体中文 README](README.zh-CN.md)
 
 ## What Is It?
 
-MandoForge is an **Agent middleware platform and Agent OS kernel**.
+MDN Agents is an **Agent middleware platform and Agent OS kernel**.
 
 It is not a single chatbot. It is not a vertical commerce, finance, support, or coding agent. It is the runtime layer that lets many different business agents run in a controlled, auditable, and extensible way.
 
@@ -12,14 +12,14 @@ In simpler terms:
 
 ```text
 Business agents solve domain problems.
-MandoForge runs, governs, audits, and replays those agents.
+MDN Agents runs, governs, audits, and replays those agents.
 ```
 
-The goal is to build a reusable operating layer for agents across industries. A commerce agent, finance agent, internal operations agent, code execution agent, legal review agent, or data analysis agent should not each rebuild its own runtime, approval system, audit log, sandbox, cost tracking, and release gate. MandoForge provides that shared foundation.
+The goal is to build a reusable operating layer for agents across industries. A commerce agent, finance agent, internal operations agent, code execution agent, legal review agent, or data analysis agent should not each rebuild its own runtime, approval system, audit log, sandbox, cost tracking, and release gate. MDN Agents provides that shared foundation.
 
 ## Agent OS Stack
 
-MandoForge is organized as an Agent OS, not as a production-evidence checklist:
+MDN Agents is organized as an Agent OS, not as a production-evidence checklist:
 
 ```text
 Existing Work Surfaces
@@ -48,28 +48,28 @@ Enterprise Data Foundation
 
 The Managed Runtime Layer can borrow the useful parts of Claude Managed Agents:
 Agent, Environment, Session, Events, and Threads. That model does not define the
-whole Agent OS. The higher product layers remain MandoForge-owned.
+whole Agent OS. The higher product layers remain MDN Agents-owned.
 
 The runtime boundary is explicit:
 
 ```text
-MandoForge Agent Runtime
+MDN Agents Agent Runtime
   -> Codex CLI / Claude Code CLI / Codex App Server runtime adapters
   -> normalized events, tool calls, artifacts, and audit logs
 ```
 
-MandoForge manages sessions, context, policy, approvals, audit, artifacts,
+MDN Agents manages sessions, context, policy, approvals, audit, artifacts,
 resume cursors, streaming, and worker leases. Codex CLI and Claude Code CLI are
-execution backends that MandoForge calls and supervises. Manager Agents are
+execution backends that MDN Agents calls and supervises. Manager Agents are
 managed agents running on this runtime; they coordinate WorkItems and
 Assignments, but they do not own a separate execution stack.
 
-For delegated runtime workflows, MandoForge owns the outer run envelope:
+For delegated runtime workflows, MDN Agents owns the outer run envelope:
 WorkflowRun identity, Workflow Pack binding, TaskGrant, memory scope, approval
 policy, audit, artifacts, and UI observability. Claude Code, Codex App Server,
 or Codex CLI can own the inner dynamic multi-agent execution, including
 subagent fan-out/fan-in, as long as events and artifacts are streamed back into
-the MandoForge runtime record.
+the MDN Agents runtime record.
 
 ## Why Agent Middleware?
 
@@ -84,7 +84,7 @@ A useful enterprise agent is more than a model call. It usually needs:
 - Isolation: agents should not freely pollute each other's workspace.
 - Governance: providers, budgets, evals, releases, rollbacks, and cost reports need control surfaces.
 
-MandoForge is the common layer for those capabilities. Domain agents sit above it.
+MDN Agents is the common layer for those capabilities. Domain agents sit above it.
 
 ## What It Is Not
 
@@ -134,7 +134,7 @@ Stage 1 implements the generic runtime kernel:
 
 - Rust + Axum API server.
 - Postgres-backed runtime store; local in-memory mode requires the explicit
-  `MANDOFORGE_ALLOW_IN_MEMORY_STORE=1` opt-in.
+  `MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1` opt-in.
 - Agents, agent versions, sessions, events, tool calls, approvals, artifacts, and audit logs.
 - Tool Router for all controlled external execution.
 - Policy Engine for allow, deny, and approval-required decisions.
@@ -194,7 +194,7 @@ Current managed-agent baseline:
 - `GET/POST /api/environments` and `GET/PATCH/DELETE /api/environments/:id` manage first-class Environment records.
 - `POST /api/sessions` accepts `environment_id` and records `session.environment_bound` in the session event log.
 - `Environment.runtime_profile_id` is the canonical managed runtime-adapter binding for the session. `agent_cli.exec` remains a compatibility facade for CLI-backed adapters, but requested profiles must match the bound environment profile before falling back to handoff or agent runtime profiles. The legacy env-var allowlist only applies when no managed binding exists.
-- `POST /api/sessions/:id/events` enqueues a lease-claimed `session_loop_job`; `mandoforge-worker` claims it and runs the runtime session loop outside the API request path.
+- `POST /api/sessions/:id/events` enqueues a lease-claimed `session_loop_job`; `mdn-agents-worker` claims it and runs the runtime session loop outside the API request path.
 - Session execution emits managed-agent style `session.status_*`, `span.model_request_*`, `agent.tool_use`, `agent.tool_result`, and `thread.*` timeline events.
 - `GET /api/sessions/:id/threads` exposes durable `session_threads`; typed manager-to-specialist handoffs create child specialist threads linked to the parent session.
 - `Environment(type=remote_computer)` now owns automatic Remote Computer assignment: approved execution jobs only auto-claim leases or warm-pool resources that match the session environment contract, and remote environments fail closed when the Remote Computer execution transport is not enabled.
@@ -219,10 +219,10 @@ deployment-evidence tracks.
 Start the API:
 
 ```bash
-MANDOFORGE_INSECURE_DEV_AUTH=1 \
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_ALLOW_HOST_SHELL_EXEC=1 \
-cargo run -p mandoforge-api
+MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=1 \
+cargo run -p mdn-agents-api
 ```
 
 Open the console:
@@ -271,7 +271,7 @@ START_POSTGRES=1 ./scripts/managed-session-restart-resume-core-gate.sh
 This gate requires Docker Desktop or an existing `DATABASE_URL`. It writes
 session-event, tool-call, audit-log, restart/resume, cursor, thread-lineage, and
 runtime-turn evidence under
-`.mandoforge/managed-session-restart-resume-core-evidence/`.
+`.mdn-agents/managed-session-restart-resume-core-evidence/`.
 
 Static UI smoke:
 
@@ -284,62 +284,62 @@ Static UI smoke:
 Postgres:
 
 ```bash
-DATABASE_URL=postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge \
-cargo run -p mandoforge-api
+DATABASE_URL=postgres://mdn-agents:mdn-agents@127.0.0.1:5432/mdn-agents \
+cargo run -p mdn-agents-api
 ```
 
 OpenAI-compatible provider:
 
 ```bash
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_PROVIDER_BASE_URL=https://api.openai.com \
-MANDOFORGE_PROVIDER_API_KEY=... \
-MANDOFORGE_PROVIDER_MODEL=gpt-5.5-mini \
-cargo run -p mandoforge-api
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_PROVIDER_BASE_URL=https://api.openai.com \
+MDN_AGENTS_PROVIDER_API_KEY=... \
+MDN_AGENTS_PROVIDER_MODEL=gpt-5.5-mini \
+cargo run -p mdn-agents-api
 ```
 
 Docker shell sandbox:
 
 ```bash
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_SHELL_RUNNER=docker \
-MANDOFORGE_SHELL_DOCKER_IMAGE=alpine:3.20 \
-cargo run -p mandoforge-api
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_SHELL_RUNNER=docker \
+MDN_AGENTS_SHELL_DOCKER_IMAGE=alpine:3.20 \
+cargo run -p mdn-agents-api
 ```
 
 Local-only HTTP worker compatibility:
 
 ```bash
-MANDOFORGE_INSECURE_DEV_AUTH=true \
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_EXECUTION_WORKER=queue \
-MANDOFORGE_DEV_ADMIN_TOKEN=local-admin-token \
-MANDOFORGE_WORKER_TOKEN=local-worker-token \
-cargo run -p mandoforge-api
+MDN_AGENTS_INSECURE_DEV_AUTH=true \
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_EXECUTION_WORKER=queue \
+MDN_AGENTS_DEV_ADMIN_TOKEN=local-admin-token \
+MDN_AGENTS_WORKER_TOKEN=local-worker-token \
+cargo run -p mdn-agents-api
 
 BASE_URL=http://127.0.0.1:8787 \
-MANDOFORGE_WORKER_TOKEN=local-worker-token \
+MDN_AGENTS_WORKER_TOKEN=local-worker-token \
 WORKER_POOL=managed-agent \
-cargo run -p mandoforge-api --bin mandoforge-worker
+cargo run -p mdn-agents-api --bin mdn-agents-worker
 ```
 
 The HTTP worker is a local compatibility path and requires the API process to
-run with `MANDOFORGE_INSECURE_DEV_AUTH=true`. Production workers use the same
+run with `MDN_AGENTS_INSECURE_DEV_AUTH=true`. Production workers use the same
 API binary, a durable Postgres queue, and no HTTP `/run` endpoint:
 
 ```bash
-DATABASE_URL=postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge \
-MANDOFORGE_PROCESS_ROLE=worker \
-MANDOFORGE_TENANT_ID=00000000-0000-4000-8000-000000000001 \
-MANDOFORGE_WORKER_TOKEN=... \
-MANDOFORGE_WORKER_SUBJECT=mandoforge-worker \
+DATABASE_URL=postgres://mdn-agents:mdn-agents@127.0.0.1:5432/mdn-agents \
+MDN_AGENTS_PROCESS_ROLE=worker \
+MDN_AGENTS_TENANT_ID=00000000-0000-4000-8000-000000000001 \
+MDN_AGENTS_WORKER_TOKEN=... \
+MDN_AGENTS_WORKER_SUBJECT=mdn-agents-worker \
 WORKER_ID=worker-1 \
-cargo run -p mandoforge-api
+cargo run -p mdn-agents-api
 ```
 
 The worker drains both session-loop jobs and approved execution jobs.
-Each worker process is scoped to `MANDOFORGE_TENANT_ID` and maps its token to
-the stable `MANDOFORGE_WORKER_SUBJECT`. Provision that subject as a member of
+Each worker process is scoped to `MDN_AGENTS_TENANT_ID` and maps its token to
+the stable `MDN_AGENTS_WORKER_SUBJECT`. Provision that subject as a member of
 each team or project whose sessions it may execute. `WORKER_ID` is the
 ephemeral lease owner (for example, a Pod name), not the authorization subject.
 `WORKER_ENVIRONMENT_ID` binds it to one Environment id; `WORKER_POOL` or
@@ -352,8 +352,8 @@ Governed coding-agent CLI profiles:
 # Codex CLI profile
 curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
   -H 'content-type: application/json' \
-  -H 'x-mandoforge-subject: admin-1' \
-  -H 'x-mandoforge-roles: admin' \
+  -H 'x-mdn-agents-subject: admin-1' \
+  -H 'x-mdn-agents-roles: admin' \
   -d '{
     "name": "codex-cli-worker",
     "runtime_type": "codex_cli",
@@ -365,8 +365,8 @@ curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
 # Claude Code CLI profile
 curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
   -H 'content-type: application/json' \
-  -H 'x-mandoforge-subject: admin-1' \
-  -H 'x-mandoforge-roles: admin' \
+  -H 'x-mdn-agents-subject: admin-1' \
+  -H 'x-mdn-agents-roles: admin' \
   -d '{
     "name": "claude-code-worker",
     "runtime_type": "claude_code",
@@ -377,10 +377,10 @@ curl -sS -X POST "$BASE_URL/api/agent-runtime-profiles" \
 ```
 
 Bind one profile to an Environment, specialist agent, or handoff assignment.
-MandoForge Agent Runtime then calls the selected CLI/runtime adapter through the
+MDN Agents Agent Runtime then calls the selected CLI/runtime adapter through the
 session-loop worker path. `agent_cli.exec` can still be used with the matching
 `profile` and `task` as a compatibility facade, and the approved execution job
-is drained by `mandoforge-worker`.
+is drained by `mdn-agents-worker`.
 
 Managed `codex_cli`, `claude_code`, Gemini, OpenCode, and Aider profiles are
 treated as runtime adapters: their JSONL or stream-json output is ingested into
@@ -402,11 +402,11 @@ Agent -> Environment -> Session -> runtime adapter -> Events
 Codex App Server adapter:
 
 ```bash
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_CODEX_APP_SERVER_URL=http://127.0.0.1:8789 \
-MANDOFORGE_CODEX_APP_SERVER_TIMEOUT_SECONDS=30 \
-MANDOFORGE_CODEX_EXECUTION_STRATEGY=auto \
-cargo run -p mandoforge-api
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_CODEX_APP_SERVER_URL=http://127.0.0.1:8789 \
+MDN_AGENTS_CODEX_APP_SERVER_TIMEOUT_SECONDS=30 \
+MDN_AGENTS_CODEX_EXECUTION_STRATEGY=auto \
+cargo run -p mdn-agents-api
 ```
 
 If provider or App Server configuration is missing, the runtime uses deterministic mock or fail-closed reserved behavior instead of silently pretending production integration exists.
@@ -429,7 +429,7 @@ Kubernetes skeletons live in [deploy/k8s](deploy/k8s).
 
 ```bash
 kubectl apply -k deploy/k8s
-kubectl -n agent-os port-forward svc/mandoforge-api 8787:8787
+kubectl -n agent-os port-forward svc/mdn-agents-api 8787:8787
 ```
 
 These manifests are a self-hosted pilot starting point, not a production hardening claim. Before shared-cluster use, split Codex and sandbox workers, replace example secrets, add NetworkPolicy, move workspaces and artifacts to durable storage, and finish the real Remote Computer execution path.
@@ -442,7 +442,7 @@ These manifests are a self-hosted pilot starting point, not a production hardeni
 - [Stage 2 Completion Audit](docs/stage2-completion-audit.md)
 - [Enterprise Product Completion Contract](docs/enterprise-product-completion-contract.md)
 - [Claude Managed Agents Alignment](docs/claude-managed-agents-alignment.md) - runtime-layer reference only
-- [MandoForge Roadmap v2](docs/mandoforge-roadmap-v2.md)
+- [MDN Agents Roadmap v2](docs/mdn-agents-roadmap-v2.md)
 - [Agent OS Product Roadmap](docs/stage2-stage3-roadmap.md)
 - [Workflow Pack Adaptation Plan](docs/workflow-pack-adaptation-plan.md)
 - [WorkflowPack Manifest Contract](docs/workflow-pack-manifest-contract.md)
@@ -506,7 +506,7 @@ Governance and operations:
 ## One-Sentence Summary
 
 ```text
-MandoForge is a reusable Agent middleware kernel for running, governing,
+MDN Agents is a reusable Agent middleware kernel for running, governing,
 approving, auditing, and replaying agent jobs across different industries.
 ```
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/workflowpack-enterprise-lifecycle-gate}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/stage2-production-evidence}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/workflowpack-enterprise-lifecycle-gate}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/stage2-production-evidence}"
 WORKFLOWPACK_LIFECYCLE_EVIDENCE_FILE="${WORKFLOWPACK_ENTERPRISE_LIFECYCLE_EVIDENCE_FILE:-$SOURCE_EVIDENCE_DIR/workflowpack-enterprise-lifecycle/summary.json}"
 STATIC_ONLY="${STATIC_ONLY:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
@@ -50,7 +50,7 @@ static_contract_check() {
 
   grep -q "workflowpack-enterprise-lifecycle-gate.sh" docs/enterprise-product-completion-contract.md \
     || fail "enterprise completion contract must list the WorkflowPack enterprise lifecycle gate"
-  grep -q "workflowpack-enterprise-lifecycle-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "workflowpack-enterprise-lifecycle-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must list the WorkflowPack enterprise lifecycle gate"
   grep -q "workflowpack-enterprise-lifecycle-gate.sh" scripts/production-launch-preflight.sh \
     || fail "production launch preflight must run the WorkflowPack enterprise lifecycle gate"

@@ -262,9 +262,9 @@ Add targeted API tests before broad UI work:
 Verification commands:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_release -- --nocapture
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding -- --nocapture
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml workflow_step_run_endpoint_claims_and_executes_session_loop -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_release -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml workflow_step_run_endpoint_claims_and_executes_session_loop -- --nocapture
 cargo check --manifest-path web-ui/Cargo.toml
 ```
 

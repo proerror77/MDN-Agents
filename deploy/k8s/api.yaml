@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: mandoforge-api
+  name: mdn-agents-api
 spec:
   selector:
-    app: mandoforge-api
+    app: mdn-agents-api
   ports:
     - name: http
       port: 8787
@@ -13,45 +13,45 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: mandoforge-api
+  name: mdn-agents-api
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: mandoforge-api
+      app: mdn-agents-api
   template:
     metadata:
       labels:
-        app: mandoforge-api
+        app: mdn-agents-api
     spec:
-      serviceAccountName: mandoforge-api
+      serviceAccountName: mdn-agents-api
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
       containers:
         - name: api
-          image: ghcr.io/proerror77/mandoforge/mandoforge-api:latest
+          image: ghcr.io/proerror77/mdn-agents/mdn-agents-api:latest
           imagePullPolicy: IfNotPresent
-          command: ["mandoforge-api"]
+          command: ["mdn-agents-api"]
           ports:
             - name: http
               containerPort: 8787
           envFrom:
             - configMapRef:
-                name: mandoforge-config
+                name: mdn-agents-config
             - configMapRef:
-                name: mandoforge-agent-sandbox-controller-contract
+                name: mdn-agents-agent-sandbox-controller-contract
             - secretRef:
-                name: mandoforge-secrets
+                name: mdn-agents-secrets
           env:
-            - name: MANDOFORGE_PROCESS_ROLE
+            - name: MDN_AGENTS_PROCESS_ROLE
               value: "api"
           volumeMounts:
             - name: kube-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
             - name: workspaces
-              mountPath: /var/lib/mandoforge/workspaces
+              mountPath: /var/lib/mdn-agents/workspaces
             - name: stage2-production-evidence
               mountPath: /evidence
               readOnly: true
@@ -93,7 +93,7 @@ spec:
                         fieldPath: metadata.namespace
         - name: workspaces
           persistentVolumeClaim:
-            claimName: mandoforge-workspaces
+            claimName: mdn-agents-workspaces
         - name: stage2-production-evidence
           persistentVolumeClaim:
-            claimName: mandoforge-stage2-production-evidence
+            claimName: mdn-agents-stage2-production-evidence

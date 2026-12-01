@@ -2,13 +2,13 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-remote-computer-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/remote-computer-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-remote-computer-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/remote-computer-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_SIDECAR_RECOVERY="${RUN_STAGE2_REMOTE_SIDECAR_RECOVERY:-0}"
-PRODUCTION_CLUSTER_ID="${MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID:-}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+PRODUCTION_CLUSTER_ID="${MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID:-}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=(
 )
@@ -16,8 +16,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -91,8 +91,8 @@ fetch_json() {
   if [[ "$http_status" != 2* ]]; then
     echo "remote computer evidence request failed: $method $path returned HTTP $http_status" >&2
     sed -n '1,40p' "$response_body" >&2
-    if [[ "$http_status" == "403" ]] && grep -q "x-mandoforge-roles is only accepted in explicit insecure dev auth mode" "$response_body"; then
-      echo "hint: start the local API with MANDOFORGE_INSECURE_DEV_AUTH=1 when using this dev-header evidence gate." >&2
+    if [[ "$http_status" == "403" ]] && grep -q "x-mdn-agents-roles is only accepted in explicit insecure dev auth mode" "$response_body"; then
+      echo "hint: start the local API with MDN_AGENTS_INSECURE_DEV_AUTH=1 when using this dev-header evidence gate." >&2
     fi
     rm -f "$response_body"
     exit 1
@@ -408,10 +408,10 @@ write_summary() {
     fi
     if [[ -n "$PRODUCTION_CLUSTER_ID" ]]; then
       if ! is_production_identity "$PRODUCTION_CLUSTER_ID"; then
-        echo "- configured MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID is pilot/mock/local: $PRODUCTION_CLUSTER_ID"
+        echo "- configured MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID is pilot/mock/local: $PRODUCTION_CLUSTER_ID"
       fi
       if [[ "$state_sync_cluster_id" != "$PRODUCTION_CLUSTER_ID" ]]; then
-        echo "- state-sync cluster id does not match MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID"
+        echo "- state-sync cluster id does not match MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID"
       fi
     fi
     if ! is_distributed_state_backend "$state_sync_backend"; then
@@ -440,7 +440,7 @@ write_summary() {
         echo "- sidecar recovery cluster id is pilot/mock/local: ${sidecar_cluster_id:-<empty>}"
       fi
       if [[ -n "$PRODUCTION_CLUSTER_ID" && "$sidecar_cluster_id" != "$PRODUCTION_CLUSTER_ID" ]]; then
-        echo "- sidecar recovery cluster id does not match MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID"
+        echo "- sidecar recovery cluster id does not match MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID"
       fi
       if [[ "$sidecar_replacement_scope" != "cluster" ]]; then
         echo "- sidecar recovery replacement scope is not cluster-wide: $sidecar_replacement_scope"

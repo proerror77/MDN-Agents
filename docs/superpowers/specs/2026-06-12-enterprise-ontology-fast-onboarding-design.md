@@ -19,7 +19,7 @@ demo ecommerce datasets
   -> agent tool specs
 ```
 
-The design uses MandoForge's existing ontology-ready substrate:
+The design uses MDN Agents's existing ontology-ready substrate:
 `semantic_sources`, `semantic_objects`, `semantic_links`, `context_packets`, the
 Ontology Builder proposal API, the ontology registry, and the Context Compiler.
 It does not introduce a separate data-catalog product or a second ontology
@@ -205,7 +205,7 @@ ontology manually; they should only confirm or adjust AI-generated proposals.
 
 ### Materialization
 
-Approved proposals materialize into existing MandoForge runtime stores:
+Approved proposals materialize into existing MDN Agents runtime stores:
 
 - object proposals -> `semantic_objects`
 - relation proposals -> `semantic_links`
@@ -282,7 +282,7 @@ for reviewing evidence and approving ontology changes.
 
 ## Runtime And Agent-Native Boundary
 
-The pipeline should preserve MandoForge's agent-native rules:
+The pipeline should preserve MDN Agents's agent-native rules:
 
 - UI actions and agent capabilities must have parity.
 - Tools are primitive capabilities; onboarding is an outcome achieved by
@@ -301,7 +301,7 @@ Mode boundaries:
 - Demo mode uses fixture/sample payloads and requires no secrets.
 - Dry-run connector mode uses `native.connector.call` to produce redacted
   request plans and profile-compatible sample structures.
-- Live controlled mode requires `MANDOFORGE_NATIVE_CONNECTOR_LIVE_ENABLED`,
+- Live controlled mode requires `MDN_AGENTS_NATIVE_CONNECTOR_LIVE_ENABLED`,
   Tmall TOP secrets, connector readiness evidence, and approval commit tokens.
 
 Onboarding may create ActionType proposals from Tmall write operations, but it
@@ -368,7 +368,7 @@ selected proposals, materialize them, fetch generated tool specs, and write
 evidence under:
 
 ```text
-.mandoforge/enterprise-ontology-fast-onboarding/
+.mdn-agents/enterprise-ontology-fast-onboarding/
 ```
 
 ## Success Criteria

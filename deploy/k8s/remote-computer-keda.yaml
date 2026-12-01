@@ -1,12 +1,12 @@
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
-  name: mandoforge-agent-remote-computer-warm-pool
+  name: mdn-agents-agent-remote-computer-warm-pool
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: mandoforge-agent-remote-computer-warm-pool
+    name: mdn-agents-agent-remote-computer-warm-pool
   minReplicaCount: 1
   maxReplicaCount: 10
   pollingInterval: 30
@@ -15,10 +15,10 @@ spec:
     - type: prometheus
       metadata:
         serverAddress: http://prometheus-server.monitoring.svc.cluster.local
-        metricName: mandoforge_remote_computer_pool_pressure
+        metricName: mdn_agents_remote_computer_pool_pressure
         threshold: "3"
         query: |
           max(
-            mandoforge_execution_jobs_queued{executor="remote_computer"}
-            + mandoforge_remote_computer_attachments_stale
+            mdn_agents_execution_jobs_queued{executor="remote_computer"}
+            + mdn_agents_remote_computer_attachments_stale
           )

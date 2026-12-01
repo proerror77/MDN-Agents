@@ -4,12 +4,12 @@ set -euo pipefail
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
 GATE_ADDR="${GATE_ADDR:-127.0.0.1:8789}"
 GATE_BASE_URL="http://$GATE_ADDR"
-GATE_WORKSPACE_ROOT="${GATE_WORKSPACE_ROOT:-.mandoforge/final-gate-workspaces}"
+GATE_WORKSPACE_ROOT="${GATE_WORKSPACE_ROOT:-.mdn-agents/final-gate-workspaces}"
 RUN_DEMO="${RUN_DEMO:-1}"
 RUN_LIVE="${RUN_LIVE:-0}"
 START_LIVE_STACK="${START_LIVE_STACK:-0}"
-LIVE_STACK_POSTGRES_PASSWORD="${MANDOFORGE_POSTGRES_PASSWORD:-mandoforge}"
-DATABASE_URL="${DATABASE_URL:-postgres://mandoforge:${LIVE_STACK_POSTGRES_PASSWORD}@127.0.0.1:5432/mandoforge}"
+LIVE_STACK_POSTGRES_PASSWORD="${MDN_AGENTS_POSTGRES_PASSWORD:-mdn-agents}"
+DATABASE_URL="${DATABASE_URL:-postgres://mdn-agents:${LIVE_STACK_POSTGRES_PASSWORD}@127.0.0.1:5432/mdn-agents}"
 API_PID=""
 FAKE_CODEX_DIR=""
 STARTED_COMPOSE_POSTGRES=0
@@ -30,8 +30,8 @@ cleanup() {
 trap cleanup EXIT
 
 cargo fmt --all -- --check
-cargo check -p mandoforge-api --bins
-cargo test -p mandoforge-api -- --test-threads=1
+cargo check -p mdn-agents-api --bins
+cargo test -p mdn-agents-api -- --test-threads=1
 
 bash -n scripts/smoke.sh
 bash -n scripts/stage1-demo.sh
@@ -48,7 +48,7 @@ bash -n scripts/verify-execution-worker-loop.sh
 bash -n scripts/verify-external-provider.sh
 
 prepare_fake_codex() {
-  FAKE_CODEX_DIR="$(mktemp -d -t mandoforge-fake-codex.XXXXXX)"
+  FAKE_CODEX_DIR="$(mktemp -d -t mdn-agents-fake-codex.XXXXXX)"
   cat >"$FAKE_CODEX_DIR/codex" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -77,8 +77,8 @@ SH
 start_gate_api() {
   local log_file="$1"
   shift
-  cargo build -p mandoforge-api --bin mandoforge-api --locked
-  env "$@" target/debug/mandoforge-api >"$log_file" 2>&1 &
+  cargo build -p mdn-agents-api --bin mdn-agents-api --locked
+  env "$@" target/debug/mdn-agents-api >"$log_file" 2>&1 &
   API_PID="$!"
 
   for _ in $(seq 1 120); do
@@ -100,18 +100,18 @@ start_gate_api() {
 if [[ "$RUN_LIVE" != "1" ]]; then
   if [[ "$RUN_DEMO" == "1" ]]; then
     prepare_fake_codex
-    LOG_FILE="$(mktemp -t mandoforge-stage1-gate.XXXXXX.log)"
+    LOG_FILE="$(mktemp -t mdn-agents-stage1-gate.XXXXXX.log)"
     start_gate_api \
       "$LOG_FILE" \
-      "MANDOFORGE_ADDR=$GATE_ADDR" \
-      "MANDOFORGE_WORKSPACE_ROOT=$GATE_WORKSPACE_ROOT" \
-      "MANDOFORGE_INSECURE_DEV_AUTH=1" \
-      "MANDOFORGE_ALLOW_IN_MEMORY_STORE=1" \
-      "MANDOFORGE_ALLOW_HOST_SHELL_EXEC=1" \
-      "MANDOFORGE_EXECUTION_WORKER=inline" \
+      "MDN_AGENTS_ADDR=$GATE_ADDR" \
+      "MDN_AGENTS_WORKSPACE_ROOT=$GATE_WORKSPACE_ROOT" \
+      "MDN_AGENTS_INSECURE_DEV_AUTH=1" \
+      "MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1" \
+      "MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=1" \
+      "MDN_AGENTS_EXECUTION_WORKER=inline" \
       "PATH=$FAKE_CODEX_DIR:$PATH"
 
-    BASE_URL="$GATE_BASE_URL" MANDOFORGE_WORKSPACE_ROOT="$GATE_WORKSPACE_ROOT" ./scripts/agent-os-core-evidence-gate.sh
+    BASE_URL="$GATE_BASE_URL" MDN_AGENTS_WORKSPACE_ROOT="$GATE_WORKSPACE_ROOT" ./scripts/agent-os-core-evidence-gate.sh
     BASE_URL="$GATE_BASE_URL" EVIDENCE_DIR="$GATE_WORKSPACE_ROOT/work-item-collaboration-evidence" ./scripts/work-item-collaboration-evidence-gate.sh
     BASE_URL="$GATE_BASE_URL" ./scripts/verify-codex-exec-adapter.sh
   fi
@@ -126,35 +126,35 @@ if [[ "$START_LIVE_STACK" == "1" ]]; then
     echo "docker daemon is not available; start Docker before running START_LIVE_STACK=1" >&2
     exit 1
   fi
-  export MANDOFORGE_POSTGRES_PASSWORD="$LIVE_STACK_POSTGRES_PASSWORD"
+  export MDN_AGENTS_POSTGRES_PASSWORD="$LIVE_STACK_POSTGRES_PASSWORD"
   docker compose up -d postgres
   STARTED_COMPOSE_POSTGRES=1
   for _ in $(seq 1 60); do
-    if docker compose exec -T postgres pg_isready -U mandoforge -d mandoforge >/dev/null 2>&1; then
+    if docker compose exec -T postgres pg_isready -U mdn-agents -d mdn-agents >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
-  docker compose exec -T postgres pg_isready -U mandoforge -d mandoforge >/dev/null
+  docker compose exec -T postgres pg_isready -U mdn-agents -d mdn-agents >/dev/null
   prepare_fake_codex
-  LOG_FILE="$(mktemp -t mandoforge-stage1-live-gate.XXXXXX.log)"
+  LOG_FILE="$(mktemp -t mdn-agents-stage1-live-gate.XXXXXX.log)"
   start_gate_api \
     "$LOG_FILE" \
-    "MANDOFORGE_ADDR=$GATE_ADDR" \
-    "MANDOFORGE_WORKSPACE_ROOT=$GATE_WORKSPACE_ROOT" \
-    "MANDOFORGE_INSECURE_DEV_AUTH=1" \
-    "MANDOFORGE_ALLOW_HOST_SHELL_EXEC=1" \
-    "MANDOFORGE_EXECUTION_WORKER=inline" \
+    "MDN_AGENTS_ADDR=$GATE_ADDR" \
+    "MDN_AGENTS_WORKSPACE_ROOT=$GATE_WORKSPACE_ROOT" \
+    "MDN_AGENTS_INSECURE_DEV_AUTH=1" \
+    "MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=1" \
+    "MDN_AGENTS_EXECUTION_WORKER=inline" \
     "DATABASE_URL=$DATABASE_URL" \
-    "MANDOFORGE_SHELL_RUNNER=docker" \
-    "MANDOFORGE_SHELL_DOCKER_IMAGE=${MANDOFORGE_SHELL_DOCKER_IMAGE:-alpine:3.20}" \
+    "MDN_AGENTS_SHELL_RUNNER=docker" \
+    "MDN_AGENTS_SHELL_DOCKER_IMAGE=${MDN_AGENTS_SHELL_DOCKER_IMAGE:-alpine:3.20}" \
     "PATH=$FAKE_CODEX_DIR:$PATH"
   BASE_URL="$GATE_BASE_URL"
 fi
 
 curl -fsS "$BASE_URL/healthz" >/dev/null
 
-BASE_URL="$BASE_URL" MANDOFORGE_WORKSPACE_ROOT="$GATE_WORKSPACE_ROOT" ./scripts/agent-os-core-evidence-gate.sh
+BASE_URL="$BASE_URL" MDN_AGENTS_WORKSPACE_ROOT="$GATE_WORKSPACE_ROOT" ./scripts/agent-os-core-evidence-gate.sh
 BASE_URL="$BASE_URL" EVIDENCE_DIR="$GATE_WORKSPACE_ROOT/work-item-collaboration-evidence" ./scripts/work-item-collaboration-evidence-gate.sh
 if [[ "$START_LIVE_STACK" == "1" || "${RUN_CODEX_VERIFY:-0}" == "1" ]]; then
   BASE_URL="$BASE_URL" ./scripts/verify-codex-exec-adapter.sh

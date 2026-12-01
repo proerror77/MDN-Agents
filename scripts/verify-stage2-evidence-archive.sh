@@ -2338,7 +2338,7 @@ verify_archive() {
   fi
 
   allow_legacy_manifest=0
-  if [[ "${ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST:-0}" == "1" && "${MANDOFORGE_STAGE2_ARCHIVE_SELF_TEST:-0}" == "1" ]]; then
+  if [[ "${ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST:-0}" == "1" && "${MDN_AGENTS_STAGE2_ARCHIVE_SELF_TEST:-0}" == "1" ]]; then
     allow_legacy_manifest=1
   fi
 
@@ -2463,8 +2463,8 @@ JSON
   "fail_count": 0,
   "checks": [
     {"status": "passed", "scope": "global", "detail": "global: RUN_STAGE2_PRODUCTION_VALIDATIONS is enabled"},
-    {"status": "passed", "scope": "evidence-archive", "detail": "evidence-archive: MANDOFORGE_STAGE2_EVIDENCE_ARCHIVE_URI points at immutable production evidence storage"},
-    {"status": "passed", "scope": "worker-remote-computer", "detail": "worker-remote-computer: MANDOFORGE_STAGE2_REMOTE_STATE_BACKEND names a supported distributed state backend"},
+    {"status": "passed", "scope": "evidence-archive", "detail": "evidence-archive: MDN_AGENTS_STAGE2_EVIDENCE_ARCHIVE_URI points at immutable production evidence storage"},
+    {"status": "passed", "scope": "worker-remote-computer", "detail": "worker-remote-computer: MDN_AGENTS_STAGE2_REMOTE_STATE_BACKEND names a supported distributed state backend"},
     {"status": "passed", "scope": "managed-session-runtime", "detail": "managed-session-runtime: RUN_STAGE2_MANAGED_SESSION_RESTART_RESUME is enabled"}
   ]
 }
@@ -2496,7 +2496,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "state_backend": "juicefs"
     },
     "tenant_routing": {
@@ -2531,15 +2531,15 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 6,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
       ]
     }
   }
@@ -2585,15 +2585,15 @@ JSON
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
     "state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 6,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -2612,7 +2612,7 @@ production_blocked_count=0
 state_sync_cluster_id=prod-cluster-1
 state_sync_node_count=3
 state_sync_backend=juicefs
-state_sync_state_claim=mandoforge-remote-computer-state
+state_sync_state_claim=mdn-agents-remote-computer-state
 state_sync_checked_path_detail_count=6
 sidecar_replacement_scope=cluster
 sidecar_replacement_pods_healthy=true
@@ -2713,7 +2713,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-target-negative.out 2>/tmp/mandoforge-stage2-archive-finance-target-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-target-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-target-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -2722,30 +2722,30 @@ JSON
   fi
 
   set +e
-  env -u ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST "$0" "$archive" >/tmp/mandoforge-stage2-archive-manifest-metadata-negative.out 2>/tmp/mandoforge-stage2-archive-manifest-metadata-negative.err
+  env -u ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST "$0" "$archive" >/tmp/mdn-agents-stage2-archive-manifest-metadata-negative.out 2>/tmp/mdn-agents-stage2-archive-manifest-metadata-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
     echo "Stage 2 archive verifier self-test expected missing archive manifest verification metadata to fail" >&2
     exit 1
   fi
-  if ! grep -q "mandatory verifier execution" /tmp/mandoforge-stage2-archive-manifest-metadata-negative.err; then
+  if ! grep -q "mandatory verifier execution" /tmp/mdn-agents-stage2-archive-manifest-metadata-negative.err; then
     echo "Stage 2 archive verifier self-test expected missing manifest verification metadata to fail before semantic evidence checks" >&2
-    cat /tmp/mandoforge-stage2-archive-manifest-metadata-negative.err >&2
+    cat /tmp/mdn-agents-stage2-archive-manifest-metadata-negative.err >&2
     exit 1
   fi
 
   set +e
-  env -u MANDOFORGE_STAGE2_ARCHIVE_SELF_TEST ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST=1 "$0" "$archive" >/tmp/mandoforge-stage2-archive-manifest-legacy-env-negative.out 2>/tmp/mandoforge-stage2-archive-manifest-legacy-env-negative.err
+  env -u MDN_AGENTS_STAGE2_ARCHIVE_SELF_TEST ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST=1 "$0" "$archive" >/tmp/mdn-agents-stage2-archive-manifest-legacy-env-negative.out 2>/tmp/mdn-agents-stage2-archive-manifest-legacy-env-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
     echo "Stage 2 archive verifier self-test expected legacy manifest override without self-test marker to fail" >&2
     exit 1
   fi
-  if ! grep -q "mandatory verifier execution" /tmp/mandoforge-stage2-archive-manifest-legacy-env-negative.err; then
+  if ! grep -q "mandatory verifier execution" /tmp/mdn-agents-stage2-archive-manifest-legacy-env-negative.err; then
     echo "Stage 2 archive verifier self-test expected legacy manifest override without self-test marker to fail before semantic evidence checks" >&2
-    cat /tmp/mandoforge-stage2-archive-manifest-legacy-env-negative.err >&2
+    cat /tmp/mdn-agents-stage2-archive-manifest-legacy-env-negative.err >&2
     exit 1
   fi
 
@@ -2761,12 +2761,12 @@ JSON
     echo "customer_grade_evidence=true"
   } >"${archive}.manifest.txt"
   set +e
-  env -u ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST ALLOW_BLOCKED=1 "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-target-allow-blocked.out 2>/tmp/mandoforge-stage2-archive-finance-target-allow-blocked.err
+  env -u ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST ALLOW_BLOCKED=1 "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-target-allow-blocked.out 2>/tmp/mdn-agents-stage2-archive-finance-target-allow-blocked.err
   blocked_status="$?"
   set -e
   if [[ "$blocked_status" != "0" ]]; then
     echo "Stage 2 archive verifier self-test expected ALLOW_BLOCKED=1 to tolerate semantic inventory issues" >&2
-    cat /tmp/mandoforge-stage2-archive-finance-target-allow-blocked.err >&2
+    cat /tmp/mdn-agents-stage2-archive-finance-target-allow-blocked.err >&2
     exit 1
   fi
 
@@ -2789,7 +2789,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-1",
@@ -2823,7 +2823,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-system-id-mismatch-negative.out 2>/tmp/mandoforge-stage2-archive-finance-system-id-mismatch-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-system-id-mismatch-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-system-id-mismatch-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -2839,7 +2839,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-1",
@@ -2891,7 +2891,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-close-action-negative.out 2>/tmp/mandoforge-stage2-archive-finance-close-action-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-close-action-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-close-action-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -2926,7 +2926,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-close-step-status-negative.out 2>/tmp/mandoforge-stage2-archive-finance-close-step-status-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-close-step-status-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-close-step-status-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -2961,7 +2961,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-close-step-audit-negative.out 2>/tmp/mandoforge-stage2-archive-finance-close-step-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-close-step-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-close-step-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -2997,7 +2997,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-close-step-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-finance-close-step-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-close-step-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-close-step-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -3120,7 +3120,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-reconciliation-checks-negative.out 2>/tmp/mandoforge-stage2-archive-finance-reconciliation-checks-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-reconciliation-checks-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-reconciliation-checks-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -3150,7 +3150,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-reconciliation-check-status-negative.out 2>/tmp/mandoforge-stage2-archive-finance-reconciliation-check-status-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-reconciliation-check-status-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-reconciliation-check-status-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -3180,7 +3180,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-reconciliation-check-audit-negative.out 2>/tmp/mandoforge-stage2-archive-finance-reconciliation-check-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-reconciliation-check-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-reconciliation-check-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -3211,7 +3211,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-reconciliation-check-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-finance-reconciliation-check-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-reconciliation-check-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-reconciliation-check-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -3256,11 +3256,11 @@ JSON
   "export_state": {
     "delivery_mode": "netsuite",
     "system_id": "netsuite-prod-1",
-    "latest_file_name": "mandoforge-usage-export.csv",
+    "latest_file_name": "mdn-agents-usage-export.csv",
     "latest_bytes": 128,
     "delivery_count": 1,
     "delivery_receipts": [
-      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mandoforge-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"}
+      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mdn-agents-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"}
     ]
   }
 }
@@ -3314,14 +3314,14 @@ JSON
   "session_id": "session-prod-1",
   "remote_computer_id": "remote-computer-prod-1",
   "lease_id": "lease-prod-1",
-  "pod_name": "mandoforge-agent-session-prod-1",
+  "pod_name": "mdn-agents-agent-session-prod-1",
   "pod_phase": "Running",
   "pod_labels": {
-    "mandoforge.io/session-id": "session-prod-1",
-    "mandoforge.io/remote-computer-id": "remote-computer-prod-1",
-    "mandoforge.io/tenant-id": "tenant-prod-1",
-    "mandoforge.io/lease-id": "lease-prod-1",
-    "mandoforge.io/lifecycle": "assigned"
+    "mdn-agents.io/session-id": "session-prod-1",
+    "mdn-agents.io/remote-computer-id": "remote-computer-prod-1",
+    "mdn-agents.io/tenant-id": "tenant-prod-1",
+    "mdn-agents.io/lease-id": "lease-prod-1",
+    "mdn-agents.io/lifecycle": "assigned"
   },
   "live_create": {"ok": true},
   "approved_exec": {"ok": true},
@@ -3385,7 +3385,7 @@ JSON
   "checked_at": "1970-01-01T00:00:00Z",
   "support_owner": "platform-oncall",
   "evidence_archive": {
-    "uri": "s3://mandoforge-prod-evidence/deployment-safety",
+    "uri": "s3://mdn-agents-prod-evidence/deployment-safety",
     "immutable": true,
     "digest": "sha256:deployment-safety",
     "retention_policy": "seven-years"
@@ -3416,7 +3416,7 @@ JSON
     "id": "product-surfaces-prod-1",
     "kind": "production_product_surface",
     "environment": "production",
-    "base_url": "https://mandoforge-prod.mandonothing.com",
+    "base_url": "https://mdn-agents-prod.mandonothing.com",
     "git_sha": "0123456789abcdef0123456789abcdef01234567",
     "image_tag": "prod-2026-06-29"
   },
@@ -3427,7 +3427,7 @@ JSON
     "expires_at": "2999-01-01T00:00:00Z"
   },
   "evidence_archive": {
-    "uri": "s3://mandoforge-prod-evidence/product-surfaces",
+    "uri": "s3://mdn-agents-prod-evidence/product-surfaces",
     "immutable": true,
     "digest": "sha256:product-surfaces",
     "retention_policy": "seven-years"
@@ -3500,7 +3500,7 @@ JSON
   "checked_at": "1970-01-01T00:00:00Z",
   "support_owner": "builder-oncall",
   "evidence_archive": {
-    "uri": "s3://mandoforge-prod-evidence/workflowpack-lifecycle",
+    "uri": "s3://mdn-agents-prod-evidence/workflowpack-lifecycle",
     "immutable": true,
     "digest": "sha256:workflowpack-lifecycle",
     "retention_policy": "seven-years"
@@ -3564,7 +3564,7 @@ JSON
   "checked_at": "1970-01-01T00:00:00Z",
   "support_owner": "ops-oncall",
   "evidence_archive": {
-    "uri": "s3://mandoforge-prod-evidence/observability",
+    "uri": "s3://mdn-agents-prod-evidence/observability",
     "immutable": true
   },
   "correlation": {"status": "ready", "fields": ["tenant_id", "session_id", "workflow_run_id", "tool_call_id", "worker_id", "connector_id", "provider_id"]},
@@ -3617,7 +3617,7 @@ JSON
   "required_evidence_class": "customer_grade",
   "evidence_archive": {
     "support_owner": "platform-oncall",
-    "uri": "s3://mandoforge-prod-evidence/enterprise-completion/stage2-evidence.tar.gz",
+    "uri": "s3://mdn-agents-prod-evidence/enterprise-completion/stage2-evidence.tar.gz",
     "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "retention_policy": "p1y",
     "immutable": true
@@ -3704,8 +3704,8 @@ JSON
   "audit_id": "$connector_id-audit-1",
   "checked_at": "1970-01-01T00:00:00Z",
   "deployment_archive": {
-    "uri": "s3://mandoforge-prod-evidence/connectors/$connector_id",
-    "logs_uri": "s3://mandoforge-prod-evidence/connectors/$connector_id/logs",
+    "uri": "s3://mdn-agents-prod-evidence/connectors/$connector_id",
+    "logs_uri": "s3://mdn-agents-prod-evidence/connectors/$connector_id/logs",
     "support_owner": "connector-oncall",
     "immutable": true
   },
@@ -3730,16 +3730,16 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-enterprise-archive-metadata-negative.out 2>/tmp/mandoforge-stage2-archive-enterprise-archive-metadata-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-enterprise-archive-metadata-negative.out 2>/tmp/mdn-agents-stage2-archive-enterprise-archive-metadata-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
     echo "Stage 2 archive verifier self-test expected enterprise completion checklist without archive metadata to fail" >&2
     exit 1
   fi
-  if ! grep -q "customer-grade enterprise completion checklist" /tmp/mandoforge-stage2-archive-enterprise-archive-metadata-negative.err; then
+  if ! grep -q "customer-grade enterprise completion checklist" /tmp/mdn-agents-stage2-archive-enterprise-archive-metadata-negative.err; then
     echo "Stage 2 archive verifier self-test expected missing enterprise archive metadata to fail at completion checklist validation" >&2
-    cat /tmp/mandoforge-stage2-archive-enterprise-archive-metadata-negative.err >&2
+    cat /tmp/mdn-agents-stage2-archive-enterprise-archive-metadata-negative.err >&2
     exit 1
   fi
 
@@ -3747,7 +3747,7 @@ JSON
     "support_owner": "platform-oncall",
     "archive_metadata_ready": true,
     "evidence_archive": {
-      "uri": "s3://mandoforge-prod-evidence/enterprise-completion/stage2-evidence.tar.gz",
+      "uri": "s3://mdn-agents-prod-evidence/enterprise-completion/stage2-evidence.tar.gz",
       "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "retention_policy": "p1y",
       "immutable": true
@@ -3755,7 +3755,7 @@ JSON
   }' "$tmpdir/evidence/enterprise-product-completion-contract-gate/checklist.json" >"$tmpdir/evidence/enterprise-product-completion-contract-gate/checklist.json.tmp"
   mv "$tmpdir/evidence/enterprise-product-completion-contract-gate/checklist.json.tmp" "$tmpdir/evidence/enterprise-product-completion-contract-gate/checklist.json"
   cp "$tmpdir/evidence/api-enterprise-product-readiness.json" "$tmpdir/evidence/api-enterprise-product-readiness.json.good"
-  jq '.evidence_archive.uri = "s3://mandoforge-prod-evidence/enterprise-completion/different-stage2-evidence.tar.gz"' \
+  jq '.evidence_archive.uri = "s3://mdn-agents-prod-evidence/enterprise-completion/different-stage2-evidence.tar.gz"' \
     "$tmpdir/evidence/api-enterprise-product-readiness.json" >"$tmpdir/evidence/api-enterprise-product-readiness.json.tmp"
   mv "$tmpdir/evidence/api-enterprise-product-readiness.json.tmp" "$tmpdir/evidence/api-enterprise-product-readiness.json"
   cp "$tmpdir/evidence/api-enterprise-product-readiness.json" "$tmpdir/evidence/enterprise-product-readiness-gate/api-enterprise-product-readiness.json"
@@ -3769,16 +3769,16 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-enterprise-archive-readback-mismatch-negative.out 2>/tmp/mandoforge-stage2-archive-enterprise-archive-readback-mismatch-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-enterprise-archive-readback-mismatch-negative.out 2>/tmp/mdn-agents-stage2-archive-enterprise-archive-readback-mismatch-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
     echo "Stage 2 archive verifier self-test expected mismatched API archive readback metadata to fail" >&2
     exit 1
   fi
-  if ! grep -q "does not match enterprise completion checklist archive metadata" /tmp/mandoforge-stage2-archive-enterprise-archive-readback-mismatch-negative.err; then
+  if ! grep -q "does not match enterprise completion checklist archive metadata" /tmp/mdn-agents-stage2-archive-enterprise-archive-readback-mismatch-negative.err; then
     echo "Stage 2 archive verifier self-test expected API archive readback mismatch to fail at archive metadata binding validation" >&2
-    cat /tmp/mandoforge-stage2-archive-enterprise-archive-readback-mismatch-negative.err >&2
+    cat /tmp/mdn-agents-stage2-archive-enterprise-archive-readback-mismatch-negative.err >&2
     exit 1
   fi
   mv "$tmpdir/evidence/api-enterprise-product-readiness.json.good" "$tmpdir/evidence/api-enterprise-product-readiness.json"
@@ -3797,16 +3797,16 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-preflight-failed-negative.out 2>/tmp/mandoforge-stage2-archive-preflight-failed-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-preflight-failed-negative.out 2>/tmp/mdn-agents-stage2-archive-preflight-failed-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
     echo "Stage 2 archive verifier self-test expected failed production evidence preflight summary to fail" >&2
     exit 1
   fi
-  if ! grep -q "strict Stage 2 production evidence preflight success" /tmp/mandoforge-stage2-archive-preflight-failed-negative.err; then
+  if ! grep -q "strict Stage 2 production evidence preflight success" /tmp/mdn-agents-stage2-archive-preflight-failed-negative.err; then
     echo "Stage 2 archive verifier self-test expected failed preflight summary to fail at preflight validation" >&2
-    cat /tmp/mandoforge-stage2-archive-preflight-failed-negative.err >&2
+    cat /tmp/mdn-agents-stage2-archive-preflight-failed-negative.err >&2
     exit 1
   fi
   mv "$tmpdir/evidence/stage2-production-evidence-preflight.json.good" "$tmpdir/evidence/stage2-production-evidence-preflight.json"
@@ -3861,7 +3861,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-expected-rls-table-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-expected-rls-table-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-expected-rls-table-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-expected-rls-table-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -3923,7 +3923,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-export-bytes-negative.out 2>/tmp/mandoforge-stage2-archive-finance-export-bytes-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-export-bytes-negative.out 2>/tmp/mdn-agents-stage2-archive-finance-export-bytes-negative.err
   local negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -3987,7 +3987,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-managed-session-cursor-negative.out 2>/tmp/mandoforge-stage2-archive-managed-session-cursor-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-managed-session-cursor-negative.out 2>/tmp/mdn-agents-stage2-archive-managed-session-cursor-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4048,7 +4048,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-managed-session-cursor-drift-negative.out 2>/tmp/mandoforge-stage2-archive-managed-session-cursor-drift-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-managed-session-cursor-drift-negative.out 2>/tmp/mdn-agents-stage2-archive-managed-session-cursor-drift-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4126,7 +4126,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-worker-single-node-negative.out 2>/tmp/mandoforge-stage2-archive-worker-single-node-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-worker-single-node-negative.out 2>/tmp/mdn-agents-stage2-archive-worker-single-node-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4163,7 +4163,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-worker-isolated-pool-negative.out 2>/tmp/mandoforge-stage2-archive-worker-isolated-pool-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-worker-isolated-pool-negative.out 2>/tmp/mdn-agents-stage2-archive-worker-isolated-pool-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4197,7 +4197,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-worker-load-negative.out 2>/tmp/mandoforge-stage2-archive-worker-load-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-worker-load-negative.out 2>/tmp/mdn-agents-stage2-archive-worker-load-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4231,7 +4231,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-worker-load-check-detail-negative.out 2>/tmp/mandoforge-stage2-archive-worker-load-check-detail-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-worker-load-check-detail-negative.out 2>/tmp/mdn-agents-stage2-archive-worker-load-check-detail-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4268,7 +4268,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-worker-load-check-audit-negative.out 2>/tmp/mandoforge-stage2-archive-worker-load-check-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-worker-load-check-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-worker-load-check-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4307,7 +4307,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-worker-load-check-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-worker-load-check-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-worker-load-check-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-worker-load-check-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4345,15 +4345,15 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "hostpath",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 6,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
       ]
     }
   }
@@ -4369,7 +4369,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-backend-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-backend-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-backend-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-backend-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4390,12 +4390,12 @@ JSON
       "state_claim": "",
       "checked_path_count": 6,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
       ]
     }
   }
@@ -4411,7 +4411,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-claim-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-claim-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-claim-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-claim-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4429,7 +4429,7 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 1,
       "checked_paths": [
         {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "different-prod-state-claim", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
@@ -4448,7 +4448,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-path-claim-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-path-claim-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-path-claim-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-path-claim-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4466,7 +4466,7 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 6
     }
   }
@@ -4482,7 +4482,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-path-details-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-path-details-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-path-details-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-path-details-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4500,11 +4500,11 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 2,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-2", "checked_at": "1970-01-01T00:00:01Z"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-2", "checked_at": "1970-01-01T00:00:01Z"}
       ]
     }
   }
@@ -4520,7 +4520,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-path-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-path-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-path-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-path-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4538,10 +4538,10 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 1,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "state_claim": "mandoforge-remote-computer-state"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "state_claim": "mdn-agents-remote-computer-state"}
       ]
     }
   }
@@ -4557,7 +4557,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-path-status-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-path-status-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-path-status-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-path-status-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4575,10 +4575,10 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 1,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state"}
       ]
     }
   }
@@ -4594,7 +4594,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-path-audit-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-path-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-path-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-path-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4612,7 +4612,7 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 0
     }
   }
@@ -4628,7 +4628,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-remote-state-path-count-negative.out 2>/tmp/mandoforge-stage2-archive-remote-state-path-count-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-remote-state-path-count-negative.out 2>/tmp/mdn-agents-stage2-archive-remote-state-path-count-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4646,15 +4646,15 @@ JSON
       "node_count": 3,
       "cluster_id": "prod-cluster-1",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 6,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
       ]
     }
   }
@@ -4687,7 +4687,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-sidecar-pod-count-negative.out 2>/tmp/mandoforge-stage2-archive-sidecar-pod-count-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-sidecar-pod-count-negative.out 2>/tmp/mdn-agents-stage2-archive-sidecar-pod-count-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4721,7 +4721,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-sidecar-pod-details-negative.out 2>/tmp/mandoforge-stage2-archive-sidecar-pod-details-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-sidecar-pod-details-negative.out 2>/tmp/mdn-agents-stage2-archive-sidecar-pod-details-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4759,7 +4759,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-sidecar-pod-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-sidecar-pod-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-sidecar-pod-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-sidecar-pod-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4796,7 +4796,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-sidecar-pod-audit-negative.out 2>/tmp/mandoforge-stage2-archive-sidecar-pod-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-sidecar-pod-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-sidecar-pod-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4833,7 +4833,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-sidecar-health-negative.out 2>/tmp/mandoforge-stage2-archive-sidecar-health-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-sidecar-health-negative.out 2>/tmp/mdn-agents-stage2-archive-sidecar-health-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4870,7 +4870,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-sidecar-scope-negative.out 2>/tmp/mandoforge-stage2-archive-sidecar-scope-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-sidecar-scope-negative.out 2>/tmp/mdn-agents-stage2-archive-sidecar-scope-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4918,7 +4918,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-negative.out 2>/tmp/mandoforge-stage2-archive-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-negative.out 2>/tmp/mdn-agents-stage2-archive-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4946,7 +4946,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-zero-delivery.out 2>/tmp/mandoforge-stage2-archive-finance-zero-delivery.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-zero-delivery.out 2>/tmp/mdn-agents-stage2-archive-finance-zero-delivery.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4974,7 +4974,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-delivery-receipts.out 2>/tmp/mandoforge-stage2-archive-finance-delivery-receipts.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-delivery-receipts.out 2>/tmp/mdn-agents-stage2-archive-finance-delivery-receipts.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -4988,11 +4988,11 @@ JSON
   "export_state": {
     "delivery_mode": "netsuite",
     "system_id": "netsuite-prod-1",
-    "latest_file_name": "mandoforge-usage-export.csv",
+    "latest_file_name": "mdn-agents-usage-export.csv",
     "latest_bytes": 128,
     "delivery_count": 1,
     "delivery_receipts": [
-      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mandoforge-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1}
+      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mdn-agents-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1}
     ]
   }
 }
@@ -5007,7 +5007,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-delivery-receipt-audit.out 2>/tmp/mandoforge-stage2-archive-finance-delivery-receipt-audit.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-audit.out 2>/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-audit.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5021,11 +5021,11 @@ JSON
   "export_state": {
     "delivery_mode": "netsuite",
     "system_id": "netsuite-prod-1",
-    "latest_file_name": "mandoforge-usage-export.csv",
+    "latest_file_name": "mdn-agents-usage-export.csv",
     "latest_bytes": 128,
     "delivery_count": 1,
     "delivery_receipts": [
-      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "quickbooks-prod-2", "file_name": "mandoforge-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"}
+      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "quickbooks-prod-2", "file_name": "mdn-agents-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"}
     ]
   }
 }
@@ -5040,7 +5040,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-delivery-receipt-system.out 2>/tmp/mandoforge-stage2-archive-finance-delivery-receipt-system.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-system.out 2>/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-system.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5054,7 +5054,7 @@ JSON
   "export_state": {
     "delivery_mode": "netsuite",
     "system_id": "netsuite-prod-1",
-    "latest_file_name": "mandoforge-usage-export.csv",
+    "latest_file_name": "mdn-agents-usage-export.csv",
     "latest_bytes": 128,
     "delivery_count": 1,
     "delivery_receipts": [
@@ -5073,7 +5073,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-delivery-receipt-export.out 2>/tmp/mandoforge-stage2-archive-finance-delivery-receipt-export.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-export.out 2>/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-export.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5087,12 +5087,12 @@ JSON
   "export_state": {
     "delivery_mode": "netsuite",
     "system_id": "netsuite-prod-1",
-    "latest_file_name": "mandoforge-usage-export.csv",
+    "latest_file_name": "mdn-agents-usage-export.csv",
     "latest_bytes": 128,
     "delivery_count": 2,
     "delivery_receipts": [
-      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mandoforge-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"},
-      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mandoforge-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:01Z", "audit_id": "finance-delivery-audit-2"}
+      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mdn-agents-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"},
+      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mdn-agents-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:01Z", "audit_id": "finance-delivery-audit-2"}
     ]
   }
 }
@@ -5107,7 +5107,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-finance-delivery-receipt-duplicate.out 2>/tmp/mandoforge-stage2-archive-finance-delivery-receipt-duplicate.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-duplicate.out 2>/tmp/mdn-agents-stage2-archive-finance-delivery-receipt-duplicate.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5121,11 +5121,11 @@ JSON
   "export_state": {
     "delivery_mode": "netsuite",
     "system_id": "netsuite-prod-1",
-    "latest_file_name": "mandoforge-usage-export.csv",
+    "latest_file_name": "mdn-agents-usage-export.csv",
     "latest_bytes": 128,
     "delivery_count": 1,
     "delivery_receipts": [
-      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mandoforge-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"}
+      {"receipt_id": "netsuite-receipt-prod-1", "system_id": "netsuite-prod-1", "file_name": "mdn-agents-usage-export.csv", "byte_count": 128, "status": "posted", "record_count": 1, "posted_at": "1970-01-01T00:00:00Z", "audit_id": "finance-delivery-audit-1"}
     ]
   }
 }
@@ -5164,7 +5164,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-catalog-negative.out 2>/tmp/mandoforge-stage2-archive-vault-catalog-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-catalog-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-catalog-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5206,7 +5206,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-rotation-count-negative.out 2>/tmp/mandoforge-stage2-archive-vault-rotation-count-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-rotation-count-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-rotation-count-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5245,7 +5245,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-rotation-details-negative.out 2>/tmp/mandoforge-stage2-archive-vault-rotation-details-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-rotation-details-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-rotation-details-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5287,7 +5287,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-rotation-audit-negative.out 2>/tmp/mandoforge-stage2-archive-vault-rotation-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-rotation-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-rotation-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5330,7 +5330,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-rotation-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-vault-rotation-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-rotation-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-rotation-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5372,7 +5372,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-rotation-action-negative.out 2>/tmp/mandoforge-stage2-archive-vault-rotation-action-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-rotation-action-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-rotation-action-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5414,7 +5414,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-production-backend-negative.out 2>/tmp/mandoforge-stage2-archive-vault-production-backend-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-production-backend-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-production-backend-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5474,7 +5474,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-recovery-steps-negative.out 2>/tmp/mandoforge-stage2-archive-vault-recovery-steps-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-recovery-steps-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-recovery-steps-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5512,7 +5512,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-recovery-step-status-negative.out 2>/tmp/mandoforge-stage2-archive-vault-recovery-step-status-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-recovery-step-status-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-recovery-step-status-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5550,7 +5550,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-recovery-step-audit-negative.out 2>/tmp/mandoforge-stage2-archive-vault-recovery-step-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-recovery-step-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-recovery-step-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5589,7 +5589,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-recovery-step-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-vault-recovery-step-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-recovery-step-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-recovery-step-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5627,7 +5627,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-recovery-step-binding-negative.out 2>/tmp/mandoforge-stage2-archive-vault-recovery-step-binding-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-recovery-step-binding-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-recovery-step-binding-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5666,7 +5666,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-recovery-target-negative.out 2>/tmp/mandoforge-stage2-archive-vault-recovery-target-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-recovery-target-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-recovery-target-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5703,7 +5703,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-1"
@@ -5736,7 +5736,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-vault-kms-target-mismatch-negative.out 2>/tmp/mandoforge-stage2-archive-vault-kms-target-mismatch-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-vault-kms-target-mismatch-negative.out 2>/tmp/mdn-agents-stage2-archive-vault-kms-target-mismatch-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5752,7 +5752,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-1"
@@ -5785,7 +5785,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-controller-target-mismatch-negative.out 2>/tmp/mandoforge-stage2-archive-policy-controller-target-mismatch-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-controller-target-mismatch-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-controller-target-mismatch-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5801,7 +5801,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-1"
@@ -5834,7 +5834,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-store-deployment-target-mismatch-negative.out 2>/tmp/mandoforge-stage2-archive-policy-store-deployment-target-mismatch-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-store-deployment-target-mismatch-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-store-deployment-target-mismatch-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5850,7 +5850,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-2"
@@ -5883,7 +5883,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-deployment-target-mismatch-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-deployment-target-mismatch-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-deployment-target-mismatch-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-deployment-target-mismatch-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -5899,7 +5899,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "prod-cluster-1",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-1"
@@ -5960,7 +5960,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-rls-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-rls-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-rls-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-rls-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6006,7 +6006,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-rls-table-detail-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-rls-table-detail-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-rls-table-detail-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-rls-table-detail-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6056,7 +6056,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-duplicate-rls-table-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-duplicate-rls-table-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-duplicate-rls-table-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-duplicate-rls-table-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6106,7 +6106,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-rls-table-audit-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-rls-table-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-rls-table-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-rls-table-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6155,7 +6155,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-deployment-detail-binding-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-deployment-detail-binding-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-deployment-detail-binding-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-deployment-detail-binding-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6200,7 +6200,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-negative-tests-missing.out 2>/tmp/mandoforge-stage2-archive-tenant-negative-tests-missing.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-negative-tests-missing.out 2>/tmp/mdn-agents-stage2-archive-tenant-negative-tests-missing.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6245,7 +6245,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-negative-test-details-missing.out 2>/tmp/mandoforge-stage2-archive-tenant-negative-test-details-missing.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-negative-test-details-missing.out 2>/tmp/mdn-agents-stage2-archive-tenant-negative-test-details-missing.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6294,7 +6294,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-negative-test-unsampled-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-negative-test-unsampled-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-negative-test-unsampled-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-negative-test-unsampled-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6343,7 +6343,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-negative-test-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-negative-test-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-negative-test-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-negative-test-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6391,7 +6391,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-negative-test-audit-missing.out 2>/tmp/mandoforge-stage2-archive-tenant-negative-test-audit-missing.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-negative-test-audit-missing.out 2>/tmp/mdn-agents-stage2-archive-tenant-negative-test-audit-missing.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6441,7 +6441,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-context-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-context-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-context-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-context-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6491,7 +6491,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-count-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-count-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-count-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-count-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6540,7 +6540,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-sample-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-sample-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-sample-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-sample-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6590,7 +6590,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-duplicate-sample-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-duplicate-sample-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-duplicate-sample-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-duplicate-sample-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6637,7 +6637,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-tenant-sample-audit-negative.out 2>/tmp/mandoforge-stage2-archive-tenant-sample-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-tenant-sample-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-tenant-sample-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6710,7 +6710,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-rollback-negative.out 2>/tmp/mandoforge-stage2-archive-policy-rollback-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-rollback-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-rollback-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6751,7 +6751,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-rollback-id-negative.out 2>/tmp/mandoforge-stage2-archive-policy-rollback-id-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-rollback-id-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-rollback-id-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6793,7 +6793,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-rollback-audit-negative.out 2>/tmp/mandoforge-stage2-archive-policy-rollback-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-rollback-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-rollback-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6833,7 +6833,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-steps-negative.out 2>/tmp/mandoforge-stage2-archive-policy-steps-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-steps-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-steps-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6875,7 +6875,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-step-status-negative.out 2>/tmp/mandoforge-stage2-archive-policy-step-status-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-step-status-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-step-status-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6917,7 +6917,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-step-audit-negative.out 2>/tmp/mandoforge-stage2-archive-policy-step-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-step-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-step-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -6959,7 +6959,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-step-binding-negative.out 2>/tmp/mandoforge-stage2-archive-policy-step-binding-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-step-binding-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-step-binding-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7002,7 +7002,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-step-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-policy-step-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-step-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-step-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7059,7 +7059,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-due-run-scan-negative.out 2>/tmp/mandoforge-stage2-archive-policy-due-run-scan-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-due-run-scan-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-due-run-scan-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7091,7 +7091,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-due-run-scan-detail-negative.out 2>/tmp/mandoforge-stage2-archive-policy-due-run-scan-detail-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-due-run-scan-detail-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-due-run-scan-detail-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7127,7 +7127,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-due-run-scan-duplicate-negative.out 2>/tmp/mandoforge-stage2-archive-policy-due-run-scan-duplicate-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-due-run-scan-duplicate-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-due-run-scan-duplicate-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7162,7 +7162,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-due-run-scan-audit-negative.out 2>/tmp/mandoforge-stage2-archive-policy-due-run-scan-audit-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-due-run-scan-audit-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-due-run-scan-audit-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7197,7 +7197,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-due-run-scan-binding-negative.out 2>/tmp/mandoforge-stage2-archive-policy-due-run-scan-binding-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-due-run-scan-binding-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-due-run-scan-binding-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7232,7 +7232,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-policy-due-run-checked-at-negative.out 2>/tmp/mandoforge-stage2-archive-policy-due-run-checked-at-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-policy-due-run-checked-at-negative.out 2>/tmp/mdn-agents-stage2-archive-policy-due-run-checked-at-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7280,7 +7280,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-cluster-negative.out 2>/tmp/mandoforge-stage2-archive-cluster-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-cluster-negative.out 2>/tmp/mdn-agents-stage2-archive-cluster-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7325,15 +7325,15 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 6,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7353,7 +7353,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-worker-pool-negative.out 2>/tmp/mandoforge-stage2-archive-summary-worker-pool-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-worker-pool-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-worker-pool-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7407,7 +7407,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-state-claim-negative.out 2>/tmp/mandoforge-stage2-archive-summary-state-claim-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-state-claim-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-state-claim-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7433,15 +7433,15 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "cephfs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 6,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7461,7 +7461,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-state-backend-negative.out 2>/tmp/mandoforge-stage2-archive-summary-state-backend-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-state-backend-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-state-backend-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7487,15 +7487,15 @@ JSON
     "state_sync_cluster_id": "different-prod-cluster",
     "sidecar_cluster_id": "different-prod-cluster",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 6,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7515,7 +7515,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-negative.out 2>/tmp/mandoforge-stage2-archive-summary-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7541,15 +7541,15 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 6,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7569,7 +7569,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-shared-cluster-negative.out 2>/tmp/mandoforge-stage2-archive-summary-shared-cluster-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-shared-cluster-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-shared-cluster-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7595,7 +7595,7 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 1,
     "checked_paths": [
       {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "different-prod-state-claim", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
@@ -7618,7 +7618,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-path-claim-negative.out 2>/tmp/mandoforge-stage2-archive-summary-path-claim-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-path-claim-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-path-claim-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7644,11 +7644,11 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 2,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-2", "checked_at": "1970-01-01T00:00:01Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-2", "checked_at": "1970-01-01T00:00:01Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7668,7 +7668,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-duplicate-path-negative.out 2>/tmp/mandoforge-stage2-archive-summary-duplicate-path-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-duplicate-path-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-duplicate-path-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7694,10 +7694,10 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 1,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 2,
@@ -7718,7 +7718,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-duplicate-sidecar-pod-negative.out 2>/tmp/mandoforge-stage2-archive-summary-duplicate-sidecar-pod-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-duplicate-sidecar-pod-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-duplicate-sidecar-pod-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7744,10 +7744,10 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 1,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7767,7 +7767,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-detail-cluster-negative.out 2>/tmp/mandoforge-stage2-archive-summary-detail-cluster-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-detail-cluster-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-detail-cluster-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7790,15 +7790,15 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 6,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7818,7 +7818,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-worker-load-check-details-negative.out 2>/tmp/mandoforge-stage2-archive-summary-worker-load-check-details-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-worker-load-check-details-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-worker-load-check-details-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7845,10 +7845,10 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 1,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7868,7 +7868,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-summary-duplicate-worker-load-check-negative.out 2>/tmp/mandoforge-stage2-archive-summary-duplicate-worker-load-check-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-summary-duplicate-worker-load-check-negative.out 2>/tmp/mdn-agents-stage2-archive-summary-duplicate-worker-load-check-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -7894,15 +7894,15 @@ JSON
     "state_sync_cluster_id": "prod-cluster-1",
     "sidecar_cluster_id": "prod-cluster-1",
     "distributed_state_backend": "juicefs",
-    "state_claim": "mandoforge-remote-computer-state",
+    "state_claim": "mdn-agents-remote-computer-state",
     "checked_path_count": 6,
     "checked_paths": [
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+      {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
     ],
     "replacement_pods_healthy": true,
     "checked_pod_count": 1,
@@ -7921,7 +7921,7 @@ JSON
     "worker_remote_computer": {
       "cluster_id": "whiskey-pilot-cluster",
       "worker_pool": "managed-agents-prod",
-      "state_claim": "mandoforge-remote-computer-state"
+      "state_claim": "mdn-agents-remote-computer-state"
     },
     "tenant_routing": {
       "deployment_id": "tenant-routing-prod-1"
@@ -7969,15 +7969,15 @@ JSON
       "node_count": 3,
       "cluster_id": "whiskey-pilot-cluster",
       "distributed_state_backend": "juicefs",
-      "state_claim": "mandoforge-remote-computer-state",
+      "state_claim": "mdn-agents-remote-computer-state",
       "checked_path_count": 6,
       "checked_paths": [
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
-        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mandoforge-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/session-events", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/runtime-turns", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/artifacts", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/audit-log", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/leases", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"},
+        {"cluster_id": "prod-cluster-1", "path": "/agent-state/checkpoints", "status": "validated", "state_claim": "mdn-agents-remote-computer-state", "audit_id": "state-path-audit-1", "checked_at": "1970-01-01T00:00:00Z"}
       ]
     }
   }
@@ -8012,7 +8012,7 @@ JSON
     echo "archive_sha256=$sha"
   } >"${archive}.manifest.txt"
   set +e
-  "$0" "$archive" >/tmp/mandoforge-stage2-archive-pilot-identity-negative.out 2>/tmp/mandoforge-stage2-archive-pilot-identity-negative.err
+  "$0" "$archive" >/tmp/mdn-agents-stage2-archive-pilot-identity-negative.out 2>/tmp/mdn-agents-stage2-archive-pilot-identity-negative.err
   negative_status="$?"
   set -e
   if [[ "$negative_status" == "0" ]]; then
@@ -8023,7 +8023,7 @@ JSON
 
 if [[ "$archive_path" == "--self-test" ]]; then
   export ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST=1
-  export MANDOFORGE_STAGE2_ARCHIVE_SELF_TEST=1
+  export MDN_AGENTS_STAGE2_ARCHIVE_SELF_TEST=1
   self_test
   echo "stage2 evidence archive verifier self-test ok"
   exit 0

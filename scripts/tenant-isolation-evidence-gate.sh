@@ -2,13 +2,13 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-tenant-isolation-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/tenant-isolation-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-tenant-isolation-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/tenant-isolation-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
-EXPECTED_TENANT_DEPLOYMENT_ID="${MANDOFORGE_STAGE2_TENANT_DEPLOYMENT_ID:-}"
-EXPECTED_TENANT_RLS_TABLES="${MANDOFORGE_STAGE2_TENANT_RLS_TABLES:-}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+EXPECTED_TENANT_DEPLOYMENT_ID="${MDN_AGENTS_STAGE2_TENANT_DEPLOYMENT_ID:-}"
+EXPECTED_TENANT_RLS_TABLES="${MDN_AGENTS_STAGE2_TENANT_RLS_TABLES:-}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=(
 )
@@ -16,8 +16,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -443,10 +443,10 @@ write_summary() {
     fi
     if [[ -n "$EXPECTED_TENANT_DEPLOYMENT_ID" ]]; then
       if ! is_production_identity "$EXPECTED_TENANT_DEPLOYMENT_ID"; then
-        echo "- configured MANDOFORGE_STAGE2_TENANT_DEPLOYMENT_ID is pilot/mock/local: $EXPECTED_TENANT_DEPLOYMENT_ID"
+        echo "- configured MDN_AGENTS_STAGE2_TENANT_DEPLOYMENT_ID is pilot/mock/local: $EXPECTED_TENANT_DEPLOYMENT_ID"
       fi
       if [[ "$routing_deployment_id" != "$EXPECTED_TENANT_DEPLOYMENT_ID" ]]; then
-        echo "- tenant routing deployment id does not match MANDOFORGE_STAGE2_TENANT_DEPLOYMENT_ID"
+        echo "- tenant routing deployment id does not match MDN_AGENTS_STAGE2_TENANT_DEPLOYMENT_ID"
       fi
     fi
     if ! has_multiple_tenants "$routing_tenant_count"; then
@@ -475,7 +475,7 @@ write_summary() {
     fi
     if [[ -n "$EXPECTED_TENANT_RLS_TABLES" ]]; then
       if [[ ! "$expected_rls_table_count" =~ ^[0-9]+$ || "$expected_rls_table_count" == "0" ]]; then
-        echo "- configured MANDOFORGE_STAGE2_TENANT_RLS_TABLES did not list any expected tables"
+        echo "- configured MDN_AGENTS_STAGE2_TENANT_RLS_TABLES did not list any expected tables"
       elif [[ ! "$expected_rls_table_coverage_count" =~ ^[0-9]+$ || "$expected_rls_table_coverage_count" -lt "$expected_rls_table_count" ]]; then
         echo "- tenant routing controller did not include forced-RLS details for every configured expected table: covered=$expected_rls_table_coverage_count expected=$expected_rls_table_count"
       fi

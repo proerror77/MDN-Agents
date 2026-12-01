@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/worker-remote-computer-evidence}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/worker-remote-computer-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_STAGE2_REMOTE_SIDECAR_RECOVERY="${RUN_STAGE2_REMOTE_SIDECAR_RECOVERY:-1}"
-PRODUCTION_CLUSTER_ID="${MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID:-}"
+PRODUCTION_CLUSTER_ID="${MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID:-}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -533,8 +533,8 @@ write_summary() {
     is_production_identity "$worker_cluster_id" || echo "- worker load validation cluster id is pilot/mock/local: ${worker_cluster_id:-<empty>}"
     [[ -n "$worker_pool" ]] || echo "- worker load validation did not report the isolated worker_pool identity"
     if [[ -n "$PRODUCTION_CLUSTER_ID" ]]; then
-      is_production_identity "$PRODUCTION_CLUSTER_ID" || echo "- configured MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID is pilot/mock/local: $PRODUCTION_CLUSTER_ID"
-      [[ "$worker_cluster_id" == "$PRODUCTION_CLUSTER_ID" ]] || echo "- worker load validation cluster id does not match MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID"
+      is_production_identity "$PRODUCTION_CLUSTER_ID" || echo "- configured MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID is pilot/mock/local: $PRODUCTION_CLUSTER_ID"
+      [[ "$worker_cluster_id" == "$PRODUCTION_CLUSTER_ID" ]] || echo "- worker load validation cluster id does not match MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID"
     fi
     [[ "$worker_load_check_detail_count" =~ ^[0-9]+$ && "$worker_load_check_detail_count" -gt 0 ]] || echo "- worker load validation did not include worker-pool load check details bound to the same cluster and isolated worker_pool"
     if [[ "$worker_load_check_count" =~ ^[0-9]+$ && "$worker_load_check_count" -gt 0 ]]; then
@@ -545,7 +545,7 @@ write_summary() {
     is_multi_node "$state_node_count" || echo "- Remote Computer state-sync did not report a multi-node cluster: node_count=$state_node_count"
     is_production_identity "$state_cluster_id" || echo "- Remote Computer state-sync cluster id is pilot/mock/local: ${state_cluster_id:-<empty>}"
     if [[ -n "$PRODUCTION_CLUSTER_ID" ]]; then
-      [[ "$state_cluster_id" == "$PRODUCTION_CLUSTER_ID" ]] || echo "- Remote Computer state-sync cluster id does not match MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID"
+      [[ "$state_cluster_id" == "$PRODUCTION_CLUSTER_ID" ]] || echo "- Remote Computer state-sync cluster id does not match MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID"
     fi
     is_distributed_state_backend "$state_backend" || echo "- Remote Computer state backend is not a supported distributed filesystem: $state_backend"
     [[ -n "$state_claim" ]] || echo "- Remote Computer state-sync did not report a state claim"
@@ -559,7 +559,7 @@ write_summary() {
       is_multi_node "$sidecar_node_count" || echo "- sidecar replacement did not report a multi-node cluster: node_count=$sidecar_node_count"
       is_production_identity "$sidecar_cluster_id" || echo "- sidecar replacement cluster id is pilot/mock/local: ${sidecar_cluster_id:-<empty>}"
       if [[ -n "$PRODUCTION_CLUSTER_ID" ]]; then
-        [[ "$sidecar_cluster_id" == "$PRODUCTION_CLUSTER_ID" ]] || echo "- sidecar replacement cluster id does not match MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID"
+        [[ "$sidecar_cluster_id" == "$PRODUCTION_CLUSTER_ID" ]] || echo "- sidecar replacement cluster id does not match MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID"
       fi
       [[ "$sidecar_replacement_scope" == "cluster" ]] || echo "- sidecar replacement scope is not cluster-wide: $sidecar_replacement_scope"
       [[ "$sidecar_replacement_pods_healthy" == "true" ]] || echo "- sidecar replacement validation did not report healthy replacement Pods"

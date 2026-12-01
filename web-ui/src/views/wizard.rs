@@ -47,14 +47,14 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
         &data.workflow_pack_marketplace.data,
     );
     let access_mode = use_state(|| {
-        storage_get("mandoforge.firstRun.accessMode")
+        storage_get("mdn-agents.firstRun.accessMode")
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "local_dev".to_string())
     });
     let selected_pack = {
         let cards = cards.clone();
         use_state(move || {
-            storage_get("mandoforge.firstRun.packId")
+            storage_get("mdn-agents.firstRun.packId")
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| {
                     cards
@@ -66,7 +66,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                 })
         })
     };
-    let token_saved = storage_get("mandoforge.adminToken")
+    let token_saved = storage_get("mdn-agents.adminToken")
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false);
     let has_runtime = data.agents.data.iter().any(|agent| agent.is_runnable())
@@ -134,7 +134,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
 
     let choose_mode = |mode: &'static str, access_mode: UseStateHandle<String>| {
         Callback::from(move |_| {
-            storage_set("mandoforge.firstRun.accessMode", mode);
+            storage_set("mdn-agents.firstRun.accessMode", mode);
             access_mode.set(mode.to_string());
         })
     };
@@ -144,7 +144,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
         Callback::from(move |event: Event| {
             let select: HtmlSelectElement = event.target_unchecked_into();
             let value = select.value();
-            storage_set("mandoforge.firstRun.packId", &value);
+            storage_set("mdn-agents.firstRun.packId", &value);
             selected_pack.set(value);
         })
     };
@@ -177,7 +177,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                 &agent.id,
                 environment_id,
                 "First-run governed pilot session",
-                "Run a first-run pilot smoke task inside MandoForge policy, approval, audit, and evidence boundaries. Do not perform external writes.",
+                "Run a first-run pilot smoke task inside MDN Agents policy, approval, audit, and evidence boundaries. Do not perform external writes.",
             );
             let on_status = on_status.clone();
             spawn_local(async move {
@@ -221,7 +221,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                     number="2"
                     title="Identity posture"
                     status={if token_saved { "token saved" } else { "token missing" }}
-                    detail={if token_saved { "Bearer auth and x-mandoforge identity headers will be sent by the console." } else { "Save an admin token in the top auth strip before using protected live gates." }}
+                    detail={if token_saved { "Bearer auth and x-mdn-agents identity headers will be sent by the console." } else { "Save an admin token in the top auth strip before using protected live gates." }}
                     tone={if token_saved { "good" } else { "warn" }}
                 />
                 <WizardStep

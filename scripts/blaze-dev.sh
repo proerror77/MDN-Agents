@@ -11,7 +11,7 @@ filter=${2:-}
 [[ $filter != -* ]] || { echo 'Expected a test name, not a build flag.' >&2; exit 2; }
 [[ $action == test || $# -le 1 ]] || { usage >&2; exit 2; }
 cd "$root"
-args=("$action" --locked -p mandoforge-api --bin mandoforge-api)
+args=("$action" --locked -p mdn-agents-api --bin mdn-agents-api)
 [[ -z $filter ]] || args+=("$filter")
 command -v blaze >/dev/null 2>&1 || {
   echo 'Blaze is not installed. See https://github.com/indexable-inc/blaze#install' >&2

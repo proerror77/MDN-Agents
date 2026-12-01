@@ -2,16 +2,16 @@
 
 Date: 2026-05-20
 
-This note records how Claude Managed Agents should reshape the MandoForge plan.
+This note records how Claude Managed Agents should reshape the MDN Agents plan.
 The goal is not to copy the Anthropic API surface exactly. The goal is to adopt
 the same product model where it is structurally correct, while keeping
-MandoForge self-hostable, provider-neutral, auditable, and governed by its own
+MDN Agents self-hostable, provider-neutral, auditable, and governed by its own
 policy and worker infrastructure.
 
 The fixed ownership model is:
 
 ```text
-MandoForge Agent Runtime
+MDN Agents Agent Runtime
   owns Session / Events / Threads / Tool Router / Policy / Approval / Audit
   calls Codex CLI / Claude Code CLI / Codex App Server as runtime adapters
 ```
@@ -24,7 +24,7 @@ Agent layer a separate runtime orchestrator.
 
 Claude Managed Agents is built around five first-class concepts:
 
-| Concept | Claude shape | MandoForge correction |
+| Concept | Claude shape | MDN Agents correction |
 | --- | --- | --- |
 | Agent | Reusable, versioned configuration containing model, system prompt, tools, MCP servers, skills, and optional multiagent coordinator roster. | Keep Managed Agent Registry, but make versioned agent configuration the product entrypoint, not a hidden admin record. |
 | Environment | Container configuration referenced by sessions. Each session gets an isolated container instance. | Add first-class `Environment` above runtime profiles and Remote Computers. Remote Computer becomes one environment implementation. |
@@ -75,7 +75,7 @@ Agent -> Environment -> Session -> Events -> Threads
 Remote Computer remains important, but it is not the top-level product object.
 It is one environment substrate for self-hosted or isolated execution.
 
-The corrected MandoForge target is:
+The corrected MDN Agents target is:
 
 ```text
 Versioned Agent
@@ -226,14 +226,14 @@ Infrastructure remains available, but it is not the first screen.
 
 This is the authoritative status snapshot for the Claude Managed Agents
 alignment. The target model is intentionally close to Claude Managed Agents, but
-MandoForge should not claim exact Claude API parity. It should claim an
+MDN Agents should not claim exact Claude API parity. It should claim an
 equivalent product contract where the implementation is actually wired through.
 
 Implementation baseline, 2026-05-20:
 
 - The current runtime has first-class `environments`, event-driven
   `/api/sessions/:id/events`, queue-claimed `session_loop_jobs`, and
-  `mandoforge-worker` consuming both session-loop and approved execution jobs.
+  `mdn-agents-worker` consuming both session-loop and approved execution jobs.
 - Provider execution now emits `span.model_request_start`,
   `span.model_request_end`, `agent.tool_use`, and `agent.tool_result` events in
   addition to the legacy `llm.*` and `tool.*` events.
@@ -264,7 +264,7 @@ Implementation baseline, 2026-05-20:
 
 Manager Agent boundary:
 
-- Manager Agents are managed agents running on MandoForge Agent Runtime.
+- Manager Agents are managed agents running on MDN Agents Agent Runtime.
 - They perform work coordination: intake, decomposition, specialist routing,
   escalation, and result review.
 - Their decisions become structured manager-plan, assignment, review,
@@ -275,13 +275,13 @@ Manager Agent boundary:
 
 Runtime alignment status:
 
-| Claude-style contract | Current MandoForge baseline | Follow-up / non-core hardening |
+| Claude-style contract | Current MDN Agents baseline | Follow-up / non-core hardening |
 | --- | --- | --- |
 | Sessions remain resumable and normally return to idle after a loop. | Sessions now persist managed-agent lifecycle names: `idle`, `running`, `requires_action`, `rescheduling`, `terminated`, and `failed`. Existing `created`, `waiting_approval`, and `completed` rows are read compatibly and upgraded by migration, normal loop completion returns to `idle` through `session.status_idle` / `session.loop.idle`, and `user.interrupt` is the explicit operator stop path that moves the session to `terminated`. | Add a dedicated final-close route if the product needs a separate close action beyond interrupt/stop events. |
 | User, approval, and custom tool result events are the durable input contract. | `/api/sessions/:id/events` persists events, wakes the loop, and session-loop jobs now store `pending_event_seq_start`, `pending_event_seq_end`, and `processed_event_seq` so each worker owns a concrete event window. Provider context is scoped to that pending range for user/custom-tool inputs, and approval decisions can trigger the loop through their durable event ids when no worker job is required. | Keep expanding typed event payloads for approval and custom-tool results so provider context can avoid legacy compatibility fallbacks. |
 | Session loop continuation is the single orchestration path. | Initial user events, custom-tool results, approval decisions, and approved execution completion now enqueue `session_loop_jobs`; worker completion first writes `execution.completed` and then uses that event as the loop trigger. | Route any remaining non-worker tool-result continuation sources through the same event-windowed path so retry, lease, metrics, audit, and tracing stay on one path. |
-| Environment owns placement for session work. | Environment records and Remote Computer policies exist, and workers can now bind polling/claiming to `x-mandoforge-environment-id` or `x-mandoforge-worker-pool` for both session-loop and execution-job endpoints. Direct run attempts for mismatched Environment ids or worker pools fail as not claimable. | Add scheduler/autoscaler evidence for named pools beyond the API claim/list contract. |
-| CLI-backed runtimes are Environment runtime adapters, not opaque tools. | MandoForge Agent Runtime calls managed `codex_cli`, `claude_code`, and App Server runtime profiles, ingests their JSON/stream events into `runtime_adapter.event`, and treats `Environment.runtime_profile_id` as the canonical managed-session adapter binding before handoff or agent runtime profile fallback. `agent_cli.exec` remains a compatibility facade for approved tool paths. Managed `codex_cli`, `claude_code`, and App Server turn APIs map into normalized runtime turn events. | Keep promoting managed CLI execution from compatibility facade into Environment-owned runtime adapters while extending the same taxonomy to future hosted runtimes. |
+| Environment owns placement for session work. | Environment records and Remote Computer policies exist, and workers can now bind polling/claiming to `x-mdn-agents-environment-id` or `x-mdn-agents-worker-pool` for both session-loop and execution-job endpoints. Direct run attempts for mismatched Environment ids or worker pools fail as not claimable. | Add scheduler/autoscaler evidence for named pools beyond the API claim/list contract. |
+| CLI-backed runtimes are Environment runtime adapters, not opaque tools. | MDN Agents Agent Runtime calls managed `codex_cli`, `claude_code`, and App Server runtime profiles, ingests their JSON/stream events into `runtime_adapter.event`, and treats `Environment.runtime_profile_id` as the canonical managed-session adapter binding before handoff or agent runtime profile fallback. `agent_cli.exec` remains a compatibility facade for approved tool paths. Managed `codex_cli`, `claude_code`, and App Server turn APIs map into normalized runtime turn events. | Keep promoting managed CLI execution from compatibility facade into Environment-owned runtime adapters while extending the same taxonomy to future hosted runtimes. |
 | Runtime adapters preserve structured turn state. | Codex CLI JSONL is normalized into runtime turn records for resume handles, structured output schema metadata, timing, usage, collected items, tool calls, final messages, and final-message artifacts. Claude Code stream-json maps `system`, `assistant`, and terminal `result` events into the same turn-start, item, usage, final, and completed taxonomy. Codex App Server turn create/poll/finalize paths now emit the same turn-start, item, final, artifact, and completed records with thread/turn lineage. Session-loop cursors make resumable event windows explicit. | Extend the normalized turn metadata model to future hosted runtimes and richer App Server native event payloads. |
 | Streaming is live progress. | `/api/sessions/:id/stream` exposes session events through SSE, emits each event sequence as the SSE `id`, supports reconnect replay with `?after_seq=` or `Last-Event-ID`, and now keeps the connection subscribed to newly appended session events after the replay snapshot. | Add production-scale fan-out/backpressure evidence for many concurrent streams. |
 | Thread APIs show each participating session's thread view. | Primary and specialist thread rows are durable, and lifecycle events are emitted. | Ensure specialist sessions can enumerate their own child thread membership, not only receive thread lifecycle events. |
@@ -299,7 +299,7 @@ Runtime alignment status:
 4. Keep every continuation path on `session_loop_jobs`.
 5. Keep Environment queue binding in session-loop worker placement.
 6. Keep managed CLI execution moving toward Environment-owned runtime adapters
-   called by MandoForge Agent Runtime.
+   called by MDN Agents Agent Runtime.
 7. Harden live event streaming and thread membership views.
 8. Run the managed-session restart and recovery evidence gate against any target
    before claiming that target is deployment-ready.
@@ -316,7 +316,7 @@ Runtime alignment status:
 - Do not expose worker queue internals as the primary product entrypoint.
 - Do not make Workflow Packs the OS. Packs run on top of the managed-session
   runtime.
-- Do not claim exact Claude API parity. Claim MandoForge parity only for the
+- Do not claim exact Claude API parity. Claim MDN Agents parity only for the
   product contract that has been implemented and verified.
 - Do not call a deployment production-ready for managed sessions until it can
   create/resume a session, drive it via events, stream model/tool/session

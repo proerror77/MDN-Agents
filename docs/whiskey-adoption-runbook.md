@@ -1,6 +1,6 @@
 # Whiskey Adoption Runbook
 
-This runbook turns `wishky-2-1` into a repeatable production-like adoption target for MandoForge.
+This runbook turns `wishky-2-1` into a repeatable production-like adoption target for MDN Agents.
 
 It does not claim full production validation. Whiskey is a single-host pilot unless a real Kubernetes cluster, Codex App Server target, external controllers, and production integrations are configured.
 
@@ -17,13 +17,13 @@ That helper reads the latest synced Whiskey artifacts and prints the exact next 
 ## Host Contract
 
 - SSH host: `wishky-2-1`.
-- Remote root: `/opt/mandoforge-adoption`.
-- Compose project: `mandoforge-adoption`.
+- Remote root: `/opt/mdn-agents-adoption`.
+- Compose project: `mdn-agents-adoption`.
 - API port: `127.0.0.1:18787`.
 - Postgres port: `127.0.0.1:15432`.
-- Evidence root: `/opt/mandoforge-adoption/evidence`.
-- Archive root: `/opt/mandoforge-adoption/archives`.
-- Local archive sync: `.mandoforge/remote-adoption/whiskey/`.
+- Evidence root: `/opt/mdn-agents-adoption/evidence`.
+- Archive root: `/opt/mdn-agents-adoption/archives`.
+- Local archive sync: `.mdn-agents/remote-adoption/whiskey/`.
 
 Keep the API bound to loopback unless a separate authenticated ingress is added.
 
@@ -32,24 +32,24 @@ Keep the API bound to loopback unless a separate authenticated ingress is added.
 Publish or select an image tag first:
 
 ```bash
-MANDOFORGE_IMAGE_TAG=<tag> MANDOFORGE_GIT_SHA=<exact-image-git-sha> scripts/whiskey-adoption-deploy.sh
+MDN_AGENTS_IMAGE_TAG=<tag> MDN_AGENTS_GIT_SHA=<exact-image-git-sha> scripts/whiskey-adoption-deploy.sh
 ```
 
-The deploy script copies [docker-compose.adoption.yml](../deploy/whiskey/docker-compose.adoption.yml), the Whiskey Codex controller, the Whiskey tenant routing controller, the Whiskey worker load controller, the Whiskey MCP pilot controller, the Whiskey eval/release controller, the Whiskey observability controller, the Whiskey provider rollout controller, the Whiskey approval notification controller, the Whiskey Vault/KMS controller, and the Whiskey finance controller to the remote host, creates `/opt/mandoforge-adoption/whiskey.env` if missing, starts the loopback Codex WebSocket target plus controllers when needed, pulls the configured image, and starts the API, Postgres, and worker. It verifies the running container's image-baked revision independently of runtime environment variables and stores the image inspection under `evidence/deployment-image.json`. The console assets come only from that pinned image; the evidence gate reads the live index, assets, and CSP header back from the running API instead of mixing in the caller's checkout artifacts.
+The deploy script copies [docker-compose.adoption.yml](../deploy/whiskey/docker-compose.adoption.yml), the Whiskey Codex controller, the Whiskey tenant routing controller, the Whiskey worker load controller, the Whiskey MCP pilot controller, the Whiskey eval/release controller, the Whiskey observability controller, the Whiskey provider rollout controller, the Whiskey approval notification controller, the Whiskey Vault/KMS controller, and the Whiskey finance controller to the remote host, creates `/opt/mdn-agents-adoption/whiskey.env` if missing, starts the loopback Codex WebSocket target plus controllers when needed, pulls the configured image, and starts the API, Postgres, and worker. It verifies the running container's image-baked revision independently of runtime environment variables and stores the image inspection under `evidence/deployment-image.json`. The console assets come only from that pinned image; the evidence gate reads the live index, assets, and CSP header back from the running API instead of mixing in the caller's checkout artifacts.
 
-The Whiskey worker runs `mandoforge-api` directly in worker mode against the
+The Whiskey worker runs `mdn-agents-api` directly in worker mode against the
 durable Postgres queue. It does not call API `/run` routes or receive the k3s
 kubeconfig. The process emits its configured tenant scope on every internal
-claim and maps its token to `MANDOFORGE_WORKER_SUBJECT`; provision that stable
+claim and maps its token to `MDN_AGENTS_WORKER_SUBJECT`; provision that stable
 subject as a member of every scoped team/project it is allowed to execute.
-`MANDOFORGE_WORKER_ID` remains only the ephemeral lease owner.
+`MDN_AGENTS_WORKER_ID` remains only the ephemeral lease owner.
 
 Before deployment, set distinct non-empty values in
-`/opt/mandoforge-adoption/whiskey.env`:
+`/opt/mdn-agents-adoption/whiskey.env`:
 
 ```text
-MANDOFORGE_DEV_ADMIN_TOKEN=<administrative-token>
-MANDOFORGE_WORKER_TOKEN=<worker-only-token>
+MDN_AGENTS_DEV_ADMIN_TOKEN=<administrative-token>
+MDN_AGENTS_WORKER_TOKEN=<worker-only-token>
 ```
 
 The file must be a regular non-symlink owned by the deployment user with mode
@@ -85,10 +85,10 @@ file; none has a built-in production default.
 The default image is:
 
 ```text
-ghcr.io/proerror77/mandoforge/mandoforge-api:${MANDOFORGE_IMAGE_TAG:-latest}
+ghcr.io/proerror77/mdn-agents/mdn-agents-api:${MDN_AGENTS_IMAGE_TAG:-latest}
 ```
 
-Do not store real controller tokens in git. Put them in `/opt/mandoforge-adoption/whiskey.env` on the remote host.
+Do not store real controller tokens in git. Put them in `/opt/mdn-agents-adoption/whiskey.env` on the remote host.
 
 ## Evidence
 
@@ -102,13 +102,13 @@ The script:
 
 - verifies `GET /healthz`;
 - ensures `Whiskey Adoption Org` and `Whiskey Pilot Team` exist;
-- syncs repo-local Stage 2 evidence scripts and controller manifests to `/opt/mandoforge-adoption/`;
+- syncs repo-local Stage 2 evidence scripts and controller manifests to `/opt/mdn-agents-adoption/`;
 - runs `scripts/scheduler-evidence-gate.sh`;
 - runs `scripts/codex-app-server-evidence-gate.sh`;
 - runs `scripts/tenant-isolation-evidence-gate.sh`;
 - runs `scripts/worker-evidence-gate.sh`;
 - runs `scripts/remote-computer-evidence-gate.sh` with sidecar recovery capture enabled so the archive records the audited no-op or replacement plan while preserving the state-sync production blocker;
-- runs `scripts/whiskey-remote-computer-k3s-host-inventory.sh` locally and syncs the timestamped plus `-latest` k3s preflight, verify, and consolidated host-inventory artifacts into `/opt/mandoforge-adoption/evidence/remote-computer` and strict `stage2-production/remote-computer-k3s/`;
+- runs `scripts/whiskey-remote-computer-k3s-host-inventory.sh` locally and syncs the timestamped plus `-latest` k3s preflight, verify, and consolidated host-inventory artifacts into `/opt/mdn-agents-adoption/evidence/remote-computer` and strict `stage2-production/remote-computer-k3s/`;
 - syncs post-install `scripts/whiskey-remote-computer-k3s-cluster-stage.sh` artifacts when present, including the timestamped plus `-latest` cluster-stage plan and remote `kubectl kustomize` render output, into the same Remote Computer evidence folders so the approved apply path is archived repo-side;
 - seeds a Whiskey eval/release request, runs `scripts/eval-release-evidence-gate.sh`, and captures rollout, orchestration, deployment, and rollback evidence;
 - seeds a diagnostics approval path for observability remediation, runs `scripts/observability-collector-evidence-gate.sh`, and captures deployment, rollout, remediation, plus `otel-collector` service and live-signal log evidence;
@@ -118,8 +118,8 @@ The script:
 - runs `scripts/finance-evidence-gate.sh` with finance close, reconciliation, CSV export, and webhook delivery evidence enabled;
 - runs the synced `scripts/workflow-pack-evidence-gate.sh` on the Whiskey host against the loopback API;
 - seeds another Whiskey eval/release request, another observability remediation path, another Whiskey provider rollout path, another routable approval, another Vault secret catalog record, a due policy revision, and the static UI smoke prerequisites before running the synced `scripts/stage2-production-evidence-gate.sh` on the Whiskey host against the loopback API with `ALLOW_BLOCKED=1`, strict finance controller/export capture enabled, `RUN_STAGE2_POLICY_DUE_RUN=1`, `RUN_STAGE2_UI_STATIC_ASSETS=1`, and `RUN_STAGE2_UI_ACTIONBOOK=1`;
-- archives Stage 2 evidence and full pilot evidence under `/opt/mandoforge-adoption/archives`;
-- syncs archive copies to `.mandoforge/remote-adoption/whiskey/`;
+- archives Stage 2 evidence and full pilot evidence under `/opt/mdn-agents-adoption/archives`;
+- syncs archive copies to `.mdn-agents/remote-adoption/whiskey/`;
 - verifies the Stage 2 archive locally with `ALLOW_BLOCKED=1`.
 
 Use strict production validations only after real controller URLs and credentials are configured:
@@ -135,44 +135,44 @@ If strict validation fails on a missing controller URL, that is the expected fai
 Current Whiskey wiring starts a local tenant routing controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_TENANT_ROUTING_CONTROLLER_REQUIRED=true
-MANDOFORGE_TENANT_ROUTING_MODE=single_runtime_tenant
-MANDOFORGE_TENANT_ROUTING_CONTROLLER_URL=http://host.docker.internal:18790/tenant/routing/validate
+MDN_AGENTS_TENANT_ROUTING_CONTROLLER_REQUIRED=true
+MDN_AGENTS_TENANT_ROUTING_MODE=single_runtime_tenant
+MDN_AGENTS_TENANT_ROUTING_CONTROLLER_URL=http://host.docker.internal:18790/tenant/routing/validate
 ```
 
 Whiskey remains a single-runtime-tenant pilot because it has no trusted tenant-routing ingress. Direct loopback and evidence requests therefore use the configured tenant without accepting caller-selected tenant headers. The local controller may still record routing-readiness blockers, but it does not turn this host into a production multi-tenant router; tenant-routed evidence requires a reviewed ingress that authenticates and supplies tenant context.
 
 ## Codex App Server Lane
 
-To move the Codex App Server backlog item from blocked to passed, configure these values in `/opt/mandoforge-adoption/whiskey.env`:
+To move the Codex App Server backlog item from blocked to passed, configure these values in `/opt/mdn-agents-adoption/whiskey.env`:
 
 ```bash
-MANDOFORGE_CODEX_APP_SERVER_URL=<real app server url>
-MANDOFORGE_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_REQUIRED=true
-MANDOFORGE_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_URL=<real deployment controller url>
-MANDOFORGE_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_TOKEN=<secret>
-MANDOFORGE_CODEX_APP_SERVER_OPS_CONTROLLER_REQUIRED=true
-MANDOFORGE_CODEX_APP_SERVER_OPS_CONTROLLER_URL=<real ops controller url>
-MANDOFORGE_CODEX_APP_SERVER_OPS_CONTROLLER_TOKEN=<secret>
+MDN_AGENTS_CODEX_APP_SERVER_URL=<real app server url>
+MDN_AGENTS_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_REQUIRED=true
+MDN_AGENTS_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_URL=<real deployment controller url>
+MDN_AGENTS_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_TOKEN=<secret>
+MDN_AGENTS_CODEX_APP_SERVER_OPS_CONTROLLER_REQUIRED=true
+MDN_AGENTS_CODEX_APP_SERVER_OPS_CONTROLLER_URL=<real ops controller url>
+MDN_AGENTS_CODEX_APP_SERVER_OPS_CONTROLLER_TOKEN=<secret>
 ```
 
 Then redeploy and collect evidence:
 
 ```bash
-MANDOFORGE_IMAGE_TAG=<tag> MANDOFORGE_GIT_SHA=<exact-image-git-sha> scripts/whiskey-adoption-deploy.sh
+MDN_AGENTS_IMAGE_TAG=<tag> MDN_AGENTS_GIT_SHA=<exact-image-git-sha> scripts/whiskey-adoption-deploy.sh
 scripts/whiskey-adoption-evidence.sh
 ```
 
 Completion evidence must show `codex_app_server_health_status` healthy, deployment readiness unblocked, ops readiness unblocked, and a verified archive.
 
-If the evidence script reports `Codex App Server is disabled until MANDOFORGE_CODEX_APP_SERVER_URL is configured`, the lane is still blocked and should stay in the external production adoption backlog.
+If the evidence script reports `Codex App Server is disabled until MDN_AGENTS_CODEX_APP_SERVER_URL is configured`, the lane is still blocked and should stay in the external production adoption backlog.
 
 Current Whiskey wiring uses a loopback Codex WebSocket target plus a local HTTP deployment/ops controller:
 
 ```bash
-MANDOFORGE_CODEX_APP_SERVER_URL=ws://host.docker.internal:18788
-MANDOFORGE_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18789/deployment/validate
-MANDOFORGE_CODEX_APP_SERVER_OPS_CONTROLLER_URL=http://host.docker.internal:18789/ops/validate
+MDN_AGENTS_CODEX_APP_SERVER_URL=ws://host.docker.internal:18788
+MDN_AGENTS_CODEX_APP_SERVER_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18789/deployment/validate
+MDN_AGENTS_CODEX_APP_SERVER_OPS_CONTROLLER_URL=http://host.docker.internal:18789/ops/validate
 ```
 
 The controller validates by performing a real JSON-RPC `initialize` handshake against the Codex WebSocket App Server. The WebSocket adapter currently covers deployment and ops health evidence; full steering over native WebSocket remains a follow-up because thread/turn/command REST operations still require the HTTP adapter path.
@@ -184,8 +184,8 @@ Whiskey can collect single-host worker readiness evidence without Kubernetes. Th
 Current Whiskey wiring starts a local worker load controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_WORKER_LOAD_VALIDATION_CONTROLLER_REQUIRED=true
-MANDOFORGE_WORKER_LOAD_VALIDATION_CONTROLLER_URL=http://host.docker.internal:18791/worker/load/validate
+MDN_AGENTS_WORKER_LOAD_VALIDATION_CONTROLLER_REQUIRED=true
+MDN_AGENTS_WORKER_LOAD_VALIDATION_CONTROLLER_URL=http://host.docker.internal:18791/worker/load/validate
 ```
 
 The controller validates the live Whiskey API worker-readiness report, durable Postgres queue mode, queue-backed worker mode, manifest hardening/autoscaling signals, the running Docker Compose worker service, and absence of failed jobs or stale leases. This is a Whiskey single-host worker validation, not a k3s multi-replica autoscaling proof.
@@ -197,14 +197,14 @@ Without a real cluster, Remote Computer evidence is an inventory lane. The stand
 Current Whiskey wiring starts a local MCP pilot gateway/controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_MCP_GATEWAY_URL=http://host.docker.internal:18792
-MANDOFORGE_MCP_ALLOWED_SERVERS=whiskey-docs
-MANDOFORGE_MCP_DEPLOYMENT_CONTROLLER_REQUIRED=true
-MANDOFORGE_MCP_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18792/mcp/deployment/validate
-MANDOFORGE_MCP_ROLLOUT_CONTROLLER_REQUIRED=true
-MANDOFORGE_MCP_ROLLOUT_CONTROLLER_URL=http://host.docker.internal:18792/mcp/rollout/approve
-MANDOFORGE_MCP_ROLLOUT_ROLLBACK_CONTROLLER_REQUIRED=true
-MANDOFORGE_MCP_ROLLOUT_ROLLBACK_CONTROLLER_URL=http://host.docker.internal:18792/mcp/rollback/validate
+MDN_AGENTS_MCP_GATEWAY_URL=http://host.docker.internal:18792
+MDN_AGENTS_MCP_ALLOWED_SERVERS=whiskey-docs
+MDN_AGENTS_MCP_DEPLOYMENT_CONTROLLER_REQUIRED=true
+MDN_AGENTS_MCP_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18792/mcp/deployment/validate
+MDN_AGENTS_MCP_ROLLOUT_CONTROLLER_REQUIRED=true
+MDN_AGENTS_MCP_ROLLOUT_CONTROLLER_URL=http://host.docker.internal:18792/mcp/rollout/approve
+MDN_AGENTS_MCP_ROLLOUT_ROLLBACK_CONTROLLER_REQUIRED=true
+MDN_AGENTS_MCP_ROLLOUT_ROLLBACK_CONTROLLER_URL=http://host.docker.internal:18792/mcp/rollback/validate
 ```
 
 The evidence script seeds a `whiskey-docs` connector on the Whiskey pilot team, keeps the `search` tool allowlisted, creates a due rollout when one is not already pending, enables strict MCP due-run plus rollback evidence, and routes `/v1/call` through the configured upstream mode.
@@ -219,7 +219,7 @@ WHISKEY_MCP_GITHUB_REPO_REF=main
 WHISKEY_WORKFLOW_PACK_MCP_QUERY=README
 ```
 
-In that mode, `whiskey-docs` reads authenticated file contents from the private `proerror77/Goodchance` repository and returns path-level hits such as `clients/ios-app/README.md`. This validates the real MandoForge MCP gateway HTTP boundary and rollout controller hooks while exercising a credentialed internal repository knowledge target rather than a chat transcript.
+In that mode, `whiskey-docs` reads authenticated file contents from the private `proerror77/Goodchance` repository and returns path-level hits such as `clients/ios-app/README.md`. This validates the real MDN Agents MCP gateway HTTP boundary and rollout controller hooks while exercising a credentialed internal repository knowledge target rather than a chat transcript.
 
 The same controller also supports `WHISKEY_MCP_UPSTREAM_MODE=lark_chat_messages` and `WHISKEY_MCP_UPSTREAM_MODE=lark_docs_search`. `lark_docs_search` uses `lark-cli docs +search` against the current user's Docs/Wiki search scope. This path is now verified on Whiskey by the `20260518T012511Z` full and strict archives, which show `connector_quality_live_source=lark-docs-search-authenticated` with a live Feishu doc hit for `07 — Six Systems Client Brief · Operation Forge`. It still depends on the Whiskey `lark-cli` login holding `search:docs:read`, so the helper commands below remain the repo-native way to check or recover the scope if the session expires.
 
@@ -238,21 +238,21 @@ When the scope needs to be re-established or refreshed, the direct repo-native a
 scripts/whiskey-mcp-lark-docs-adopt.sh --apply --query README
 ```
 
-If `MANDOFORGE_IMAGE_TAG` is unset, that helper reuses the currently running Whiskey API image's baked tag and Git revision instead of assuming `latest`. If a tag is supplied explicitly, its matching `MANDOFORGE_GIT_SHA` is also required.
+If `MDN_AGENTS_IMAGE_TAG` is unset, that helper reuses the currently running Whiskey API image's baked tag and Git revision instead of assuming `latest`. If a tag is supplied explicitly, its matching `MDN_AGENTS_GIT_SHA` is also required.
 
 ## Eval/Release Lane
 
 Current Whiskey wiring starts a local agent release rollout/deployment/orchestration/rollback controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_AGENT_RELEASE_CONTROLLER_REQUIRED=true
-MANDOFORGE_AGENT_RELEASE_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/rollout/apply
-MANDOFORGE_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED=true
-MANDOFORGE_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/deployment/validate
-MANDOFORGE_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED=true
-MANDOFORGE_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/orchestration/validate
-MANDOFORGE_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED=true
-MANDOFORGE_AGENT_RELEASE_ROLLBACK_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/rollout/rollback
+MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED=true
+MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/rollout/apply
+MDN_AGENTS_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED=true
+MDN_AGENTS_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/deployment/validate
+MDN_AGENTS_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED=true
+MDN_AGENTS_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/orchestration/validate
+MDN_AGENTS_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED=true
+MDN_AGENTS_AGENT_RELEASE_ROLLBACK_CONTROLLER_URL=http://host.docker.internal:18793/agents/releases/rollout/rollback
 ```
 
 The evidence script bootstraps the Stage 2 regression suite, runs it against the Whiskey pilot agent, creates an auto-approved `whiskey-eval-release` request, runs the due-release automation, validates orchestration and deployment through the controller, then rolls the promoted release back. This is a Whiskey pilot release target proof; external production release targets still need their own controller credentials and promotion/rollback policy.
@@ -262,10 +262,10 @@ The evidence script bootstraps the Stage 2 regression suite, runs it against the
 Current Whiskey wiring starts a local provider rollout controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_PROVIDER_DEPLOYMENT_CONTROLLER_REQUIRED=true
-MANDOFORGE_PROVIDER_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18795/provider/deployment/validate
-MANDOFORGE_PROVIDER_ROLLOUT_CONTROLLER_URL=http://host.docker.internal:18795/provider/rollout/apply
-MANDOFORGE_PROVIDER_ROLLOUT_ROLLBACK_CONTROLLER_URL=http://host.docker.internal:18795/provider/rollout/rollback
+MDN_AGENTS_PROVIDER_DEPLOYMENT_CONTROLLER_REQUIRED=true
+MDN_AGENTS_PROVIDER_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18795/provider/deployment/validate
+MDN_AGENTS_PROVIDER_ROLLOUT_CONTROLLER_URL=http://host.docker.internal:18795/provider/rollout/apply
+MDN_AGENTS_PROVIDER_ROLLOUT_ROLLBACK_CONTROLLER_URL=http://host.docker.internal:18795/provider/rollout/rollback
 ```
 
 When `DEEPSEEK_API_KEY` is available on Whiskey, the deploy script now syncs it into `whiskey.env`, the API container receives it, and the evidence script upgrades the seeded provider to `whiskey-deepseek-provider` with `base_url=https://api.deepseek.com`, `default_model=deepseek-v4-flash`, and `config.api_key_ref=vault:providers/whiskey-deepseek#api_key`. The referenced secret is created or reused through the Whiskey Vault boundary so provider health can resolve a Vault-backed key rather than an env-key warning path. When the DeepSeek key is unavailable, the seed falls back to `whiskey-mock-provider`.
@@ -279,11 +279,11 @@ This is now a Whiskey real provider proof. It validates the provider governance 
 Current Whiskey wiring starts a local approval notification controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_APPROVAL_WEBHOOK_URL=http://host.docker.internal:18796/approval/webhook
-MANDOFORGE_APPROVAL_NOTIFICATION_DEPLOYMENT_CONTROLLER_REQUIRED=true
-MANDOFORGE_APPROVAL_NOTIFICATION_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18796/approval-notification/deployment/validate
-MANDOFORGE_APPROVAL_NOTIFICATION_OPS_CONTROLLER_REQUIRED=true
-MANDOFORGE_APPROVAL_NOTIFICATION_OPS_CONTROLLER_URL=http://host.docker.internal:18796/approval-notification/ops/validate
+MDN_AGENTS_APPROVAL_WEBHOOK_URL=http://host.docker.internal:18796/approval/webhook
+MDN_AGENTS_APPROVAL_NOTIFICATION_DEPLOYMENT_CONTROLLER_REQUIRED=true
+MDN_AGENTS_APPROVAL_NOTIFICATION_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18796/approval-notification/deployment/validate
+MDN_AGENTS_APPROVAL_NOTIFICATION_OPS_CONTROLLER_REQUIRED=true
+MDN_AGENTS_APPROVAL_NOTIFICATION_OPS_CONTROLLER_URL=http://host.docker.internal:18796/approval-notification/ops/validate
 ```
 
 The evidence script seeds an active webhook notification policy, rejects stale pending approvals that have no delegated approver or group target, creates a fresh pending approval delegated to `whiskey-approver`, and runs the focused approval notification gate with `RUN_STAGE2_APPROVAL_DELIVERY=1`. The strict Stage 2 gate also records deployment, ops, and delivery evidence.
@@ -297,16 +297,16 @@ This is now a Whiskey real notification proof. It validates routing, channel pol
 Current Whiskey wiring starts a local Vault/KMS pilot controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_SECRET_PROVIDER=vault
-MANDOFORGE_VAULT_ADDR=http://host.docker.internal:18797
-MANDOFORGE_VAULT_MOUNT=kv
-MANDOFORGE_KMS_PROVIDER=mock-kms
-MANDOFORGE_KMS_KEY_ID=whiskey-kms-key-1
-MANDOFORGE_KMS_ROTATION_POLICY=whiskey-manual-confirmed
-MANDOFORGE_KMS_VALIDATION_MODE=external
-MANDOFORGE_KMS_ENDPOINT=http://host.docker.internal:18797/kms/rotate
-MANDOFORGE_KMS_RECOVERY_CONTROLLER_REQUIRED=true
-MANDOFORGE_KMS_RECOVERY_CONTROLLER_URL=http://host.docker.internal:18797/kms/recovery/validate
+MDN_AGENTS_SECRET_PROVIDER=vault
+MDN_AGENTS_VAULT_ADDR=http://host.docker.internal:18797
+MDN_AGENTS_VAULT_MOUNT=kv
+MDN_AGENTS_KMS_PROVIDER=mock-kms
+MDN_AGENTS_KMS_KEY_ID=whiskey-kms-key-1
+MDN_AGENTS_KMS_ROTATION_POLICY=whiskey-manual-confirmed
+MDN_AGENTS_KMS_VALIDATION_MODE=external
+MDN_AGENTS_KMS_ENDPOINT=http://host.docker.internal:18797/kms/rotate
+MDN_AGENTS_KMS_RECOVERY_CONTROLLER_REQUIRED=true
+MDN_AGENTS_KMS_RECOVERY_CONTROLLER_URL=http://host.docker.internal:18797/kms/recovery/validate
 ```
 
 The controller exposes a minimal Vault-compatible health and KV v2 surface plus KMS rotation and recovery validation endpoints. The evidence script seeds a catalog-only secret reference, runs the focused Vault gate with `RUN_STAGE2_SECRET_LIFECYCLE=1`, then includes the same lifecycle flag in the strict Stage 2 gate.
@@ -318,12 +318,12 @@ This is a Whiskey pilot KMS lifecycle proof. It validates the API's Vault provid
 Current Whiskey wiring starts a local finance pilot controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_USAGE_EXPORT_SCHEDULE=true
-MANDOFORGE_USAGE_EXPORT_WEBHOOK_URL=http://host.docker.internal:18798/finance/export
-MANDOFORGE_FINANCE_CLOSE_CONTROLLER_REQUIRED=true
-MANDOFORGE_FINANCE_CLOSE_CONTROLLER_URL=http://host.docker.internal:18798/finance/close
-MANDOFORGE_FINANCE_RECONCILIATION_CONTROLLER_REQUIRED=true
-MANDOFORGE_FINANCE_RECONCILIATION_CONTROLLER_URL=http://host.docker.internal:18798/finance/reconcile
+MDN_AGENTS_USAGE_EXPORT_SCHEDULE=true
+MDN_AGENTS_USAGE_EXPORT_WEBHOOK_URL=http://host.docker.internal:18798/finance/export
+MDN_AGENTS_FINANCE_CLOSE_CONTROLLER_REQUIRED=true
+MDN_AGENTS_FINANCE_CLOSE_CONTROLLER_URL=http://host.docker.internal:18798/finance/close
+MDN_AGENTS_FINANCE_RECONCILIATION_CONTROLLER_REQUIRED=true
+MDN_AGENTS_FINANCE_RECONCILIATION_CONTROLLER_URL=http://host.docker.internal:18798/finance/reconcile
 ```
 
 The controller accepts the API's finance export webhook payload, validates the close payload after rollup/export/alert prerequisites are ready, and validates reconciliation after close evidence exists. The evidence script runs the focused finance gate with:
@@ -335,7 +335,7 @@ RUN_STAGE2_FINANCE_EXPORT=1
 
 The strict Stage 2 gate also enables those flags so the archive contains `finance-close-evidence.json`, `finance-reconciliation-evidence.json`, `usage-export-csv-evidence.json`, and `finance-export-delivery-evidence.json`.
 
-On Whiskey, the finance controller can run in `lark_drive` mode and upload the generated `mandoforge-usage-export.csv` artifact to a real Feishu Drive file through `lark-cli drive +upload`. The controller health endpoint records the latest uploaded `file_token`, `file_url`, and file name so evidence capture can prove that the webhook reached an external file target instead of only a local mock endpoint.
+On Whiskey, the finance controller can run in `lark_drive` mode and upload the generated `mdn-agents-usage-export.csv` artifact to a real Feishu Drive file through `lark-cli drive +upload`. The controller health endpoint records the latest uploaded `file_token`, `file_url`, and file name so evidence capture can prove that the webhook reached an external file target instead of only a local mock endpoint.
 
 This is now a Whiskey real finance export proof. It validates the API's export delivery, finance-close controller boundary, reconciliation-controller boundary, audit trail, and archive coverage against the live Whiskey API, with the export artifact landing in Feishu Drive. It is still not a claim that a real ERP, billing ledger, or accounting system of record has been adopted.
 
@@ -344,16 +344,16 @@ This is now a Whiskey real finance export proof. It validates the API's export d
 Current Whiskey wiring starts a local observability controller on the Docker gateway and configures the API with:
 
 ```bash
-MANDOFORGE_SERVICE_NAME=mandoforge-api
-MANDOFORGE_OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
-MANDOFORGE_OTEL_COLLECTOR_HEALTH_ENDPOINT=http://otel-collector:13133/healthz
-MANDOFORGE_OTEL_SAMPLE_RATIO=1.0
-MANDOFORGE_OBSERVABILITY_COLLECTOR_DEPLOYMENT_CONTROLLER_REQUIRED=true
-MANDOFORGE_OBSERVABILITY_COLLECTOR_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18794/observability/collector/deployment/validate
-MANDOFORGE_OBSERVABILITY_COLLECTOR_CLUSTER_CONTROLLER_REQUIRED=true
-MANDOFORGE_OBSERVABILITY_COLLECTOR_CLUSTER_CONTROLLER_URL=http://host.docker.internal:18794/observability/collector/cluster/validate
-MANDOFORGE_OBSERVABILITY_REMEDIATION_CONTROLLER_REQUIRED=true
-MANDOFORGE_OBSERVABILITY_REMEDIATION_CONTROLLER_URL=http://host.docker.internal:18794/observability/remediation/run
+MDN_AGENTS_SERVICE_NAME=mdn-agents-api
+MDN_AGENTS_OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+MDN_AGENTS_OTEL_COLLECTOR_HEALTH_ENDPOINT=http://otel-collector:13133/healthz
+MDN_AGENTS_OTEL_SAMPLE_RATIO=1.0
+MDN_AGENTS_OBSERVABILITY_COLLECTOR_DEPLOYMENT_CONTROLLER_REQUIRED=true
+MDN_AGENTS_OBSERVABILITY_COLLECTOR_DEPLOYMENT_CONTROLLER_URL=http://host.docker.internal:18794/observability/collector/deployment/validate
+MDN_AGENTS_OBSERVABILITY_COLLECTOR_CLUSTER_CONTROLLER_REQUIRED=true
+MDN_AGENTS_OBSERVABILITY_COLLECTOR_CLUSTER_CONTROLLER_URL=http://host.docker.internal:18794/observability/collector/cluster/validate
+MDN_AGENTS_OBSERVABILITY_REMEDIATION_CONTROLLER_REQUIRED=true
+MDN_AGENTS_OBSERVABILITY_REMEDIATION_CONTROLLER_URL=http://host.docker.internal:18794/observability/remediation/run
 ```
 
 The deploy script now also starts a real single-node `otel/opentelemetry-collector-contrib:0.123.0` service from [otel-collector-config.yaml](../deploy/whiskey/otel-collector-config.yaml). The API emits logs, traces, and metrics to that collector over the Compose network, while the host-side observability controller continues to provide deployment, cluster-rollout, and remediation validation endpoints.
@@ -368,7 +368,7 @@ Current Whiskey evidence also exercises the Stage 3 WorkflowPack live API agains
 
 ```bash
 BASE_URL=http://127.0.0.1:18787 \
-EVIDENCE_DIR=/opt/mandoforge-adoption/evidence/workflow-packs \
+EVIDENCE_DIR=/opt/mdn-agents-adoption/evidence/workflow-packs \
 WORKFLOW_PACK_MANIFEST_PATH=packs/ai-governance/package.yaml \
 scripts/workflow-pack-evidence-gate.sh
 ```
@@ -381,7 +381,7 @@ The production proof gate for the managed workflow runtime is:
 
 ```bash
 BASE_URL=http://127.0.0.1:18787 \
-EVIDENCE_DIR=/opt/mandoforge-adoption/evidence/managed-workflow-runtime \
+EVIDENCE_DIR=/opt/mdn-agents-adoption/evidence/managed-workflow-runtime \
 scripts/managed-workflow-runtime-evidence-gate.sh
 ```
 
@@ -406,7 +406,7 @@ If the preflight result is accepted, the approval-ready repo-native wrapper is:
 scripts/whiskey-remote-computer-k3s-constrained-pilot.sh
 ```
 
-That wrapper stays in `dry_run` by default and records the latest host inventory, prerequisite plan, install plan, and verify baseline into `.mandoforge/remote-adoption/whiskey/`.
+That wrapper stays in `dry_run` by default and records the latest host inventory, prerequisite plan, install plan, and verify baseline into `.mdn-agents/remote-adoption/whiskey/`.
 
 After explicit approval, the next mutating repo-native step is:
 
@@ -423,8 +423,8 @@ scripts/whiskey-remote-computer-k3s-prepare.sh
 That script defaults to `dry_run` and only prints the exact changes it would make on Whiskey:
 
 - `modprobe br_netfilter`
-- write `/etc/modules-load.d/mandoforge-remote-computer.conf`
-- write `/etc/sysctl.d/99-mandoforge-remote-computer.conf`
+- write `/etc/modules-load.d/mdn-agents-remote-computer.conf`
+- write `/etc/sysctl.d/99-mdn-agents-remote-computer.conf`
 - run `sysctl --system`
 
 Use `--apply` only after explicitly approving a constrained k3s pilot.
@@ -454,7 +454,7 @@ Once `scripts/whiskey-remote-computer-k3s-verify.sh` reports `status=ready`, the
 scripts/whiskey-remote-computer-k3s-cluster-stage.sh --apply-manifests --run-evidence
 ```
 
-That stage command now keeps all of its own artifacts under `.mandoforge/remote-adoption/whiskey/` (or the supplied `--sync-dir`): the timestamped plan, the `-latest` plan aliases, and the remote `kubectl kustomize` render output. When `--run-evidence` is included, `scripts/whiskey-adoption-evidence.sh` syncs those cluster-stage artifacts into both `/opt/mandoforge-adoption/evidence/remote-computer/` and strict `stage2-production/remote-computer-k3s/`, so the approved manifest-apply step leaves archiveable repo-native evidence instead of only terminal output.
+That stage command now keeps all of its own artifacts under `.mdn-agents/remote-adoption/whiskey/` (or the supplied `--sync-dir`): the timestamped plan, the `-latest` plan aliases, and the remote `kubectl kustomize` render output. When `--run-evidence` is included, `scripts/whiskey-adoption-evidence.sh` syncs those cluster-stage artifacts into both `/opt/mdn-agents-adoption/evidence/remote-computer/` and strict `stage2-production/remote-computer-k3s/`, so the approved manifest-apply step leaves archiveable repo-native evidence instead of only terminal output.
 
 Before approval, the Whiskey host returned `status=not_installed` with no reserved port collisions and no kubeconfig or Ready nodes, which was the expected baseline.
 
@@ -466,7 +466,7 @@ Current Whiskey capacity snapshot from the adoption check:
 - 3.4 GiB RAM, with roughly 1.6 GiB available during the latest constrained-pilot evidence refresh.
 - 4.0 GiB swap, with roughly 1.9 GiB already in use during the latest constrained-pilot evidence refresh.
 - `k3s` and `kubectl` now installed; single control-plane node is `Ready`.
-- Existing public services already use ports `5432`, `8080`, `3000`, and `9377`; MandoForge remains loopback-only on `18787` and `15432`.
+- Existing public services already use ports `5432`, `8080`, `3000`, and `9377`; MDN Agents remains loopback-only on `18787` and `15432`.
 - `br_netfilter` is loaded and `net.bridge.bridge-nf-call-iptables=1`.
 
 Current blocker after the constrained pilot is no longer Kubernetes bootstrap. It is the real production state layer and live execution gate: the latest `remote-computer/summary.txt` still reports `production_state_sync_status=blocked`, `runner_status=reserved`, and blocking reasons for missing distributed state storage plus missing lock-aware shared-write coordination. Use the repo-native audit helper below to inspect the current provider, placeholder-secret state, runner mutation gates, and the exact next actions before claiming Remote Computer adoption complete:
@@ -482,7 +482,7 @@ If no JuiceFS/CephFS/Longhorn backend exists yet and the goal is only to test th
 ```bash
 scripts/render-remote-computer-local-hostpath-profile.sh \
   deploy/k8s/remote-computer-state-local-hostpath.env.example \
-  > .mandoforge/remote-adoption/whiskey/remote-computer-state-local-hostpath.rendered.yaml
+  > .mdn-agents/remote-adoption/whiskey/remote-computer-state-local-hostpath.rendered.yaml
 ```
 
 If the audit still reports placeholder JuiceFS values, render a real Secret/PV manifest from an env file with:
@@ -503,15 +503,15 @@ If you want both rendered together as one reviewable bundle before touching Whis
 scripts/render-whiskey-remote-computer-unblock-bundle.sh \
   deploy/k8s/remote-computer-state-juicefs.env.example \
   deploy/whiskey/remote-computer-runtime.env.example \
-  .mandoforge/remote-adoption/whiskey/remote-computer-unblock-bundle
+  .mdn-agents/remote-adoption/whiskey/remote-computer-unblock-bundle
 ```
 
 After those rendered files are reviewed and replaced with real values, apply them through the same repo-native cluster stage path:
 
 ```bash
 scripts/whiskey-remote-computer-k3s-cluster-stage.sh \
-  --juicefs-profile .mandoforge/remote-adoption/whiskey/remote-computer-unblock-bundle/remote-computer-state-juicefs-profile.rendered.yaml \
-  --runtime-env-file .mandoforge/remote-adoption/whiskey/remote-computer-unblock-bundle/whiskey-remote-computer-runtime.rendered.env \
+  --juicefs-profile .mdn-agents/remote-adoption/whiskey/remote-computer-unblock-bundle/remote-computer-state-juicefs-profile.rendered.yaml \
+  --runtime-env-file .mdn-agents/remote-adoption/whiskey/remote-computer-unblock-bundle/whiskey-remote-computer-runtime.rendered.env \
   --apply-manifests \
   --run-evidence
 ```

@@ -1,4 +1,4 @@
-# MandoForge Generic Agent OS Task Plan
+# MDN Agents Generic Agent OS Task Plan
 
 ## Now
 
@@ -36,7 +36,7 @@
 - [x] Persist execution jobs in Postgres when a durable store is configured.
 - [x] Add execution job worker claims and lease-based stale running job reclaim.
 - [x] Add execution job retry-or-fail attempts with last-error tracking.
-- [x] Add Rust `mandoforge-worker` binary for API-drained execution jobs.
+- [x] Add Rust `mdn-agents-worker` binary for API-drained execution jobs.
 - [x] Add Docker Compose and Kubernetes worker deployment entries.
 - [x] Add static Worker Dashboard for execution job status and API drain.
 - [x] Add Redis Streams execution queue enqueue backend with mock Redis coverage.
@@ -220,7 +220,7 @@ reconstructable from `session_events`, `tool_calls`, and `audit_logs`.
 ## Roadmap V3 / Claude Managed Agents Alignment
 
 - [x] Record the Claude Managed Agents research and product-model correction: Agent -> Environment -> Session -> Events -> Threads.
-- [x] Fix the ownership boundary: MandoForge Agent Runtime calls Codex CLI / Claude Code CLI / Codex App Server as runtime adapters; Manager Agent is a managed work coordinator, not a separate runtime orchestrator.
+- [x] Fix the ownership boundary: MDN Agents Agent Runtime calls Codex CLI / Claude Code CLI / Codex App Server as runtime adapters; Manager Agent is a managed work coordinator, not a separate runtime orchestrator.
 - [x] Add first-class Environment resources above runtime profiles, Remote Computer profiles, Codex App Server profiles, and future hosted runtimes.
 - [x] Make `POST /api/sessions/:id/events` the primary session driver and keep `/run` as a compatibility wrapper.
 - [x] Add explicit session/model/tool/custom-tool/thread event names aligned with managed-agent execution.
@@ -254,7 +254,7 @@ reconstructable from `session_events`, `tool_calls`, and `audit_logs`.
 - [x] Stage 4.5: Extend typed agent handoff / assignment records with semantic scopes, runtime profile, Remote Computer requirement, review status, and human escalation status.
 - [x] Stage 4.5: Add Manager Agent -> Specialist Agent handoff execution path that preserves policy, approval, audit, timeline, and Remote Computer assignment.
 - [x] Stage 4.6: Add `backend-coder` as the first Managed Agent demo proving runtime profile, minimal semantic scopes, Manager Agent assignment, Remote Computer execution, artifacts, audit, and replay.
-- [x] Stage 4.6: Document that `backend-coder` is a validation demo, not the MandoForge product endpoint.
+- [x] Stage 4.6: Document that `backend-coder` is a validation demo, not the MDN Agents product endpoint.
 
 ## Stage 5 / Semantic Layer + Context OS
 

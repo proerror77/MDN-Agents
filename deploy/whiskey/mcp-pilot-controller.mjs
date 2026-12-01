@@ -65,7 +65,7 @@ function step(name, status, details = {}) {
 
 function githubHeaders(accept = "application/vnd.github+json") {
   const headers = {
-    "user-agent": "mandoforge-whiskey-mcp-pilot/1.0",
+    "user-agent": "mdn-agents-whiskey-mcp-pilot/1.0",
     accept,
   };
   if (githubToken) {
@@ -97,7 +97,7 @@ async function searchWikimedia(query) {
   url.searchParams.set("namespace", "0");
   url.searchParams.set("format", "json");
   const response = await fetch(url, {
-    headers: { "user-agent": "mandoforge-whiskey-mcp-pilot/1.0" },
+    headers: { "user-agent": "mdn-agents-whiskey-mcp-pilot/1.0" },
   });
   if (!response.ok) {
     throw new Error(`wikimedia search failed with status ${response.status}`);
@@ -358,7 +358,7 @@ function pilotItems(query) {
   return [
     {
       title: "Whiskey MCP pilot",
-      url: "https://example.invalid/mandoforge/whiskey-mcp-pilot",
+      url: "https://example.invalid/mdn-agents/whiskey-mcp-pilot",
       snippet: `Pilot response for ${query}`,
       source_id: "whiskey-mcp-pilot",
       reference: "Whiskey MCP pilot",
@@ -486,7 +486,7 @@ async function handleGatewayCall(request, response) {
 
 async function handleDeploymentValidation(request, response) {
   const payload = await readJson(request);
-  if (payload.type !== "mandoforge.mcp_connector_deployment") {
+  if (payload.type !== "mdn-agents.mcp_connector_deployment") {
     writeJson(response, 422, {
       status: "failed",
       message: "unexpected deployment payload type",
@@ -508,7 +508,7 @@ async function handleDeploymentValidation(request, response) {
 
 async function handleRolloutApproval(request, response) {
   const payload = await readJson(request);
-  if (payload.type !== "mandoforge.mcp_connector_rollout") {
+  if (payload.type !== "mdn-agents.mcp_connector_rollout") {
     writeJson(response, 422, {
       status: "failed",
       message: "unexpected rollout payload type",
@@ -535,7 +535,7 @@ async function handleRolloutApproval(request, response) {
 
 async function handleRollbackValidation(request, response) {
   const payload = await readJson(request);
-  if (payload.type !== "mandoforge.mcp_connector_rollout_rollback") {
+  if (payload.type !== "mdn-agents.mcp_connector_rollout_rollback") {
     writeJson(response, 422, {
       status: "failed",
       message: "unexpected rollback payload type",

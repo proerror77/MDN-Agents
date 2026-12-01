@@ -2,18 +2,18 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_WORKFLOW_STEP_SMOKE_SUBJECT:-workflow-step-worker-smoke}"
-ROLES="${MANDOFORGE_WORKFLOW_STEP_SMOKE_ROLES:-admin,operator}"
-AUTH_TOKEN="${MANDOFORGE_WORKFLOW_STEP_SMOKE_AUTH_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-WORKER_POOL="${MANDOFORGE_WORKFLOW_STEP_SMOKE_WORKER_POOL:-managed-agent}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/workflow-step-worker-smoke}"
-RUN_ID="${MANDOFORGE_WORKFLOW_STEP_SMOKE_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM:-0}}"
-WAIT_ATTEMPTS="${MANDOFORGE_WORKFLOW_STEP_SMOKE_WAIT_ATTEMPTS:-60}"
-WAIT_SECONDS="${MANDOFORGE_WORKFLOW_STEP_SMOKE_WAIT_SECONDS:-1}"
+SUBJECT="${MDN_AGENTS_WORKFLOW_STEP_SMOKE_SUBJECT:-workflow-step-worker-smoke}"
+ROLES="${MDN_AGENTS_WORKFLOW_STEP_SMOKE_ROLES:-admin,operator}"
+AUTH_TOKEN="${MDN_AGENTS_WORKFLOW_STEP_SMOKE_AUTH_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+WORKER_POOL="${MDN_AGENTS_WORKFLOW_STEP_SMOKE_WORKER_POOL:-managed-agent}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/workflow-step-worker-smoke}"
+RUN_ID="${MDN_AGENTS_WORKFLOW_STEP_SMOKE_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM:-0}}"
+WAIT_ATTEMPTS="${MDN_AGENTS_WORKFLOW_STEP_SMOKE_WAIT_ATTEMPTS:-60}"
+WAIT_SECONDS="${MDN_AGENTS_WORKFLOW_STEP_SMOKE_WAIT_SECONDS:-1}"
 
 auth_headers=(
-  -H "x-mandoforge-subject: $SUBJECT"
-  -H "x-mandoforge-roles: $ROLES"
+  -H "x-mdn-agents-subject: $SUBJECT"
+  -H "x-mdn-agents-roles: $ROLES"
 )
 if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
@@ -152,8 +152,8 @@ curl -fsS "$BASE_URL/healthz" >/dev/null
 semantic_scopes="$(
   jq -nc '{
     project_scope: "agent-os",
-    repo_scope: "mandoforge",
-    service_scope: "mandoforge-api",
+    repo_scope: "mdn-agents",
+    service_scope: "mdn-agents-api",
     workflow_scope: "workflow-step-worker-smoke",
     policy_scope: "managed-runtime",
     memory_scope: "task-board-smoke"

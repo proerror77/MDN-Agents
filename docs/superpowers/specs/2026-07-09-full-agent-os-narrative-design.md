@@ -2,7 +2,7 @@
 
 ## Product Boundary
 
-MandoForge should be a runtime-centered Enterprise Agent OS. It should not be a
+MDN Agents should be a runtime-centered Enterprise Agent OS. It should not be a
 Claude Managed Agents clone, a Palantir AIP clone, or a general enterprise data
 platform.
 
@@ -40,10 +40,10 @@ Human and AI application surfaces
 Operational automation
 ```
 
-MandoForge owns the runtime truth and authority boundary:
+MDN Agents owns the runtime truth and authority boundary:
 
 ```text
-MandoForge turns agent work into governed, replayable enterprise operations.
+MDN Agents turns agent work into governed, replayable enterprise operations.
 ```
 
 ## Layered Architecture
@@ -134,7 +134,7 @@ They are not responsible for:
 ### Managed Runtime Layer
 
 The Managed Runtime Layer is the action truth layer. It follows the CMA-style
-contract where it fits MandoForge:
+contract where it fits MDN Agents:
 
 ```text
 Agent -> Environment -> Session -> Events -> Threads
@@ -291,7 +291,7 @@ Business actions are not constrained only by prompts.
 
 ### Learn From Claude Managed Agents
 
-MandoForge should learn CMA's runtime contract:
+MDN Agents should learn CMA's runtime contract:
 
 - Versioned Agent configuration.
 - First-class Environment placement.
@@ -302,17 +302,17 @@ MandoForge should learn CMA's runtime contract:
 - Self-hosted environment worker boundaries.
 - Runtime turn event normalization.
 
-MandoForge should not learn:
+MDN Agents should not learn:
 
 - Claude as the only runtime.
 - Anthropic API parity as a product goal.
 - Hosted-only execution assumptions.
-- Opaque multi-agent execution that bypasses MandoForge events, approvals, or
+- Opaque multi-agent execution that bypasses MDN Agents events, approvals, or
   audit.
 
 ### Learn From Palantir AIP
 
-MandoForge should learn AIP's enterprise operation contract:
+MDN Agents should learn AIP's enterprise operation contract:
 
 - Context Engineering as a product surface.
 - Ontology-backed business actions.
@@ -322,7 +322,7 @@ MandoForge should learn AIP's enterprise operation contract:
 - Human and AI applications.
 - Operational automation.
 
-MandoForge should not learn:
+MDN Agents should not learn:
 
 - Ontology as the product center.
 - Foundry-style data platform ownership.
@@ -361,7 +361,7 @@ K Agent does not own:
 The boundary is:
 
 ```text
-MandoForge decides whether work may run and what authority it has.
+MDN Agents decides whether work may run and what authority it has.
 K Agent decides where and how the approved runtime turn is executed.
 ```
 

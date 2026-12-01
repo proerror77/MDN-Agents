@@ -54,7 +54,7 @@ Work:
   - Action Type atomicity is not assumed
   - immediate write propagation is not assumed
   - free-form LLM relation names are not published without registry validation
-- Map the intelligence engine to existing MandoForge semantic primitives.
+- Map the intelligence engine to existing MDN Agents semantic primitives.
 
 Verification:
 
@@ -65,9 +65,9 @@ Verification:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - optional later extraction:
-  `crates/mandoforge-api/src/ontology_builder_intelligence.rs`
+  `crates/mdn-agents-api/src/ontology_builder_intelligence.rs`
 
 Work:
 
@@ -101,7 +101,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - `web-ui/src/api.rs`
 - `web-ui/src/views/semantic.rs`
 
@@ -128,7 +128,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - `web-ui/src/api.rs`
 - `web-ui/src/views/semantic.rs`
 
@@ -160,8 +160,8 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/store_semantic_kernel.rs`
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/store_semantic_kernel.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - `web-ui/src/api.rs`
 - `web-ui/src/views/semantic.rs`
 
@@ -191,7 +191,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - `web-ui/src/api.rs`
 - `web-ui/src/views/semantic.rs`
 
@@ -263,8 +263,8 @@ Work:
 Verification:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding -- --nocapture
-cargo check --manifest-path crates/mandoforge-api/Cargo.toml
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding -- --nocapture
+cargo check --manifest-path crates/mdn-agents-api/Cargo.toml
 cargo check --manifest-path web-ui/Cargo.toml
 rm -rf web-ui/target
 (cd web-ui && env -u NO_COLOR trunk build --release)

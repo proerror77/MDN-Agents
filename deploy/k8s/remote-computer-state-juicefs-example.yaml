@@ -1,19 +1,19 @@
 apiVersion: v1
 kind: Secret
 metadata:
-  name: mandoforge-remote-computer-juicefs
+  name: mdn-agents-remote-computer-juicefs
 stringData:
-  name: mandoforge-agent-state
+  name: mdn-agents-agent-state
   metaurl: redis://redis:6379/1
   storage: s3
-  bucket: https://s3.example.com/mandoforge-agent-state
+  bucket: https://s3.example.com/mdn-agents-agent-state
   access-key: replace-me
   secret-key: replace-me
 ---
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: mandoforge-remote-computer-juicefs-pv
+  name: mdn-agents-remote-computer-juicefs-pv
 spec:
   capacity:
     storage: 20Gi
@@ -22,21 +22,21 @@ spec:
   persistentVolumeReclaimPolicy: Retain
   csi:
     driver: csi.juicefs.com
-    volumeHandle: mandoforge-agent-state
+    volumeHandle: mdn-agents-agent-state
     nodePublishSecretRef:
-      name: mandoforge-remote-computer-juicefs
+      name: mdn-agents-remote-computer-juicefs
       namespace: default
     volumeAttributes:
-      subPath: mandoforge/agent-state
+      subPath: mdn-agents/agent-state
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: mandoforge-remote-computer-state-juicefs
+  name: mdn-agents-remote-computer-state-juicefs
 spec:
   accessModes:
     - ReadWriteMany
   resources:
     requests:
       storage: 20Gi
-  volumeName: mandoforge-remote-computer-juicefs-pv
+  volumeName: mdn-agents-remote-computer-juicefs-pv

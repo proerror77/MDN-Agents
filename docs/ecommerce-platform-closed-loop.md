@@ -42,7 +42,7 @@ scripts/verify-ecommerce-platform-closed-loop.sh
 ```
 
 The script writes inventory evidence under
-`.mandoforge/ecommerce-platform-closed-loop/` and fails if any platform pack
+`.mdn-agents/ecommerce-platform-closed-loop/` and fails if any platform pack
 loses the closed-loop contract.
 
 ## Runtime Boundary

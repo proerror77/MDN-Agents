@@ -1,6 +1,6 @@
 # Enterprise Product Completion Contract
 
-This contract defines what must be true before MandoForge can be called a full
+This contract defines what must be true before MDN Agents can be called a full
 enterprise product instead of a repo-controlled or production-like pilot.
 
 The current repository has a strong Agent OS kernel, governed runtime, Workflow
@@ -13,7 +13,7 @@ workflow-pack operations, observability, and operator surfaces.
 
 ## Completion Rule
 
-MandoForge is enterprise-product-complete only when every required lane below is
+MDN Agents is enterprise-product-complete only when every required lane below is
 `ready` against a customer-grade deployment target and the evidence is archived,
 replayable, and less than the accepted freshness window for that target.
 
@@ -49,7 +49,7 @@ Required evidence:
 - Default Kubernetes kustomization does not apply example Secrets.
 - Example Secret files do not contain usable default database credentials.
 - Default Kubernetes kustomization includes a no-secret delivery contract for
-  externally supplied `mandoforge-secrets`.
+  externally supplied `mdn-agents-secrets`.
 - API-owned workspace state does not use `emptyDir`; it is backed by a reviewed
   PVC or object-storage-backed workspace path.
 - Production launch preflight verifies static deployment safety before running
@@ -176,8 +176,8 @@ Primary repo surfaces:
 
 - `docs/workflow-pack-manifest-contract.md`
 - `docs/ecommerce-platform-closed-loop.md`
-- `crates/mandoforge-api/src/native_connectors.rs`
-- `crates/mandoforge-api/src/execution.rs`
+- `crates/mdn-agents-api/src/native_connectors.rs`
+- `crates/mdn-agents-api/src/execution.rs`
 - `GET /api/native-connectors/production-readiness`
 - `scripts/native-connector-production-readiness-gate.sh`
 - `scripts/live-connector-production-semantics-gate.sh`
@@ -223,7 +223,7 @@ Required evidence:
 Primary repo surfaces:
 
 - `docs/workflow-pack-manifest-contract.md`
-- `crates/mandoforge-api/src/workflow_pack.rs`
+- `crates/mdn-agents-api/src/workflow_pack.rs`
 - `scripts/verify-workflow-pack-manifest.sh`
 - `scripts/workflow-pack-evidence-gate.sh`
 - `scripts/managed-workflow-runtime-evidence-gate.sh`

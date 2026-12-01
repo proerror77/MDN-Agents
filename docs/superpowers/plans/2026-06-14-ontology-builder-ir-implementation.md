@@ -27,9 +27,9 @@ changes.
 
 ## Acceptance Criteria
 
-- `cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding -- --nocapture`
+- `cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding -- --nocapture`
   passes.
-- `cargo check --manifest-path crates/mandoforge-api/Cargo.toml` passes.
+- `cargo check --manifest-path crates/mdn-agents-api/Cargo.toml` passes.
 - `cargo check --manifest-path web-ui/Cargo.toml` passes after UI changes.
 - `trunk build --release` passes from `web-ui` after UI changes.
 - Existing fast-onboarding behavior remains compatible.
@@ -51,8 +51,8 @@ changes.
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
-- optional new module: `crates/mandoforge-api/src/ontology_builder.rs`
+- `crates/mdn-agents-api/src/main.rs`
+- optional new module: `crates/mdn-agents-api/src/ontology_builder.rs`
 
 Work:
 
@@ -75,8 +75,8 @@ Verification:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
-- optional new module: `crates/mandoforge-api/src/ontology_builder.rs`
+- `crates/mdn-agents-api/src/main.rs`
+- optional new module: `crates/mdn-agents-api/src/ontology_builder.rs`
 
 Work:
 
@@ -98,7 +98,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 
 Work:
 
@@ -116,7 +116,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 
 API:
 
@@ -138,7 +138,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - `web-ui/src/api.rs`
 - `web-ui/src/views/semantic.rs`
 
@@ -163,7 +163,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 
 Work:
 
@@ -186,7 +186,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - `web-ui/src/api.rs`
 
 API:
@@ -215,7 +215,7 @@ Tests:
 
 Files:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 
 Work:
 
@@ -279,7 +279,7 @@ Verification:
 
 - Start memory API and run
   `./scripts/verify-enterprise-ontology-fast-onboarding.sh`.
-- Clean `.mandoforge/enterprise-ontology-fast-onboarding` after verifying.
+- Clean `.mdn-agents/enterprise-ontology-fast-onboarding` after verifying.
 
 ## Risks And Mitigations
 
@@ -299,14 +299,14 @@ Verification:
 ## Verification Commands
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding -- --nocapture
-cargo check --manifest-path crates/mandoforge-api/Cargo.toml
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding -- --nocapture
+cargo check --manifest-path crates/mdn-agents-api/Cargo.toml
 cargo check --manifest-path web-ui/Cargo.toml
 rm -rf web-ui/target
 (cd web-ui && trunk build --release)
-MANDOFORGE_INSECURE_DEV_AUTH=1 \
-MANDOFORGE_STORE_BACKEND=memory \
-MANDOFORGE_EXECUTION_QUEUE_BACKEND=memory \
-cargo run --manifest-path crates/mandoforge-api/Cargo.toml
+MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+MDN_AGENTS_STORE_BACKEND=memory \
+MDN_AGENTS_EXECUTION_QUEUE_BACKEND=memory \
+cargo run --manifest-path crates/mdn-agents-api/Cargo.toml
 ./scripts/verify-enterprise-ontology-fast-onboarding.sh
 ```

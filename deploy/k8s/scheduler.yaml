@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: mandoforge-scheduler
+  name: mdn-agents-scheduler
 spec:
   schedule: "*/5 * * * *"
   concurrencyPolicy: Forbid
@@ -13,9 +13,9 @@ spec:
       template:
         metadata:
           labels:
-            app: mandoforge-scheduler
+            app: mdn-agents-scheduler
         spec:
-          serviceAccountName: mandoforge-scheduler
+          serviceAccountName: mdn-agents-scheduler
           automountServiceAccountToken: false
           restartPolicy: Never
           containers:
@@ -28,26 +28,26 @@ spec:
               args:
                 - |
                   curl -fsS -X POST \
-                    -H "x-mandoforge-subject: ${MANDOFORGE_SCHEDULER_SUBJECT}" \
-                    -H "x-mandoforge-roles: ${MANDOFORGE_SCHEDULER_ROLES}" \
-                    -H "x-mandoforge-scheduler-token: ${MANDOFORGE_SCHEDULER_TOKEN}" \
-                    http://mandoforge-api:8787/api/scheduler/run-due
+                    -H "x-mdn-agents-subject: ${MDN_AGENTS_SCHEDULER_SUBJECT}" \
+                    -H "x-mdn-agents-roles: ${MDN_AGENTS_SCHEDULER_ROLES}" \
+                    -H "x-mdn-agents-scheduler-token: ${MDN_AGENTS_SCHEDULER_TOKEN}" \
+                    http://mdn-agents-api:8787/api/scheduler/run-due
               env:
-                - name: MANDOFORGE_SCHEDULER_SUBJECT
+                - name: MDN_AGENTS_SCHEDULER_SUBJECT
                   valueFrom:
                     secretKeyRef:
-                      name: mandoforge-secrets
-                      key: MANDOFORGE_SCHEDULER_SUBJECT
-                - name: MANDOFORGE_SCHEDULER_ROLES
+                      name: mdn-agents-secrets
+                      key: MDN_AGENTS_SCHEDULER_SUBJECT
+                - name: MDN_AGENTS_SCHEDULER_ROLES
                   valueFrom:
                     secretKeyRef:
-                      name: mandoforge-secrets
-                      key: MANDOFORGE_SCHEDULER_ROLES
-                - name: MANDOFORGE_SCHEDULER_TOKEN
+                      name: mdn-agents-secrets
+                      key: MDN_AGENTS_SCHEDULER_ROLES
+                - name: MDN_AGENTS_SCHEDULER_TOKEN
                   valueFrom:
                     secretKeyRef:
-                      name: mandoforge-secrets
-                      key: MANDOFORGE_SCHEDULER_TOKEN
+                      name: mdn-agents-secrets
+                      key: MDN_AGENTS_SCHEDULER_TOKEN
               resources:
                 requests:
                   cpu: 10m

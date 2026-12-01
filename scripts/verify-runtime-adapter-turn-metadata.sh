@@ -2,12 +2,12 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_RUNTIME_ADAPTER_VERIFY_SUBJECT:-admin-1}"
-ROLES="${MANDOFORGE_RUNTIME_ADAPTER_VERIFY_ROLES:-admin}"
+SUBJECT="${MDN_AGENTS_RUNTIME_ADAPTER_VERIFY_SUBJECT:-admin-1}"
+ROLES="${MDN_AGENTS_RUNTIME_ADAPTER_VERIFY_ROLES:-admin}"
 
 auth_headers=(
-  -H "x-mandoforge-subject: $SUBJECT"
-  -H "x-mandoforge-roles: $ROLES"
+  -H "x-mdn-agents-subject: $SUBJECT"
+  -H "x-mdn-agents-roles: $ROLES"
 )
 
 require_cmd() {
@@ -31,7 +31,7 @@ run_queued_job_if_present() {
   if [[ -n "$job_id" && "$job_id" != "null" ]]; then
     curl -fsS -X POST "$BASE_URL/api/execution-jobs/$job_id/run" \
       "${auth_headers[@]}" \
-      -H 'x-mandoforge-worker-id: runtime-adapter-turn-metadata-gate' \
+      -H 'x-mdn-agents-worker-id: runtime-adapter-turn-metadata-gate' \
       >/dev/null
   fi
 }
@@ -71,7 +71,7 @@ require_cmd curl
 
 curl -fsS "$BASE_URL/healthz" >/dev/null
 
-shim_dir="$(mktemp -d -t mandoforge-runtime-adapter-turn.XXXXXX)"
+shim_dir="$(mktemp -d -t mdn-agents-runtime-adapter-turn.XXXXXX)"
 trap 'rm -rf "$shim_dir"' EXIT
 schema_path="$shim_dir/decision.schema.json"
 shim="$shim_dir/codex"
@@ -88,8 +88,8 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"item-gate-1","kind":"messa
 printf '%s\n' '{"type":"tool_call.started","call_id":"call-gate-1","tool":"shell.exec","args":{"cmd":"pwd"}}'
 printf '%s\n' '{"type":"usage","usage":{"input_tokens":13,"output_tokens":8,"total_tokens":21}}'
 printf '%s\n' '{"type":"turn.completed","turn_id":"turn-gate-1","status":"completed","duration_ms":1500,"usage":{"input_tokens":13,"output_tokens":8,"total_tokens":21},"output_schema_validation":{"status":"passed"},"final_message":"Runtime adapter structured final"}'
-printf 'profile=%s\n' "$MANDOFORGE_AGENT_CLI_PROFILE"
-printf 'task=%s\n' "$MANDOFORGE_AGENT_TASK"
+printf 'profile=%s\n' "$MDN_AGENTS_AGENT_CLI_PROFILE"
+printf 'task=%s\n' "$MDN_AGENTS_AGENT_TASK"
 printf 'argv=%s\n' "$*"
 SH
 chmod +x "$shim"

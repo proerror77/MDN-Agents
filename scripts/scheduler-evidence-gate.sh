@@ -2,25 +2,25 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-scheduler-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-SCHEDULER_TOKEN="${MANDOFORGE_SCHEDULER_TOKEN:-}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/scheduler-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-scheduler-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+SCHEDULER_TOKEN="${MDN_AGENTS_SCHEDULER_TOKEN:-}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/scheduler-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=()
 if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
 if [[ -n "$SCHEDULER_TOKEN" ]]; then
-  auth_headers+=(-H "x-mandoforge-scheduler-token: $SCHEDULER_TOKEN")
+  auth_headers+=(-H "x-mdn-agents-scheduler-token: $SCHEDULER_TOKEN")
 fi
 
 require_cmd() {

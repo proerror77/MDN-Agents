@@ -7,7 +7,7 @@ COMPOSE_PROJECT="${WHISKEY_COMPOSE_PROJECT:-mandoforge-adoption}"
 REMOTE_COMPOSE="$REMOTE_ROOT/docker-compose.yml"
 REMOTE_ENV="$REMOTE_ROOT/whiskey.env"
 REMOTE_ENV_LOADER="$REMOTE_ROOT/load-whiskey-env.sh"
-LOCAL_SYNC_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mandoforge/remote-adoption/whiskey}"
+LOCAL_SYNC_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mdn-agents/remote-adoption/whiskey}"
 RUN_STRICT_VALIDATIONS="${RUN_STAGE2_PRODUCTION_VALIDATIONS:-0}"
 WORKFLOW_PACK_MCP_QUERY="${WHISKEY_WORKFLOW_PACK_MCP_QUERY:-approval}"
 
@@ -68,16 +68,22 @@ load_env_file() {
       value=\"\${value:1:\${#value}-2}\"
     fi
     export \"\$name=\$value\"
+    if [[ \"\$name\" == MANDOFORGE_* && \"\$name\" != MANDOFORGE_IMAGE ]]; then
+      local migrated_name=\"MDN_AGENTS_\${name#MANDOFORGE_}\"
+      if [[ -z \"\${!migrated_name:-}\" ]]; then
+        export \"\$migrated_name=\$value\"
+      fi
+    fi
   done <\"\$env_file\"
 }
 
 require_distinct_runtime_tokens() {
-  local admin_token=\"\${MANDOFORGE_DEV_ADMIN_TOKEN:-}\"
-  local worker_token=\"\${MANDOFORGE_WORKER_TOKEN:-}\"
-  local scheduler_token=\"\${MANDOFORGE_SCHEDULER_TOKEN:-}\"
-  [[ -n \"\$admin_token\" ]] || { echo \"MANDOFORGE_DEV_ADMIN_TOKEN is required in whiskey.env\" >&2; return 1; }
-  [[ -n \"\$worker_token\" ]] || { echo \"MANDOFORGE_WORKER_TOKEN is required in whiskey.env\" >&2; return 1; }
-  [[ -n \"\$scheduler_token\" ]] || { echo \"MANDOFORGE_SCHEDULER_TOKEN is required in whiskey.env\" >&2; return 1; }
+  local admin_token=\"\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}\"
+  local worker_token=\"\${MDN_AGENTS_WORKER_TOKEN:-}\"
+  local scheduler_token=\"\${MDN_AGENTS_SCHEDULER_TOKEN:-}\"
+  [[ -n \"\$admin_token\" ]] || { echo \"MDN_AGENTS_DEV_ADMIN_TOKEN is required in whiskey.env\" >&2; return 1; }
+  [[ -n \"\$worker_token\" ]] || { echo \"MDN_AGENTS_WORKER_TOKEN is required in whiskey.env\" >&2; return 1; }
+  [[ -n \"\$scheduler_token\" ]] || { echo \"MDN_AGENTS_SCHEDULER_TOKEN is required in whiskey.env\" >&2; return 1; }
   [[ \"\$admin_token\" != \"\$worker_token\" && \"\$admin_token\" != \"\$scheduler_token\" && \"\$worker_token\" != \"\$scheduler_token\" ]] \
     || { echo \"Whiskey admin, worker, and scheduler tokens must be distinct\" >&2; return 1; }
 }
@@ -328,20 +334,20 @@ source '$REMOTE_ENV_LOADER'
 load_env_file '$REMOTE_ENV'
 
 curl() {
-  local token="\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN" >&2; return 1; }
+  local token="\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN" >&2; return 1; }
   command curl -H "authorization: Bearer \$token" "\$@"
 }
 
-base_url="http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}"
+base_url="http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}"
 evidence_dir='$evidence_dir'
 reason='$reason'
 mkdir -p "\$evidence_dir"
 curl -fsS "\$base_url/healthz" >/dev/null
 
 auth_headers=(
-  -H "x-mandoforge-subject: whiskey-adoption-admin"
-  -H "x-mandoforge-roles: admin"
+  -H "x-mdn-agents-subject: whiskey-adoption-admin"
+  -H "x-mdn-agents-roles: admin"
 )
 
 bootstrap_file="\$(mktemp)"
@@ -467,20 +473,20 @@ source '$REMOTE_ENV_LOADER'
 load_env_file '$REMOTE_ENV'
 
 curl() {
-  local token="\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN" >&2; return 1; }
+  local token="\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN" >&2; return 1; }
   command curl -H "authorization: Bearer \$token" "\$@"
 }
 
-base_url="http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}"
+base_url="http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}"
 evidence_dir='$evidence_dir'
 reason='$reason'
 mkdir -p "\$evidence_dir"
 curl -fsS "\$base_url/healthz" >/dev/null
 
 auth_headers=(
-  -H "x-mandoforge-subject: whiskey-adoption-admin"
-  -H "x-mandoforge-roles: admin"
+  -H "x-mdn-agents-subject: whiskey-adoption-admin"
+  -H "x-mdn-agents-roles: admin"
 )
 
 agents_file="\$(mktemp)"
@@ -562,20 +568,20 @@ source '$REMOTE_ENV_LOADER'
 load_env_file '$REMOTE_ENV'
 
 curl() {
-  local token="\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN" >&2; return 1; }
+  local token="\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN" >&2; return 1; }
   command curl -H "authorization: Bearer \$token" "\$@"
 }
 
-base_url="http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}"
+base_url="http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}"
 evidence_dir='$evidence_dir'
 reason='$reason'
 mkdir -p "\$evidence_dir"
 curl -fsS "\$base_url/healthz" >/dev/null
 
 auth_headers=(
-  -H "x-mandoforge-subject: whiskey-adoption-admin"
-  -H "x-mandoforge-roles: admin"
+  -H "x-mdn-agents-subject: whiskey-adoption-admin"
+  -H "x-mdn-agents-roles: admin"
 )
 
 providers_before="\$(mktemp)"
@@ -714,20 +720,20 @@ source '$REMOTE_ENV_LOADER'
 load_env_file '$REMOTE_ENV'
 
 curl() {
-  local token="\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN" >&2; return 1; }
+  local token="\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN" >&2; return 1; }
   command curl -H "authorization: Bearer \$token" "\$@"
 }
 
-base_url="http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}"
+base_url="http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}"
 evidence_dir='$evidence_dir'
 reason='$reason'
 mkdir -p "\$evidence_dir"
 curl -fsS "\$base_url/healthz" >/dev/null
 
 auth_headers=(
-  -H "x-mandoforge-subject: whiskey-adoption-admin"
-  -H "x-mandoforge-roles: admin"
+  -H "x-mdn-agents-subject: whiskey-adoption-admin"
+  -H "x-mdn-agents-roles: admin"
 )
 
 policy_file="\$(mktemp)"
@@ -810,20 +816,20 @@ source '$REMOTE_ENV_LOADER'
 load_env_file '$REMOTE_ENV'
 
 curl() {
-  local token="\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN" >&2; return 1; }
+  local token="\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN" >&2; return 1; }
   command curl -H "authorization: Bearer \$token" "\$@"
 }
 
-base_url="http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}"
+base_url="http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}"
 evidence_dir='$evidence_dir'
 reason='$reason'
 mkdir -p "\$evidence_dir"
 curl -fsS "\$base_url/healthz" >/dev/null
 
 auth_headers=(
-  -H "x-mandoforge-subject: whiskey-adoption-admin"
-  -H "x-mandoforge-roles: admin"
+  -H "x-mdn-agents-subject: whiskey-adoption-admin"
+  -H "x-mdn-agents-roles: admin"
 )
 
 policies_file="\$(mktemp)"
@@ -969,20 +975,20 @@ source '$REMOTE_ENV_LOADER'
 load_env_file '$REMOTE_ENV'
 
 curl() {
-  local token="\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN" >&2; return 1; }
+  local token="\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+  [[ -n "\$token" ]] || { echo "Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN" >&2; return 1; }
   command curl -H "authorization: Bearer \$token" "\$@"
 }
 
-base_url="http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}"
+base_url="http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}"
 evidence_dir='$evidence_dir'
 reason='$reason'
 mkdir -p "\$evidence_dir"
 curl -fsS "\$base_url/healthz" >/dev/null
 
 auth_headers=(
-  -H "x-mandoforge-subject: whiskey-adoption-admin"
-  -H "x-mandoforge-roles: admin"
+  -H "x-mdn-agents-subject: whiskey-adoption-admin"
+  -H "x-mdn-agents-roles: admin"
 )
 
 secrets_before="\$(mktemp)"
@@ -1068,51 +1074,51 @@ ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env
   docker compose -p '$COMPOSE_PROJECT' -f '$REMOTE_COMPOSE' exec -T api bash -lc '
     set -euo pipefail
     curl() {
-      local token=\"\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}\"
-      [[ -n \"\$token\" ]] || { echo \"Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN\" >&2; return 1; }
+      local token=\"\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}\"
+      [[ -n \"\$token\" ]] || { echo \"Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN\" >&2; return 1; }
       command curl -H \"authorization: Bearer \$token\" \"\$@\"
     }
     mkdir -p /evidence
     curl -fsS http://127.0.0.1:8787/healthz >/dev/null
 
-    org_id=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:8787/api/organizations | jq -r \"map(select(.slug == \\\"whiskey-adoption\\\")) | .[0].id // empty\")
+    org_id=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:8787/api/organizations | jq -r \"map(select(.slug == \\\"whiskey-adoption\\\")) | .[0].id // empty\")
     if [[ -z \"\$org_id\" ]]; then
-      org_json=\$(curl -fsS -X POST -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"name\\\":\\\"Whiskey Adoption Org\\\",\\\"slug\\\":\\\"whiskey-adoption\\\"}\" http://127.0.0.1:8787/api/organizations)
+      org_json=\$(curl -fsS -X POST -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"name\\\":\\\"Whiskey Adoption Org\\\",\\\"slug\\\":\\\"whiskey-adoption\\\"}\" http://127.0.0.1:8787/api/organizations)
       org_id=\$(printf \"%s\" \"\$org_json\" | jq -r .id)
     else
-      org_json=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:8787/api/organizations | jq \"map(select(.id == \\\"\$org_id\\\")) | .[0]\")
+      org_json=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:8787/api/organizations | jq \"map(select(.id == \\\"\$org_id\\\")) | .[0]\")
     fi
 
-    team_id=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:8787/api/organizations/\$org_id/teams | jq -r \"map(select(.slug == \\\"whiskey-pilot\\\")) | .[0].id // empty\")
+    team_id=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:8787/api/organizations/\$org_id/teams | jq -r \"map(select(.slug == \\\"whiskey-pilot\\\")) | .[0].id // empty\")
     if [[ -z \"\$team_id\" ]]; then
-      team_json=\$(curl -fsS -X POST -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"name\\\":\\\"Whiskey Pilot Team\\\",\\\"slug\\\":\\\"whiskey-pilot\\\"}\" http://127.0.0.1:8787/api/organizations/\$org_id/teams)
+      team_json=\$(curl -fsS -X POST -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"name\\\":\\\"Whiskey Pilot Team\\\",\\\"slug\\\":\\\"whiskey-pilot\\\"}\" http://127.0.0.1:8787/api/organizations/\$org_id/teams)
     else
-      team_json=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:8787/api/organizations/\$org_id/teams | jq \"map(select(.id == \\\"\$team_id\\\")) | .[0]\")
+      team_json=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:8787/api/organizations/\$org_id/teams | jq \"map(select(.id == \\\"\$team_id\\\")) | .[0]\")
     fi
     printf \"%s\\n%s\\n\" \"\$org_json\" \"\$team_json\" | jq -s \"{organization: .[0], team: .[1]}\" > /evidence/pilot-scope.json
-    mcp_server_id=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers | jq -r \"map(select(.name == \\\"whiskey-docs\\\")) | .[0].id // empty\")
+    mcp_server_id=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers | jq -r \"map(select(.name == \\\"whiskey-docs\\\")) | .[0].id // empty\")
     if [[ -z \"\$mcp_server_id\" ]]; then
-      mcp_server_json=\$(curl -fsS -X POST -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"name\\\":\\\"whiskey-docs\\\",\\\"transport\\\":\\\"http\\\",\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"config\\\":{\\\"source\\\":\\\"whiskey-pilot\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}}}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers)
+      mcp_server_json=\$(curl -fsS -X POST -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"name\\\":\\\"whiskey-docs\\\",\\\"transport\\\":\\\"http\\\",\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"config\\\":{\\\"source\\\":\\\"whiskey-pilot\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}}}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers)
       mcp_server_id=\$(printf \"%s\" \"\$mcp_server_json\" | jq -r .id)
     else
-      mcp_server_json=\$(curl -fsS -X PATCH -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"transport\\\":\\\"http\\\",\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"config\\\":{\\\"source\\\":\\\"whiskey-pilot\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}}}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id)
-      curl -fsS -X PATCH -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"status\\\":\\\"active\\\"}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id/status >/dev/null
+      mcp_server_json=\$(curl -fsS -X PATCH -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"transport\\\":\\\"http\\\",\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"config\\\":{\\\"source\\\":\\\"whiskey-pilot\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}}}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id)
+      curl -fsS -X PATCH -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"status\\\":\\\"active\\\"}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id/status >/dev/null
     fi
     mcp_pending_rollout_id=\$(printf \"%s\" \"\$mcp_server_json\" | jq -r \".config.pending_rollout.id // empty\")
     if [[ -z \"\$mcp_pending_rollout_id\" ]]; then
       rollout_stamp=\$(date -u +%Y%m%dT%H%M%SZ)
       activate_after=\$(date -u -d \"1 minute ago\" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1M +%Y-%m-%dT%H:%M:%SZ)
-      curl -fsS -X POST -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"config\\\":{\\\"source\\\":\\\"whiskey-pilot-\$rollout_stamp\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}},\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"status\\\":\\\"active\\\",\\\"activate_after\\\":\\\"\$activate_after\\\",\\\"reason\\\":\\\"Whiskey MCP adoption evidence\\\"}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id/rollouts >/dev/null
+      curl -fsS -X POST -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"config\\\":{\\\"source\\\":\\\"whiskey-pilot-\$rollout_stamp\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}},\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"status\\\":\\\"active\\\",\\\"activate_after\\\":\\\"\$activate_after\\\",\\\"reason\\\":\\\"Whiskey MCP adoption evidence\\\"}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id/rollouts >/dev/null
     fi
 
     rm -rf /evidence/scheduler /evidence/codex-app-server /evidence/tenant-isolation /evidence/worker /evidence/remote-computer /evidence/eval-release /evidence/observability-collector /evidence/provider-governance /evidence/approval-notifications /evidence/vault-kms /evidence/finance /evidence/workflow-packs /evidence/stage2-production
-    BASE_URL=http://127.0.0.1:8787 EVIDENCE_DIR=/evidence/scheduler ALLOW_BLOCKED=1 MANDOFORGE_SCHEDULER_TOKEN=\"\${MANDOFORGE_SCHEDULER_TOKEN:-}\" /app/scripts/scheduler-evidence-gate.sh
-    mcp_server_json=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers | jq \"map(select(.id == \\\"\$mcp_server_id\\\")) | .[0]\")
+    BASE_URL=http://127.0.0.1:8787 EVIDENCE_DIR=/evidence/scheduler ALLOW_BLOCKED=1 MDN_AGENTS_SCHEDULER_TOKEN=\"\${MDN_AGENTS_SCHEDULER_TOKEN:-}\" /app/scripts/scheduler-evidence-gate.sh
+    mcp_server_json=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers | jq \"map(select(.id == \\\"\$mcp_server_id\\\")) | .[0]\")
     mcp_pending_rollout_id=\$(printf \"%s\" \"\$mcp_server_json\" | jq -r \".config.pending_rollout.id // empty\")
     if [[ -z \"\$mcp_pending_rollout_id\" ]]; then
       rollout_stamp=\$(date -u +%Y%m%dT%H%M%SZ)
       activate_after=\$(date -u -d \"1 minute ago\" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1M +%Y-%m-%dT%H:%M:%SZ)
-      curl -fsS -X POST -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"config\\\":{\\\"source\\\":\\\"whiskey-stage2-\$rollout_stamp\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}},\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"status\\\":\\\"active\\\",\\\"activate_after\\\":\\\"\$activate_after\\\",\\\"reason\\\":\\\"Whiskey MCP strict evidence\\\"}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id/rollouts >/dev/null
+      curl -fsS -X POST -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"config\\\":{\\\"source\\\":\\\"whiskey-stage2-\$rollout_stamp\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}},\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"status\\\":\\\"active\\\",\\\"activate_after\\\":\\\"\$activate_after\\\",\\\"reason\\\":\\\"Whiskey MCP strict evidence\\\"}\" http://127.0.0.1:8787/api/teams/\$team_id/mcp-servers/\$mcp_server_id/rollouts >/dev/null
     fi
     BASE_URL=http://127.0.0.1:8787 EVIDENCE_DIR=/evidence/codex-app-server ALLOW_BLOCKED=1 RUN_STAGE2_CODEX_STALE_POLL=1 /app/scripts/codex-app-server-evidence-gate.sh
     BASE_URL=http://127.0.0.1:8787 EVIDENCE_DIR=/evidence/tenant-isolation ALLOW_BLOCKED=1 /app/scripts/tenant-isolation-evidence-gate.sh
@@ -1126,46 +1132,46 @@ sync_remote_computer_k3s_cluster_stage_artifacts "$REMOTE_ROOT/evidence/remote-c
 seed_eval_release_evidence "$REMOTE_ROOT/evidence/eval-release" "Whiskey focused eval/release adoption evidence"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/eval-release' ALLOW_BLOCKED=1 RUN_STAGE2_EVAL_RELEASE_AUTOMATION=1 RUN_STAGE2_EVAL_RELEASE_ROLLBACK=1 MANDOFORGE_EVAL_RELEASE_ROLLBACK_ENVIRONMENT=whiskey-eval-release scripts/eval-release-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/eval-release' ALLOW_BLOCKED=1 RUN_STAGE2_EVAL_RELEASE_AUTOMATION=1 RUN_STAGE2_EVAL_RELEASE_ROLLBACK=1 MDN_AGENTS_EVAL_RELEASE_ROLLBACK_ENVIRONMENT=whiskey-eval-release scripts/eval-release-evidence-gate.sh"
 
 seed_observability_remediation_evidence "$REMOTE_ROOT/evidence/observability-collector" "Whiskey focused observability remediation evidence"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/observability-collector' ALLOW_BLOCKED=1 RUN_STAGE2_OBSERVABILITY_REMEDIATION=1 scripts/observability-collector-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/observability-collector' ALLOW_BLOCKED=1 RUN_STAGE2_OBSERVABILITY_REMEDIATION=1 scripts/observability-collector-evidence-gate.sh"
 capture_whiskey_otel_collector_evidence "$REMOTE_ROOT/evidence/observability-collector"
 
 seed_policy_rollout_evidence "$REMOTE_ROOT/evidence/policy-rollout" "Whiskey focused policy rollout orchestration evidence"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/policy-rollout' ALLOW_BLOCKED=1 RUN_STAGE2_POLICY_DUE_RUN=1 scripts/policy-rollout-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/policy-rollout' ALLOW_BLOCKED=1 RUN_STAGE2_POLICY_DUE_RUN=1 scripts/policy-rollout-evidence-gate.sh"
 
 seed_provider_rollout_evidence "$REMOTE_ROOT/evidence/provider-governance" "Whiskey focused provider rollout adoption evidence"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/provider-governance' ALLOW_BLOCKED=1 RUN_STAGE2_PROVIDER_ROLLOUT=1 scripts/provider-governance-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/provider-governance' ALLOW_BLOCKED=1 RUN_STAGE2_PROVIDER_ROLLOUT=1 scripts/provider-governance-evidence-gate.sh"
 
 seed_approval_notification_evidence "$REMOTE_ROOT/evidence/approval-notifications" "Whiskey focused approval notification delivery evidence"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/approval-notifications' ALLOW_BLOCKED=1 RUN_STAGE2_APPROVAL_DELIVERY=1 scripts/approval-notification-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/approval-notifications' ALLOW_BLOCKED=1 RUN_STAGE2_APPROVAL_DELIVERY=1 scripts/approval-notification-evidence-gate.sh"
 
 seed_vault_kms_evidence "$REMOTE_ROOT/evidence/vault-kms" "Whiskey focused Vault/KMS lifecycle evidence"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/vault-kms' ALLOW_BLOCKED=1 RUN_STAGE2_SECRET_LIFECYCLE=1 scripts/vault-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/vault-kms' ALLOW_BLOCKED=1 RUN_STAGE2_SECRET_LIFECYCLE=1 scripts/vault-evidence-gate.sh"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/finance' ALLOW_BLOCKED=1 RUN_STAGE2_FINANCE_CONTROLLERS=1 RUN_STAGE2_FINANCE_EXPORT=1 scripts/finance-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/finance' ALLOW_BLOCKED=1 RUN_STAGE2_FINANCE_CONTROLLERS=1 RUN_STAGE2_FINANCE_EXPORT=1 scripts/finance-evidence-gate.sh"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
   rm -rf '$REMOTE_ROOT/evidence/workflow-packs' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/workflow-packs' WORKFLOW_PACK_MANIFEST_PATH=packs/ai-governance/package.yaml WORKFLOW_PACK_REQUIRE_CONNECTOR_BINDING=1 WORKFLOW_PACK_REQUIRE_LIVE_CONNECTOR_AUTH=1 WORKFLOW_PACK_MCP_QUERY='$WORKFLOW_PACK_MCP_QUERY' scripts/workflow-pack-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/workflow-packs' WORKFLOW_PACK_MANIFEST_PATH=packs/ai-governance/package.yaml WORKFLOW_PACK_REQUIRE_CONNECTOR_BINDING=1 WORKFLOW_PACK_REQUIRE_LIVE_CONNECTOR_AUTH=1 WORKFLOW_PACK_MCP_QUERY='$WORKFLOW_PACK_MCP_QUERY' scripts/workflow-pack-evidence-gate.sh"
 sync_mcp_lark_docs_scope_evidence "$REMOTE_ROOT/evidence/workflow-packs"
 sync_mcp_lark_docs_login_prompt_artifact "$REMOTE_ROOT/evidence/workflow-packs"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
   rm -rf '$REMOTE_ROOT/evidence/managed-workflow-runtime' && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/managed-workflow-runtime' MANDOFORGE_SCHEDULER_TOKEN=\"\${MANDOFORGE_SCHEDULER_TOKEN:-}\" scripts/managed-workflow-runtime-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/managed-workflow-runtime' MDN_AGENTS_SCHEDULER_TOKEN=\"\${MDN_AGENTS_SCHEDULER_TOKEN:-}\" scripts/managed-workflow-runtime-evidence-gate.sh"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
   rm -rf '$REMOTE_ROOT/evidence/stage2-production'"
@@ -1179,23 +1185,23 @@ seed_vault_kms_evidence "$REMOTE_ROOT/evidence/stage2-production" "Whiskey stric
 seed_provider_rollout_evidence "$REMOTE_ROOT/evidence/stage2-production" "Whiskey strict provider rollout refresh after Vault lifecycle evidence"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
-  curl() { token=\"\${MANDOFORGE_STAGE2_GATE_TOKEN:-\${MANDOFORGE_DEV_ADMIN_TOKEN:-}}\"; [[ -n \"\$token\" ]] || { echo 'Whiskey evidence requires MANDOFORGE_STAGE2_GATE_TOKEN or MANDOFORGE_DEV_ADMIN_TOKEN' >&2; return 1; }; command curl -H \"authorization: Bearer \$token\" \"\$@\"; }; \
-  org_id=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}/api/organizations | jq -r '.[0].id // empty') && \
-  team_id=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}/api/organizations/\$org_id/teams | jq -r 'map(select(.slug == \"whiskey-pilot\")) | .[0].id // empty') && \
-  server_json=\$(curl -fsS -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}/api/teams/\$team_id/mcp-servers | jq 'map(select(.name == \"whiskey-docs\")) | .[0]') && \
+  curl() { token=\"\${MDN_AGENTS_STAGE2_GATE_TOKEN:-\${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}\"; [[ -n \"\$token\" ]] || { echo 'Whiskey evidence requires MDN_AGENTS_STAGE2_GATE_TOKEN or MDN_AGENTS_DEV_ADMIN_TOKEN' >&2; return 1; }; command curl -H \"authorization: Bearer \$token\" \"\$@\"; }; \
+  org_id=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}/api/organizations | jq -r '.[0].id // empty') && \
+  team_id=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}/api/organizations/\$org_id/teams | jq -r 'map(select(.slug == \"whiskey-pilot\")) | .[0].id // empty') && \
+  server_json=\$(curl -fsS -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}/api/teams/\$team_id/mcp-servers | jq 'map(select(.name == \"whiskey-docs\")) | .[0]') && \
   server_id=\$(printf '%s' \"\$server_json\" | jq -r '.id // empty') && \
   pending_rollout_id=\$(printf '%s' \"\$server_json\" | jq -r '.config.pending_rollout.id // empty') && \
   if [[ -z \"\$pending_rollout_id\" ]]; then \
     rollout_stamp=\$(date -u +%Y%m%dT%H%M%SZ); \
     activate_after=\$(date -u -d \"1 minute ago\" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1M +%Y-%m-%dT%H:%M:%SZ); \
-    rollout_json=\$(curl -fsS -X POST -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"config\\\":{\\\"source\\\":\\\"whiskey-stage2-preapply-\$rollout_stamp\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}},\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"status\\\":\\\"active\\\",\\\"activate_after\\\":\\\"\$activate_after\\\",\\\"reason\\\":\\\"Whiskey MCP strict pre-apply evidence\\\"}\" http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}/api/teams/\$team_id/mcp-servers/\$server_id/rollouts); \
+    rollout_json=\$(curl -fsS -X POST -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" -H \"content-type: application/json\" -d \"{\\\"config\\\":{\\\"source\\\":\\\"whiskey-stage2-preapply-\$rollout_stamp\\\",\\\"health_check\\\":{\\\"interval_seconds\\\":1}},\\\"tool_allowlist\\\":[\\\"search\\\"],\\\"status\\\":\\\"active\\\",\\\"activate_after\\\":\\\"\$activate_after\\\",\\\"reason\\\":\\\"Whiskey MCP strict pre-apply evidence\\\"}\" http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}/api/teams/\$team_id/mcp-servers/\$server_id/rollouts); \
     pending_rollout_id=\$(printf '%s' \"\$rollout_json\" | jq -r '.id // .config.pending_rollout.id // .rollout.id // .server.config.pending_rollout.id // empty'); \
   fi && \
-  [[ -n \"\$pending_rollout_id\" ]] && curl -fsS -X POST -H \"x-mandoforge-subject: whiskey-adoption-admin\" -H \"x-mandoforge-roles: admin\" http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787}/api/teams/\$team_id/mcp-servers/\$server_id/rollouts/\$pending_rollout_id/apply >/dev/null"
+  [[ -n \"\$pending_rollout_id\" ]] && curl -fsS -X POST -H \"x-mdn-agents-subject: whiskey-adoption-admin\" -H \"x-mdn-agents-roles: admin\" http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787}/api/teams/\$team_id/mcp-servers/\$server_id/rollouts/\$pending_rollout_id/apply >/dev/null"
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
   chrome_bin=\$(command -v google-chrome || command -v chromium || command -v chromium-browser) && \
-  BASE_URL=http://127.0.0.1:\${MANDOFORGE_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/stage2-production' ALLOW_BLOCKED=1 RUN_STAGE2_PRODUCTION_VALIDATIONS=$RUN_STRICT_VALIDATIONS RUN_STAGE2_MCP_DUE_RUN=1 RUN_STAGE2_MCP_ROLLBACK=1 RUN_STAGE2_EVAL_RELEASE_AUTOMATION=1 RUN_STAGE2_EVAL_RELEASE_ROLLBACK=1 RUN_STAGE2_OBSERVABILITY_REMEDIATION=1 RUN_STAGE2_POLICY_DUE_RUN=1 RUN_STAGE2_PROVIDER_ROLLOUT=1 RUN_STAGE2_APPROVAL_DELIVERY=1 RUN_STAGE2_CODEX_STALE_POLL=1 RUN_STAGE2_MANAGED_WORKFLOW_RUNTIME=1 RUN_STAGE2_SECRET_LIFECYCLE=1 RUN_STAGE2_FINANCE_CONTROLLERS=1 RUN_STAGE2_FINANCE_EXPORT=1 RUN_STAGE2_REMOTE_SIDECAR_RECOVERY=1 RUN_STAGE2_UI_ACTIONBOOK=1 RUN_STAGE2_UI_STATIC_ASSETS=1 CHROME_PATH=\"\$chrome_bin\" MANDOFORGE_EVAL_RELEASE_ROLLBACK_ENVIRONMENT=whiskey-eval-release MANDOFORGE_SCHEDULER_TOKEN=\"\${MANDOFORGE_SCHEDULER_TOKEN:-}\" scripts/stage2-production-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/stage2-production' ALLOW_BLOCKED=1 RUN_STAGE2_PRODUCTION_VALIDATIONS=$RUN_STRICT_VALIDATIONS RUN_STAGE2_MCP_DUE_RUN=1 RUN_STAGE2_MCP_ROLLBACK=1 RUN_STAGE2_EVAL_RELEASE_AUTOMATION=1 RUN_STAGE2_EVAL_RELEASE_ROLLBACK=1 RUN_STAGE2_OBSERVABILITY_REMEDIATION=1 RUN_STAGE2_POLICY_DUE_RUN=1 RUN_STAGE2_PROVIDER_ROLLOUT=1 RUN_STAGE2_APPROVAL_DELIVERY=1 RUN_STAGE2_CODEX_STALE_POLL=1 RUN_STAGE2_MANAGED_WORKFLOW_RUNTIME=1 RUN_STAGE2_SECRET_LIFECYCLE=1 RUN_STAGE2_FINANCE_CONTROLLERS=1 RUN_STAGE2_FINANCE_EXPORT=1 RUN_STAGE2_REMOTE_SIDECAR_RECOVERY=1 RUN_STAGE2_UI_ACTIONBOOK=1 RUN_STAGE2_UI_STATIC_ASSETS=1 CHROME_PATH=\"\$chrome_bin\" MDN_AGENTS_EVAL_RELEASE_ROLLBACK_ENVIRONMENT=whiskey-eval-release MDN_AGENTS_SCHEDULER_TOKEN=\"\${MDN_AGENTS_SCHEDULER_TOKEN:-}\" scripts/stage2-production-evidence-gate.sh"
 sync_remote_computer_k3s_inventory "$REMOTE_ROOT/evidence/stage2-production/remote-computer-k3s"
 sync_remote_computer_k3s_constrained_pilot "$REMOTE_ROOT/evidence/stage2-production/remote-computer-k3s"
 sync_remote_computer_k3s_cluster_stage_artifacts "$REMOTE_ROOT/evidence/stage2-production/remote-computer-k3s"
@@ -1207,7 +1213,7 @@ archive_paths="$(ssh "$REMOTE_HOST" "set -euo pipefail
   mkdir -p '$REMOTE_ROOT/archives'
   stamp=\$(date -u +%Y%m%dT%H%M%SZ)
   stage_archive='$REMOTE_ROOT/archives/stage2-production-whiskey-'\$stamp'.tar.gz'
-  all_archive='$REMOTE_ROOT/archives/mandoforge-whiskey-pilot-'\$stamp'.tar.gz'
+  all_archive='$REMOTE_ROOT/archives/mdn-agents-whiskey-pilot-'\$stamp'.tar.gz'
   tar czf \"\$stage_archive\" -C '$REMOTE_ROOT/evidence/stage2-production' .
   tar czf \"\$all_archive\" -C '$REMOTE_ROOT/evidence' .
   sha256sum \"\$stage_archive\" > \"\$stage_archive.sha256\"

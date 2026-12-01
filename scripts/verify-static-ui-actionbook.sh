@@ -4,11 +4,11 @@ set -euo pipefail
 BASE_URL="${BASE_URL:-http://127.0.0.1:8791}"
 GATE_ADDR="${GATE_ADDR:-127.0.0.1:8791}"
 ACTIONBOOK_CDP_PORT="${ACTIONBOOK_CDP_PORT:-9324}"
-ACTIONBOOK_SCREENSHOT="${ACTIONBOOK_SCREENSHOT:-/tmp/mandoforge-actionbook-smoke.png}"
-ACTIONBOOK_EVAL_JSON="${ACTIONBOOK_EVAL_JSON:-/tmp/mandoforge-actionbook-eval.json}"
+ACTIONBOOK_SCREENSHOT="${ACTIONBOOK_SCREENSHOT:-/tmp/mdn-agents-actionbook-smoke.png}"
+ACTIONBOOK_EVAL_JSON="${ACTIONBOOK_EVAL_JSON:-/tmp/mdn-agents-actionbook-eval.json}"
 ACTIONBOOK_SMOKE_URL="${ACTIONBOOK_SMOKE_URL:-$BASE_URL/?actionbook_smoke=$(date +%s)}"
 CHROME_PATH="${CHROME_PATH:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
-CHROME_USER_DATA_DIR="${CHROME_USER_DATA_DIR:-/tmp/mandoforge-actionbook-chrome}"
+CHROME_USER_DATA_DIR="${CHROME_USER_DATA_DIR:-/tmp/mdn-agents-actionbook-chrome}"
 ACTIONBOOK_SESSION_ID=""
 ACTIONBOOK_TAB_ID=""
 ACTIONBOOK_DRIVER_MODE=""
@@ -17,7 +17,7 @@ CHROME_PID=""
 
 cleanup() {
   if [[ -n "${ACTIONBOOK_SESSION_ID:-}" && "${ACTIONBOOK_DRIVER_MODE:-}" == "browser-start" ]]; then
-    actionbook browser close --session "$ACTIONBOOK_SESSION_ID" --json >/tmp/mandoforge-actionbook-close.json 2>/dev/null || true
+    actionbook browser close --session "$ACTIONBOOK_SESSION_ID" --json >/tmp/mdn-agents-actionbook-close.json 2>/dev/null || true
   fi
   if [[ -n "${API_PID:-}" ]]; then
     kill "$API_PID" >/dev/null 2>&1 || true
@@ -86,10 +86,10 @@ actionbook_browser_screenshot() {
 
 actionbook_open_smoke_url() {
   if [[ "$ACTIONBOOK_DRIVER_MODE" == "browser-start" ]]; then
-    actionbook browser goto "$ACTIONBOOK_SMOKE_URL" --session "$ACTIONBOOK_SESSION_ID" --tab "$ACTIONBOOK_TAB_ID" --json >/tmp/mandoforge-actionbook-open.json
+    actionbook browser goto "$ACTIONBOOK_SMOKE_URL" --session "$ACTIONBOOK_SESSION_ID" --tab "$ACTIONBOOK_TAB_ID" --json >/tmp/mdn-agents-actionbook-open.json
   else
-    actionbook --cdp "$ACTIONBOOK_CDP_PORT" browser connect "$ACTIONBOOK_CDP_PORT" --json >/tmp/mandoforge-actionbook-connect.json
-    actionbook --cdp "$ACTIONBOOK_CDP_PORT" browser open "$ACTIONBOOK_SMOKE_URL" --json >/tmp/mandoforge-actionbook-open.json
+    actionbook --cdp "$ACTIONBOOK_CDP_PORT" browser connect "$ACTIONBOOK_CDP_PORT" --json >/tmp/mdn-agents-actionbook-connect.json
+    actionbook --cdp "$ACTIONBOOK_CDP_PORT" browser open "$ACTIONBOOK_SMOKE_URL" --json >/tmp/mdn-agents-actionbook-open.json
   fi
 }
 
@@ -115,7 +115,7 @@ wait_for_static_ui() {
   const result = {
     title: document.title,
     hasMountedShell: selectors.every((selector) => Boolean(document.querySelector(selector))),
-    hasHeader: normalizedText.includes('mandoforge co-work') && normalizedText.includes('managed agents'),
+    hasHeader: normalizedText.includes('mdn-agents co-work') && normalizedText.includes('managed agents'),
     hasMetrics: normalizedText.includes('running agents') && normalizedText.includes('queue') && normalizedText.includes('approvals') && normalizedText.includes('errors'),
     hasLiveLog: normalizedText.includes('live operation log'),
     hasWorkflowNavigation: normalizedText.includes('managed agents') && normalizedText.includes('runs & tasks') && normalizedText.includes('semantic') && normalizedText.includes('capabilities') && normalizedText.includes('system ops'),
@@ -124,7 +124,7 @@ wait_for_static_ui() {
     hasTaskLauncher: normalizedText.includes('managed agents') && normalizedText.includes('runs & tasks') && normalizedText.includes('semantic') && normalizedText.includes('system ops'),
     metricCards: document.querySelectorAll('.metric').length,
   };
-  result.ok = result.title === 'MandoForge Agent OS Console'
+  result.ok = result.title === 'MDN Agents Agent OS Console'
     && result.hasMountedShell
     && result.hasHeader
     && result.hasMetrics
@@ -135,11 +135,11 @@ wait_for_static_ui() {
     && result.hasTaskLauncher
     && result.metricCards >= 4
     && !text.includes('Uncaught');
-  return (result.ok ? 'MANDOFORGE_ACTIONBOOK_OK ' : 'MANDOFORGE_ACTIONBOOK_PENDING ') + JSON.stringify(result);
+  return (result.ok ? 'MDN_AGENTS_ACTIONBOOK_OK ' : 'MDN_AGENTS_ACTIONBOOK_PENDING ') + JSON.stringify(result);
 })()
 " --json >"$ACTIONBOOK_EVAL_JSON" || true
 
-    if grep -q 'MANDOFORGE_ACTIONBOOK_OK' "$ACTIONBOOK_EVAL_JSON" \
+    if grep -q 'MDN_AGENTS_ACTIONBOOK_OK' "$ACTIONBOOK_EVAL_JSON" \
       && ! grep -q '"className": "Error"' "$ACTIONBOOK_EVAL_JSON"; then
       return 0
     fi
@@ -162,34 +162,34 @@ require_command jq
 require_command sed
 
 if ! curl -fsS "$BASE_URL/healthz" >/dev/null 2>&1; then
-  MANDOFORGE_ADDR="$GATE_ADDR" \
-    MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-    cargo run -p mandoforge-api >/tmp/mandoforge-actionbook-api.log 2>&1 &
+  MDN_AGENTS_ADDR="$GATE_ADDR" \
+    MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+    cargo run -p mdn-agents-api >/tmp/mdn-agents-actionbook-api.log 2>&1 &
   API_PID="$!"
   wait_for_url "$BASE_URL/healthz"
 fi
 
-curl -fsS "$BASE_URL/" >/tmp/mandoforge-actionbook-index.html
-require_text /tmp/mandoforge-actionbook-index.html "MandoForge Agent OS Console"
-require_text /tmp/mandoforge-actionbook-index.html "id=\"root\""
+curl -fsS "$BASE_URL/" >/tmp/mdn-agents-actionbook-index.html
+require_text /tmp/mdn-agents-actionbook-index.html "MDN Agents Agent OS Console"
+require_text /tmp/mdn-agents-actionbook-index.html "id=\"root\""
 
 asset_refs=()
 while IFS= read -r asset_ref; do
   asset_refs+=("$asset_ref")
-done < <(grep -Eo '/[^"]+\.(js|css|wasm)' /tmp/mandoforge-actionbook-index.html | sort -u)
+done < <(grep -Eo '/[^"]+\.(js|css|wasm)' /tmp/mdn-agents-actionbook-index.html | sort -u)
 if [[ "${#asset_refs[@]}" -eq 0 ]]; then
   echo "static UI actionbook check failed: index does not reference Trunk JS/CSS/WASM assets" >&2
   exit 1
 fi
-rm -rf /tmp/mandoforge-actionbook-assets
-mkdir -p /tmp/mandoforge-actionbook-assets
+rm -rf /tmp/mdn-agents-actionbook-assets
+mkdir -p /tmp/mdn-agents-actionbook-assets
 for asset_ref in "${asset_refs[@]}"; do
-  curl -fsS "$BASE_URL$asset_ref" >"/tmp/mandoforge-actionbook-assets/${asset_ref##*/}"
+  curl -fsS "$BASE_URL$asset_ref" >"/tmp/mdn-agents-actionbook-assets/${asset_ref##*/}"
 done
 
-js_asset_count="$(find /tmp/mandoforge-actionbook-assets -maxdepth 1 -type f -name '*.js' | wc -l | tr -d ' ')"
-css_asset_count="$(find /tmp/mandoforge-actionbook-assets -maxdepth 1 -type f -name '*.css' | wc -l | tr -d ' ')"
-wasm_asset_count="$(find /tmp/mandoforge-actionbook-assets -maxdepth 1 -type f -name '*.wasm' | wc -l | tr -d ' ')"
+js_asset_count="$(find /tmp/mdn-agents-actionbook-assets -maxdepth 1 -type f -name '*.js' | wc -l | tr -d ' ')"
+css_asset_count="$(find /tmp/mdn-agents-actionbook-assets -maxdepth 1 -type f -name '*.css' | wc -l | tr -d ' ')"
+wasm_asset_count="$(find /tmp/mdn-agents-actionbook-assets -maxdepth 1 -type f -name '*.wasm' | wc -l | tr -d ' ')"
 if [[ "$js_asset_count" -lt 1 || "$css_asset_count" -lt 1 || "$wasm_asset_count" -lt 1 ]]; then
   echo "static UI actionbook check failed: expected Trunk JS, CSS, and WASM assets" >&2
   exit 1
@@ -219,13 +219,13 @@ asset_patterns=(
 )
 
 for pattern in "${asset_patterns[@]}"; do
-  if ! grep -aR -q "$pattern" /tmp/mandoforge-actionbook-assets; then
+  if ! grep -aR -q "$pattern" /tmp/mdn-agents-actionbook-assets; then
     echo "static UI actionbook check failed: Trunk assets missing pattern: $pattern" >&2
     exit 1
   fi
 done
 
-if grep -aR -q "window.prompt" /tmp/mandoforge-actionbook-assets; then
+if grep -aR -q "window.prompt" /tmp/mdn-agents-actionbook-assets; then
   echo "static UI must not use window.prompt" >&2
   exit 1
 fi
@@ -249,7 +249,7 @@ if ! curl -fsS "http://127.0.0.1:$ACTIONBOOK_CDP_PORT/json/version" >/dev/null 2
   "$CHROME_PATH" \
     "${chrome_args[@]}" \
     about:blank \
-    >/tmp/mandoforge-actionbook-chrome.log 2>&1 &
+    >/tmp/mdn-agents-actionbook-chrome.log 2>&1 &
   CHROME_PID="$!"
   wait_for_url "http://127.0.0.1:$ACTIONBOOK_CDP_PORT/json/version"
 fi
@@ -263,14 +263,14 @@ if actionbook_uses_browser_start; then
     --set-session-id "$ACTIONBOOK_SESSION_ID" \
     --profile "$ACTIONBOOK_SESSION_ID" \
     --cdp-endpoint "$ACTIONBOOK_CDP_ENDPOINT" \
-    --json >/tmp/mandoforge-actionbook-connect.json
+    --json >/tmp/mdn-agents-actionbook-connect.json
 else
   ACTIONBOOK_DRIVER_MODE="legacy-cdp"
 fi
 
 actionbook_open_smoke_url
 wait_for_static_ui
-actionbook_browser_screenshot "$ACTIONBOOK_SCREENSHOT" >/tmp/mandoforge-actionbook-screenshot.json
+actionbook_browser_screenshot "$ACTIONBOOK_SCREENSHOT" >/tmp/mdn-agents-actionbook-screenshot.json
 
 echo "static UI actionbook smoke ok"
 echo "base_url=$BASE_URL"

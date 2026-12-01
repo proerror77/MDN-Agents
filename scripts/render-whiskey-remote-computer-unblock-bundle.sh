@@ -3,7 +3,7 @@ set -euo pipefail
 
 JUICEFS_ENV_FILE="${1:-deploy/k8s/remote-computer-state-juicefs.env.example}"
 RUNTIME_ENV_FILE="${2:-deploy/whiskey/remote-computer-runtime.env.example}"
-OUTPUT_DIR="${3:-.mandoforge/remote-adoption/whiskey/remote-computer-unblock-bundle}"
+OUTPUT_DIR="${3:-.mdn-agents/remote-adoption/whiskey/remote-computer-unblock-bundle}"
 
 if [[ ! -f "$JUICEFS_ENV_FILE" ]]; then
   echo "missing JuiceFS env file: $JUICEFS_ENV_FILE" >&2

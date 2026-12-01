@@ -1,14 +1,14 @@
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
-  name: mandoforge-worker-isolated-queue-depth
+  name: mdn-agents-worker-isolated-queue-depth
   labels:
-    mandoforge.io/worker-pool: isolated
+    mdn-agents.io/worker-pool: isolated
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: mandoforge-worker-isolated
+    name: mdn-agents-worker-isolated
   minReplicaCount: 1
   maxReplicaCount: 10
   pollingInterval: 30
@@ -17,7 +17,7 @@ spec:
     - type: prometheus
       metadata:
         serverAddress: http://prometheus-server.monitoring.svc.cluster.local
-        metricName: mandoforge_execution_jobs_queued
+        metricName: mdn_agents_execution_jobs_queued
         threshold: "3"
         query: |
-          sum(mandoforge_execution_jobs_queued{status="queued",worker_pool="isolated"})
+          sum(mdn_agents_execution_jobs_queued{status="queued",worker_pool="isolated"})

@@ -2,32 +2,32 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-stage2-production-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-SCHEDULER_TOKEN="${MANDOFORGE_SCHEDULER_TOKEN:-}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/stage2-production-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-stage2-production-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+SCHEDULER_TOKEN="${MDN_AGENTS_SCHEDULER_TOKEN:-}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/stage2-production-evidence}"
 RUN_VALIDATIONS="${RUN_STAGE2_PRODUCTION_VALIDATIONS:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 INCLUDE_ENTERPRISE_OPTIONAL="${INCLUDE_ENTERPRISE_OPTIONAL:-0}"
-TEAM_ID="${MANDOFORGE_STAGE2_TEAM_ID:-}"
+TEAM_ID="${MDN_AGENTS_STAGE2_TEAM_ID:-}"
 VERIFY_VALIDATION_COVERAGE="${VERIFY_STAGE2_VALIDATION_COVERAGE:-0}"
 RUN_COMPLETION_AUDIT="${RUN_STAGE2_COMPLETION_AUDIT:-1}"
 MAX_EVIDENCE_AGE_HOURS="${STAGE2_EVIDENCE_MAX_AGE_HOURS:-24}"
 FINANCE_DELIVERY_OBSERVER_URL="${FINANCE_EXPORT_DELIVERY_OBSERVER_URL:-}"
 FINANCE_DELIVERY_OBSERVER_TOKEN="${FINANCE_EXPORT_DELIVERY_OBSERVER_TOKEN:-}"
-PRODUCTION_CLUSTER_ID="${MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID:-}"
-PRODUCTION_WORKER_POOL="${MANDOFORGE_STAGE2_WORKER_POOL:-}"
-REMOTE_STATE_CLAIM="${MANDOFORGE_STAGE2_REMOTE_STATE_CLAIM:-}"
-REMOTE_STATE_BACKEND="${MANDOFORGE_STAGE2_REMOTE_STATE_BACKEND:-}"
-TENANT_DEPLOYMENT_ID="${MANDOFORGE_STAGE2_TENANT_DEPLOYMENT_ID:-}"
-TENANT_RLS_TABLES="${MANDOFORGE_STAGE2_TENANT_RLS_TABLES:-}"
-POLICY_CONTROLLER_ID="${MANDOFORGE_STAGE2_POLICY_CONTROLLER_ID:-}"
-POLICY_STORE_ID="${MANDOFORGE_STAGE2_POLICY_STORE_ID:-}"
-POLICY_DEPLOYMENT_ID="${MANDOFORGE_STAGE2_POLICY_DEPLOYMENT_ID:-}"
-KMS_BACKEND_ID="${MANDOFORGE_STAGE2_KMS_BACKEND_ID:-}"
-FINANCE_SYSTEM_ID="${MANDOFORGE_STAGE2_FINANCE_SYSTEM_ID:-}"
-MANAGED_SESSION_RUNTIME_TARGET_ID="${MANDOFORGE_STAGE2_MANAGED_SESSION_RUNTIME_TARGET_ID:-}"
+PRODUCTION_CLUSTER_ID="${MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID:-}"
+PRODUCTION_WORKER_POOL="${MDN_AGENTS_STAGE2_WORKER_POOL:-}"
+REMOTE_STATE_CLAIM="${MDN_AGENTS_STAGE2_REMOTE_STATE_CLAIM:-}"
+REMOTE_STATE_BACKEND="${MDN_AGENTS_STAGE2_REMOTE_STATE_BACKEND:-}"
+TENANT_DEPLOYMENT_ID="${MDN_AGENTS_STAGE2_TENANT_DEPLOYMENT_ID:-}"
+TENANT_RLS_TABLES="${MDN_AGENTS_STAGE2_TENANT_RLS_TABLES:-}"
+POLICY_CONTROLLER_ID="${MDN_AGENTS_STAGE2_POLICY_CONTROLLER_ID:-}"
+POLICY_STORE_ID="${MDN_AGENTS_STAGE2_POLICY_STORE_ID:-}"
+POLICY_DEPLOYMENT_ID="${MDN_AGENTS_STAGE2_POLICY_DEPLOYMENT_ID:-}"
+KMS_BACKEND_ID="${MDN_AGENTS_STAGE2_KMS_BACKEND_ID:-}"
+FINANCE_SYSTEM_ID="${MDN_AGENTS_STAGE2_FINANCE_SYSTEM_ID:-}"
+MANAGED_SESSION_RUNTIME_TARGET_ID="${MDN_AGENTS_STAGE2_MANAGED_SESSION_RUNTIME_TARGET_ID:-}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -41,13 +41,13 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
 if [[ -n "$SCHEDULER_TOKEN" ]]; then
-  auth_headers+=(-H "x-mandoforge-scheduler-token: $SCHEDULER_TOKEN")
+  auth_headers+=(-H "x-mdn-agents-scheduler-token: $SCHEDULER_TOKEN")
 fi
 
 finance_observer_headers=(
@@ -260,7 +260,7 @@ write_production_evidence_run_manifest() {
     --arg policy_store_id "$POLICY_STORE_ID" \
     --arg policy_deployment_id "$POLICY_DEPLOYMENT_ID" \
     --arg kms_backend_id "$KMS_BACKEND_ID" \
-    --arg kms_key_id "${MANDOFORGE_KMS_KEY_ID:-}" \
+    --arg kms_key_id "${MDN_AGENTS_KMS_KEY_ID:-}" \
     --arg finance_system_id "$FINANCE_SYSTEM_ID" \
     --arg managed_session_runtime_target_id "$MANAGED_SESSION_RUNTIME_TARGET_ID" \
     '{
@@ -306,7 +306,7 @@ write_production_evidence_run_manifest() {
 
 discover_team_id() {
   if [[ -n "$TEAM_ID" ]]; then
-    write_team_discovery "configured" "MANDOFORGE_STAGE2_TEAM_ID" "$TEAM_ID"
+    write_team_discovery "configured" "MDN_AGENTS_STAGE2_TEAM_ID" "$TEAM_ID"
     return 0
   fi
 
@@ -325,7 +325,7 @@ discover_team_id() {
   done < <(jq -r 'map(select((.archived_at // null) == null)) | .[].id' "$organizations_file")
 
   write_team_discovery "unavailable" "api" ""
-  echo "no active team discovered; MCP connector evidence will remain unresolved until a team exists or MANDOFORGE_STAGE2_TEAM_ID is set" >&2
+  echo "no active team discovered; MCP connector evidence will remain unresolved until a team exists or MDN_AGENTS_STAGE2_TEAM_ID is set" >&2
 }
 
 run_local_script_validation() {
@@ -438,7 +438,7 @@ run_local_validations() {
 
 capture_mcp_rollback_validation() {
   if [[ -z "$TEAM_ID" ]]; then
-    echo "skipping MCP connector rollback; set MANDOFORGE_STAGE2_TEAM_ID or create an active team to include rollback evidence" >&2
+    echo "skipping MCP connector rollback; set MDN_AGENTS_STAGE2_TEAM_ID or create an active team to include rollback evidence" >&2
     return 0
   fi
 
@@ -494,7 +494,7 @@ capture_mcp_rollback_validation() {
 
 capture_mcp_deployment_validation() {
   if [[ -z "$TEAM_ID" ]]; then
-    echo "skipping MCP connector deployment validation; set MANDOFORGE_STAGE2_TEAM_ID or create an active team to include deployment evidence" >&2
+    echo "skipping MCP connector deployment validation; set MDN_AGENTS_STAGE2_TEAM_ID or create an active team to include deployment evidence" >&2
     return 0
   fi
 
@@ -519,7 +519,7 @@ capture_mcp_deployment_validation() {
 
 capture_mcp_due_run_validation() {
   if [[ -z "$TEAM_ID" ]]; then
-    echo "skipping MCP connector due-run; set MANDOFORGE_STAGE2_TEAM_ID or create an active team to include due-run evidence" >&2
+    echo "skipping MCP connector due-run; set MDN_AGENTS_STAGE2_TEAM_ID or create an active team to include due-run evidence" >&2
     return 0
   fi
 
@@ -548,7 +548,7 @@ capture_eval_release_rollback_validation() {
   local rollback_file="$EVIDENCE_DIR/eval-release-rollback-evidence.json"
   local agent_id
   local release_id
-  local rollback_environment="${MANDOFORGE_EVAL_RELEASE_ROLLBACK_ENVIRONMENT:-}"
+  local rollback_environment="${MDN_AGENTS_EVAL_RELEASE_ROLLBACK_ENVIRONMENT:-}"
 
   summary_file="$(fetch_json GET /api/agents/releases/summary)"
   jq --arg environment "$rollback_environment" '[
@@ -1028,7 +1028,7 @@ run_controller_validations() {
       echo "skipping MCP rollout due-run; set RUN_STAGE2_MCP_DUE_RUN=1 to include due-run evidence" >&2
     fi
   else
-    echo "skipping MCP connector validation; set MANDOFORGE_STAGE2_TEAM_ID to include team-scoped MCP rollout evidence" >&2
+    echo "skipping MCP connector validation; set MDN_AGENTS_STAGE2_TEAM_ID to include team-scoped MCP rollout evidence" >&2
   fi
 
   if [[ "${RUN_STAGE2_EVAL_RELEASE_AUTOMATION:-0}" == "1" ]]; then
@@ -1110,8 +1110,8 @@ run_controller_validations() {
   if enterprise_optional_enabled && [[ "${RUN_STAGE2_FINANCE_EXPORT:-0}" == "1" ]]; then
     fetch_file GET /api/usage/export.csv "$EVIDENCE_DIR/api-usage-export.csv" "$EVIDENCE_DIR/usage-export-csv-evidence.json"
     capture_finance_export_delivery_validation
-    if [[ -z "$FINANCE_DELIVERY_OBSERVER_URL" && -n "$FINANCE_DELIVERY_OBSERVER_TOKEN" && -n "${MANDOFORGE_USAGE_EXPORT_WEBHOOK_URL:-}" ]]; then
-      FINANCE_DELIVERY_OBSERVER_URL="${MANDOFORGE_USAGE_EXPORT_WEBHOOK_URL%/finance/export}/healthz"
+    if [[ -z "$FINANCE_DELIVERY_OBSERVER_URL" && -n "$FINANCE_DELIVERY_OBSERVER_TOKEN" && -n "${MDN_AGENTS_USAGE_EXPORT_WEBHOOK_URL:-}" ]]; then
+      FINANCE_DELIVERY_OBSERVER_URL="${MDN_AGENTS_USAGE_EXPORT_WEBHOOK_URL%/finance/export}/healthz"
       FINANCE_DELIVERY_OBSERVER_URL="${FINANCE_DELIVERY_OBSERVER_URL/host.docker.internal/172.17.0.1}"
     fi
     if [[ -n "$FINANCE_DELIVERY_OBSERVER_URL" && -n "$FINANCE_DELIVERY_OBSERVER_TOKEN" ]]; then
@@ -1306,9 +1306,9 @@ run_completion_audit() {
 
   ALLOW_BLOCKED=1 \
     BASE_URL="$BASE_URL" \
-    MANDOFORGE_STAGE2_GATE_SUBJECT="$SUBJECT" \
-    MANDOFORGE_STAGE2_GATE_ROLES="$ROLES" \
-    MANDOFORGE_STAGE2_TEAM_ID="$TEAM_ID" \
+    MDN_AGENTS_STAGE2_GATE_SUBJECT="$SUBJECT" \
+    MDN_AGENTS_STAGE2_GATE_ROLES="$ROLES" \
+    MDN_AGENTS_STAGE2_TEAM_ID="$TEAM_ID" \
     SOURCE_EVIDENCE_DIR="$EVIDENCE_DIR" \
     AUDIT_DIR="$EVIDENCE_DIR/completion-audit" \
     "$audit_script" >/dev/null
@@ -1353,9 +1353,9 @@ run_enterprise_product_readiness_readback() {
   fi
 
   BASE_URL="$BASE_URL" \
-    MANDOFORGE_ENTERPRISE_GATE_SUBJECT="$SUBJECT" \
-    MANDOFORGE_ENTERPRISE_GATE_ROLES="$ROLES" \
-    MANDOFORGE_ENTERPRISE_GATE_TOKEN="$AUTH_TOKEN" \
+    MDN_AGENTS_ENTERPRISE_GATE_SUBJECT="$SUBJECT" \
+    MDN_AGENTS_ENTERPRISE_GATE_ROLES="$ROLES" \
+    MDN_AGENTS_ENTERPRISE_GATE_TOKEN="$AUTH_TOKEN" \
     EVIDENCE_DIR="$EVIDENCE_DIR/enterprise-product-readiness-gate" \
     SOURCE_EVIDENCE_DIR="$EVIDENCE_DIR" \
     ENTERPRISE_PRODUCT_EVIDENCE_DIR="$EVIDENCE_DIR" \

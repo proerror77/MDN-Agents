@@ -2,12 +2,12 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-worker-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/worker-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-worker-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/worker-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-PRODUCTION_CLUSTER_ID="${MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID:-}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+PRODUCTION_CLUSTER_ID="${MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID:-}"
 
 auth_headers=(
 )
@@ -15,8 +15,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -267,10 +267,10 @@ write_summary() {
     fi
     if [[ -n "$PRODUCTION_CLUSTER_ID" ]]; then
       if ! is_production_identity "$PRODUCTION_CLUSTER_ID"; then
-        echo "- configured MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID is pilot/mock/local: $PRODUCTION_CLUSTER_ID"
+        echo "- configured MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID is pilot/mock/local: $PRODUCTION_CLUSTER_ID"
       fi
       if [[ "$load_validation_cluster_id" != "$PRODUCTION_CLUSTER_ID" ]]; then
-        echo "- worker load-validation cluster id does not match MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID"
+        echo "- worker load-validation cluster id does not match MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID"
       fi
     fi
     echo

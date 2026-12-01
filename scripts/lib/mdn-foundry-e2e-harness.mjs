@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Isolated MDN Foundry v0.10.0 Gateway harness for MandoForge live E2E drills.
+ * Isolated MDN Foundry v0.10.0 Gateway harness for MDN Agents live E2E drills.
  *
  * Supports two explicit modes against a disposable loopback PostgreSQL 17 database
  * (password MUST be "synthetic-only" so resident/production DBs can never be touched):
@@ -17,7 +17,7 @@
  *
  * 2. "standalone_foundry" (only when --forge-mdn-foundry-dir is omitted):
  *    - Publishes a self-contained OperationForge CRM ontology directly onto the real
- *      MDN-Man-Do-Nothing-Foundry dist/engine runtime, seeds an Opportunity, and creates
+ *      MDN-Foundry dist/engine runtime, seeds an Opportunity, and creates
  *      the same D2 CandidateBundle requiring evaluatorKind="agent_eval"
  */
 
@@ -264,7 +264,7 @@ const [
   fromEngine('packages/core/config.js'),
 ]);
 
-const workDir = await mkdtemp(join(tmpdir(), 'mandoforge-mdn-foundry-e2e-'));
+const workDir = await mkdtemp(join(tmpdir(), 'mdn-agents-mdn-foundry-e2e-'));
 const schema = 'eigos_mf_e2e_' + randomUUID().replaceAll('-', '').slice(0, 12);
 let db = null;
 let server = null;
@@ -329,11 +329,11 @@ async function postJson(baseUrl, path, token, body) {
 }
 
 try {
-  const owner = 'mandoforge-e2e-operator';
+  const owner = 'mdn-agents-e2e-operator';
   const principal = {
     owner,
     scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
-    clientId: 'mandoforge-e2e',
+    clientId: 'mdn-agents-e2e',
   };
 
   let useForgeMdnCompany = false;
@@ -367,7 +367,7 @@ try {
     const installation = await loadInstallation(manifestPath);
     model = installation.model;
     ontologyId = model.document.id;
-    db = new Database(opts.databaseUrl, schema, installation.runtimeId('mandoforge-e2e'));
+    db = new Database(opts.databaseUrl, schema, installation.runtimeId('mdn-agents-e2e'));
     await db.initialize();
     capabilities = installation.assemble(db);
     metadata = new Metadata(db, ontologyId);
@@ -541,9 +541,9 @@ try {
     '/ontology/services/create_candidate_bundle',
     opts.token,
     {
-      name: 'mandoforge-e2e-bundle',
+      name: 'mdn-agents-e2e-bundle',
       ontologyRelease: prepared.release,
-      agentConfigDigest: sha256Hex('mandoforge-e2e-agent-config-v1'),
+      agentConfigDigest: sha256Hex('mdn-agents-e2e-agent-config-v1'),
     },
   );
   assert.equal(bundleRes.status, 200, JSON.stringify(bundleRes));

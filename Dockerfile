@@ -9,35 +9,35 @@ FROM chef AS builder
 COPY --from=planner /app/recipe.json recipe.json
 ARG CARGO_BUILD_JOBS
 RUN if [ -n "$CARGO_BUILD_JOBS" ]; then \
-      cargo chef cook --release -p mandoforge-api --recipe-path recipe.json --jobs "$CARGO_BUILD_JOBS"; \
+      cargo chef cook --release -p mdn-agents-api --recipe-path recipe.json --jobs "$CARGO_BUILD_JOBS"; \
     else \
-      cargo chef cook --release -p mandoforge-api --recipe-path recipe.json; \
+      cargo chef cook --release -p mdn-agents-api --recipe-path recipe.json; \
     fi
 COPY . .
 RUN if [ -n "$CARGO_BUILD_JOBS" ]; then \
-      cargo build --release -p mandoforge-api --bins --jobs "$CARGO_BUILD_JOBS"; \
+      cargo build --release -p mdn-agents-api --bins --jobs "$CARGO_BUILD_JOBS"; \
     else \
-      cargo build --release -p mandoforge-api --bins; \
+      cargo build --release -p mdn-agents-api --bins; \
     fi
 
 FROM debian:trixie-slim
-ARG MANDOFORGE_IMAGE_TAG=local
-ARG MANDOFORGE_GIT_SHA=unknown
-ARG MANDOFORGE_BUILD_TIME=unknown
-ENV MANDOFORGE_IMAGE_TAG=${MANDOFORGE_IMAGE_TAG}
-ENV MANDOFORGE_GIT_SHA=${MANDOFORGE_GIT_SHA}
-ENV MANDOFORGE_BUILD_TIME=${MANDOFORGE_BUILD_TIME}
-LABEL org.opencontainers.image.title="mandoforge-api" \
-      org.opencontainers.image.revision="${MANDOFORGE_GIT_SHA}" \
-      org.opencontainers.image.version="${MANDOFORGE_IMAGE_TAG}" \
-      org.opencontainers.image.created="${MANDOFORGE_BUILD_TIME}"
+ARG MDN_AGENTS_IMAGE_TAG=local
+ARG MDN_AGENTS_GIT_SHA=unknown
+ARG MDN_AGENTS_BUILD_TIME=unknown
+ENV MDN_AGENTS_IMAGE_TAG=${MDN_AGENTS_IMAGE_TAG}
+ENV MDN_AGENTS_GIT_SHA=${MDN_AGENTS_GIT_SHA}
+ENV MDN_AGENTS_BUILD_TIME=${MDN_AGENTS_BUILD_TIME}
+LABEL org.opencontainers.image.title="mdn-agents-api" \
+      org.opencontainers.image.revision="${MDN_AGENTS_GIT_SHA}" \
+      org.opencontainers.image.version="${MDN_AGENTS_IMAGE_TAG}" \
+      org.opencontainers.image.created="${MDN_AGENTS_BUILD_TIME}"
 WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates curl jq \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /usr/sbin/nologin mandoforge
-COPY --from=builder /app/target/release/mandoforge-api /usr/local/bin/mandoforge-api
-COPY --from=builder /app/target/release/mandoforge-worker /usr/local/bin/mandoforge-worker
+    && useradd --create-home --shell /usr/sbin/nologin mdn-agents
+COPY --from=builder /app/target/release/mdn-agents-api /usr/local/bin/mdn-agents-api
+COPY --from=builder /app/target/release/mdn-agents-worker /usr/local/bin/mdn-agents-worker
 COPY README.md README.zh-CN.md ./
 COPY config ./config
 COPY db ./db
@@ -47,6 +47,6 @@ COPY packs ./packs
 COPY web ./web
 COPY scripts ./scripts
 COPY deploy ./deploy
-USER mandoforge
+USER mdn-agents
 EXPOSE 8787
-CMD ["mandoforge-api"]
+CMD ["mdn-agents-api"]

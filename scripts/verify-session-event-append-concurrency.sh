@@ -3,9 +3,9 @@ set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
 CONCURRENCY="${CONCURRENCY:-24}"
-SUBJECT="${MANDOFORGE_SESSION_EVENT_CONCURRENCY_SUBJECT:-session-event-concurrency-verifier}"
-ROLES="${MANDOFORGE_SESSION_EVENT_CONCURRENCY_ROLES:-admin}"
-AUTH_TOKEN="${MANDOFORGE_SESSION_EVENT_CONCURRENCY_TOKEN:-${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}}"
+SUBJECT="${MDN_AGENTS_SESSION_EVENT_CONCURRENCY_SUBJECT:-session-event-concurrency-verifier}"
+ROLES="${MDN_AGENTS_SESSION_EVENT_CONCURRENCY_ROLES:-admin}"
+AUTH_TOKEN="${MDN_AGENTS_SESSION_EVENT_CONCURRENCY_TOKEN:-${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -22,8 +22,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 

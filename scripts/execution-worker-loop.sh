@@ -5,7 +5,7 @@ BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-2}"
 MAX_JOBS="${MAX_JOBS:-0}"
 RUN_ONCE="${RUN_ONCE:-0}"
-WORKER_ID="${WORKER_ID:-mandoforge-worker-$$}"
+WORKER_ID="${WORKER_ID:-mdn-agents-worker-$$}"
 
 if ! command -v jq >/dev/null 2>&1; then
   echo "execution worker loop requires jq" >&2
@@ -27,7 +27,7 @@ while true; do
       continue
     fi
     if ! curl -fsS -X POST "$BASE_URL/api/execution-jobs/$job_id/run" \
-      -H "x-mandoforge-worker-id: $WORKER_ID" \
+      -H "x-mdn-agents-worker-id: $WORKER_ID" \
       >/dev/null; then
       echo "execution job not claimable: $job_id" >&2
       continue

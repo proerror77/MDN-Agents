@@ -4,7 +4,7 @@ set -euo pipefail
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
 
 curl -fsS "$BASE_URL/healthz" >/dev/null
-curl -fsS "$BASE_URL/api/agents" >/tmp/mandoforge-agents.json
+curl -fsS "$BASE_URL/api/agents" >/tmp/mdn-agents-agents.json
 
 SESSION_ID="$(
   curl -fsS -X POST "$BASE_URL/api/sessions" \

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cargo test -p mandoforge-api workflow_pack -- --nocapture
-cargo test -p mandoforge-api ecommerce_expansion_packs_stage_semantic_context_os_skeletons -- --nocapture
+cargo test -p mdn-agents-api workflow_pack -- --nocapture
+cargo test -p mdn-agents-api ecommerce_expansion_packs_stage_semantic_context_os_skeletons -- --nocapture
 scripts/verify-ecommerce-platform-closed-loop.sh
 
 test -f schemas/workflow-pack-manifest.schema.json

@@ -43,7 +43,7 @@ if [[ -n "$BASE_URL" ]]; then
     echo "missing required command: curl" >&2
     exit 1
   fi
-  TEMP_ASSET_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mandoforge-static-ui.XXXXXX")"
+  TEMP_ASSET_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mdn-agents-static-ui.XXXXXX")"
   INDEX_FILE="$TEMP_ASSET_ROOT/index.html"
   ASSET_ROOT="$TEMP_ASSET_ROOT"
   headers_file="$TEMP_ASSET_ROOT/headers"
@@ -79,7 +79,7 @@ for asset_ref in "${asset_refs[@]}"; do
   require_file "$asset_file"
 done
 
-require_text "$INDEX_FILE" "MandoForge Agent OS Console"
+require_text "$INDEX_FILE" "MDN Agents Agent OS Console"
 require_text "$INDEX_FILE" "id=\"root\""
 
 js_asset_count="$(find "$ASSET_ROOT" -maxdepth 1 -type f -name '*.js' | wc -l | tr -d ' ')"

@@ -1,6 +1,6 @@
 # Context OS Memory Architecture
 
-This document defines how MandoForge should handle organizational memory for
+This document defines how MDN Agents should handle organizational memory for
 managed agents, Workflow Packs, and domain digital-worker experiences.
 
 The goal is not to create one shared agent brain. The goal is a governed Context
@@ -33,17 +33,17 @@ research:
   <https://www.w3.org/TR/rdf11-concepts/>, and
   <https://www.w3.org/TR/owl2-overview/>
 
-The MandoForge conclusion: memory should be object/link/scope first, with
+The MDN Agents conclusion: memory should be object/link/scope first, with
 optional vector retrieval later. Reflection and dreaming should generate memory
 candidates, not mutate durable organizational memory directly.
 
 ## Product Position
 
-MandoForge is the Agent OS and middleware layer. Domain digital workers are
+MDN Agents is the Agent OS and middleware layer. Domain digital workers are
 applications on top of it:
 
 ```text
-MandoForge Context OS
+MDN Agents Context OS
   -> Social Media Workflow Pack
   -> E-commerce Ads Workflow Pack
   -> Legal Workflow Pack
@@ -73,7 +73,7 @@ human approval policy.
 
 ## Memory Levels
 
-MandoForge should treat memory as five levels.
+MDN Agents should treat memory as five levels.
 
 | Level | Name | Sharing Default | Examples |
 | --- | --- | --- | --- |
@@ -200,7 +200,7 @@ notes, but not for policy decisions.
 
 ## Ontology Plan
 
-The current MandoForge semantic layer is ontology-ready, not a full ontology
+The current MDN Agents semantic layer is ontology-ready, not a full ontology
 engine. The next step is to add a small core ontology plus domain ontologies.
 
 ### Core Ontology
@@ -356,7 +356,7 @@ the agent ignored valid context.
 
 ## Reflection And Dreaming
 
-MandoForge needs two synthesis loops above ordinary task execution.
+MDN Agents needs two synthesis loops above ordinary task execution.
 
 ### Post-run Reflection
 

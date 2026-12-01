@@ -116,7 +116,7 @@ async function handleKmsRotation(request, response) {
   const providerMatches = payload.provider === kmsProvider;
   const keyMatches = payload.key_id === kmsKeyId;
   const policyMatches = payload.rotation_policy === rotationPolicy;
-  const validType = payload.type === "mandoforge.kms_rotation_validation";
+  const validType = payload.type === "mdn-agents.kms_rotation_validation";
   const passed = validType && providerMatches && keyMatches && policyMatches;
   const rotatedIds = passed
     ? secretRecords
@@ -168,7 +168,7 @@ async function handleKmsRecovery(request, response) {
     return;
   }
   const payload = await readJson(request);
-  const validType = payload.type === "mandoforge.kms_recovery_validation";
+  const validType = payload.type === "mdn-agents.kms_recovery_validation";
   const providerMatches = payload.kms?.provider === kmsProvider;
   const kmsReady = payload.kms?.status === "ready";
   const latestRotationValidated = payload.readiness?.latest_rotation_validated === true;

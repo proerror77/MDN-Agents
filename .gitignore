@@ -1,5 +1,6 @@
 /target/
 /web-ui/target/
+/.mdn-agents/
 /.mandoforge/
 /.env
 /.env.*

@@ -66,7 +66,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: docker build -t mandoforge-api:ci .
+      - run: docker build -t mdn-agents-api:ci .
 
   managed-workflow-runtime-gate:
     name: Managed workflow runtime gate
@@ -91,25 +91,25 @@ jobs:
       - name: Start API
         run: |
           set -euo pipefail
-          cargo build -p mandoforge-api --bin mandoforge-api --locked
-          MANDOFORGE_INSECURE_DEV_AUTH=1 \
-          MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-          MANDOFORGE_EXECUTION_WORKER=inline \
-          target/debug/mandoforge-api > /tmp/mandoforge-api.log 2>&1 &
-          echo "$!" > /tmp/mandoforge-api.pid
+          cargo build -p mdn-agents-api --bin mdn-agents-api --locked
+          MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+          MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+          MDN_AGENTS_EXECUTION_WORKER=inline \
+          target/debug/mdn-agents-api > /tmp/mdn-agents-api.log 2>&1 &
+          echo "$!" > /tmp/mdn-agents-api.pid
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8787/healthz >/dev/null; then
               exit 0
             fi
             sleep 1
           done
-          cat /tmp/mandoforge-api.log
+          cat /tmp/mdn-agents-api.log
           exit 1
       - name: Run managed workflow runtime evidence gate
         run: ./scripts/managed-workflow-runtime-evidence-gate.sh
       - name: Stop API
         if: always()
         run: |
-          if [[ -f /tmp/mandoforge-api.pid ]]; then
-            kill "$(cat /tmp/mandoforge-api.pid)" 2>/dev/null || true
+          if [[ -f /tmp/mdn-agents-api.pid ]]; then
+            kill "$(cat /tmp/mdn-agents-api.pid)" 2>/dev/null || true
           fi

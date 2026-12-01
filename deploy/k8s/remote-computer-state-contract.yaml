@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: mandoforge-remote-computer-state-contract
+  name: mdn-agents-remote-computer-state-contract
 data:
   state-contract.json: |
     {
@@ -13,7 +13,7 @@ data:
         "skills": "/agent-state/skills",
         "artifacts": "/agent-state/artifacts",
         "locks": "/agent-state/.locks",
-        "manifests": "/agent-state/.mandoforge"
+        "manifests": "/agent-state/.mdn-agents"
       },
       "conflictPolicy": "one-active-writer-per-session",
       "writeContract": {

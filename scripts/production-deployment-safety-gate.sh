@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/production-deployment-safety-gate}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/stage2-production-evidence}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/production-deployment-safety-gate}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/stage2-production-evidence}"
 DEPLOYMENT_SAFETY_EVIDENCE_FILE="${PRODUCTION_DEPLOYMENT_SAFETY_EVIDENCE_FILE:-$SOURCE_EVIDENCE_DIR/production-deployment-safety/summary.json}"
 STATIC_ONLY="${STATIC_ONLY:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
@@ -38,42 +38,42 @@ verify_whiskey_worker_contract() {
   command -v docker >/dev/null 2>&1 \
     || fail "docker compose is required to validate the Whiskey worker contract"
   compose_json="$(
-    MANDOFORGE_POSTGRES_PASSWORD=contract-check \
-    MANDOFORGE_DEV_ADMIN_TOKEN=admin-contract-check \
-    MANDOFORGE_WORKER_TOKEN=worker-contract-check \
-    MANDOFORGE_SCHEDULER_TOKEN=contract-check \
-    MANDOFORGE_TENANT_ID=00000000-0000-4000-8000-000000000001 \
-    MANDOFORGE_TENANT_ROUTING_MODE=single_runtime_tenant \
-    MANDOFORGE_WORKER_SUBJECT=contract-worker \
+    MDN_AGENTS_POSTGRES_PASSWORD=contract-check \
+    MDN_AGENTS_DEV_ADMIN_TOKEN=admin-contract-check \
+    MDN_AGENTS_WORKER_TOKEN=worker-contract-check \
+    MDN_AGENTS_SCHEDULER_TOKEN=contract-check \
+    MDN_AGENTS_TENANT_ID=00000000-0000-4000-8000-000000000001 \
+    MDN_AGENTS_TENANT_ROUTING_MODE=single_runtime_tenant \
+    MDN_AGENTS_WORKER_SUBJECT=contract-worker \
       docker compose -f deploy/whiskey/docker-compose.adoption.yml config --format json
   )" || fail "failed to render the Whiskey Compose contract"
   jq -e '
     .services.api as $api
     | .services.worker as $worker
-    | $api.environment.MANDOFORGE_DEV_ADMIN_TOKEN == "admin-contract-check"
-      and ($api.environment | has("MANDOFORGE_WORKER_TOKEN") | not)
-      and $worker.command == ["mandoforge-api"]
-      and $worker.environment.MANDOFORGE_PROCESS_ROLE == "worker"
-      and $worker.environment.MANDOFORGE_SERVICE_NAME == "mandoforge-worker"
-      and $worker.environment.MANDOFORGE_TENANT_ROUTING_MODE == "single_runtime_tenant"
-      and $worker.environment.MANDOFORGE_TENANT_ID == "00000000-0000-4000-8000-000000000001"
-      and $worker.environment.MANDOFORGE_WORKER_SUBJECT == "contract-worker"
-      and $worker.environment.MANDOFORGE_WORKER_TOKEN == "worker-contract-check"
-      and $api.environment.MANDOFORGE_DEV_ADMIN_TOKEN != $worker.environment.MANDOFORGE_WORKER_TOKEN
-      and ($worker.environment | has("MANDOFORGE_DEV_ADMIN_TOKEN") | not)
-      and ($worker.environment | has("MANDOFORGE_SCHEDULER_TOKEN") | not)
+    | $api.environment.MDN_AGENTS_DEV_ADMIN_TOKEN == "admin-contract-check"
+      and ($api.environment | has("MDN_AGENTS_WORKER_TOKEN") | not)
+      and $worker.command == ["mdn-agents-api"]
+      and $worker.environment.MDN_AGENTS_PROCESS_ROLE == "worker"
+      and $worker.environment.MDN_AGENTS_SERVICE_NAME == "mdn-agents-worker"
+      and $worker.environment.MDN_AGENTS_TENANT_ROUTING_MODE == "single_runtime_tenant"
+      and $worker.environment.MDN_AGENTS_TENANT_ID == "00000000-0000-4000-8000-000000000001"
+      and $worker.environment.MDN_AGENTS_WORKER_SUBJECT == "contract-worker"
+      and $worker.environment.MDN_AGENTS_WORKER_TOKEN == "worker-contract-check"
+      and $api.environment.MDN_AGENTS_DEV_ADMIN_TOKEN != $worker.environment.MDN_AGENTS_WORKER_TOKEN
+      and ($worker.environment | has("MDN_AGENTS_DEV_ADMIN_TOKEN") | not)
+      and ($worker.environment | has("MDN_AGENTS_SCHEDULER_TOKEN") | not)
       and all($worker.environment | keys[];
         test("(_CONTROLLER_TOKEN|DEV_ADMIN_TOKEN|SCHEDULER_TOKEN|KMS_TOKEN)$") | not)
       and ($worker.environment.DATABASE_URL | length) > 0
       and ($worker.environment.WORKER_ID | length) > 0
       and ($worker.environment | has("BASE_URL") | not)
-      and $worker.environment.MANDOFORGE_REMOTE_COMPUTER_EXECUTION_TRANSPORT == "reserved"
-      and $worker.environment.MANDOFORGE_REMOTE_COMPUTER_EXECUTION_ENABLED == "false"
-      and $worker.environment.MANDOFORGE_REMOTE_COMPUTER_MUTATION_ENABLED == "false"
-      and $worker.environment.MANDOFORGE_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED == "false"
+      and $worker.environment.MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_TRANSPORT == "reserved"
+      and $worker.environment.MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_ENABLED == "false"
+      and $worker.environment.MDN_AGENTS_REMOTE_COMPUTER_MUTATION_ENABLED == "false"
+      and $worker.environment.MDN_AGENTS_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED == "false"
       and ($worker.depends_on | has("api") | not)
       and any($worker.volumes[]?;
-        .source == "workspace-data" and .target == "/var/lib/mandoforge/workspaces")
+        .source == "workspace-data" and .target == "/var/lib/mdn-agents/workspaces")
       and all($worker.volumes[]?; .target != "/etc/rancher/k3s/k3s.yaml")
   ' <<<"$compose_json" >/dev/null \
     || fail "Whiskey must use the tenant-scoped direct worker without API or Kubernetes credentials"
@@ -83,7 +83,7 @@ verify_kubernetes_access_contracts() {
   local role_json network_policy_json worker_manifest
   role_json="$(render_manifest_json deploy/k8s/api-agent-sandbox-rbac.yaml \
     | jq -cs '[.[] | if .kind == "List" then .items[] else . end
-        | select(.kind == "Role" and .metadata.name == "mandoforge-api-agent-sandbox")][0]')"
+        | select(.kind == "Role" and .metadata.name == "mdn-agents-api-agent-sandbox")][0]')"
   jq -e '
     def exact_rule($group; $resource; $verbs):
       .apiGroups == [$group]
@@ -104,8 +104,8 @@ verify_kubernetes_access_contracts() {
       (.ports | sort_by([.protocol, .port])) == ($expected | sort_by([.protocol, .port]));
     .spec as $spec
     | $spec.podSelector.matchLabels == {
-        "app": "mandoforge-agent-remote-computer",
-        "mandoforge.io/runtime-substrate": "agent-sandbox"
+        "app": "mdn-agents-agent-remote-computer",
+        "mdn-agents.io/runtime-substrate": "agent-sandbox"
       }
       and ($spec.policyTypes | sort) == (["Ingress", "Egress"] | sort)
       and $spec.ingress == []
@@ -117,7 +117,7 @@ verify_kubernetes_access_contracts() {
         and ports_exact([{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]))
       and any($spec.egress[];
         (.to | length) == 1
-        and .to[0].podSelector.matchLabels.app == "mandoforge-api"
+        and .to[0].podSelector.matchLabels.app == "mdn-agents-api"
         and ports_exact([{"protocol":"TCP","port":8787}]))
       and any($spec.egress[];
         (.to | length) == 2
@@ -161,12 +161,12 @@ verify_kubernetes_access_contracts() {
           == ([
             "DATABASE_URL",
             "DEEPSEEK_API_KEY",
-            "MANDOFORGE_PROVIDER_API_KEY",
-            "MANDOFORGE_VAULT_TOKEN",
-            "MANDOFORGE_WORKER_TOKEN"
+            "MDN_AGENTS_PROVIDER_API_KEY",
+            "MDN_AGENTS_VAULT_TOKEN",
+            "MDN_AGENTS_WORKER_TOKEN"
           ] | sort)
         and all(.env[]? | select(.valueFrom.secretKeyRef != null);
-          .valueFrom.secretKeyRef.name == "mandoforge-worker-secrets"
+          .valueFrom.secretKeyRef.name == "mdn-agents-worker-secrets"
           and .valueFrom.secretKeyRef.key == .name)
         and all(.env[]?;
           (.name | test("(ADMIN|SCHEDULER|CONTROLLER|KMS|POSTGRES_PASSWORD)")) | not)
@@ -234,16 +234,16 @@ static_contract_check() {
   if grep -Eq 'remote-computer-pilot|remote-computer-state-juicefs-profile|remote-computer-warm-pool|remote-computer-keda' deploy/kustomization.yaml; then
     fail "deploy/kustomization.yaml must keep Remote Computer pilot resources opt-in"
   fi
-  if grep -Eq 'POSTGRES_PASSWORD:[[:space:]]*"mandoforge"|postgres://mandoforge:mandoforge@' deploy/k8s/secret.example.yaml; then
+  if grep -Eq 'POSTGRES_PASSWORD:[[:space:]]*"mdn-agents"|postgres://mdn-agents:mdn-agents@' deploy/k8s/secret.example.yaml; then
     fail "deploy/k8s/secret.example.yaml must not contain default Postgres credentials"
   fi
-  grep -q 'MANDOFORGE_SECRET_DELIVERY_REQUIRED: "true"' deploy/k8s/secret-delivery-contract.yaml \
+  grep -q 'MDN_AGENTS_SECRET_DELIVERY_REQUIRED: "true"' deploy/k8s/secret-delivery-contract.yaml \
     || fail "secret delivery contract must require external secret delivery"
-  grep -q 'claimName: mandoforge-workspaces' deploy/k8s/api.yaml \
-    || fail "API workspace volume must use mandoforge-workspaces PVC"
+  grep -q 'claimName: mdn-agents-workspaces' deploy/k8s/api.yaml \
+    || fail "API workspace volume must use mdn-agents-workspaces PVC"
   grep -q 'stage2-production-evidence-pvc.yaml' deploy/k8s/kustomization.yaml \
     || fail "deploy/k8s default kustomization must include the Stage 2 production evidence PVC"
-  grep -q 'claimName: mandoforge-stage2-production-evidence' deploy/k8s/api.yaml \
+  grep -q 'claimName: mdn-agents-stage2-production-evidence' deploy/k8s/api.yaml \
     || fail "API deployment must mount the Stage 2 production evidence PVC"
   grep -q 'mountPath: /evidence' deploy/k8s/api.yaml \
     || fail "API deployment must expose the Stage 2 production evidence mount at /evidence"
@@ -252,35 +252,35 @@ static_contract_check() {
   if grep -q 'emptyDir: {}' deploy/k8s/api.yaml; then
     fail "API workspace volume must not use emptyDir"
   fi
-  grep -Eq 'MANDOFORGE_PROVIDER_RUNTIME_ENV:[[:space:]]*"production"' deploy/k8s/configmap.yaml \
+  grep -Eq 'MDN_AGENTS_PROVIDER_RUNTIME_ENV:[[:space:]]*"production"' deploy/k8s/configmap.yaml \
     || fail "K8s config must force provider runtime production mode"
-  grep -Eq 'MANDOFORGE_AGENT_RELEASE_ENVIRONMENT:[[:space:]]*"production"' deploy/k8s/configmap.yaml \
+  grep -Eq 'MDN_AGENTS_AGENT_RELEASE_ENVIRONMENT:[[:space:]]*"production"' deploy/k8s/configmap.yaml \
     || fail "K8s config must bind production sessions to production agent releases"
-  grep -Eq 'MANDOFORGE_AGENT_RELEASE_ENFORCEMENT:[[:space:]]*"required"' deploy/k8s/configmap.yaml \
+  grep -Eq 'MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT:[[:space:]]*"required"' deploy/k8s/configmap.yaml \
     || fail "K8s config must require the agent release execution gate"
   local controller_flag
   for controller_flag in \
-    MANDOFORGE_AGENT_RELEASE_CONTROLLER_REQUIRED \
-    MANDOFORGE_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED \
-    MANDOFORGE_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED \
-    MANDOFORGE_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED; do
+    MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED \
+    MDN_AGENTS_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED \
+    MDN_AGENTS_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED \
+    MDN_AGENTS_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED; do
     grep -Eq "${controller_flag}:[[:space:]]*\"true\"" deploy/k8s/configmap.yaml \
       || fail "K8s config must require ${controller_flag}"
   done
-  grep -Eq 'MANDOFORGE_ENTERPRISE_PRODUCT_EVIDENCE_DIR:[[:space:]]*"/evidence"' deploy/k8s/configmap.yaml \
+  grep -Eq 'MDN_AGENTS_ENTERPRISE_PRODUCT_EVIDENCE_DIR:[[:space:]]*"/evidence"' deploy/k8s/configmap.yaml \
     || fail "K8s config must point enterprise readiness at the production evidence PVC mount"
-  grep -Eq 'MANDOFORGE_REMOTE_COMPUTER_RUNNER:[[:space:]]*"agent-sandbox"' deploy/k8s/configmap.yaml \
+  grep -Eq 'MDN_AGENTS_REMOTE_COMPUTER_RUNNER:[[:space:]]*"agent-sandbox"' deploy/k8s/configmap.yaml \
     || fail "K8s config must route Remote Computer lifecycle to Agent Sandbox"
-  grep -Eq 'MANDOFORGE_REMOTE_COMPUTER_EXECUTION_TRANSPORT:[[:space:]]*"kubernetes"' deploy/k8s/configmap.yaml \
+  grep -Eq 'MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_TRANSPORT:[[:space:]]*"kubernetes"' deploy/k8s/configmap.yaml \
     || fail "K8s config must route Remote Computer execution transport to kubernetes"
-  grep -Eq 'MANDOFORGE_REMOTE_COMPUTER_TEMPLATE_PATH:[[:space:]]*"deploy/k8s/agent-sandbox-runtime.yaml"' deploy/k8s/configmap.yaml \
+  grep -Eq 'MDN_AGENTS_REMOTE_COMPUTER_TEMPLATE_PATH:[[:space:]]*"deploy/k8s/agent-sandbox-runtime.yaml"' deploy/k8s/configmap.yaml \
     || fail "K8s config must not retain the legacy direct-Pod template path"
 
   local disabled_flag
   for disabled_flag in \
-    MANDOFORGE_REMOTE_COMPUTER_EXECUTION_ENABLED \
-    MANDOFORGE_REMOTE_COMPUTER_MUTATION_ENABLED \
-    MANDOFORGE_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED; do
+    MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_ENABLED \
+    MDN_AGENTS_REMOTE_COMPUTER_MUTATION_ENABLED \
+    MDN_AGENTS_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED; do
     grep -Eq "${disabled_flag}:[[:space:]]*\"false\"" deploy/k8s/configmap.yaml \
       || fail "checked-in production config must keep ${disabled_flag} fail-closed"
   done
@@ -299,25 +299,25 @@ static_contract_check() {
     fail "deploy/k8s default kustomization must exclude the legacy direct-Pod runtime"
   fi
 
-  grep -q 'MANDOFORGE_AGENT_SANDBOX_CONTROLLER_VERSION: "v0.5.1"' deploy/k8s/agent-sandbox-controller-contract.yaml \
+  grep -q 'MDN_AGENTS_AGENT_SANDBOX_CONTROLLER_VERSION: "v0.5.1"' deploy/k8s/agent-sandbox-controller-contract.yaml \
     || fail "Agent Sandbox controller contract must pin v0.5.1"
-  grep -q 'MANDOFORGE_AGENT_SANDBOX_EXTENSIONS_API: "extensions.agents.x-k8s.io/v1beta1"' deploy/k8s/agent-sandbox-controller-contract.yaml \
+  grep -q 'MDN_AGENTS_AGENT_SANDBOX_EXTENSIONS_API: "extensions.agents.x-k8s.io/v1beta1"' deploy/k8s/agent-sandbox-controller-contract.yaml \
     || fail "Agent Sandbox controller contract must pin the v1beta1 extensions API"
-  grep -q 'MANDOFORGE_AGENT_SANDBOX_CORE_INSTALL_ASSET: "manifest.yaml"' deploy/k8s/agent-sandbox-controller-contract.yaml \
+  grep -q 'MDN_AGENTS_AGENT_SANDBOX_CORE_INSTALL_ASSET: "manifest.yaml"' deploy/k8s/agent-sandbox-controller-contract.yaml \
     || fail "Agent Sandbox controller contract must pin manifest.yaml"
-  grep -q 'MANDOFORGE_AGENT_SANDBOX_CORE_INSTALL_SHA256: "8cfdf0a878f66b91d2e7103e77859d1412d850ce3f5fe5c3fa134c36bd55504a"' deploy/k8s/agent-sandbox-controller-contract.yaml \
+  grep -q 'MDN_AGENTS_AGENT_SANDBOX_CORE_INSTALL_SHA256: "8cfdf0a878f66b91d2e7103e77859d1412d850ce3f5fe5c3fa134c36bd55504a"' deploy/k8s/agent-sandbox-controller-contract.yaml \
     || fail "Agent Sandbox controller contract must pin the manifest.yaml digest"
-  grep -q 'MANDOFORGE_AGENT_SANDBOX_EXTENSIONS_INSTALL_ASSET: "extensions.yaml"' deploy/k8s/agent-sandbox-controller-contract.yaml \
+  grep -q 'MDN_AGENTS_AGENT_SANDBOX_EXTENSIONS_INSTALL_ASSET: "extensions.yaml"' deploy/k8s/agent-sandbox-controller-contract.yaml \
     || fail "Agent Sandbox controller contract must pin extensions.yaml"
-  grep -q 'MANDOFORGE_AGENT_SANDBOX_EXTENSIONS_INSTALL_SHA256: "7c22b450e24ede3fddbcd5ae0ee7c78ea102d6c30635ff860cc486578a55932e"' deploy/k8s/agent-sandbox-controller-contract.yaml \
+  grep -q 'MDN_AGENTS_AGENT_SANDBOX_EXTENSIONS_INSTALL_SHA256: "7c22b450e24ede3fddbcd5ae0ee7c78ea102d6c30635ff860cc486578a55932e"' deploy/k8s/agent-sandbox-controller-contract.yaml \
     || fail "Agent Sandbox controller contract must pin the extensions.yaml digest"
-  grep -q 'serviceAccountName: mandoforge-api' deploy/k8s/api.yaml \
-    || fail "API deployment must use the mandoforge-api ServiceAccount"
-  grep -q 'name: mandoforge-agent-sandbox-controller-contract' deploy/k8s/api.yaml \
+  grep -q 'serviceAccountName: mdn-agents-api' deploy/k8s/api.yaml \
+    || fail "API deployment must use the mdn-agents-api ServiceAccount"
+  grep -q 'name: mdn-agents-agent-sandbox-controller-contract' deploy/k8s/api.yaml \
     || fail "API deployment must load the Agent Sandbox controller contract"
   grep -q 'mountPath: /var/run/secrets/kubernetes.io/serviceaccount' deploy/k8s/api.yaml \
     || fail "API deployment must mount its projected Kubernetes API token"
-  grep -q 'name: mandoforge-api-agent-sandbox' deploy/k8s/api-agent-sandbox-rbac.yaml \
+  grep -q 'name: mdn-agents-api-agent-sandbox' deploy/k8s/api-agent-sandbox-rbac.yaml \
     || fail "API Agent Sandbox RBAC must be present"
   if grep -A1 'resources: \["pods"\]' deploy/k8s/api-agent-sandbox-rbac.yaml | grep -Eq '"create"|"delete"'; then
     fail "default API RBAC must not permit legacy direct Pod creation or deletion"
@@ -345,45 +345,45 @@ static_contract_check() {
     kubectl kustomize deploy >"$deploy_root_render_file"
     [[ -s "$deploy_render_file" ]] || fail "kubectl kustomize deploy/k8s produced no output"
     [[ -s "$deploy_root_render_file" ]] || fail "kubectl kustomize deploy produced no output"
-    if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mandoforge"|postgres://mandoforge:mandoforge@' "$deploy_render_file"; then
+    if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mdn-agents"|postgres://mdn-agents:mdn-agents@' "$deploy_render_file"; then
       fail "rendered deploy/k8s output must not include example Secrets or default credentials"
     fi
-    if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mandoforge"|postgres://mandoforge:mandoforge@|replace-me|s3\.example\.com' "$deploy_root_render_file"; then
+    if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mdn-agents"|postgres://mdn-agents:mdn-agents@|replace-me|s3\.example\.com' "$deploy_root_render_file"; then
       fail "rendered deploy root output must not include example Secrets, placeholder storage credentials, or default credentials"
     fi
-    grep -q 'name: mandoforge-secret-delivery-contract' "$deploy_render_file" \
+    grep -q 'name: mdn-agents-secret-delivery-contract' "$deploy_render_file" \
       || fail "rendered deploy/k8s output must include the secret delivery contract"
-    grep -q 'MANDOFORGE_PROVIDER_RUNTIME_ENV: production' "$deploy_render_file" \
+    grep -q 'MDN_AGENTS_PROVIDER_RUNTIME_ENV: production' "$deploy_render_file" \
       || fail "rendered deploy/k8s output must force provider runtime production mode"
     for controller_flag in \
-      MANDOFORGE_AGENT_RELEASE_CONTROLLER_REQUIRED \
-      MANDOFORGE_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED \
-      MANDOFORGE_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED \
-      MANDOFORGE_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED; do
+      MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED \
+      MDN_AGENTS_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED \
+      MDN_AGENTS_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED \
+      MDN_AGENTS_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED; do
       grep -Eq "${controller_flag}:[[:space:]]*\"?true\"?" "$deploy_render_file" \
         || fail "rendered deploy/k8s output must require ${controller_flag}"
     done
-    grep -q 'MANDOFORGE_ENTERPRISE_PRODUCT_EVIDENCE_DIR: /evidence' "$deploy_render_file" \
+    grep -q 'MDN_AGENTS_ENTERPRISE_PRODUCT_EVIDENCE_DIR: /evidence' "$deploy_render_file" \
       || fail "rendered deploy/k8s output must point enterprise readiness at /evidence"
-    grep -q 'claimName: mandoforge-stage2-production-evidence' "$deploy_render_file" \
+    grep -q 'claimName: mdn-agents-stage2-production-evidence' "$deploy_render_file" \
       || fail "rendered deploy/k8s output must include the Stage 2 production evidence PVC"
     grep -q 'mountPath: /evidence' "$deploy_render_file" \
       || fail "rendered deploy/k8s output must mount production evidence at /evidence"
     grep -q 'readOnly: true' "$deploy_render_file" \
       || fail "rendered deploy/k8s production evidence mount must be read-only"
-    grep -q 'claimName: mandoforge-workspaces' "$deploy_render_file" \
+    grep -q 'claimName: mdn-agents-workspaces' "$deploy_render_file" \
       || fail "rendered deploy/k8s output must mount the workspace PVC"
-    if ! grep -q 'MANDOFORGE_REMOTE_COMPUTER_RUNNER: agent-sandbox' "$deploy_render_file" \
+    if ! grep -q 'MDN_AGENTS_REMOTE_COMPUTER_RUNNER: agent-sandbox' "$deploy_render_file" \
       || ! grep -q 'kind: SandboxTemplate' "$deploy_render_file" \
       || ! grep -q 'kind: SandboxWarmPool' "$deploy_render_file" \
-      || ! grep -q 'name: mandoforge-agent-sandbox-egress' "$deploy_render_file"; then
+      || ! grep -q 'name: mdn-agents-agent-sandbox-egress' "$deploy_render_file"; then
       fail "rendered deploy/k8s output must select and provision the Agent Sandbox substrate"
     fi
-    if ! grep -q 'serviceAccountName: mandoforge-api' "$deploy_render_file" \
-      || ! grep -q 'name: mandoforge-api-agent-sandbox' "$deploy_render_file"; then
+    if ! grep -q 'serviceAccountName: mdn-agents-api' "$deploy_render_file" \
+      || ! grep -q 'name: mdn-agents-api-agent-sandbox' "$deploy_render_file"; then
       fail "rendered deploy/k8s output must include scoped API Agent Sandbox access"
     fi
-    if grep -q 'name: mandoforge-agent-remote-computer-template' "$deploy_render_file"; then
+    if grep -q 'name: mdn-agents-agent-remote-computer-template' "$deploy_render_file"; then
       fail "rendered deploy/k8s output must exclude the legacy direct-Pod runtime"
     fi
   elif [[ "$STATIC_ONLY" == "1" ]]; then
@@ -394,7 +394,7 @@ static_contract_check() {
 
   grep -q "production-deployment-safety-gate.sh" docs/enterprise-product-completion-contract.md \
     || fail "enterprise completion contract must list the production deployment safety gate"
-  grep -q "production-deployment-safety-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "production-deployment-safety-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must list the production deployment safety gate"
   grep -q "production-deployment-safety-gate.sh" scripts/production-launch-preflight.sh \
     || fail "production launch preflight must run the production deployment safety gate"

@@ -34,23 +34,23 @@ status: implemented
 
 关键证据：
 
-- `crates/mandoforge-api/src/handlers/sessions.rs:236`：生产会话创建限制；消息和事件进入会话循环队列。
-- `crates/mandoforge-api/src/handlers/workflows.rs:702`：创建运行，签发根授权，生成起始步骤。
-- `crates/mandoforge-api/src/session_loop_runtime.rs:1118`：预算、模型调用、工具执行、等待审批和完成处理。
-- `crates/mandoforge-api/src/workflow_step_execution.rs:182`：委托执行入口；同文件的适配器分支直接执行委托运行。
-- `crates/mandoforge-api/src/context_packet_runtime.rs:3622`：统一工具调用入口已有授权、策略、审批绑定和上下文检查，不需要新建第二套守卫管线。
+- `crates/mdn-agents-api/src/handlers/sessions.rs:236`：生产会话创建限制；消息和事件进入会话循环队列。
+- `crates/mdn-agents-api/src/handlers/workflows.rs:702`：创建运行，签发根授权，生成起始步骤。
+- `crates/mdn-agents-api/src/session_loop_runtime.rs:1118`：预算、模型调用、工具执行、等待审批和完成处理。
+- `crates/mdn-agents-api/src/workflow_step_execution.rs:182`：委托执行入口；同文件的适配器分支直接执行委托运行。
+- `crates/mdn-agents-api/src/context_packet_runtime.rs:3622`：统一工具调用入口已有授权、策略、审批绑定和上下文检查，不需要新建第二套守卫管线。
 
 ## 已证实的结构与待测量的影响
 
 | 观察 | 代码证据 | 对重构的含义 |
 | --- | --- | --- |
-| 生产内置 worker 与兼容 HTTP worker 都按会话任务、执行任务、工作流任务顺序逐个 await | `crates/mandoforge-api/src/worker_daemon.rs`；`crates/mandoforge-api/src/bin/mandoforge-worker.rs` | 存在单 worker 的队头等待结构；集群多 worker 可能缓解，需按实际配置复现后判断影响。 |
-| worker 已有 notify-wait，非成功通知后还 sleep | `crates/mandoforge-api/src/bin/mandoforge-worker.rs:239` | 先核对超时后是否额外等待；优先修已有等待逻辑，不新建调度服务。 |
-| 上下文构建读完整会话事件和当前租户执行队列，再筛选 | `crates/mandoforge-api/src/session_loop_runtime.rs:26`；`crates/mandoforge-api/src/execution_queue.rs:1895` | 可以评估按会话和事件窗口读取；必须保留历史目标与可信执行结果验证。 |
-| 工作流同步扫描运行列表，再查步骤 | `crates/mandoforge-api/src/workflow_step_execution.rs:1254` | 可改为沿现有会话关联定位，避免任务规模增大时扩大扫描。需先核实存储接口。 |
-| 同一次模型请求的两个事件均携带 context | `crates/mandoforge-api/src/session_loop_runtime.rs:525` | 有重复序列化和存储候选；只有查清事件消费者和兼容要求才能改，不直接删审计事件。 |
-| 会话、队列任务、工作流步骤各自有状态，步骤同步另做映射 | `crates/mandoforge-api/src/workflow_step_execution.rs:1148` | 队列一轮结束、步骤结束、业务任务完成必须明确区分；这里的默认 completed 分支需要用现有步骤契约核实，暂不定性为 bug。 |
-| ContextPacket 已经复用并受控刷新 | `crates/mandoforge-api/src/session_loop_runtime.rs:225` | 不要再建一套缓存；也不能声称每轮都会重新生成 ContextPacket。 |
+| 生产内置 worker 与兼容 HTTP worker 都按会话任务、执行任务、工作流任务顺序逐个 await | `crates/mdn-agents-api/src/worker_daemon.rs`；`crates/mdn-agents-api/src/bin/mdn-agents-worker.rs` | 存在单 worker 的队头等待结构；集群多 worker 可能缓解，需按实际配置复现后判断影响。 |
+| worker 已有 notify-wait，非成功通知后还 sleep | `crates/mdn-agents-api/src/bin/mdn-agents-worker.rs:239` | 先核对超时后是否额外等待；优先修已有等待逻辑，不新建调度服务。 |
+| 上下文构建读完整会话事件和当前租户执行队列，再筛选 | `crates/mdn-agents-api/src/session_loop_runtime.rs:26`；`crates/mdn-agents-api/src/execution_queue.rs:1895` | 可以评估按会话和事件窗口读取；必须保留历史目标与可信执行结果验证。 |
+| 工作流同步扫描运行列表，再查步骤 | `crates/mdn-agents-api/src/workflow_step_execution.rs:1254` | 可改为沿现有会话关联定位，避免任务规模增大时扩大扫描。需先核实存储接口。 |
+| 同一次模型请求的两个事件均携带 context | `crates/mdn-agents-api/src/session_loop_runtime.rs:525` | 有重复序列化和存储候选；只有查清事件消费者和兼容要求才能改，不直接删审计事件。 |
+| 会话、队列任务、工作流步骤各自有状态，步骤同步另做映射 | `crates/mdn-agents-api/src/workflow_step_execution.rs:1148` | 队列一轮结束、步骤结束、业务任务完成必须明确区分；这里的默认 completed 分支需要用现有步骤契约核实，暂不定性为 bug。 |
+| ContextPacket 已经复用并受控刷新 | `crates/mdn-agents-api/src/session_loop_runtime.rs:225` | 不要再建一套缓存；也不能声称每轮都会重新生成 ContextPacket。 |
 
 ## 建议的目标流程
 
@@ -84,7 +84,7 @@ status: implemented
 
 ### 3. 缩短已证实的等待和读取 → 同样任务更快
 
-预期文件：`worker_daemon.rs`、`worker_scheduler.rs`、`bin/mandoforge-worker.rs`、`session_loop_runtime.rs`、`store_events.rs`、`execution_queue.rs` 及对应工作流查询实现。
+预期文件：`worker_daemon.rs`、`worker_scheduler.rs`、`bin/mdn-agents-worker.rs`、`session_loop_runtime.rs`、`store_events.rs`、`execution_queue.rs` 及对应工作流查询实现。
 
 先修确认的重复等待，再替换热路径宽范围读取。若基线证实队头等待，再在现有 worker 内引入有界的跨会话并发与公平调度；同一会话/同一租约仍保持互斥。审批写入和有依赖的工具不得盲目并行。并发上线前必须证明取消、预算和重复领取仍正确。
 
@@ -120,7 +120,7 @@ status: implemented
 
 ## 实施记录（PR #36）
 
-- 部署核对纠正：`deploy/k8s/worker.yaml` 实际启动 `mandoforge-api`，设置 `MANDOFORGE_PROCESS_ROLE=worker`；独立 HTTP worker 是兼容入口。两者复用同一有界调度核心，生产执行继续直接调用受治理的内部接口。
+- 部署核对纠正：`deploy/k8s/worker.yaml` 实际启动 `mdn-agents-api`，设置 `MDN_AGENTS_PROCESS_ROLE=worker`；独立 HTTP worker 是兼容入口。两者复用同一有界调度核心，生产执行继续直接调用受治理的内部接口。
 - 已复现三个问题：短任务排在约 200ms 的长任务之后，要等到约 209ms；空闲轮次被误标成步骤完成；工具结果轮次丢失历史目标。
 - 状态收拢：显式步骤完成与会话关闭分开；共享会话在最后一步前保持可继续；轮次收尾顺序为结果/步骤/图推进后再 ACK 队列。已有完成记录用于中断恢复，不重新调用模型或工具。
 - 查询收拢：仅装载相关会话执行记录、当前上下文窗口与必要目标/刷新标记及完成凭据；步骤同步按精确会话关联，排除同一工作流内的其他子会话。
@@ -148,9 +148,9 @@ status: implemented
 
 | 检查 | 结果 |
 | --- | --- |
-| `CARGO_INCREMENTAL=0 cargo test -p mandoforge-api --all-targets -- --test-threads=1` | API 658、沙箱 14、worker 14 通过；23 项 Postgres 测试单独执行。 |
-| `MANDOFORGE_TEST_POSTGRES_URL=... CARGO_INCREMENTAL=0 cargo test -p mandoforge-api --bin mandoforge-api -- --ignored --test-threads=1` | 23 项通过，包括 native worker 并发、审批等待、租户/会话隔离及恢复。 |
-| `CARGO_INCREMENTAL=0 cargo clippy -p mandoforge-api --all-targets -- -D warnings` | 通过。 |
+| `CARGO_INCREMENTAL=0 cargo test -p mdn-agents-api --all-targets -- --test-threads=1` | API 658、沙箱 14、worker 14 通过；23 项 Postgres 测试单独执行。 |
+| `MDN_AGENTS_TEST_POSTGRES_URL=... CARGO_INCREMENTAL=0 cargo test -p mdn-agents-api --bin mdn-agents-api -- --ignored --test-threads=1` | 23 项通过，包括 native worker 并发、审批等待、租户/会话隔离及恢复。 |
+| `CARGO_INCREMENTAL=0 cargo clippy -p mdn-agents-api --all-targets -- -D warnings` | 通过。 |
 | `cargo fmt --all -- --check`；UI 对应格式检查 | 通过。 |
 | `cargo test --manifest-path web-ui/Cargo.toml` | 2 项通过。 |
 | `trunk build --dist <local QA directory>` | WASM 页面构建通过。 |
@@ -176,6 +176,6 @@ The five GitHub review findings on PR #36 were verified and corrected within the
 - Delegated graph steps use the existing shared-session completion rule; response state is read again after graph advancement.
 - HTTP worker discovery reads existing finalization details and recovers pending completion/failure and expired execution/cancellation leases, matching the native worker rules.
 
-Five regression tests cover these paths. `cargo test -p mandoforge-api --bins -- --test-threads=1` passed: API 662, sandbox 14, HTTP worker 15; 23 Postgres tests remain explicitly ignored in this local run. Formatting and diff checks passed. No schema, dependency, public API, deployment or business-action policy change was added.
+Five regression tests cover these paths. `cargo test -p mdn-agents-api --bins -- --test-threads=1` passed: API 662, sandbox 14, HTTP worker 15; 23 Postgres tests remain explicitly ignored in this local run. Formatting and diff checks passed. No schema, dependency, public API, deployment or business-action policy change was added.
 
 Local deep review of the correction diff checked completion ordering, terminal cleanup retry, sanitized error propagation, shared-session and child-session boundaries, lease expiry, finalization discovery, and the five regression tests. No unresolved blocking findings remained before committing. The PR body records the review verdict against the resulting exact head; GitHub protection and CI remain separate merge requirements.

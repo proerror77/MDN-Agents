@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/live-connector-production-semantics-gate}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/live-connector-production-semantics}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/live-connector-production-semantics-gate}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/live-connector-production-semantics}"
 STATIC_ONLY="${STATIC_ONLY:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 
@@ -97,7 +97,7 @@ static_contract_check() {
     || fail "enterprise completion contract must require Lark/Feishu MCP and native connector promotion"
   for connector_id in "${enterprise_connectors[@]}"; do
     local artifact_path="live-connector-production-semantics/$connector_id/summary.json"
-    grep -q "$artifact_path" crates/mandoforge-api/src/stage2_readiness.rs \
+    grep -q "$artifact_path" crates/mdn-agents-api/src/stage2_readiness.rs \
       || fail "Stage 2 readiness must require $connector_id production semantics evidence"
     grep -q "$artifact_path" scripts/stage2-completion-audit-gate.sh \
       || fail "Stage 2 completion audit must require $connector_id production semantics evidence"

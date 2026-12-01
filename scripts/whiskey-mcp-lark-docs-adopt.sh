@@ -3,7 +3,7 @@ set -euo pipefail
 
 REMOTE_HOST="${WHISKEY_REMOTE_HOST:-wishky-2-1}"
 REMOTE_ROOT="${WHISKEY_REMOTE_ROOT:-/opt/mandoforge-adoption}"
-SYNC_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mandoforge/remote-adoption/whiskey}"
+SYNC_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mdn-agents/remote-adoption/whiskey}"
 QUERY="${WHISKEY_MCP_LARK_DOCS_QUERY:-README}"
 APPLY=0
 REFRESH_PROMPT=0
@@ -60,11 +60,11 @@ resolve_running_image_identity() {
 
 resolve_env_image_tag() {
   local remote_env="$REMOTE_ROOT/whiskey.env"
-  ssh "$REMOTE_HOST" "set -euo pipefail; [[ -f '$remote_env' && ! -L '$remote_env' ]]; [[ \"\$(stat -c '%u' '$remote_env')\" == \"\$(id -u)\" ]]; chmod 0600 '$remote_env'; [[ \"\$(stat -c '%a' '$remote_env')\" == 600 ]]; sed -n 's/^MANDOFORGE_IMAGE_TAG=//p' '$remote_env' | tail -n 1" 2>/dev/null | tr -d '\r'
+  ssh "$REMOTE_HOST" "set -euo pipefail; [[ -f '$remote_env' && ! -L '$remote_env' ]]; [[ \"\$(stat -c '%u' '$remote_env')\" == \"\$(id -u)\" ]]; chmod 0600 '$remote_env'; [[ \"\$(stat -c '%a' '$remote_env')\" == 600 ]]; sed -n 's/^MDN_AGENTS_IMAGE_TAG=//p' '$remote_env' | tail -n 1" 2>/dev/null | tr -d '\r'
 }
 
 resolve_status_doc_image_tag() {
-  sed -n 's/^- Image: `ghcr\.io\/proerror77\/mandoforge\/mandoforge-api:\([^`]*\)`/\1/p' docs/whiskey-adoption-status.md | head -n 1
+  sed -n 's/^- Image: `ghcr\.io\/proerror77\/mdn-agents\/mdn-agents-api:\([^`]*\)`/\1/p' docs/whiskey-adoption-status.md | head -n 1
 }
 
 find_latest() {
@@ -108,8 +108,8 @@ if [[ "$APPLY" == "1" ]]; then
 
   require_cmd ssh
 
-  image_tag="${MANDOFORGE_IMAGE_TAG:-}"
-  git_sha="${MANDOFORGE_GIT_SHA:-}"
+  image_tag="${MDN_AGENTS_IMAGE_TAG:-}"
+  git_sha="${MDN_AGENTS_GIT_SHA:-}"
   if [[ -z "$image_tag" ]]; then
     running_identity="$(resolve_running_image_identity)"
     if [[ -n "$running_identity" ]]; then
@@ -124,21 +124,21 @@ if [[ "$APPLY" == "1" ]]; then
     image_tag="$(resolve_status_doc_image_tag)"
   fi
   if [[ -z "$image_tag" ]]; then
-    echo "Whiskey Lark docs adoption could not determine a deploy image tag; set MANDOFORGE_IMAGE_TAG explicitly" >&2
+    echo "Whiskey Lark docs adoption could not determine a deploy image tag; set MDN_AGENTS_IMAGE_TAG explicitly" >&2
     exit 1
   fi
   if [[ ! "$git_sha" =~ ^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$ ]]; then
-    echo "Whiskey Lark docs adoption requires the selected image's exact Git SHA; set MANDOFORGE_GIT_SHA explicitly" >&2
+    echo "Whiskey Lark docs adoption requires the selected image's exact Git SHA; set MDN_AGENTS_GIT_SHA explicitly" >&2
     exit 1
   fi
 
-  MANDOFORGE_IMAGE_TAG="$image_tag" \
-  MANDOFORGE_GIT_SHA="$git_sha" \
+  MDN_AGENTS_IMAGE_TAG="$image_tag" \
+  MDN_AGENTS_GIT_SHA="$git_sha" \
   WHISKEY_MCP_UPSTREAM_MODE=lark_docs_search \
   WHISKEY_WORKFLOW_PACK_MCP_QUERY="$QUERY" \
   scripts/whiskey-adoption-deploy.sh
 
-  MANDOFORGE_IMAGE_TAG="$image_tag" \
+  MDN_AGENTS_IMAGE_TAG="$image_tag" \
   WHISKEY_MCP_UPSTREAM_MODE=lark_docs_search \
   WHISKEY_WORKFLOW_PACK_MCP_QUERY="$QUERY" \
   RUN_STAGE2_PRODUCTION_VALIDATIONS=1 \

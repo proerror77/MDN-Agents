@@ -44,8 +44,8 @@ pub(crate) fn SemanticView(props: &SemanticProps) -> Html {
                     <span class="semantic-kicker">{ current_lang.text("Semantic & Memory Workbench", "语义与记忆工作台") }</span>
                     <h1>{ current_lang.text("Govern scoped semantic context, memory writebacks, and bounded prompt packets.", "治理受作用域约束的语义上下文、记忆写回与有界提示词上下文包。") }</h1>
                     <p>{ current_lang.text(
-                        "Domain ontologies live in external customer systems connected via governed MCP and Tool adapters. MandoForge maintains the lightweight semantic memory kernel and replayable Context Packets.",
-                        "领域本体归外部业务系统所有，通过受治理的 MCP 与 Tool 接入；MandoForge 维护轻量语义记忆内核与可回放上下文包。"
+                        "Domain ontologies live in external customer systems connected via governed MCP and Tool adapters. MDN Agents maintains the lightweight semantic memory kernel and replayable Context Packets.",
+                        "领域本体归外部业务系统所有，通过受治理的 MCP 与 Tool 接入；MDN Agents 维护轻量语义记忆内核与可回放上下文包。"
                     ) }</p>
                 </div>
                 <div class="semantic-hero-controls">

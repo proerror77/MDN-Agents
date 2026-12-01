@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DESKTOP_ROOT="${DESKTOP_ROOT:-crates/mandoforge-desktop}"
+DESKTOP_ROOT="${DESKTOP_ROOT:-crates/mdn-agents-desktop}"
 
 require_file() {
   if [[ ! -s "$1" ]]; then
@@ -44,13 +44,13 @@ for file in "${required_files[@]}"; do
   require_file "$file"
 done
 
-require_text "Cargo.toml" "crates/mandoforge-desktop"
+require_text "Cargo.toml" "crates/mdn-agents-desktop"
 require_text "$DESKTOP_ROOT/Cargo.toml" "tauri"
 require_text "$DESKTOP_ROOT/Cargo.toml" "tray-icon"
 require_text "$DESKTOP_ROOT/Cargo.toml" "tauri-plugin-autostart"
 require_text "$DESKTOP_ROOT/Cargo.toml" "tauri-plugin-notification"
 require_text "$DESKTOP_ROOT/Cargo.toml" "tauri-plugin-single-instance"
-require_text "$DESKTOP_ROOT/tauri.conf.json" "com.mandonothing.mandoforge"
+require_text "$DESKTOP_ROOT/tauri.conf.json" "com.mandonothing.mdn-agents"
 require_text "$DESKTOP_ROOT/tauri.conf.json" "http://127.0.0.1:8787"
 require_text "$DESKTOP_ROOT/tauri.conf.json" "frontendDist"
 require_text "$DESKTOP_ROOT/tauri.conf.json" "\"withGlobalTauri\": false"
@@ -87,11 +87,11 @@ for tray_item in \
   require_text "$DESKTOP_ROOT/src/tray.rs" "$tray_item"
 done
 
-require_text "$DESKTOP_ROOT/src/lib.rs" "MANDOFORGE_API_BASE_URL"
-require_text "$DESKTOP_ROOT/src/lib.rs" "MANDOFORGE_DESKTOP_EMBEDDED_API"
-require_text "$DESKTOP_ROOT/src/lib.rs" "MANDOFORGE_DESKTOP_API_COMMAND"
-require_text "$DESKTOP_ROOT/src/lib.rs" "MANDOFORGE_DESKTOP_HEALTH_NONCE"
-require_text "$DESKTOP_ROOT/src/lib.rs" "MANDOFORGE_DESKTOP_SMOKE_EXIT_AFTER_MS"
+require_text "$DESKTOP_ROOT/src/lib.rs" "MDN_AGENTS_API_BASE_URL"
+require_text "$DESKTOP_ROOT/src/lib.rs" "MDN_AGENTS_DESKTOP_EMBEDDED_API"
+require_text "$DESKTOP_ROOT/src/lib.rs" "MDN_AGENTS_DESKTOP_API_COMMAND"
+require_text "$DESKTOP_ROOT/src/lib.rs" "MDN_AGENTS_DESKTOP_HEALTH_NONCE"
+require_text "$DESKTOP_ROOT/src/lib.rs" "MDN_AGENTS_DESKTOP_SMOKE_EXIT_AFTER_MS"
 require_text "$DESKTOP_ROOT/src/lib.rs" "DesktopMode::ExistingApi"
 require_text "$DESKTOP_ROOT/src/lib.rs" "DesktopMode::EmbeddedLocalApi"
 require_text "$DESKTOP_ROOT/src/lib.rs" "embedded_api_enabled: matches!"
@@ -132,7 +132,7 @@ require_text "$DESKTOP_ROOT/src/commands.rs" "autostart_control_available: true"
 require_text "$DESKTOP_ROOT/src/commands.rs" "autostart_enabled(&app)"
 require_text "$DESKTOP_ROOT/src/commands.rs" "native_notifications_enabled: true"
 require_text "$DESKTOP_ROOT/src/commands.rs" "enterprise_completion_claimed: false"
-require_text "$DESKTOP_ROOT/src/commands.rs" "mandoforge.criticalNotificationsMuted"
+require_text "$DESKTOP_ROOT/src/commands.rs" "mdn-agents.criticalNotificationsMuted"
 require_text "web-ui/src/desktop_bridge.rs" "__TAURI_INTERNALS__"
 require_text "web-ui/src/desktop_bridge.rs" "JsFuture::from(promise).await"
 require_text "web-ui/src/notifications.rs" "forward_critical_notifications_to_desktop"
@@ -144,15 +144,15 @@ require_text "web-ui/src/notifications.rs" "session_storage"
 require_text "web-ui/src/notifications.rs" "visited >= 500"
 require_text "scripts/verify-desktop-runtime-smoke.sh" "START_API"
 require_text "scripts/verify-desktop-runtime-smoke.sh" "EMBEDDED_API"
-require_text "scripts/verify-desktop-runtime-smoke.sh" "cargo run -p mandoforge-desktop"
-require_text "scripts/verify-desktop-runtime-smoke.sh" "MANDOFORGE_DESKTOP_EMBEDDED_API=1"
+require_text "scripts/verify-desktop-runtime-smoke.sh" "cargo run -p mdn-agents-desktop"
+require_text "scripts/verify-desktop-runtime-smoke.sh" "MDN_AGENTS_DESKTOP_EMBEDDED_API=1"
 
-if grep -R -q "cargo run -p mandoforge-api" "$DESKTOP_ROOT/src"; then
+if grep -R -q "cargo run -p mdn-agents-api" "$DESKTOP_ROOT/src"; then
   echo "desktop shell contract failed: desktop MVP must not hard-code cargo-run API startup" >&2
   exit 1
 fi
 
-if grep -R -q "MANDOFORGE_DESKTOP_API_ARGS" "$DESKTOP_ROOT/src"; then
+if grep -R -q "MDN_AGENTS_DESKTOP_API_ARGS" "$DESKTOP_ROOT/src"; then
   echo "desktop shell contract failed: embedded API args must not be injected through whitespace-split env" >&2
   exit 1
 fi

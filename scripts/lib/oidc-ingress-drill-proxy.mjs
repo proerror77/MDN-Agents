@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Isolated local RS256 OIDC IdP + verifying identity ingress reverse proxy
- * for MandoForge production-like target deployment drills.
+ * for MDN Agents production-like target deployment drills.
  *
  * Security invariants:
  * - Generates an ephemeral 2048-bit RSA keypair strictly in memory (never writes private keys to disk).
@@ -9,9 +9,9 @@
  * - Accepts ONLY credential-free, path-free loopback upstream URLs (127.0.0.1 / [::1] / localhost).
  * - Cryptographically verifies Authorization: Bearer <RS256 JWT> (canonical base64url, alg, kid,
  *   signature, crit, iss, aud, iat, nbf, exp, sub, tenant_id).
- * - Strips all x-mandoforge-*, authorization, forwarding, and RFC 9110 hop-by-hop headers before
+ * - Strips all x-mdn-agents-*, authorization, forwarding, and RFC 9110 hop-by-hop headers before
  *   forwarding upstream.
- * - Injects ONLY verified x-mandoforge-subject and x-mandoforge-tenant-id (never x-mandoforge-roles).
+ * - Injects ONLY verified x-mdn-agents-subject and x-mdn-agents-tenant-id (never x-mdn-agents-roles).
  * - Writes minted drill tokens and readiness metadata atomically with mode 0600.
  */
 
@@ -64,7 +64,7 @@ function collectConnectionTokens(connectionHeader) {
 function isStrippedHeader(name, connectionTokens) {
   const lower = name.toLowerCase();
   return (
-    lower.startsWith("x-mandoforge-") ||
+    lower.startsWith("x-mdn-agents-") ||
     STRIPPED_EXACT_HEADERS.has(lower) ||
     connectionTokens.has(lower)
   );
@@ -234,7 +234,7 @@ function verifyRs256Jwt(token, publicKey, expectedKid, expectedIssuer, expectedA
 const args = parseArgs(process.argv.slice(2));
 const upstreamRaw = args["upstream-url"];
 const listenPort = Number(args["listen-port"] ?? "0");
-const audience = args.audience || "mandoforge-pilot-api";
+const audience = args.audience || "mdn-agents-pilot-api";
 const mintSpecFile = args["mint-spec-file"];
 const tokensFile = args["tokens-file"];
 const readyFile = args["ready-file"];
@@ -362,8 +362,8 @@ const server = http.createServer((req, res) => {
     }
     forwardHeaders[k] = v;
   }
-  forwardHeaders["x-mandoforge-subject"] = verification.subject;
-  forwardHeaders["x-mandoforge-tenant-id"] = verification.tenantId;
+  forwardHeaders["x-mdn-agents-subject"] = verification.subject;
+  forwardHeaders["x-mdn-agents-tenant-id"] = verification.tenantId;
 
   const proxyReq = http.request(
     {

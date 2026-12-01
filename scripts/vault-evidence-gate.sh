@@ -2,14 +2,14 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-vault-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/vault-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-vault-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/vault-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_SECRET_LIFECYCLE="${RUN_STAGE2_SECRET_LIFECYCLE:-1}"
-EXPECTED_KMS_BACKEND_ID="${MANDOFORGE_STAGE2_KMS_BACKEND_ID:-}"
-EXPECTED_KMS_KEY_ID="${MANDOFORGE_KMS_KEY_ID:-}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+EXPECTED_KMS_BACKEND_ID="${MDN_AGENTS_STAGE2_KMS_BACKEND_ID:-}"
+EXPECTED_KMS_KEY_ID="${MDN_AGENTS_KMS_KEY_ID:-}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=(
 )
@@ -17,8 +17,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -477,18 +477,18 @@ write_summary() {
     fi
     if [[ -n "$EXPECTED_KMS_BACKEND_ID" ]]; then
       if ! is_production_identity "$EXPECTED_KMS_BACKEND_ID"; then
-        echo "- configured MANDOFORGE_STAGE2_KMS_BACKEND_ID is pilot/mock/local: $EXPECTED_KMS_BACKEND_ID"
+        echo "- configured MDN_AGENTS_STAGE2_KMS_BACKEND_ID is pilot/mock/local: $EXPECTED_KMS_BACKEND_ID"
       fi
       if [[ "$rotation_backend_id" != "$EXPECTED_KMS_BACKEND_ID" ]]; then
-        echo "- KMS rotation backend_id does not match MANDOFORGE_STAGE2_KMS_BACKEND_ID"
+        echo "- KMS rotation backend_id does not match MDN_AGENTS_STAGE2_KMS_BACKEND_ID"
       fi
     fi
     if [[ -n "$EXPECTED_KMS_KEY_ID" ]]; then
       if ! is_production_identity "$EXPECTED_KMS_KEY_ID"; then
-        echo "- configured MANDOFORGE_KMS_KEY_ID is pilot/mock/local: $EXPECTED_KMS_KEY_ID"
+        echo "- configured MDN_AGENTS_KMS_KEY_ID is pilot/mock/local: $EXPECTED_KMS_KEY_ID"
       fi
       if [[ "$rotation_key_id" != "$EXPECTED_KMS_KEY_ID" ]]; then
-        echo "- KMS rotation key_id does not match MANDOFORGE_KMS_KEY_ID"
+        echo "- KMS rotation key_id does not match MDN_AGENTS_KMS_KEY_ID"
       fi
     fi
     if ! is_production_identity "$rotation_id"; then
@@ -537,10 +537,10 @@ write_summary() {
       echo "- KMS recovery backend_id or key_id is pilot/mock/local: backend_id=${recovery_backend_id:-<empty>} key_id=${recovery_key_id:-<empty>}"
     fi
     if [[ -n "$EXPECTED_KMS_BACKEND_ID" && "$recovery_backend_id" != "$EXPECTED_KMS_BACKEND_ID" ]]; then
-      echo "- KMS recovery backend_id does not match MANDOFORGE_STAGE2_KMS_BACKEND_ID"
+      echo "- KMS recovery backend_id does not match MDN_AGENTS_STAGE2_KMS_BACKEND_ID"
     fi
     if [[ -n "$EXPECTED_KMS_KEY_ID" && "$recovery_key_id" != "$EXPECTED_KMS_KEY_ID" ]]; then
-      echo "- KMS recovery key_id does not match MANDOFORGE_KMS_KEY_ID"
+      echo "- KMS recovery key_id does not match MDN_AGENTS_KMS_KEY_ID"
     fi
     if ! is_production_identity "$recovery_id"; then
       echo "- KMS recovery did not report a production recovery_id: ${recovery_id:-<empty>}"

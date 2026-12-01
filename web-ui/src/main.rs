@@ -296,7 +296,7 @@ fn App() -> Html {
         Callback::from(move |_| {
             let next_value = !*critical_notifications_muted;
             storage_set(
-                "mandoforge.criticalNotificationsMuted",
+                "mdn-agents.criticalNotificationsMuted",
                 if next_value { "1" } else { "0" },
             );
             critical_notifications_muted.set(next_value);
@@ -306,14 +306,14 @@ fn App() -> Html {
     let set_lang_en = {
         let ui_lang = ui_lang.clone();
         Callback::from(move |_| {
-            storage_set("mandoforge.uiLang", UiLang::En.id());
+            storage_set("mdn-agents.uiLang", UiLang::En.id());
             ui_lang.set(UiLang::En);
         })
     };
     let set_lang_zh = {
         let ui_lang = ui_lang.clone();
         Callback::from(move |_| {
-            storage_set("mandoforge.uiLang", UiLang::Zh.id());
+            storage_set("mdn-agents.uiLang", UiLang::Zh.id());
             ui_lang.set(UiLang::Zh);
         })
     };
@@ -432,7 +432,7 @@ fn App() -> Html {
                 <div class="rail-brand">
                     <span>{ "MF" }</span>
                     <div>
-                        <strong>{ "MandoForge Co-Work" }</strong>
+                        <strong>{ "MDN Agents Co-Work" }</strong>
                         <small>{ (*ui_lang).text("Agent OS Kernel", "Agent OS Kernel") }</small>
                     </div>
                 </div>
@@ -681,7 +681,7 @@ fn VisualCommandDeck(props: &VisualCommandDeckProps) -> Html {
                 <span>{ props.view.label(props.lang) }</span>
                 <strong>{ props.lang.text("Governed execution status", "治理执行状态") }</strong>
                 <small>{ props.lang.text(
-                    "Live workflow activity, active work, approvals, and gate pressure from the MandoForge control plane.",
+                    "Live workflow activity, active work, approvals, and gate pressure from the MDN Agents control plane.",
                     "展示工作流活动、活跃任务、审批和控制平面的闸门压力。"
                 ) }</small>
             </div>

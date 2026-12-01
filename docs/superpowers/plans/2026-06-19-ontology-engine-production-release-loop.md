@@ -13,10 +13,10 @@
 ## File Map
 
 - Create `db/migrations/0061_ontology_releases.sql`: durable Postgres table and indexes.
-- Modify `crates/mandoforge-api/src/main.rs`: API structs, route handlers, release gate logic, readiness integration, runtime render metadata, focused tests.
-- Modify `crates/mandoforge-api/src/store_backend.rs`: add `ontology_releases` memory map.
-- Modify `crates/mandoforge-api/src/store_rows.rs`: add `ontology_release_from_row`.
-- Create `crates/mandoforge-api/src/store_ontology_releases.rs`: list/get/create/update helpers for memory and Postgres.
+- Modify `crates/mdn-agents-api/src/main.rs`: API structs, route handlers, release gate logic, readiness integration, runtime render metadata, focused tests.
+- Modify `crates/mdn-agents-api/src/store_backend.rs`: add `ontology_releases` memory map.
+- Modify `crates/mdn-agents-api/src/store_rows.rs`: add `ontology_release_from_row`.
+- Create `crates/mdn-agents-api/src/store_ontology_releases.rs`: list/get/create/update helpers for memory and Postgres.
 - Modify `scripts/ontology-engine-readiness-gate.sh`: print release-backed readiness details.
 - Create `scripts/ontology-release-loop-gate.sh`: local API evidence gate for candidate, gate, promote, rollback, and readiness readback.
 - Modify `docs/ontology-builder-usage.md`: document operator commands for the release loop.
@@ -37,10 +37,10 @@
 
 **Files:**
 - Create: `db/migrations/0061_ontology_releases.sql`
-- Modify: `crates/mandoforge-api/src/main.rs`
-- Modify: `crates/mandoforge-api/src/store_backend.rs`
-- Modify: `crates/mandoforge-api/src/store_rows.rs`
-- Create: `crates/mandoforge-api/src/store_ontology_releases.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/store_backend.rs`
+- Modify: `crates/mdn-agents-api/src/store_rows.rs`
+- Create: `crates/mdn-agents-api/src/store_ontology_releases.rs`
 
 - [ ] **Step 1: Add the migration**
 
@@ -84,7 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_ontology_releases_source_run
 
 - [ ] **Step 2: Define `OntologyRelease`**
 
-In `crates/mandoforge-api/src/main.rs`, near the ontology onboarding structs, add a serde model with fields matching the migration:
+In `crates/mdn-agents-api/src/main.rs`, near the ontology onboarding structs, add a serde model with fields matching the migration:
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,7 +187,7 @@ mod store_ontology_releases;
 Run:
 
 ```bash
-cargo check --manifest-path crates/mandoforge-api/Cargo.toml
+cargo check --manifest-path crates/mdn-agents-api/Cargo.toml
 ```
 
 Expected: compile succeeds after all Task 1 changes are complete.
@@ -195,14 +195,14 @@ Expected: compile succeeds after all Task 1 changes are complete.
 - [ ] **Step 8: Commit**
 
 ```bash
-git add db/migrations/0061_ontology_releases.sql crates/mandoforge-api/src/main.rs crates/mandoforge-api/src/store_backend.rs crates/mandoforge-api/src/store_rows.rs crates/mandoforge-api/src/store_ontology_releases.rs
+git add db/migrations/0061_ontology_releases.sql crates/mdn-agents-api/src/main.rs crates/mdn-agents-api/src/store_backend.rs crates/mdn-agents-api/src/store_rows.rs crates/mdn-agents-api/src/store_ontology_releases.rs
 git commit -m "Add ontology release storage"
 ```
 
 ## Task 2: Create Release Candidate API
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 
 - [ ] **Step 1: Add release candidate tests**
 
@@ -212,7 +212,7 @@ Add two tests:
 #[tokio::test]
 async fn ontology_release_candidate_requires_materialized_proposals() {
     let app = test_app().await;
-    let headers = [("x-mandoforge-subject", "admin-1"), ("x-mandoforge-roles", "admin")];
+    let headers = [("x-mdn-agents-subject", "admin-1"), ("x-mdn-agents-roles", "admin")];
     let run: OntologyOnboardingRun = request_json(
         app.clone(),
         json_request_with_headers("POST", "/api/ontology/onboarding/demo-runs", json!({}), &headers),
@@ -306,15 +306,15 @@ Implement `create_ontology_release_candidate_with_actor`. It must:
 - [ ] **Step 5: Run tests and commit**
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_release_candidate -- --nocapture
-git add crates/mandoforge-api/src/main.rs
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_release_candidate -- --nocapture
+git add crates/mdn-agents-api/src/main.rs
 git commit -m "Add ontology release candidate API"
 ```
 
 ## Task 3: Add Gate, Promote, Rollback, Archive
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 
 - [ ] **Step 1: Add lifecycle tests**
 
@@ -409,15 +409,15 @@ Rollback must activate `rollback_target_release_id`, mark current release `rolle
 - [ ] **Step 6: Run tests and commit**
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_release -- --nocapture
-git add crates/mandoforge-api/src/main.rs
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_release -- --nocapture
+git add crates/mdn-agents-api/src/main.rs
 git commit -m "Add ontology release lifecycle"
 ```
 
 ## Task 4: Wire Runtime Ontology Release Pinning
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 
 - [ ] **Step 1: Add render test**
 
@@ -427,7 +427,7 @@ Add:
 #[tokio::test]
 async fn context_packet_render_includes_active_ontology_release() {
     let app = test_app().await;
-    let headers = [("x-mandoforge-subject", "admin-1"), ("x-mandoforge-roles", "admin")];
+    let headers = [("x-mdn-agents-subject", "admin-1"), ("x-mdn-agents-roles", "admin")];
     let state = app_state_from_test_app(&app);
     let release = ontology_release_candidate_for_test(&state, "commerce-vtest-render").await;
     gate_ontology_release_with_actor(&state, release.id, "test").await.expect("gate");
@@ -455,20 +455,20 @@ Patch `render_context_packet` so it calls an async wrapper that:
 - [ ] **Step 3: Verify provider filtering still holds**
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml workflow_step_run_endpoint_claims_and_executes_session_loop -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml workflow_step_run_endpoint_claims_and_executes_session_loop -- --nocapture
 ```
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/mandoforge-api/src/main.rs
+git add crates/mdn-agents-api/src/main.rs
 git commit -m "Pin ontology release in rendered context"
 ```
 
 ## Task 5: Update Readiness And Gates
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 - Modify: `scripts/ontology-engine-readiness-gate.sh`
 - Create: `scripts/ontology-release-loop-gate.sh`
 
@@ -503,7 +503,7 @@ async fn ontology_engine_readiness_uses_promoted_release_evidence() {
 
 - [ ] **Step 3: Add release loop script**
 
-Create executable `scripts/ontology-release-loop-gate.sh` that follows the auth pattern from `scripts/ontology-engine-readiness-gate.sh`, writes evidence under `.mandoforge/ontology-release-loop/`, and exercises:
+Create executable `scripts/ontology-release-loop-gate.sh` that follows the auth pattern from `scripts/ontology-engine-readiness-gate.sh`, writes evidence under `.mdn-agents/ontology-release-loop/`, and exercises:
 
 1. demo run creation
 2. proposal approvals
@@ -526,9 +526,9 @@ jq -r '.checks[]? | "- \(.id)=\(.status) evidence=\(.current_evidence_class)"' "
 - [ ] **Step 5: Run tests and commit**
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_engine_readiness -- --nocapture
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_release -- --nocapture
-git add crates/mandoforge-api/src/main.rs scripts/ontology-engine-readiness-gate.sh scripts/ontology-release-loop-gate.sh
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_engine_readiness -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_release -- --nocapture
+git add crates/mdn-agents-api/src/main.rs scripts/ontology-engine-readiness-gate.sh scripts/ontology-release-loop-gate.sh
 git commit -m "Report ontology release readiness"
 ```
 
@@ -550,9 +550,9 @@ Add a `## Release Loop` section after the materialization/tool-spec commands. In
 - [ ] **Step 2: Run full targeted verification**
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_release -- --nocapture
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding -- --nocapture
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml workflow_step_run_endpoint_claims_and_executes_session_loop -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_release -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml workflow_step_run_endpoint_claims_and_executes_session_loop -- --nocapture
 cargo check --manifest-path web-ui/Cargo.toml
 git diff --check
 ```

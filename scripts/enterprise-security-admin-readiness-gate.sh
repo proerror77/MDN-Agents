@@ -2,10 +2,10 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_ENTERPRISE_SECURITY_GATE_SUBJECT:-enterprise-security-admin-readiness-gate}"
-ROLES="${MANDOFORGE_ENTERPRISE_SECURITY_GATE_ROLES:-admin}"
-AUTH_TOKEN="${MANDOFORGE_ENTERPRISE_SECURITY_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/enterprise-security-admin}"
+SUBJECT="${MDN_AGENTS_ENTERPRISE_SECURITY_GATE_SUBJECT:-enterprise-security-admin-readiness-gate}"
+ROLES="${MDN_AGENTS_ENTERPRISE_SECURITY_GATE_ROLES:-admin}"
+AUTH_TOKEN="${MDN_AGENTS_ENTERPRISE_SECURITY_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/enterprise-security-admin}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 
 require_cmd() {
@@ -25,8 +25,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 

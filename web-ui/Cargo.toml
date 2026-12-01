@@ -1,5 +1,5 @@
 [package]
-name = "mandoforge-web-ui"
+name = "mdn-agents-web-ui"
 version = "0.1.0"
 edition = "2024"
 

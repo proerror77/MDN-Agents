@@ -1,16 +1,16 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: mandoforge-stage2-evidence-gate
+  name: mdn-agents-stage2-evidence-gate
   labels:
-    app.kubernetes.io/name: mandoforge
+    app.kubernetes.io/name: mdn-agents
     app.kubernetes.io/component: stage2-evidence-gate
 spec:
   backoffLimit: 0
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: mandoforge
+        app.kubernetes.io/name: mdn-agents
         app.kubernetes.io/component: stage2-evidence-gate
     spec:
       restartPolicy: Never
@@ -20,13 +20,13 @@ spec:
           type: RuntimeDefault
       containers:
         - name: stage2-evidence-gate
-          image: mandoforge-api:latest
+          image: mdn-agents-api:latest
           imagePullPolicy: IfNotPresent
           command:
             - /app/scripts/stage2-production-evidence-gate.sh
           env:
             - name: BASE_URL
-              value: http://mandoforge-api:8787
+              value: http://mdn-agents-api:8787
             - name: ALLOW_BLOCKED
               value: "1"
             - name: RUN_STAGE2_PRODUCTION_VALIDATIONS
@@ -51,21 +51,21 @@ spec:
               value: "0"
             - name: EVIDENCE_DIR
               value: /evidence
-            - name: MANDOFORGE_STAGE2_GATE_SUBJECT
+            - name: MDN_AGENTS_STAGE2_GATE_SUBJECT
               valueFrom:
                 secretKeyRef:
-                  name: mandoforge-secrets
-                  key: MANDOFORGE_SCHEDULER_SUBJECT
-            - name: MANDOFORGE_STAGE2_GATE_ROLES
+                  name: mdn-agents-secrets
+                  key: MDN_AGENTS_SCHEDULER_SUBJECT
+            - name: MDN_AGENTS_STAGE2_GATE_ROLES
               valueFrom:
                 secretKeyRef:
-                  name: mandoforge-secrets
-                  key: MANDOFORGE_SCHEDULER_ROLES
-            - name: MANDOFORGE_DEV_ADMIN_TOKEN
+                  name: mdn-agents-secrets
+                  key: MDN_AGENTS_SCHEDULER_ROLES
+            - name: MDN_AGENTS_DEV_ADMIN_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: mandoforge-secrets
-                  key: MANDOFORGE_DEV_ADMIN_TOKEN
+                  name: mdn-agents-secrets
+                  key: MDN_AGENTS_DEV_ADMIN_TOKEN
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
