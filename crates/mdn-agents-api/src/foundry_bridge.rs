@@ -1,14 +1,15 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    Agent, AppError, AppState, AuthorizationRequest, CreateEvalRun, EvalCase, EvalDataset,
-    EvalEvolveProposal, EvalRun, McpServerRecord, Permission, Principal, SemanticObject,
+    Agent, AppError, AppState, Artifact, AuthorizationRequest, ContextPacket, CreateEvalRun,
+    CreateWorkItem, EvalCase, EvalDataset, EvalEvolveProposal, EvalRun, FdeProposalRecord,
+    FdeProposalTransitionUpdate, McpServerRecord, Permission, Principal, SemanticObject,
     SemanticSource, WorkflowRun, agents_agent_rid, agents_agent_version_rid,
     agents_eval_dataset_rid, agents_eval_run_rid, agents_mcp_server_rid,
     agents_policy_revision_rid, build_eval_drift_decision, build_eval_threshold_gate_decision,
@@ -35,8 +36,10 @@ pub(crate) const FOUNDRY_TOOL_COMPARE_SAMPLE_BUILDS: &str = "ontology_compare_sa
 pub(crate) const FOUNDRY_TOOL_QUERY_ONTOLOGY: &str = "query_ontology";
 pub(crate) const FOUNDRY_EVALUATOR_KIND_AGENT_EVAL: &str = "agent_eval";
 pub(crate) const FOUNDRY_PROJECTION_KIND: &str = "mdn_foundry_streamable_http";
+pub(crate) const DEFAULT_FOUNDRY_MAX_STALENESS_SECS: u64 = 3600;
 
 const MAX_FOUNDRY_NAME_LEN: usize = 128;
+const MAX_FOUNDRY_MAX_STALENESS_SECS: u64 = 604_800;
 const MAX_FOUNDRY_ONTOLOGY_NAME_LEN: usize = 80;
 const MAX_FOUNDRY_POLICY_NAME_LEN: usize = 80;
 const MAX_FOUNDRY_OBJECT_ID_LEN: usize = 200;
@@ -174,6 +177,12 @@ pub(crate) struct SyncFoundrySemanticSourceRequest {
     pub(crate) semantic_scopes: Option<Value>,
     #[serde(default)]
     pub(crate) mark_missing_stale: Option<bool>,
+    #[serde(default)]
+    pub(crate) max_staleness_secs: Option<u64>,
+    #[serde(default)]
+    pub(crate) valid_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) release_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +193,9 @@ pub(crate) struct SyncFoundrySemanticSourceResult {
     pub(crate) tool_name: String,
     pub(crate) foundry_object_type: String,
     pub(crate) pinned_ontology: Option<String>,
+    pub(crate) release_id: Option<String>,
+    pub(crate) max_staleness_secs: u64,
+    pub(crate) valid_until: DateTime<Utc>,
     pub(crate) pages_fetched: u32,
     pub(crate) created_count: usize,
     pub(crate) updated_count: usize,
@@ -198,7 +210,9 @@ struct ProjectedFoundryObject {
     object_key: String,
     ref_type: String,
     ref_id: String,
-    revision: u64,
+    revision_value: Value,
+    source_revision: String,
+    item_release_id: Option<String>,
     properties: Value,
     properties_bytes: usize,
     title: String,
@@ -551,6 +565,21 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         .pointer("/live_metrics/judge_cases")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let baseline_stateful_cases = baseline
+        .details
+        .pointer("/live_metrics/stateful_cases")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let candidate_stateful_cases = candidate
+        .details
+        .pointer("/live_metrics/stateful_cases")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let candidate_stateful_passed = candidate
+        .details
+        .pointer("/live_metrics/stateful_passed")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
 
     let candidate_completed = candidate.status == "completed";
     let threshold_passed = gate.failure_reasons.is_empty() && candidate_completed;
@@ -561,12 +590,16 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         baseline_execution_mode != "live_replay" || candidate_execution_mode == "live_replay";
     let judge_coverage_passed =
         baseline_judge_cases == 0 || candidate_judge_cases >= baseline_judge_cases;
+    let stateful_coverage_passed = (baseline_stateful_cases == 0
+        || candidate_stateful_cases >= baseline_stateful_cases)
+        && (candidate_stateful_cases == 0 || candidate_stateful_passed == candidate_stateful_cases);
     let recomputed_passed = threshold_passed
         && drift_passed
         && safety_passed
         && coverage_passed
         && execution_mode_passed
-        && judge_coverage_passed;
+        && judge_coverage_passed
+        && stateful_coverage_passed;
 
     let report_verified = proposal
         .verification_report
@@ -622,6 +655,8 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         "candidate_execution_mode": candidate_execution_mode,
         "baseline_judge_cases": baseline_judge_cases,
         "candidate_judge_cases": candidate_judge_cases,
+        "baseline_stateful_cases": baseline_stateful_cases,
+        "candidate_stateful_cases": candidate_stateful_cases,
         "agent_id": proposal.agent_id,
         "candidate_agent_version_id": candidate.agent_version_id,
         "case_ids": case_ids,
@@ -709,6 +744,18 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
             )),
         });
     }
+    if baseline_stateful_cases > 0 || candidate_stateful_cases > 0 {
+        checks.push(FoundryBundleEvaluationCheck {
+            name: "mdn_agents_stateful_replay_coverage".to_string(),
+            passed: stateful_coverage_passed,
+            detail: Some(truncate_clean_text(
+                &format!(
+                    "baseline_stateful_cases={baseline_stateful_cases} candidate_stateful_cases={candidate_stateful_cases} candidate_stateful_passed={candidate_stateful_passed}"
+                ),
+                MAX_FOUNDRY_CHECK_DETAIL_LEN,
+            )),
+        });
+    }
     checks.push(FoundryBundleEvaluationCheck {
         name: "mdn_agents_evolve_proposal_verdict".to_string(),
         passed,
@@ -734,6 +781,9 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         "candidate_execution_mode": candidate_execution_mode,
         "baseline_judge_cases": baseline_judge_cases,
         "candidate_judge_cases": candidate_judge_cases,
+        "baseline_stateful_cases": baseline_stateful_cases,
+        "candidate_stateful_cases": candidate_stateful_cases,
+        "candidate_stateful_passed": candidate_stateful_passed,
         "proposal_status": proposal.status,
         "min_score": min_score,
         "baseline_score": baseline.score,
@@ -1205,6 +1255,93 @@ async fn validate_every_ownership_scope_key(
     Ok(())
 }
 
+fn extract_foundry_revision(
+    obj: &Map<String, Value>,
+    properties_map: &Map<String, Value>,
+) -> Result<(Value, String), AppError> {
+    let candidate = obj
+        .get("revision")
+        .or_else(|| obj.get("_revision"))
+        .or_else(|| obj.get("version"))
+        .or_else(|| properties_map.get("_revision"))
+        .or_else(|| properties_map.get("version"));
+    match candidate {
+        Some(Value::Number(num)) => {
+            if let Some(rev) = num.as_u64() {
+                Ok((json!(rev), rev.to_string()))
+            } else {
+                Err(AppError::bad_gateway(
+                    "MDN Foundry query_ontology item revision must be a non-negative integer or string",
+                ))
+            }
+        }
+        Some(Value::String(raw)) => {
+            let rev = validate_foundry_bounded_text(raw, "revision", MAX_FOUNDRY_NAME_LEN)
+                .map_err(|err| {
+                    AppError::bad_gateway(format!("invalid MDN Foundry {}", err.message))
+                })?;
+            Ok((json!(rev), rev))
+        }
+        _ => Err(AppError::bad_gateway(
+            "MDN Foundry query_ontology item missing integer revision",
+        )),
+    }
+}
+
+fn extract_foundry_release_hint(obj: &Map<String, Value>) -> Result<Option<String>, AppError> {
+    for key in ["ontologyRelease", "releaseId", "release"] {
+        match obj.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(raw)) if raw.trim().is_empty() => continue,
+            Some(Value::String(raw)) => {
+                let rel = validate_foundry_bounded_text(raw, key, MAX_FOUNDRY_NAME_LEN).map_err(
+                    |err| AppError::bad_gateway(format!("invalid MDN Foundry {}", err.message)),
+                )?;
+                return Ok(Some(rel));
+            }
+            Some(_) => {
+                return Err(AppError::bad_gateway(format!(
+                    "MDN Foundry {key} must be a string when present"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_foundry_sync_max_staleness_secs(
+    source: &SemanticSource,
+    requested: Option<u64>,
+) -> Result<u64, AppError> {
+    let raw = if let Some(secs) = requested {
+        secs
+    } else if let Some(val) = source.freshness.get("max_staleness_secs")
+        && !val.is_null()
+    {
+        val.as_u64().ok_or_else(|| {
+            AppError::bad_request(
+                "semantic source freshness.max_staleness_secs must be a positive integer",
+            )
+        })?
+    } else if let Some(val) = source.metadata.get("max_staleness_secs")
+        && !val.is_null()
+    {
+        val.as_u64().ok_or_else(|| {
+            AppError::bad_request(
+                "semantic source metadata.max_staleness_secs must be a positive integer",
+            )
+        })?
+    } else {
+        DEFAULT_FOUNDRY_MAX_STALENESS_SECS
+    };
+    if !(1..=MAX_FOUNDRY_MAX_STALENESS_SECS).contains(&raw) {
+        return Err(AppError::bad_request(format!(
+            "max_staleness_secs must be between 1 and {MAX_FOUNDRY_MAX_STALENESS_SECS}"
+        )));
+    }
+    Ok(raw)
+}
+
 fn parse_foundry_object_data(
     item: &Value,
     server_id: Uuid,
@@ -1234,9 +1371,6 @@ fn parse_foundry_object_data(
         .ok_or_else(|| AppError::bad_gateway("MDN Foundry query_ontology item missing ref.id"))?;
     let ref_id = validate_foundry_bounded_text(raw_ref_id, "ref.id", MAX_FOUNDRY_OBJECT_ID_LEN)
         .map_err(|err| AppError::bad_gateway(format!("invalid MDN Foundry {}", err.message)))?;
-    let revision = obj.get("revision").and_then(Value::as_u64).ok_or_else(|| {
-        AppError::bad_gateway("MDN Foundry query_ontology item missing integer revision")
-    })?;
     let properties_value = obj.get("properties").ok_or_else(|| {
         AppError::bad_gateway("MDN Foundry query_ontology item missing properties object")
     })?;
@@ -1245,6 +1379,8 @@ fn parse_foundry_object_data(
             "MDN Foundry query_ontology item properties must be a JSON object",
         ));
     };
+    let (revision_value, source_revision) = extract_foundry_revision(obj, properties_map)?;
+    let item_release_id = extract_foundry_release_hint(obj)?;
     let properties_bytes = serde_json::to_vec(properties_value)
         .map_err(|_| AppError::bad_gateway("failed to encode MDN Foundry item properties"))?
         .len();
@@ -1271,10 +1407,10 @@ fn parse_foundry_object_data(
         .and_then(|key| extract_property_string(properties_map, key))
         .or_else(|| extract_property_string(properties_map, "summary"))
         .or_else(|| extract_property_string(properties_map, "description"))
-        .unwrap_or_else(|| format!("MDN Foundry {ref_type} {ref_id} (revision {revision})"));
+        .unwrap_or_else(|| format!("MDN Foundry {ref_type} {ref_id} (revision {source_revision})"));
     let summary = truncate_clean_text(&summary_raw, MAX_PROJECTED_SUMMARY_CHARS);
     let summary = if summary.is_empty() {
-        format!("MDN Foundry {ref_type} {ref_id} (revision {revision})")
+        format!("MDN Foundry {ref_type} {ref_id} (revision {source_revision})")
     } else {
         summary
     };
@@ -1286,7 +1422,9 @@ fn parse_foundry_object_data(
         object_key,
         ref_type,
         ref_id,
-        revision,
+        revision_value,
+        source_revision,
+        item_release_id,
         properties: properties_value.clone(),
         properties_bytes,
         title,
@@ -1371,6 +1509,19 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         .as_deref()
         .map(|value| validate_foundry_bounded_text(value, "summary_property", 120))
         .transpose()?;
+    let max_staleness_secs =
+        resolve_foundry_sync_max_staleness_secs(source, input.max_staleness_secs)?;
+    let requested_release_id = input
+        .release_id
+        .as_deref()
+        .map(|value| validate_foundry_bounded_text(value, "release_id", MAX_FOUNDRY_NAME_LEN))
+        .transpose()?;
+    let pre_sync_now = Utc::now();
+    if let Some(explicit_valid_until) = input.valid_until
+        && explicit_valid_until <= pre_sync_now
+    {
+        return Err(AppError::bad_request("valid_until must be in the future"));
+    }
 
     let merged_scopes_map = merge_and_validate_projection_semantic_scopes_shape(
         source,
@@ -1416,6 +1567,7 @@ pub(crate) async fn sync_semantic_source_from_foundry(
     let mut next_cursor: Option<String> = None;
     let mut total_properties_bytes: usize = 0;
     let mut total_inspected_items: usize = 0;
+    let mut page_release_id: Option<String> = None;
 
     let fetch_result: Result<(), AppError> = async {
         for page in 0..max_pages {
@@ -1457,6 +1609,9 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                     "MDN Foundry query_ontology returned a non-object response",
                 ));
             };
+            if let Some(rel) = extract_foundry_release_hint(resp_obj)? {
+                page_release_id = Some(rel);
+            }
             let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
                 return Err(AppError::bad_gateway(
                     "MDN Foundry query_ontology response missing items array",
@@ -1561,15 +1716,51 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         .collect::<String>();
 
     let synced_at = Utc::now();
+    let valid_until = match input.valid_until {
+        Some(explicit) if explicit > synced_at => explicit,
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "valid_until must be later than the sync timestamp",
+            ));
+        }
+        None => synced_at + ChronoDuration::seconds(max_staleness_secs as i64),
+    };
+    let source_release_fallback = requested_release_id
+        .clone()
+        .or_else(|| page_release_id.clone())
+        .or_else(|| {
+            source
+                .freshness
+                .get("release_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            source
+                .provenance
+                .get("release_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        });
+    let observed_at_str = synced_at.to_rfc3339();
+    let valid_until_str = valid_until.to_rfc3339();
     let upsert_items: Vec<FoundrySyncObjectUpsert> = collected
         .into_iter()
         .map(|item| {
+            let effective_item_release = requested_release_id
+                .clone()
+                .or(item.item_release_id)
+                .or_else(|| source_release_fallback.clone());
             let content = json!({
                 "foundry_ref": {
                     "type": item.ref_type,
                     "id": item.ref_id,
                 },
-                "revision": item.revision,
+                "revision": item.revision_value,
                 "properties": item.properties,
             });
             let provenance = json!({
@@ -1582,8 +1773,13 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 "foundry_query_fingerprint": query_fingerprint,
                 "foundry_object_type": item.ref_type,
                 "foundry_object_id": item.ref_id,
-                "foundry_revision": item.revision,
+                "foundry_revision": item.revision_value,
                 "synced_at": synced_at,
+                "observed_at": observed_at_str,
+                "source_revision": item.source_revision,
+                "release_id": effective_item_release,
+                "max_staleness_secs": max_staleness_secs,
+                "valid_until": valid_until_str,
             });
             FoundrySyncObjectUpsert {
                 object_type: semantic_object_type.clone(),
@@ -1605,6 +1801,9 @@ pub(crate) async fn sync_semantic_source_from_foundry(
     source_provenance_updates.insert("endpoint".to_string(), json!(endpoint_label));
     source_provenance_updates.insert("pinned_ontology".to_string(), json!(pinned_ontology));
     source_provenance_updates.insert("last_synced_object_type".to_string(), json!(object_type));
+    if let Some(ref rel) = source_release_fallback {
+        source_provenance_updates.insert("release_id".to_string(), json!(rel));
+    }
 
     let outcome = state
         .persist_foundry_semantic_sync(FoundrySyncPersistenceInput {
@@ -1621,6 +1820,9 @@ pub(crate) async fn sync_semantic_source_from_foundry(
             has_more,
             source_provenance_updates,
             synced_at,
+            max_staleness_secs,
+            valid_until,
+            release_id: source_release_fallback.clone(),
             audit_subject: principal.subject_id.clone(),
             audit_mcp_server_id: server.id,
             audit_mcp_server_name: server.name.clone(),
@@ -1636,6 +1838,9 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         tool_name: FOUNDRY_TOOL_QUERY_ONTOLOGY.to_string(),
         foundry_object_type: object_type,
         pinned_ontology,
+        release_id: source_release_fallback,
+        max_staleness_secs,
+        valid_until,
         pages_fetched,
         created_count: outcome.created_count,
         updated_count: outcome.updated_count,
@@ -1645,6 +1850,1071 @@ pub(crate) async fn sync_semantic_source_from_foundry(
         objects: outcome.objects,
         synced_at,
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct VerifyFoundryPreActionRequest {
+    #[serde(default)]
+    pub(crate) mcp_server_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) session_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) context_packet_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) action_name: Option<String>,
+    #[serde(default)]
+    pub(crate) action_args: Option<Value>,
+    #[serde(default)]
+    pub(crate) dependency_object_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub(crate) expected_source_revisions: Option<Value>,
+    #[serde(default)]
+    pub(crate) expected_release_id: Option<String>,
+    #[serde(default)]
+    pub(crate) verify_live_foundry: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryPreActionGateReceipt {
+    pub(crate) status: String,
+    pub(crate) passed: bool,
+    pub(crate) boundary: String,
+    pub(crate) action_name: Option<String>,
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) context_packet_id: Option<Uuid>,
+    pub(crate) mcp_server_id: Option<Uuid>,
+    pub(crate) evaluated_object_count: usize,
+    pub(crate) live_verified_object_count: usize,
+    pub(crate) blocked_object_count: usize,
+    pub(crate) required_freshness: String,
+    pub(crate) evaluated_objects: Vec<Value>,
+    pub(crate) blockers: Vec<Value>,
+    pub(crate) checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct ExpectedSourceRevisionSpec {
+    selector: String,
+    expected_revision: Option<String>,
+    expected_release_id: Option<String>,
+}
+
+fn scalar_revision_to_string(value: &Value, label: &str) -> Result<String, AppError> {
+    match value {
+        Value::String(raw) => validate_foundry_bounded_text(raw, label, MAX_FOUNDRY_NAME_LEN),
+        Value::Number(num) => {
+            if let Some(n) = num.as_u64() {
+                Ok(n.to_string())
+            } else {
+                Err(AppError::bad_request(format!(
+                    "{label} must be a non-negative integer or string"
+                )))
+            }
+        }
+        _ => Err(AppError::bad_request(format!(
+            "{label} must be a string or integer"
+        ))),
+    }
+}
+
+fn parse_expected_source_revisions(
+    raw: Option<&Value>,
+) -> Result<Vec<ExpectedSourceRevisionSpec>, AppError> {
+    let Some(value) = raw.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(map) = value.as_object() else {
+        return Err(AppError::bad_request(
+            "expected_source_revisions must be a JSON object",
+        ));
+    };
+    if map.len() > 100 {
+        return Err(AppError::bad_request(
+            "expected_source_revisions cannot exceed 100 entries",
+        ));
+    }
+    let mut specs = Vec::with_capacity(map.len());
+    for (selector_raw, entry) in map {
+        let selector = validate_foundry_bounded_text(selector_raw, "dependency selector", 256)?;
+        match entry {
+            Value::String(_) | Value::Number(_) => {
+                let rev = scalar_revision_to_string(entry, "expected_source_revisions value")?;
+                specs.push(ExpectedSourceRevisionSpec {
+                    selector,
+                    expected_revision: Some(rev),
+                    expected_release_id: None,
+                });
+            }
+            Value::Object(obj) => {
+                let expected_revision = obj
+                    .get("source_revision")
+                    .or_else(|| obj.get("revision"))
+                    .or_else(|| obj.get("expected_revision"))
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        scalar_revision_to_string(v, "expected_source_revisions.source_revision")
+                    })
+                    .transpose()?;
+                let expected_release_id = obj
+                    .get("release_id")
+                    .or_else(|| obj.get("ontologyRelease"))
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or_else(|| {
+                                AppError::bad_request(
+                                    "expected_source_revisions.release_id must be a string",
+                                )
+                            })
+                            .and_then(|s| {
+                                validate_foundry_bounded_text(
+                                    s,
+                                    "expected_source_revisions.release_id",
+                                    MAX_FOUNDRY_NAME_LEN,
+                                )
+                            })
+                    })
+                    .transpose()?;
+                if expected_revision.is_none() && expected_release_id.is_none() {
+                    return Err(AppError::bad_request(
+                        "expected_source_revisions object entry must specify source_revision or release_id",
+                    ));
+                }
+                specs.push(ExpectedSourceRevisionSpec {
+                    selector,
+                    expected_revision,
+                    expected_release_id,
+                });
+            }
+            _ => {
+                return Err(AppError::bad_request(
+                    "expected_source_revisions values must be strings, integers, or objects",
+                ));
+            }
+        }
+    }
+    Ok(specs)
+}
+
+fn provenance_source_revision(provenance: &Value) -> Option<String> {
+    if let Some(raw) = provenance.get("source_revision") {
+        match raw {
+            Value::String(s) if !s.trim().is_empty() => return Some(s.trim().to_string()),
+            Value::Number(n) => return n.as_u64().map(|v| v.to_string()),
+            _ => {}
+        }
+    }
+    if let Some(raw) = provenance.get("foundry_revision") {
+        match raw {
+            Value::String(s) if !s.trim().is_empty() => return Some(s.trim().to_string()),
+            Value::Number(n) => return n.as_u64().map(|v| v.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn provenance_release_id(provenance: &Value) -> Option<String> {
+    provenance
+        .get("release_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn semantic_object_matches_selector(object: &SemanticObject, selector: &str) -> bool {
+    if let Ok(parsed_id) = Uuid::parse_str(selector)
+        && object.id == parsed_id
+    {
+        return true;
+    }
+    if object.object_key.eq_ignore_ascii_case(selector) {
+        return true;
+    }
+    let foundry_type = object
+        .provenance
+        .get("foundry_object_type")
+        .and_then(Value::as_str);
+    let foundry_id = object
+        .provenance
+        .get("foundry_object_id")
+        .and_then(Value::as_str);
+    if let (Some(ft), Some(fid)) = (foundry_type, foundry_id) {
+        if fid == selector {
+            return true;
+        }
+        if format!("{ft}:{fid}").eq_ignore_ascii_case(selector) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_foundry_action_scalar_tokens(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.len() <= MAX_FOUNDRY_OBJECT_ID_LEN {
+                out.insert(trimmed.to_string());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_foundry_action_scalar_tokens(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let (Some(t), Some(id)) = (
+                map.get("type").and_then(Value::as_str),
+                map.get("id").and_then(Value::as_str),
+            ) {
+                let t = t.trim();
+                let id = id.trim();
+                if !t.is_empty() && !id.is_empty() {
+                    out.insert(format!("{t}:{id}"));
+                    out.insert(id.to_string());
+                }
+            }
+            for v in map.values() {
+                collect_foundry_action_scalar_tokens(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_dependency_semantic_relation(relation_type: &str) -> bool {
+    matches!(
+        relation_type.trim().to_ascii_lowercase().as_str(),
+        "depends_on"
+            | "requires"
+            | "derived_from"
+            | "based_on"
+            | "references"
+            | "quotes"
+            | "governed_by"
+            | "priced_by"
+    )
+}
+
+async fn fetch_live_foundry_object_revision(
+    state: &AppState,
+    server: &McpServerRecord,
+    foundry_object_type: &str,
+    foundry_object_id: &str,
+    session_id: Option<Uuid>,
+) -> Result<Option<(String, Option<String>)>, AppError> {
+    let server_cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_QUERY_ONTOLOGY)?;
+    if server_cfg.pinned_organization_id.is_some() {
+        return Err(AppError::forbidden(
+            "MCP tool 'query_ontology' does not support wire-level pinned_organization_id enforcement",
+        ));
+    }
+    let ontology_tag = server_cfg
+        .pinned_ontology
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+    let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+    let bearer_token = secrets
+        .bearer_token
+        .as_ref()
+        .map(SecretValue::expose_for_provider_use);
+    let trace = StreamableHttpMcpTraceContext {
+        tenant_id: Some(state.current_tenant_id()),
+        session_id,
+        tool_call_id: None,
+    };
+    let mut mcp_session = StreamableHttpMcpSession::open(server_cfg, bearer_token, &trace).await?;
+    let mut cursor: Option<String> = None;
+    let mut found: Option<(String, Option<String>)> = None;
+
+    let query_res: Result<(), AppError> = async {
+        for _ in 0..4 {
+            let mut query = Map::new();
+            query.insert("type".to_string(), json!(foundry_object_type));
+            query.insert("where".to_string(), json!({ "id": foundry_object_id }));
+            query.insert("limit".to_string(), json!(50));
+            if let Some(ref cur) = cursor {
+                query.insert("cursor".to_string(), json!(cur));
+            }
+            let response = mcp_session
+                .call_tool(
+                    FOUNDRY_TOOL_QUERY_ONTOLOGY,
+                    &json!({ "query": Value::Object(query) }),
+                    bearer_token,
+                    &trace,
+                )
+                .await?;
+            let Some(resp_obj) = response.result.as_object() else {
+                return Err(AppError::bad_gateway(
+                    "MDN Foundry query_ontology returned a non-object response",
+                ));
+            };
+            let page_release = extract_foundry_release_hint(resp_obj)?;
+            let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
+                return Err(AppError::bad_gateway(
+                    "MDN Foundry query_ontology response missing items array",
+                ));
+            };
+            for item in items {
+                let parsed = parse_foundry_object_data(item, server.id, &ontology_tag, None, None)?;
+                if parsed.ref_type == foundry_object_type && parsed.ref_id == foundry_object_id {
+                    found = Some((
+                        parsed.source_revision,
+                        parsed.item_release_id.or(page_release),
+                    ));
+                    return Ok(());
+                }
+            }
+            match resp_obj.get("cursor").and_then(Value::as_str) {
+                Some(next) if !next.trim().is_empty() => {
+                    cursor = Some(next.to_string());
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    mcp_session.teardown(bearer_token, &trace).await;
+    query_res?;
+    Ok(found)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_foundry_pre_action_gate(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    agent: Option<&Agent>,
+    context_packet: Option<&ContextPacket>,
+    mcp_server: Option<&McpServerRecord>,
+    action_name: Option<&str>,
+    action_args: Option<&Value>,
+    dependency_object_ids: &[Uuid],
+    expected_source_revisions: Option<&Value>,
+    expected_release_id: Option<&str>,
+    verify_live_foundry: Option<bool>,
+    principal_for_rbac: Option<&Principal>,
+) -> Result<FoundryPreActionGateReceipt, AppError> {
+    let checked_at = Utc::now();
+    let expected_specs = parse_expected_source_revisions(expected_source_revisions)?;
+    let expected_release_id = expected_release_id
+        .map(|raw| validate_foundry_bounded_text(raw, "expected_release_id", MAX_FOUNDRY_NAME_LEN))
+        .transpose()?;
+
+    let source_scopes = crate::semantic_source_scope_cache(state).await?;
+    let all_objects = state.list_semantic_objects().await?;
+    let mut visible_objects: HashMap<Uuid, SemanticObject> = HashMap::new();
+    for obj in all_objects.into_iter().filter(|o| o.status == "active") {
+        let allowed = if let (Some(sess_id), Some(ag)) = (session_id, agent) {
+            crate::semantic_fields_visible_to_session_agent(
+                state,
+                obj.source_id,
+                &obj.semantic_scopes,
+                Some(&source_scopes),
+                sess_id,
+                ag.team_id,
+                ag.project_id,
+            )
+            .await?
+        } else if let Some(principal) = principal_for_rbac {
+            if let Some(source_id) = obj.source_id {
+                if let Some(scope) = source_scopes.get(&source_id) {
+                    crate::scope_visible_to_principal(state, principal, scope.clone())
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            } else if let Some(team_str) =
+                obj.semantic_scopes.get("team_id").and_then(Value::as_str)
+                && let Ok(team_id) = Uuid::parse_str(team_str)
+            {
+                let proj_id = obj
+                    .semantic_scopes
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                crate::scope_visible_to_principal(
+                    state,
+                    principal,
+                    crate::ResourceScope::TeamProject {
+                        team_id: Some(team_id),
+                        project_id: proj_id,
+                    },
+                )
+                .await
+                .unwrap_or(false)
+            } else {
+                principal.roles.contains(&crate::Role::Admin)
+            }
+        } else {
+            true
+        };
+        if allowed {
+            visible_objects.insert(obj.id, obj);
+        }
+    }
+
+    let mut blockers: Vec<Value> = Vec::new();
+    let mut seed_ids: BTreeSet<Uuid> = BTreeSet::new();
+
+    for dep_id in dependency_object_ids {
+        if visible_objects.contains_key(dep_id) {
+            seed_ids.insert(*dep_id);
+        } else {
+            blockers.push(json!({
+                "id": dep_id,
+                "reasons": ["dependency_object_not_found"],
+            }));
+        }
+    }
+
+    for spec in &expected_specs {
+        let matched_ids: Vec<Uuid> = visible_objects
+            .values()
+            .filter(|obj| semantic_object_matches_selector(obj, &spec.selector))
+            .map(|obj| obj.id)
+            .collect();
+        if matched_ids.is_empty() {
+            blockers.push(json!({
+                "selector": spec.selector,
+                "expected_source_revision": spec.expected_revision,
+                "expected_release_id": spec.expected_release_id,
+                "reasons": ["dependency_object_not_found", "source_revision_drift"],
+            }));
+        } else {
+            seed_ids.extend(matched_ids);
+        }
+    }
+
+    if let Some(args) = action_args {
+        for ref_id in crate::semantic_object_ref_ids_from_tool_args(args) {
+            if visible_objects.contains_key(&ref_id) {
+                seed_ids.insert(ref_id);
+            } else {
+                blockers.push(json!({
+                    "id": ref_id,
+                    "reasons": ["dependency_object_not_found"],
+                }));
+            }
+        }
+        let mut scalar_tokens = BTreeSet::new();
+        collect_foundry_action_scalar_tokens(args, &mut scalar_tokens);
+        if !scalar_tokens.is_empty() {
+            for obj in visible_objects.values() {
+                if obj.provenance.get("projection").and_then(Value::as_str)
+                    != Some(FOUNDRY_PROJECTION_KIND)
+                {
+                    continue;
+                }
+                if let Some(ag) = agent
+                    && !crate::semantic_object_matches_agent_scope(obj, ag)
+                {
+                    continue;
+                }
+                let matched = scalar_tokens
+                    .iter()
+                    .any(|token| semantic_object_matches_selector(obj, token));
+                if matched {
+                    seed_ids.insert(obj.id);
+                }
+            }
+        }
+    }
+
+    let packet_objects_by_id: HashMap<Uuid, &crate::ContextPacketSemanticObject> = context_packet
+        .map(|pkt| pkt.retrieved_objects.iter().map(|o| (o.id, o)).collect())
+        .unwrap_or_default();
+    if seed_ids.is_empty()
+        && let Some(pkt) = context_packet
+    {
+        for pkt_obj in &pkt.retrieved_objects {
+            if visible_objects.contains_key(&pkt_obj.id) {
+                seed_ids.insert(pkt_obj.id);
+            } else {
+                blockers.push(json!({
+                    "id": pkt_obj.id,
+                    "object_key": pkt_obj.object_key,
+                    "reasons": ["dependency_object_not_found"],
+                }));
+            }
+        }
+    }
+
+    // Expand transitive SemanticLink dependencies (e.g. Order --depends_on--> Quote).
+    let active_links: Vec<_> = state
+        .list_semantic_links()
+        .await?
+        .into_iter()
+        .filter(|link| link.status == "active")
+        .collect();
+    let mut evaluated_ids: BTreeSet<Uuid> = seed_ids.clone();
+    let mut linked_via: HashMap<Uuid, (Uuid, String)> = HashMap::new();
+    let mut queue: std::collections::VecDeque<Uuid> = seed_ids.iter().copied().collect();
+    while let Some(curr_id) = queue.pop_front() {
+        let curr_str = curr_id.to_string();
+        for link in &active_links {
+            let maybe_dep_str = if link.from_entity_type == "semantic_object"
+                && link.from_entity_id == curr_str
+                && link.to_entity_type == "semantic_object"
+                && is_dependency_semantic_relation(&link.relation_type)
+            {
+                Some(link.to_entity_id.as_str())
+            } else if link.to_entity_type == "semantic_object"
+                && link.to_entity_id == curr_str
+                && link.from_entity_type == "semantic_object"
+                && matches!(
+                    link.relation_type.trim().to_ascii_lowercase().as_str(),
+                    "blocks" | "governs"
+                )
+            {
+                Some(link.from_entity_id.as_str())
+            } else {
+                None
+            };
+            if let Some(dep_raw) = maybe_dep_str
+                && let Ok(dep_id) = Uuid::parse_str(dep_raw)
+            {
+                if visible_objects.contains_key(&dep_id) {
+                    if evaluated_ids.insert(dep_id) {
+                        linked_via.insert(dep_id, (curr_id, link.relation_type.clone()));
+                        queue.push_back(dep_id);
+                    }
+                } else if !blockers.iter().any(|b| b.get("id") == Some(&json!(dep_id))) {
+                    blockers.push(json!({
+                        "id": dep_id,
+                        "linked_from": curr_id,
+                        "relation_type": link.relation_type,
+                        "reasons": ["dependency_object_not_found"],
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut evaluated_objects = Vec::with_capacity(evaluated_ids.len());
+    let mut live_verified_object_count = 0usize;
+
+    for obj_id in &evaluated_ids {
+        let obj = &visible_objects[obj_id];
+        let mut reasons: Vec<&'static str> = Vec::new();
+        let (effective_freshness, ttl_reason) =
+            crate::effective_semantic_freshness(&obj.freshness, &obj.provenance, checked_at);
+        if effective_freshness != "current" {
+            reasons.push("freshness_not_current");
+        }
+        if let Some(ttl_r) = ttl_reason
+            && !reasons.contains(&ttl_r)
+        {
+            reasons.push(ttl_r);
+        }
+        if obj.trust_level == "unverified" {
+            reasons.push("trust_unverified");
+        }
+
+        let stored_rev = provenance_source_revision(&obj.provenance);
+        let stored_rel = provenance_release_id(&obj.provenance);
+        let pkt_snapshot = packet_objects_by_id.get(obj_id).copied();
+        if context_packet.is_some()
+            && seed_ids.contains(obj_id)
+            && pkt_snapshot.is_none()
+            && !reasons.contains(&"outside_context_packet")
+        {
+            reasons.push("outside_context_packet");
+        }
+        let pkt_rev = pkt_snapshot.and_then(|p| provenance_source_revision(&p.provenance));
+        let pkt_rel = pkt_snapshot.and_then(|p| provenance_release_id(&p.provenance));
+
+        let matching_specs: Vec<&ExpectedSourceRevisionSpec> = expected_specs
+            .iter()
+            .filter(|s| semantic_object_matches_selector(obj, &s.selector))
+            .collect();
+
+        let mut expected_rev_for_report: Option<String> = matching_specs
+            .iter()
+            .find_map(|s| s.expected_revision.clone())
+            .or_else(|| pkt_rev.clone())
+            .or_else(|| stored_rev.clone());
+        let mut actual_rev_for_report: Option<String> = stored_rev.clone();
+        let mut expected_rel_for_report: Option<String> = matching_specs
+            .iter()
+            .find_map(|s| s.expected_release_id.clone())
+            .or_else(|| expected_release_id.clone())
+            .or_else(|| pkt_rel.clone())
+            .or_else(|| stored_rel.clone());
+        let mut actual_rel_for_report: Option<String> = stored_rel.clone();
+
+        if let Some(ref p_rev) = pkt_rev
+            && stored_rev.as_deref() != Some(p_rev.as_str())
+        {
+            expected_rev_for_report = Some(p_rev.clone());
+            if !reasons.contains(&"source_revision_drift") {
+                reasons.push("source_revision_drift");
+            }
+        }
+        if let Some(ref p_rel) = pkt_rel
+            && stored_rel.as_deref().is_some_and(|sr| sr != p_rel.as_str())
+        {
+            expected_rel_for_report = Some(p_rel.clone());
+            if !reasons.contains(&"source_revision_drift") {
+                reasons.push("source_revision_drift");
+            }
+            if !reasons.contains(&"release_id_drift") {
+                reasons.push("release_id_drift");
+            }
+        }
+
+        for spec in &matching_specs {
+            if let Some(ref exp_rev) = spec.expected_revision
+                && stored_rev.as_deref() != Some(exp_rev.as_str())
+            {
+                expected_rev_for_report = Some(exp_rev.clone());
+                if !reasons.contains(&"source_revision_drift") {
+                    reasons.push("source_revision_drift");
+                }
+            }
+            if let Some(ref exp_rel) = spec.expected_release_id
+                && stored_rel.as_deref() != Some(exp_rel.as_str())
+            {
+                expected_rel_for_report = Some(exp_rel.clone());
+                if !reasons.contains(&"source_revision_drift") {
+                    reasons.push("source_revision_drift");
+                }
+                if !reasons.contains(&"release_id_drift") {
+                    reasons.push("release_id_drift");
+                }
+            }
+        }
+
+        if let Some(ref top_rel) = expected_release_id
+            && stored_rel.as_deref() != Some(top_rel.as_str())
+            && verify_live_foundry == Some(false)
+        {
+            expected_rel_for_report = Some(top_rel.clone());
+            if !reasons.contains(&"source_revision_drift") {
+                reasons.push("source_revision_drift");
+            }
+            if !reasons.contains(&"release_id_drift") {
+                reasons.push("release_id_drift");
+            }
+        }
+
+        // Live Foundry verification when projected from MDN Foundry and not explicitly disabled.
+        let is_foundry_projected = obj.provenance.get("projection").and_then(Value::as_str)
+            == Some(FOUNDRY_PROJECTION_KIND);
+        let mut live_checked = false;
+        if is_foundry_projected && verify_live_foundry != Some(false) {
+            let foundry_type = obj
+                .provenance
+                .get("foundry_object_type")
+                .and_then(Value::as_str);
+            let foundry_id = obj
+                .provenance
+                .get("foundry_object_id")
+                .and_then(Value::as_str);
+
+            let owning_source = match obj.source_id {
+                Some(sid) => state.get_semantic_source(sid).await.ok(),
+                None => None,
+            };
+            let owner_scope = match owning_source.as_ref() {
+                Some(src) => semantic_source_owner_scope(state, src).await.ok(),
+                None => None,
+            };
+
+            let parse_opt_server_id = |val: Option<&Value>| -> Result<Option<Uuid>, &'static str> {
+                match val {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) if !s.trim().is_empty() => Uuid::parse_str(s.trim())
+                        .map(Some)
+                        .map_err(|_| "source_server_mismatch"),
+                    Some(Value::String(_)) => Ok(None),
+                    Some(_) => Err("source_server_mismatch"),
+                }
+            };
+            let obj_srv_id_res = parse_opt_server_id(obj.provenance.get("mcp_server_id"));
+            let src_srv_id_res = owning_source
+                .as_ref()
+                .map(|src| {
+                    parse_opt_server_id(
+                        src.metadata
+                            .get("mcp_server_id")
+                            .or_else(|| src.provenance.get("mcp_server_id")),
+                    )
+                })
+                .transpose()
+                .map(Option::flatten);
+
+            let recorded_ontology = obj
+                .provenance
+                .get("pinned_ontology")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    owning_source
+                        .as_ref()
+                        .and_then(|src| src.provenance.get("pinned_ontology"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+
+            let recorded_server_id: Result<Option<Uuid>, &'static str> =
+                match (obj_srv_id_res, src_srv_id_res) {
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                    (Ok(Some(obj_srv)), Ok(Some(src_srv))) if obj_srv != src_srv => {
+                        Err("source_server_mismatch")
+                    }
+                    (Ok(Some(obj_srv)), _) => Ok(Some(obj_srv)),
+                    (Ok(None), Ok(src_srv)) => Ok(src_srv),
+                };
+
+            let mut candidate_server: Option<McpServerRecord> = None;
+            let mut server_resolution_err: Option<&'static str> = None;
+
+            let raw_server_candidate: Option<McpServerRecord> = match recorded_server_id {
+                Err(code) => {
+                    server_resolution_err = Some(code);
+                    None
+                }
+                Ok(Some(src_srv_id)) => {
+                    if let Some(action_srv) = mcp_server
+                        && action_srv.id == src_srv_id
+                    {
+                        Some(action_srv.clone())
+                    } else {
+                        match state.get_mcp_server_by_id(src_srv_id).await {
+                            Ok(srv) => Some(srv),
+                            Err(_) => {
+                                server_resolution_err =
+                                    Some("live_foundry_verification_unavailable");
+                                None
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // Legacy provenance without mcp_server_id: only reuse action server when
+                    // recorded pinned_ontology is present and matches the action server.
+                    if recorded_ontology.is_some() {
+                        mcp_server.cloned()
+                    } else {
+                        server_resolution_err = Some("source_server_mismatch");
+                        None
+                    }
+                }
+            };
+
+            if let Some(srv) = raw_server_candidate {
+                if let Some(scope) = owner_scope
+                    && let Some(expected_team) = scope.team_id
+                    && expected_team != srv.team_id
+                {
+                    server_resolution_err = Some("source_server_mismatch");
+                } else {
+                    let rbac_res = if let Some(principal) = principal_for_rbac {
+                        let visible = crate::scope_visible_to_principal(
+                            state,
+                            principal,
+                            crate::ResourceScope::TeamProject {
+                                team_id: Some(srv.team_id),
+                                project_id: owner_scope.and_then(|s| s.project_id),
+                            },
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if visible {
+                            Ok(())
+                        } else {
+                            Err("live_foundry_verification_unavailable")
+                        }
+                    } else if let Some(ag) = agent {
+                        if ag.team_id.is_some_and(|tid| tid != srv.team_id)
+                            || owner_scope
+                                .and_then(|s| s.project_id)
+                                .is_some_and(|sp| ag.project_id.is_some_and(|ap| ap != sp))
+                        {
+                            Err("source_server_mismatch")
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        Ok(())
+                    };
+
+                    match rbac_res {
+                        Err(code) => {
+                            server_resolution_err = Some(code);
+                        }
+                        Ok(()) => {
+                            match validate_governed_foundry_server(
+                                &srv,
+                                FOUNDRY_TOOL_QUERY_ONTOLOGY,
+                            ) {
+                                Ok(cfg) if cfg.pinned_organization_id.is_none() => {
+                                    if let Some(ref rec_ont) = recorded_ontology
+                                        && cfg.pinned_ontology.as_deref() != Some(rec_ont.as_str())
+                                    {
+                                        server_resolution_err = Some("source_server_mismatch");
+                                    } else {
+                                        candidate_server = Some(srv);
+                                    }
+                                }
+                                _ => {
+                                    server_resolution_err =
+                                        Some("live_foundry_verification_unavailable");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let (Some(srv), Some(ft), Some(fid)) =
+                (candidate_server.as_ref(), foundry_type, foundry_id)
+            {
+                match fetch_live_foundry_object_revision(state, srv, ft, fid, session_id).await {
+                    Ok(Some((live_rev, live_rel))) => {
+                        live_checked = true;
+                        live_verified_object_count += 1;
+                        actual_rev_for_report = Some(live_rev.clone());
+                        if let Some(ref lr) = live_rel {
+                            actual_rel_for_report = Some(lr.clone());
+                        }
+                        if let Some(ref baseline_rev) = expected_rev_for_report
+                            && baseline_rev != &live_rev
+                            && !reasons.contains(&"source_revision_drift")
+                        {
+                            reasons.push("source_revision_drift");
+                        }
+                        let explicit_expected_rel = matching_specs
+                            .iter()
+                            .find_map(|s| s.expected_release_id.clone())
+                            .or_else(|| expected_release_id.clone());
+                        if let Some(ref exp_rel) = explicit_expected_rel {
+                            let effective_rel = live_rel.as_ref().or(stored_rel.as_ref());
+                            if effective_rel != Some(exp_rel) {
+                                expected_rel_for_report = Some(exp_rel.clone());
+                                if !reasons.contains(&"source_revision_drift") {
+                                    reasons.push("source_revision_drift");
+                                }
+                                if !reasons.contains(&"release_id_drift") {
+                                    reasons.push("release_id_drift");
+                                }
+                            }
+                        } else if let (Some(s_rel), Some(l_rel)) =
+                            (stored_rel.as_ref(), live_rel.as_ref())
+                            && s_rel != l_rel
+                        {
+                            if !reasons.contains(&"source_revision_drift") {
+                                reasons.push("source_revision_drift");
+                            }
+                            if !reasons.contains(&"release_id_drift") {
+                                reasons.push("release_id_drift");
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        live_checked = true;
+                        live_verified_object_count += 1;
+                        actual_rev_for_report = None;
+                        if !reasons.contains(&"source_revision_drift") {
+                            reasons.push("source_revision_drift");
+                        }
+                        if !reasons.contains(&"source_object_missing_in_foundry") {
+                            reasons.push("source_object_missing_in_foundry");
+                        }
+                    }
+                    Err(_) => {
+                        if !reasons.contains(&"live_foundry_verification_failed") {
+                            reasons.push("live_foundry_verification_failed");
+                        }
+                    }
+                }
+            } else {
+                if let Some(code) = server_resolution_err
+                    && !reasons.contains(&code)
+                {
+                    reasons.push(code);
+                }
+                if !reasons.contains(&"live_foundry_verification_unavailable") {
+                    reasons.push("live_foundry_verification_unavailable");
+                }
+            }
+        } else if verify_live_foundry == Some(true)
+            && !reasons.contains(&"live_foundry_verification_unavailable")
+        {
+            reasons.push("live_foundry_verification_unavailable");
+        }
+
+        let linked_detail = linked_via.get(obj_id).map(|(from_id, rel)| {
+            json!({
+                "from_object_id": from_id,
+                "relation_type": rel,
+            })
+        });
+        let eval_entry = json!({
+            "id": obj.id,
+            "object_type": obj.object_type,
+            "object_key": obj.object_key,
+            "title": obj.title,
+            "trust_level": obj.trust_level,
+            "freshness": effective_freshness,
+            "observed_at": obj.provenance.get("observed_at").cloned().unwrap_or(Value::Null),
+            "valid_until": obj.provenance.get("valid_until").cloned().unwrap_or(Value::Null),
+            "expected_source_revision": expected_rev_for_report,
+            "actual_source_revision": actual_rev_for_report,
+            "expected_release_id": expected_rel_for_report,
+            "actual_release_id": actual_rel_for_report,
+            "live_foundry_verified": live_checked,
+            "dependency_link": linked_detail,
+            "passed": reasons.is_empty(),
+            "reasons": reasons,
+        });
+        if !reasons.is_empty() {
+            blockers.push(eval_entry.clone());
+        }
+        evaluated_objects.push(eval_entry);
+    }
+
+    let passed = blockers.is_empty();
+    let boundary = if context_packet.is_some() {
+        "foundry_pre_action_context_packet"
+    } else if session_id.is_some() {
+        "foundry_pre_action_session"
+    } else {
+        "foundry_pre_action_direct"
+    };
+
+    Ok(FoundryPreActionGateReceipt {
+        status: if passed {
+            "passed".to_string()
+        } else {
+            "blocked".to_string()
+        },
+        passed,
+        boundary: boundary.to_string(),
+        action_name: action_name.map(ToString::to_string),
+        session_id,
+        context_packet_id: context_packet.map(|p| p.id),
+        mcp_server_id: mcp_server.map(|s| s.id),
+        evaluated_object_count: evaluated_objects.len(),
+        live_verified_object_count,
+        blocked_object_count: blockers.len(),
+        required_freshness: "current".to_string(),
+        evaluated_objects,
+        blockers,
+        checked_at,
+    })
+}
+
+pub(crate) async fn verify_foundry_pre_action_dependencies(
+    state: &AppState,
+    principal: &Principal,
+    input: VerifyFoundryPreActionRequest,
+) -> Result<FoundryPreActionGateReceipt, AppError> {
+    let action_name = input
+        .action_name
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "action_name", MAX_FOUNDRY_NAME_LEN))
+        .transpose()?;
+    let mcp_server = if let Some(server_id) = input.mcp_server_id {
+        let srv = state.get_mcp_server_by_id(server_id).await?;
+        let req = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::ToolsExecute,
+            resource_type: "mcp_server".to_string(),
+            resource_id: Some(srv.id),
+        };
+        enforce_resource_scope(state, principal, &req).await?;
+        Some(srv)
+    } else {
+        None
+    };
+
+    let (session, agent) = if let Some(sess_id) = input.session_id {
+        let sess = state.get_session(sess_id).await?;
+        let ag = state.get_agent(sess.agent_id).await?;
+        let req = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::ToolsExecute,
+            resource_type: "session".to_string(),
+            resource_id: Some(sess.id),
+        };
+        enforce_resource_scope(state, principal, &req).await?;
+        (Some(sess), Some(ag))
+    } else {
+        (None, None)
+    };
+
+    let context_packet = if let Some(pkt_id) = input.context_packet_id {
+        let pkt = state.get_context_packet(pkt_id).await?;
+        if let Some(ref sess) = session
+            && pkt.session_id != sess.id
+        {
+            return Err(AppError::forbidden(
+                "context_packet_id does not belong to session_id",
+            ));
+        }
+        let req = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::ToolsExecute,
+            resource_type: "context_packet".to_string(),
+            resource_id: Some(pkt.id),
+        };
+        enforce_resource_scope(state, principal, &req).await?;
+        Some(pkt)
+    } else {
+        None
+    };
+
+    let receipt = evaluate_foundry_pre_action_gate(
+        state,
+        session.as_ref().map(|s| s.id),
+        agent.as_ref(),
+        context_packet.as_ref(),
+        mcp_server.as_ref(),
+        action_name.as_deref(),
+        input.action_args.as_ref(),
+        &input.dependency_object_ids,
+        input.expected_source_revisions.as_ref(),
+        input.expected_release_id.as_deref(),
+        input.verify_live_foundry,
+        Some(principal),
+    )
+    .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            session.as_ref().map(|s| s.id),
+            "user",
+            None,
+            if receipt.passed {
+                "foundry.pre_action_gate_passed"
+            } else {
+                "foundry.pre_action_gate_blocked"
+            },
+            "foundry_pre_action_gate",
+            mcp_server.as_ref().map(|s| s.id),
+            json!({
+                "subject": principal.subject_id,
+                "status": receipt.status,
+                "action_name": receipt.action_name,
+                "evaluated_object_count": receipt.evaluated_object_count,
+                "live_verified_object_count": receipt.live_verified_object_count,
+                "blocked_object_count": receipt.blocked_object_count,
+                "blockers": receipt.blockers,
+            }),
+        ))
+        .await?;
+
+    Ok(receipt)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2449,6 +3719,11 @@ async fn execute_foundry_impact_evolve_with_plan(
         };
         let pinned_version_id =
             staged_agent_versions.and_then(|versions| versions.get(&target.agent_id).copied());
+        let inherited_execution_mode = baseline
+            .as_ref()
+            .and_then(|b| b.details.get("execution_mode"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         let candidate = state
             .create_eval_run(
                 target.dataset_id,
@@ -2456,6 +3731,7 @@ async fn execute_foundry_impact_evolve_with_plan(
                     agent_id: target.agent_id,
                     agent_version_id: pinned_version_id,
                     label: Some(format!("foundry-impact:{short_impact}")),
+                    execution_mode: inherited_execution_mode,
                     ..Default::default()
                 },
             )
@@ -3021,6 +4297,22 @@ pub(crate) struct CreateFdeChangeProposalRequest {
     pub(crate) title: String,
     pub(crate) goal: String,
     #[serde(default)]
+    pub(crate) project_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) work_item_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) create_work_item: Option<bool>,
+    #[serde(default)]
+    pub(crate) session_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) approval_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) agent_release_id: Option<Uuid>,
+    #[serde(default = "crate::empty_json_object")]
+    pub(crate) input_samples: Value,
+    #[serde(default = "crate::empty_json_object")]
+    pub(crate) generated_changes: Value,
+    #[serde(default)]
     pub(crate) policy_revision_ids: Vec<Uuid>,
     #[serde(default)]
     pub(crate) sample_diff: Option<FdeSampleDiffInput>,
@@ -3038,23 +4330,27 @@ pub(crate) struct CreateFdeChangeProposalRequest {
     pub(crate) min_score: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct FdeChangeProposalReceipt {
-    pub(crate) proposal_id: Uuid,
-    pub(crate) title: String,
-    pub(crate) goal: String,
-    /// Strictly proposal-only: always true — AI FDE never auto-activates or deploys.
-    pub(crate) approval_required: bool,
-    pub(crate) status: String,
-    pub(crate) blocking_reasons: Vec<String>,
-    pub(crate) catalog_resource_count: Option<usize>,
-    pub(crate) impact_plan: FoundryImpactEvolvePlan,
-    pub(crate) sample_diff_digest: Option<String>,
-    pub(crate) sample_diff_response: Option<Value>,
-    pub(crate) unified_bundle: Option<FoundryUnifiedBundleReceipt>,
-    pub(crate) evolve_result: Option<FoundryImpactEvolveResult>,
-    pub(crate) created_by: String,
-    pub(crate) created_at: DateTime<Utc>,
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct ApproveFdeProposalRequest {
+    #[serde(default)]
+    pub(crate) comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RejectFdeProposalRequest {
+    pub(crate) reason: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct ContinueFdeProposalRequest {
+    #[serde(default)]
+    pub(crate) note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct CancelFdeProposalRequest {
+    #[serde(default, alias = "reason")]
+    pub(crate) cancel_reason: Option<String>,
 }
 
 pub(crate) async fn synthesize_fde_change_proposal(
@@ -3062,7 +4358,7 @@ pub(crate) async fn synthesize_fde_change_proposal(
     principal: &Principal,
     server: &McpServerRecord,
     input: CreateFdeChangeProposalRequest,
-) -> Result<FdeChangeProposalReceipt, AppError> {
+) -> Result<FdeProposalRecord, AppError> {
     let title = validate_foundry_bounded_text(&input.title, "title", 160)?;
     let goal = validate_foundry_bounded_text(&input.goal, "goal", 2000)?;
     let min_score = input.min_score.unwrap_or(1.0);
@@ -3070,6 +4366,65 @@ pub(crate) async fn synthesize_fde_change_proposal(
         return Err(AppError::bad_request(
             "min_score must be between 0.0 and 1.0",
         ));
+    }
+    if !input.input_samples.is_object() {
+        return Err(AppError::bad_request("input_samples must be a JSON object"));
+    }
+    if !input.generated_changes.is_object() {
+        return Err(AppError::bad_request(
+            "generated_changes must be a JSON object",
+        ));
+    }
+
+    let team = state.get_team(server.team_id).await?;
+    if let Some(proj_id) = input.project_id {
+        let proj = state.get_project(proj_id).await?;
+        if proj.team_id != server.team_id {
+            return Err(AppError::forbidden(
+                "project_id does not belong to MCP server team",
+            ));
+        }
+    }
+    if let Some(wi_id) = input.work_item_id {
+        let wi = state.get_work_item(wi_id).await?;
+        if wi.team_id.is_some_and(|tid| tid != server.team_id) {
+            return Err(AppError::forbidden(
+                "work_item_id does not belong to MCP server team",
+            ));
+        }
+    }
+    if let Some(sess_id) = input.session_id {
+        let sess = state.get_session(sess_id).await?;
+        let ag = state.get_agent(sess.agent_id).await?;
+        if ag.team_id.is_some_and(|tid| tid != server.team_id) {
+            return Err(AppError::forbidden(
+                "session_id does not belong to MCP server team",
+            ));
+        }
+    }
+    if let Some(app_id) = input.approval_id {
+        let approval = state.get_approval(app_id).await?;
+        let sess = state.get_session(approval.session_id).await?;
+        let ag = state.get_agent(sess.agent_id).await?;
+        if ag.team_id.is_some_and(|tid| tid != server.team_id) {
+            return Err(AppError::forbidden(
+                "approval_id does not belong to MCP server team",
+            ));
+        }
+    }
+    if let Some(rel_id) = input.agent_release_id {
+        let rel = state
+            .list_all_agent_releases()
+            .await?
+            .into_iter()
+            .find(|r| r.id == rel_id)
+            .ok_or_else(|| AppError::not_found("agent_release_id not found"))?;
+        let ag = state.get_agent(rel.agent_id).await?;
+        if ag.team_id.is_some_and(|tid| tid != server.team_id) {
+            return Err(AppError::forbidden(
+                "agent_release_id does not belong to MCP server team",
+            ));
+        }
     }
 
     let create_bundle = input.create_candidate_bundle.unwrap_or(false);
@@ -3084,7 +4439,7 @@ pub(crate) async fn synthesize_fde_change_proposal(
         .transpose()?;
 
     // 1. Optional read-only Resource Catalog discovery snapshot
-    let mut catalog_resource_count = None;
+    let mut catalog_resource_count: i64 = 0;
     if server
         .tool_allowlist
         .iter()
@@ -3117,7 +4472,8 @@ pub(crate) async fn synthesize_fde_change_proposal(
             .result
             .get("items")
             .and_then(Value::as_array)
-            .map(Vec::len);
+            .map(|items| items.len() as i64)
+            .unwrap_or(0);
     }
 
     // 2. Cross-layer impact analysis & affected MDN Agents target routing
@@ -3321,17 +4677,120 @@ pub(crate) async fn synthesize_fde_change_proposal(
     let proposal_id = Uuid::new_v4();
     let created_at = Utc::now();
 
+    let mut effective_work_item_id = input.work_item_id;
+    if effective_work_item_id.is_none() && input.create_work_item == Some(true) {
+        let wi = state
+            .create_work_item(CreateWorkItem {
+                organization_id: Some(team.organization_id),
+                team_id: Some(server.team_id),
+                project_id: input.project_id,
+                title: format!("[FDE Proposal] {title}"),
+                description: Some(goal.clone()),
+                source: "manual".to_string(),
+                source_url: None,
+                status: "open".to_string(),
+                priority: "normal".to_string(),
+                assignee: None,
+                metadata: json!({
+                    "fde_proposal_id": proposal_id,
+                    "mcp_server_id": server.id,
+                    "impact_digest": impact_plan.impact_digest,
+                }),
+            })
+            .await?;
+        effective_work_item_id = Some(wi.id);
+    }
+
+    let mut generated_changes = input.generated_changes;
+    if let Some(sess_id) = input.session_id {
+        let artifact = state
+            .insert_artifact(Artifact {
+                id: Uuid::new_v4(),
+                session_id: sess_id,
+                artifact_type: "fde_proposal".to_string(),
+                name: format!("fde-proposal-{proposal_id}.json"),
+                path: None,
+                content: json!({
+                    "proposal_id": proposal_id,
+                    "title": title,
+                    "goal": goal,
+                    "status": status,
+                    "impact_digest": impact_plan.impact_digest,
+                    "bundle_digest": unified_bundle.as_ref().map(|b| b.bundle_digest.as_str()),
+                }),
+                created_at,
+            })
+            .await?;
+        if let Some(map) = generated_changes.as_object_mut() {
+            map.insert("session_artifact_id".to_string(), json!(artifact.id));
+        }
+    }
+
+    let impact_plan_json = serde_json::to_value(&impact_plan)?;
+    let unified_bundle_json = unified_bundle
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()?;
+    let evolve_result_json = evolve_result
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()?;
+
+    let persisted = state
+        .create_fde_proposal(FdeProposalRecord {
+            id: proposal_id,
+            proposal_id,
+            tenant_id: state.current_tenant_id(),
+            team_id: server.team_id,
+            project_id: input.project_id,
+            mcp_server_id: server.id,
+            work_item_id: effective_work_item_id,
+            approval_id: input.approval_id,
+            agent_release_id: input.agent_release_id,
+            title: title.clone(),
+            goal,
+            status: status.clone(),
+            approval_required: true,
+            blocking_reasons,
+            input_samples: input.input_samples,
+            generated_changes,
+            catalog_resource_count,
+            impact_plan: impact_plan_json,
+            sample_diff_digest: sample_diff_digest.clone(),
+            sample_diff_response,
+            unified_bundle: unified_bundle_json,
+            evolve_result: evolve_result_json,
+            approved_by: None,
+            approved_at: None,
+            approval_comment: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+            cancelled_by: None,
+            cancelled_at: None,
+            cancel_reason: None,
+            delivery_readback: None,
+            created_by: principal.subject_id.clone(),
+            created_at,
+            updated_at: created_at,
+        })
+        .await?;
+
     state
         .append_audit_log(new_audit_log(
-            None,
+            input.session_id,
             "user",
             None,
             "fde.proposal_synthesized",
-            "mcp_server",
-            Some(server.id),
+            "fde_proposal",
+            Some(persisted.id),
             json!({
                 "subject": principal.subject_id,
-                "proposal_id": proposal_id,
+                "proposal_id": persisted.id,
+                "team_id": persisted.team_id,
+                "project_id": persisted.project_id,
+                "mcp_server_id": server.id,
+                "work_item_id": persisted.work_item_id,
                 "title": title,
                 "status": status,
                 "approval_required": true,
@@ -3343,20 +4802,488 @@ pub(crate) async fn synthesize_fde_change_proposal(
         ))
         .await?;
 
-    Ok(FdeChangeProposalReceipt {
-        proposal_id,
-        title,
-        goal,
-        approval_required: true,
-        status,
-        blocking_reasons,
-        catalog_resource_count,
-        impact_plan,
-        sample_diff_digest,
-        sample_diff_response,
-        unified_bundle,
-        evolve_result,
-        created_by: principal.subject_id.clone(),
-        created_at,
-    })
+    Ok(persisted)
+}
+
+pub(crate) async fn approve_fde_proposal(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    input: ApproveFdeProposalRequest,
+) -> Result<FdeProposalRecord, AppError> {
+    let existing = state.get_fde_proposal(id).await?;
+    if existing.status != "awaiting_human_approval" {
+        return Err(AppError::conflict(format!(
+            "FDE proposal in status '{}' cannot be approved; status must be 'awaiting_human_approval'",
+            existing.status
+        )));
+    }
+    if principal
+        .subject_id
+        .trim()
+        .eq_ignore_ascii_case(existing.created_by.trim())
+    {
+        return Err(AppError::forbidden(
+            "four-eyes policy violation: FDE proposal creator cannot approve their own proposal",
+        ));
+    }
+    let comment = input
+        .comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_foundry_bounded_text(s, "comment", 1000))
+        .transpose()?;
+    let now = Utc::now();
+    let updated = state
+        .transition_fde_proposal(
+            id,
+            &["awaiting_human_approval"],
+            FdeProposalTransitionUpdate {
+                new_status: "approved".to_string(),
+                approved_by: Some(principal.subject_id.clone()),
+                approved_at: Some(now),
+                approval_comment: comment,
+                updated_at: now,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "fde.proposal_approved",
+            "fde_proposal",
+            Some(updated.id),
+            json!({
+                "proposal_id": updated.id,
+                "created_by": updated.created_by,
+                "approved_by": updated.approved_by,
+                "approval_comment": updated.approval_comment,
+                "approved_at": updated.approved_at,
+            }),
+        ))
+        .await?;
+    Ok(updated)
+}
+
+pub(crate) async fn reject_fde_proposal(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    input: RejectFdeProposalRequest,
+) -> Result<FdeProposalRecord, AppError> {
+    let reason = validate_foundry_bounded_text(&input.reason, "reason", 1000)?;
+    let existing = state.get_fde_proposal(id).await?;
+    if existing.status != "awaiting_human_approval" {
+        return Err(AppError::conflict(format!(
+            "FDE proposal in status '{}' cannot be rejected; status must be 'awaiting_human_approval'",
+            existing.status
+        )));
+    }
+    let now = Utc::now();
+    let updated = state
+        .transition_fde_proposal(
+            id,
+            &["awaiting_human_approval"],
+            FdeProposalTransitionUpdate {
+                new_status: "rejected".to_string(),
+                rejected_by: Some(principal.subject_id.clone()),
+                rejected_at: Some(now),
+                rejection_reason: Some(reason),
+                updated_at: now,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "fde.proposal_rejected",
+            "fde_proposal",
+            Some(updated.id),
+            json!({
+                "proposal_id": updated.id,
+                "rejected_by": updated.rejected_by,
+                "rejection_reason": updated.rejection_reason,
+                "rejected_at": updated.rejected_at,
+            }),
+        ))
+        .await?;
+    Ok(updated)
+}
+
+pub(crate) async fn continue_fde_proposal(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    input: ContinueFdeProposalRequest,
+) -> Result<FdeProposalRecord, AppError> {
+    let note = input
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_foundry_bounded_text(s, "note", 1000))
+        .transpose()?;
+    let proposal = state.get_fde_proposal(id).await?;
+    if proposal.status != "approved" {
+        return Err(AppError::conflict(format!(
+            "FDE proposal in status '{}' cannot continue; status must be 'approved'",
+            proposal.status
+        )));
+    }
+    let Some(ref approved_by) = proposal.approved_by else {
+        return Err(AppError::conflict(
+            "FDE proposal is missing recorded human approver",
+        ));
+    };
+    if approved_by
+        .trim()
+        .eq_ignore_ascii_case(proposal.created_by.trim())
+    {
+        return Err(AppError::forbidden(
+            "four-eyes policy violation: FDE proposal cannot continue when creator matches approver",
+        ));
+    }
+
+    let server = state.get_mcp_server_by_id(proposal.mcp_server_id).await?;
+    let expected_impact_digest = proposal
+        .impact_plan
+        .get("impact_digest")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| AppError::conflict("FDE proposal impact_plan is missing impact_digest"))?;
+    let expected_release = proposal
+        .unified_bundle
+        .as_ref()
+        .and_then(|b| b.get("ontology_release"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            proposal
+                .impact_plan
+                .get("ontology_release")
+                .and_then(Value::as_str)
+        })
+        .map(ToString::to_string);
+
+    // Live Foundry MCP readback verification (never invokes activate or publish!).
+    let live_foundry_release: Option<String>;
+    let mut live_catalog_resource_count: Option<usize> = None;
+    let mut live_readback_tool = FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT;
+
+    if server
+        .tool_allowlist
+        .iter()
+        .any(|t| t == FOUNDRY_TOOL_LIST_RESOURCES)
+    {
+        let cfg = validate_governed_foundry_server(&server, FOUNDRY_TOOL_LIST_RESOURCES)?;
+        let secrets = resolve_mcp_runtime_secrets(state, &server).await?;
+        let bearer_token = secrets
+            .bearer_token
+            .as_ref()
+            .map(SecretValue::expose_for_provider_use);
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: None,
+            tool_call_id: None,
+        };
+        let mut cat_args = Map::new();
+        if let Some(ref rel) = expected_release {
+            cat_args.insert("ontologyRelease".to_string(), json!(rel));
+        }
+        let cat_resp = call_streamable_http_mcp_tool(
+            cfg,
+            FOUNDRY_TOOL_LIST_RESOURCES,
+            &Value::Object(cat_args),
+            bearer_token,
+            &trace,
+        )
+        .await?;
+        live_readback_tool = FOUNDRY_TOOL_LIST_RESOURCES;
+        live_foundry_release = cat_resp
+            .result
+            .get("ontologyRelease")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        live_catalog_resource_count = cat_resp
+            .result
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::len);
+    } else {
+        let cfg = validate_governed_foundry_server(&server, FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT)?;
+        let secrets = resolve_mcp_runtime_secrets(state, &server).await?;
+        let bearer_token = secrets
+            .bearer_token
+            .as_ref()
+            .map(SecretValue::expose_for_provider_use);
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: None,
+            tool_call_id: None,
+        };
+        let mut probe_args = Map::new();
+        if let Some(ref rel) = expected_release {
+            probe_args.insert("ontologyRelease".to_string(), json!(rel));
+        }
+        let probe_resp = call_streamable_http_mcp_tool(
+            cfg,
+            FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT,
+            &Value::Object(probe_args),
+            bearer_token,
+            &trace,
+        )
+        .await?;
+        live_foundry_release = probe_resp
+            .result
+            .get("ontologyRelease")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+
+    if let Some(ref exp_rel) = expected_release {
+        match live_foundry_release.as_deref() {
+            Some(live_rel) if live_rel == exp_rel.as_str() => {}
+            Some(live_rel) => {
+                return Err(AppError::conflict(format!(
+                    "Foundry ontologyRelease drifted from '{}' to '{}' before FDE continuation completed",
+                    exp_rel, live_rel
+                )));
+            }
+            None => {
+                return Err(AppError::conflict(format!(
+                    "Foundry readback omitted ontologyRelease; cannot verify expected release '{}' before FDE continuation completed",
+                    exp_rel
+                )));
+            }
+        }
+    }
+
+    // Re-verify staged unified CandidateBundle external_artifacts digests if a bundle was staged.
+    let mut verified_bundle_digest: Option<String> = None;
+    let mut verified_bundle_rid: Option<String> = None;
+    let mut verified_agent_config_digest: Option<String> = None;
+    let mut verified_external_artifact_count = 0usize;
+    if let Some(ref bundle_val) = proposal.unified_bundle {
+        let receipt: FoundryUnifiedBundleReceipt = serde_json::from_value(bundle_val.clone())
+            .map_err(|err| {
+                AppError::conflict(format!("invalid persisted unified_bundle receipt: {err}"))
+            })?;
+        for (alias, binding) in &receipt.external_artifacts {
+            if let Some(agent_id_str) = alias.strip_prefix("agent:") {
+                let agent_id = Uuid::parse_str(agent_id_str)
+                    .map_err(|_| AppError::conflict("invalid staged agent alias UUID"))?;
+                let agent = state.get_agent(agent_id).await?;
+                let expected_ver_id = receipt
+                    .staged_agent_versions
+                    .get(&agent_id)
+                    .copied()
+                    .ok_or_else(|| {
+                        AppError::conflict("missing staged_agent_versions entry for bundle agent")
+                    })?;
+                let versions = state.list_agent_versions(agent_id).await?;
+                let ver = versions
+                    .into_iter()
+                    .find(|v| v.id == expected_ver_id)
+                    .ok_or_else(|| {
+                        AppError::conflict(format!(
+                            "staged AgentVersion {} for agent {} no longer exists",
+                            expected_ver_id, agent.id
+                        ))
+                    })?;
+                let recomputed_digest = sha256_hex_json(&json!({
+                    "agent_id": agent.id,
+                    "agent_version_id": ver.id,
+                    "version": ver.version,
+                    "provider": ver.provider,
+                    "model": ver.model,
+                    "system_prompt": ver.system_prompt,
+                    "tools": ver.tools,
+                    "mcp_server_ids": ver.mcp_server_ids,
+                    "semantic_scopes": ver.semantic_scopes,
+                }));
+                if recomputed_digest != binding.digest {
+                    return Err(AppError::conflict(format!(
+                        "staged AgentVersion {} digest drifted since FDE bundle creation",
+                        ver.id
+                    )));
+                }
+            } else if let Some(policy_id_str) = alias.strip_prefix("policy:") {
+                let policy_id = Uuid::parse_str(policy_id_str)
+                    .map_err(|_| AppError::conflict("invalid staged policy alias UUID"))?;
+                let rev = state.get_policy_revision(policy_id).await?;
+                let recomputed_digest = sha256_hex_json(&json!({
+                    "policy_revision_id": rev.id,
+                    "name": rev.name,
+                    "status": rev.status,
+                    "body": rev.body,
+                }));
+                if recomputed_digest != binding.digest {
+                    return Err(AppError::conflict(format!(
+                        "staged PolicyRevision {} digest drifted since FDE bundle creation",
+                        rev.id
+                    )));
+                }
+            }
+            verified_external_artifact_count += 1;
+        }
+        let recomputed_agent_cfg_digest =
+            sha256_hex_json(&serde_json::to_value(&receipt.external_artifacts)?);
+        if recomputed_agent_cfg_digest != receipt.agent_config_digest {
+            return Err(AppError::conflict(
+                "unified CandidateBundle agent_config_digest no longer matches external_artifacts",
+            ));
+        }
+        verified_bundle_digest = Some(receipt.bundle_digest);
+        verified_bundle_rid = Some(receipt.bundle_rid);
+        verified_agent_config_digest = Some(receipt.agent_config_digest);
+    }
+
+    let mut eval_suite_digests: Vec<String> = Vec::new();
+    let mut evolve_overall_passed: Option<bool> = None;
+    if let Some(ref evolve_val) = proposal.evolve_result {
+        let passed = evolve_val.get("overall_passed").and_then(Value::as_bool);
+        if passed == Some(false) {
+            return Err(AppError::conflict(
+                "FDE proposal evolve_result did not pass regression verification",
+            ));
+        }
+        evolve_overall_passed = passed;
+        if let Some(digest) = evolve_val.get("eval_suite_digest").and_then(Value::as_str) {
+            eval_suite_digests.push(digest.to_string());
+        }
+        if let Some(executions) = evolve_val.get("executions").and_then(Value::as_array) {
+            for exec in executions {
+                if let Some(digest) = exec
+                    .pointer("/bundle_evaluation/eval_suite_digest")
+                    .and_then(Value::as_str)
+                    && !eval_suite_digests.iter().any(|d| d == digest)
+                {
+                    eval_suite_digests.push(digest.to_string());
+                }
+            }
+        }
+    }
+
+    let now = Utc::now();
+    let delivery_readback = json!({
+        "verified": true,
+        "customer_grade": false,
+        "auto_activated": false,
+        "continued_by": principal.subject_id,
+        "continued_at": now,
+        "note": note,
+        "mcp_server_id": server.id,
+        "mcp_server_name": server.name,
+        "readback_tool": live_readback_tool,
+        "bundle_digest": verified_bundle_digest,
+        "bundle_rid": verified_bundle_rid,
+        "agent_config_digest": verified_agent_config_digest,
+        "verified_external_artifact_count": verified_external_artifact_count,
+        "expected_ontology_release": expected_release,
+        "live_foundry_release": live_foundry_release,
+        "live_catalog_resource_count": live_catalog_resource_count,
+        "impact_digest": expected_impact_digest,
+        "sample_diff_digest": proposal.sample_diff_digest,
+        "evolve_overall_passed": evolve_overall_passed,
+        "eval_suite_digests": eval_suite_digests,
+    });
+
+    let updated = state
+        .transition_fde_proposal(
+            id,
+            &["approved"],
+            FdeProposalTransitionUpdate {
+                new_status: "completed".to_string(),
+                delivery_readback: Some(delivery_readback.clone()),
+                updated_at: now,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "fde.proposal_continued",
+            "fde_proposal",
+            Some(updated.id),
+            json!({
+                "proposal_id": updated.id,
+                "continued_by": principal.subject_id,
+                "bundle_digest": verified_bundle_digest,
+                "impact_digest": expected_impact_digest,
+                "eval_suite_digests": eval_suite_digests,
+            }),
+        ))
+        .await?;
+    Ok(updated)
+}
+
+pub(crate) async fn cancel_fde_proposal(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    input: CancelFdeProposalRequest,
+) -> Result<FdeProposalRecord, AppError> {
+    let cancel_reason = match input.cancel_reason.as_deref() {
+        Some(raw) => validate_foundry_bounded_text(raw, "cancel_reason", 1000)?,
+        None => "cancelled by operator".to_string(),
+    };
+    let existing = state.get_fde_proposal(id).await?;
+    if !matches!(
+        existing.status.as_str(),
+        "blocked_by_gate" | "awaiting_human_approval" | "approved"
+    ) {
+        return Err(AppError::conflict(format!(
+            "FDE proposal in terminal status '{}' cannot be cancelled",
+            existing.status
+        )));
+    }
+    let now = Utc::now();
+    let updated = state
+        .transition_fde_proposal(
+            id,
+            &["blocked_by_gate", "awaiting_human_approval", "approved"],
+            FdeProposalTransitionUpdate {
+                new_status: "cancelled".to_string(),
+                cancelled_by: Some(principal.subject_id.clone()),
+                cancelled_at: Some(now),
+                cancel_reason: Some(cancel_reason),
+                updated_at: now,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "fde.proposal_cancelled",
+            "fde_proposal",
+            Some(updated.id),
+            json!({
+                "proposal_id": updated.id,
+                "cancelled_by": updated.cancelled_by,
+                "cancel_reason": updated.cancel_reason,
+                "cancelled_at": updated.cancelled_at,
+            }),
+        ))
+        .await?;
+    Ok(updated)
 }

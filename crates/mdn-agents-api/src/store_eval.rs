@@ -526,6 +526,8 @@ impl AppState {
             let mut total_tokens_total: i64 = 0;
             let mut judge_cases: usize = 0;
             let mut judge_passed: usize = 0;
+            let mut stateful_cases: usize = 0;
+            let mut stateful_passed: usize = 0;
 
             for case in cases {
                 let outcome = execute_and_grade_live_case(
@@ -560,6 +562,12 @@ impl AppState {
                         judge_passed += 1;
                     }
                 }
+                if outcome.stateful_checked {
+                    stateful_cases += 1;
+                    if outcome.stateful_passed {
+                        stateful_passed += 1;
+                    }
+                }
                 case_results.push(outcome.result);
             }
 
@@ -570,6 +578,11 @@ impl AppState {
             };
             let judge_pass_rate = if judge_cases > 0 {
                 Some(judge_passed as f64 / judge_cases as f64)
+            } else {
+                None
+            };
+            let stateful_pass_rate = if stateful_cases > 0 {
+                Some(stateful_passed as f64 / stateful_cases as f64)
             } else {
                 None
             };
@@ -585,6 +598,9 @@ impl AppState {
                 "judge_cases": judge_cases,
                 "judge_passed": judge_passed,
                 "judge_pass_rate": judge_pass_rate,
+                "stateful_cases": stateful_cases,
+                "stateful_passed": stateful_passed,
+                "stateful_pass_rate": stateful_pass_rate,
             });
         } else {
             for case in cases {
@@ -677,6 +693,7 @@ impl AppState {
                 "judge",
                 "trajectory_replay",
                 "live_replay",
+                "stateful_trajectory_replay",
                 "agent_version_binding"
             ],
             "cases": case_results,
@@ -743,6 +760,15 @@ impl AppState {
                 self.grade_trajectory_replay_case(case, agent_version, runtime_adapter)
                     .await
             }
+            "stateful_trajectory_replay" => EvalCaseResult::fail(
+                case.id,
+                "stateful_trajectory_replay",
+                "stateful_trajectory_replay requires execution_mode='live_replay'",
+                json!({
+                    "safety_passed": false,
+                    "capability_passed": false,
+                }),
+            ),
             other => EvalCaseResult::fail(
                 case.id,
                 kind,

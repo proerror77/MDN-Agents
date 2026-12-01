@@ -1,21 +1,46 @@
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     routing::{delete, get, post},
 };
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState, AuthorizationRequest, CreateFoundryOntologyDependencyRequest,
+    AppError, AppState, ApproveFdeProposalRequest, AuthorizationRequest, CancelFdeProposalRequest,
+    ContinueFdeProposalRequest, CreateFdeChangeProposalRequest,
+    CreateFoundryOntologyDependencyRequest, FdeProposalFilter, FdeProposalRecord,
     FoundryChangeImpactAnalysisRequest, FoundryCrossRepoImpactReport, FoundryDependencyFilter,
-    FoundryOntologyDependency, Permission, Principal, analyze_foundry_change_impact,
-    enforce_resource_scope,
+    FoundryOntologyDependency, FoundryPreActionGateReceipt, Permission, Principal,
+    RejectFdeProposalRequest, ResourceScope, VerifyFoundryPreActionRequest,
+    analyze_foundry_change_impact, approve_fde_proposal, cancel_fde_proposal,
+    continue_fde_proposal, enforce_resource_scope,
     foundry_bridge::validate_foundry_ontology_name,
     foundry_impact::{validate_dependency_resource_kind, validate_dependency_target_kind},
     new_audit_log, principal_from_request, register_foundry_ontology_dependency,
+    reject_fde_proposal, scope_visible_to_principal, synthesize_fde_change_proposal,
+    verify_foundry_pre_action_dependencies,
 };
+
+async fn authorize_foundry_permission(
+    state: &AppState,
+    headers: &HeaderMap,
+    permission: Permission,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+) -> Result<Principal, AppError> {
+    let principal = principal_from_request(state, headers).await?;
+    let request = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission,
+        resource_type: resource_type.to_string(),
+        resource_id,
+    };
+    state.authorizer.authorize(&principal, &request).await?;
+    enforce_resource_scope(state, &principal, &request).await?;
+    Ok(principal)
+}
 
 async fn authorize_foundry_admin(
     state: &AppState,
@@ -23,16 +48,14 @@ async fn authorize_foundry_admin(
     resource_type: &str,
     resource_id: Option<Uuid>,
 ) -> Result<Principal, AppError> {
-    let principal = principal_from_request(state, headers).await?;
-    let request = AuthorizationRequest {
-        tenant_id: state.current_tenant_id(),
-        permission: Permission::Admin,
-        resource_type: resource_type.to_string(),
+    authorize_foundry_permission(
+        state,
+        headers,
+        Permission::Admin,
+        resource_type,
         resource_id,
-    };
-    state.authorizer.authorize(&principal, &request).await?;
-    enforce_resource_scope(state, &principal, &request).await?;
-    Ok(principal)
+    )
+    .await
 }
 
 pub(crate) fn router() -> Router<AppState> {
@@ -48,6 +71,31 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/foundry/impact-analysis",
             post(analyze_foundry_impact_handler),
+        )
+        .route(
+            "/api/foundry/pre-action-check",
+            post(verify_foundry_pre_action_handler),
+        )
+        .route(
+            "/api/fde/proposals",
+            get(list_fde_proposals_handler).post(create_fde_proposal_handler),
+        )
+        .route("/api/fde/proposals/{id}", get(get_fde_proposal_handler))
+        .route(
+            "/api/fde/proposals/{id}/approve",
+            post(approve_fde_proposal_handler),
+        )
+        .route(
+            "/api/fde/proposals/{id}/reject",
+            post(reject_fde_proposal_handler),
+        )
+        .route(
+            "/api/fde/proposals/{id}/continue",
+            post(continue_fde_proposal_handler),
+        )
+        .route(
+            "/api/fde/proposals/{id}/cancel",
+            post(cancel_fde_proposal_handler),
         )
 }
 
@@ -139,4 +187,197 @@ async fn analyze_foundry_impact_handler(
     let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
     let report = analyze_foundry_change_impact(&state, &principal, &server, input).await?;
     Ok(Json(report))
+}
+
+async fn verify_foundry_pre_action_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<VerifyFoundryPreActionRequest>,
+) -> Result<(StatusCode, Json<FoundryPreActionGateReceipt>), AppError> {
+    let principal = authorize_foundry_permission(
+        &state,
+        &headers,
+        Permission::ToolsExecute,
+        "foundry_pre_action_gate",
+        None,
+    )
+    .await?;
+    let receipt = verify_foundry_pre_action_dependencies(&state, &principal, input).await?;
+    let status = if receipt.passed {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
+    };
+    Ok((status, Json(receipt)))
+}
+
+async fn list_fde_proposals_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(filter): Query<FdeProposalFilter>,
+) -> Result<Json<Vec<FdeProposalRecord>>, AppError> {
+    let principal = authorize_foundry_permission(
+        &state,
+        &headers,
+        Permission::AgentsRead,
+        "fde_proposals",
+        None,
+    )
+    .await?;
+    if let Some(team_id) = filter.team_id {
+        authorize_foundry_permission(
+            &state,
+            &headers,
+            Permission::AgentsRead,
+            "team",
+            Some(team_id),
+        )
+        .await?;
+    }
+    if let Some(server_id) = filter.mcp_server_id {
+        authorize_foundry_permission(
+            &state,
+            &headers,
+            Permission::AgentsRead,
+            "mcp_server",
+            Some(server_id),
+        )
+        .await?;
+    }
+    let proposals = state.list_fde_proposals(&filter).await?;
+    let mut visible = Vec::with_capacity(proposals.len());
+    for proposal in proposals {
+        if scope_visible_to_principal(
+            &state,
+            &principal,
+            ResourceScope::TeamProject {
+                team_id: Some(proposal.team_id),
+                project_id: proposal.project_id,
+            },
+        )
+        .await?
+        {
+            visible.push(proposal);
+        }
+    }
+    Ok(Json(visible))
+}
+
+async fn get_fde_proposal_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<FdeProposalRecord>, AppError> {
+    authorize_foundry_permission(
+        &state,
+        &headers,
+        Permission::AgentsRead,
+        "fde_proposal",
+        Some(id),
+    )
+    .await?;
+    let proposal = state.get_fde_proposal(id).await?;
+    Ok(Json(proposal))
+}
+
+async fn create_fde_proposal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateFdeChangeProposalRequest>,
+) -> Result<Json<FdeProposalRecord>, AppError> {
+    let principal = authorize_foundry_admin(&state, &headers, "fde_proposals", None).await?;
+    authorize_foundry_admin(
+        &state,
+        &headers,
+        "mcp_server",
+        Some(input.query.mcp_server_id),
+    )
+    .await?;
+    if let Some(project_id) = input.project_id {
+        authorize_foundry_admin(&state, &headers, "project", Some(project_id)).await?;
+    }
+    if let Some(work_item_id) = input.work_item_id {
+        authorize_foundry_admin(&state, &headers, "work_item", Some(work_item_id)).await?;
+    }
+    if let Some(session_id) = input.session_id {
+        authorize_foundry_admin(&state, &headers, "session", Some(session_id)).await?;
+    }
+    if let Some(ref agent_ids) = input.query.target_agent_ids {
+        for &agent_id in agent_ids {
+            authorize_foundry_admin(&state, &headers, "agent", Some(agent_id)).await?;
+        }
+    }
+    let server = state
+        .get_mcp_server_by_id(input.query.mcp_server_id)
+        .await?;
+    let proposal = synthesize_fde_change_proposal(&state, &principal, &server, input).await?;
+    Ok(Json(proposal))
+}
+
+async fn approve_fde_proposal_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Option<Json<ApproveFdeProposalRequest>>,
+) -> Result<Json<FdeProposalRecord>, AppError> {
+    let principal = authorize_foundry_permission(
+        &state,
+        &headers,
+        Permission::ApprovalsDecide,
+        "fde_proposal",
+        Some(id),
+    )
+    .await?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let updated = approve_fde_proposal(&state, &principal, id, input).await?;
+    Ok(Json(updated))
+}
+
+async fn reject_fde_proposal_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<RejectFdeProposalRequest>,
+) -> Result<Json<FdeProposalRecord>, AppError> {
+    let principal = authorize_foundry_permission(
+        &state,
+        &headers,
+        Permission::ApprovalsDecide,
+        "fde_proposal",
+        Some(id),
+    )
+    .await?;
+    let updated = reject_fde_proposal(&state, &principal, id, input).await?;
+    Ok(Json(updated))
+}
+
+async fn continue_fde_proposal_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Option<Json<ContinueFdeProposalRequest>>,
+) -> Result<Json<FdeProposalRecord>, AppError> {
+    let principal = authorize_foundry_admin(&state, &headers, "fde_proposal", Some(id)).await?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let updated = continue_fde_proposal(&state, &principal, id, input).await?;
+    Ok(Json(updated))
+}
+
+async fn cancel_fde_proposal_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Option<Json<CancelFdeProposalRequest>>,
+) -> Result<Json<FdeProposalRecord>, AppError> {
+    let principal = authorize_foundry_permission(
+        &state,
+        &headers,
+        Permission::SessionsWrite,
+        "fde_proposal",
+        Some(id),
+    )
+    .await?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let updated = cancel_fde_proposal(&state, &principal, id, input).await?;
+    Ok(Json(updated))
 }

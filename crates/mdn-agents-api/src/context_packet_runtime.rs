@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::http::HeaderMap;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1794,6 +1794,77 @@ pub(crate) async fn evaluate_semantic_context_gate(
     })))
 }
 
+pub(crate) fn effective_semantic_freshness<'a>(
+    freshness: &'a str,
+    provenance: &Value,
+    now: DateTime<Utc>,
+) -> (&'a str, Option<&'static str>) {
+    match provenance.get("valid_until") {
+        None | Some(Value::Null) => (freshness, None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return (freshness, None);
+            }
+            match DateTime::parse_from_rfc3339(trimmed).map(|dt| dt.with_timezone(&Utc)) {
+                Ok(valid_until) if valid_until <= now => ("stale", Some("freshness_ttl_expired")),
+                Ok(_) => (freshness, None),
+                Err(_) => ("stale", Some("freshness_ttl_expired")),
+            }
+        }
+        Some(_) => ("stale", Some("freshness_ttl_expired")),
+    }
+}
+
+pub(crate) fn apply_effective_semantic_object_freshness(
+    mut object: SemanticObject,
+    now: DateTime<Utc>,
+) -> SemanticObject {
+    let (effective, _) = effective_semantic_freshness(&object.freshness, &object.provenance, now);
+    if object.freshness != effective {
+        object.freshness = effective.to_string();
+    }
+    object
+}
+
+pub(crate) fn apply_effective_context_packet_freshness(
+    mut packet: ContextPacket,
+    now: DateTime<Utc>,
+) -> ContextPacket {
+    let mut expired_keys: Vec<String> = Vec::new();
+    let mut degraded_ids: HashMap<String, (String, String)> = HashMap::new();
+    for object in &mut packet.retrieved_objects {
+        let (effective, ttl_reason) =
+            effective_semantic_freshness(&object.freshness, &object.provenance, now);
+        if object.freshness != effective {
+            object.freshness = effective.to_string();
+            degraded_ids.insert(
+                object.id.to_string(),
+                (object.freshness.clone(), object.trust_level.clone()),
+            );
+        }
+        if ttl_reason == Some("freshness_ttl_expired") {
+            expired_keys.push(object.object_key.clone());
+        }
+    }
+    if !degraded_ids.is_empty() {
+        for source_ref in &mut packet.source_refs {
+            if source_ref.source_type == "semantic_object"
+                && let Some((freshness, trust)) = degraded_ids.get(&source_ref.source_id)
+            {
+                source_ref.freshness = format!("{freshness}:{trust}");
+            }
+        }
+    }
+    for key in expired_keys {
+        let warning = format!("semantic object {key} exceeded provenance.valid_until TTL");
+        if !packet.freshness_warnings.contains(&warning) {
+            packet.freshness_warnings.push(warning);
+        }
+    }
+    packet
+}
+
 trait SemanticContextGateObject {
     fn semantic_id(&self) -> Uuid;
     fn semantic_object_type(&self) -> &str;
@@ -1801,6 +1872,7 @@ trait SemanticContextGateObject {
     fn semantic_title(&self) -> &str;
     fn semantic_trust_level(&self) -> &str;
     fn semantic_freshness(&self) -> &str;
+    fn semantic_provenance(&self) -> Option<&Value>;
 }
 
 impl SemanticContextGateObject for SemanticObject {
@@ -1826,6 +1898,10 @@ impl SemanticContextGateObject for SemanticObject {
 
     fn semantic_freshness(&self) -> &str {
         &self.freshness
+    }
+
+    fn semantic_provenance(&self) -> Option<&Value> {
+        Some(&self.provenance)
     }
 }
 
@@ -1853,31 +1929,59 @@ impl SemanticContextGateObject for ContextPacketSemanticObject {
     fn semantic_freshness(&self) -> &str {
         &self.freshness
     }
+
+    fn semantic_provenance(&self) -> Option<&Value> {
+        Some(&self.provenance)
+    }
 }
 
 fn append_semantic_context_gate_blocker<T: SemanticContextGateObject + ?Sized>(
     blockers: &mut Vec<Value>,
     object: &T,
 ) {
-    let stale = object.semantic_freshness() != "current";
+    let now = Utc::now();
+    let (effective_freshness, ttl_reason) = match object.semantic_provenance() {
+        Some(provenance) => {
+            effective_semantic_freshness(object.semantic_freshness(), provenance, now)
+        }
+        None => (object.semantic_freshness(), None),
+    };
+    let stale = effective_freshness != "current";
     let untrusted = object.semantic_trust_level() == "unverified";
     if stale || untrusted {
         let mut reasons = Vec::new();
         if stale {
             reasons.push("freshness_not_current");
         }
+        if let Some(ttl_r) = ttl_reason
+            && !reasons.contains(&ttl_r)
+        {
+            reasons.push(ttl_r);
+        }
         if untrusted {
             reasons.push("trust_unverified");
         }
-        blockers.push(json!({
+        let mut blocker = json!({
             "id": object.semantic_id(),
             "object_type": object.semantic_object_type(),
             "object_key": object.semantic_object_key(),
             "title": object.semantic_title(),
             "trust_level": object.semantic_trust_level(),
-            "freshness": object.semantic_freshness(),
+            "freshness": effective_freshness,
             "reasons": reasons,
-        }));
+        });
+        if let Some(prov) = object.semantic_provenance() {
+            if let Some(valid_until) = prov.get("valid_until").filter(|v| !v.is_null()) {
+                blocker["valid_until"] = valid_until.clone();
+            }
+            if let Some(source_revision) = prov.get("source_revision").filter(|v| !v.is_null()) {
+                blocker["source_revision"] = source_revision.clone();
+            }
+            if let Some(release_id) = prov.get("release_id").filter(|v| !v.is_null()) {
+                blocker["release_id"] = release_id.clone();
+            }
+        }
+        blockers.push(blocker);
     }
 }
 
@@ -1920,6 +2024,8 @@ pub(crate) fn semantic_ref_key_hint(key_hint: Option<&str>) -> bool {
     normalized.contains("semantic_object")
         || normalized == "object_id"
         || normalized == "object_ids"
+        || normalized == "dependency_object_id"
+        || normalized == "dependency_object_ids"
         || normalized == "semantic_ref"
         || normalized == "semantic_refs"
 }
@@ -1929,9 +2035,265 @@ pub(crate) fn semantic_context_gate_block_reason(gate: &Value) -> String {
         .get("blocked_object_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    format!(
-        "high-risk tool blocked by semantic context gate: {count} stale or untrusted semantic object(s)"
+    let mut reason_codes = BTreeSet::new();
+    if let Some(blockers) = gate.get("blockers").and_then(Value::as_array) {
+        for blocker in blockers {
+            if let Some(reasons) = blocker.get("reasons").and_then(Value::as_array) {
+                for reason in reasons.iter().filter_map(Value::as_str) {
+                    reason_codes.insert(reason.to_string());
+                }
+            }
+        }
+    }
+    if reason_codes.is_empty() {
+        format!(
+            "high-risk tool blocked by semantic context gate: {count} stale or untrusted semantic object(s)"
+        )
+    } else {
+        let codes = reason_codes.into_iter().collect::<Vec<_>>().join(", ");
+        format!(
+            "high-risk tool blocked by semantic context gate: {count} stale, drifted, or untrusted semantic object(s) [{codes}]"
+        )
+    }
+}
+
+fn parse_optional_gate_uuid_field(obj: &Value, field: &str) -> Result<Option<Uuid>, AppError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => Uuid::parse_str(raw.trim())
+            .map(Some)
+            .map_err(|_| AppError::bad_request(format!("{field} must be a UUID"))),
+        Some(_) => Err(AppError::bad_request(format!("{field} must be a UUID"))),
+    }
+}
+
+fn parse_optional_gate_uuid_array_field(obj: &Value, field: &str) -> Result<Vec<Uuid>, AppError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    AppError::bad_request(format!("{field} entries must be UUID strings"))
+                })?;
+                let id = Uuid::parse_str(raw.trim()).map_err(|_| {
+                    AppError::bad_request(format!("{field} entries must be UUID strings"))
+                })?;
+                if !parsed.contains(&id) {
+                    parsed.push(id);
+                }
+            }
+            Ok(parsed)
+        }
+        Some(_) => Err(AppError::bad_request(format!(
+            "{field} must be an array of UUID strings"
+        ))),
+    }
+}
+
+async fn resolve_verified_context_packet_for_pre_action_gate(
+    state: &AppState,
+    session_id: Uuid,
+    task_grant: Option<&TaskGrant>,
+    explicit_packet_id: Option<Uuid>,
+) -> Result<Option<ContextPacket>, AppError> {
+    if let Some(grant) = task_grant {
+        match (grant.context_packet_id, explicit_packet_id) {
+            (Some(bound_id), Some(explicit_id)) if bound_id != explicit_id => {
+                return Err(AppError::forbidden(
+                    "context_packet_id is outside the active TaskGrant boundary",
+                ));
+            }
+            (Some(bound_id), _) => {
+                let pkt = state.get_context_packet(bound_id).await?;
+                if pkt.session_id != session_id {
+                    return Err(AppError::forbidden(
+                        "context_packet_id does not belong to this session",
+                    ));
+                }
+                return Ok(Some(pkt));
+            }
+            (None, Some(_)) => {
+                return Err(AppError::forbidden(
+                    "context_packet_id is outside the active TaskGrant boundary",
+                ));
+            }
+            (None, None) => return Ok(None),
+        }
+    }
+    if let Some(packet_id) = explicit_packet_id {
+        let pkt = state.get_context_packet(packet_id).await?;
+        if pkt.session_id != session_id {
+            return Err(AppError::forbidden(
+                "context_packet_id does not belong to this session",
+            ));
+        }
+        Ok(Some(pkt))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
+    state: &AppState,
+    session_id: Uuid,
+    agent: &Agent,
+    task_grant: Option<&TaskGrant>,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Option<Value>, AppError> {
+    if tool_name == "mcp.call" {
+        let request = match serde_json::from_value::<McpCallRequest>(args.clone()) {
+            Ok(req) => req,
+            Err(err) => {
+                let looks_gated =
+                    args.get("tool").and_then(Value::as_str).is_some_and(|t| {
+                        matches!(t, "apply_ontology_action" | "complete_with_action")
+                    }) || args.get("dependency_object_ids").is_some()
+                        || args.get("expected_source_revisions").is_some()
+                        || args.get("expected_release_id").is_some()
+                        || args.get("verify_live_foundry").is_some()
+                        || args.get("context_packet_id").is_some();
+                if looks_gated {
+                    return Err(AppError::bad_request(format!(
+                        "invalid mcp.call arguments: {err}"
+                    )));
+                }
+                return Ok(None);
+            }
+        };
+        let nested_packet_id = parse_optional_gate_uuid_field(&request.args, "context_packet_id")?;
+        if let (Some(outer_id), Some(nested_id)) = (request.context_packet_id, nested_packet_id)
+            && outer_id != nested_id
+        {
+            return Err(AppError::forbidden(
+                "conflicting context_packet_id values in mcp.call arguments",
+            ));
+        }
+        let explicit_packet_id = request.context_packet_id.or(nested_packet_id);
+        if task_grant.is_some() && explicit_packet_id.is_some() {
+            resolve_verified_context_packet_for_pre_action_gate(
+                state,
+                session_id,
+                task_grant,
+                explicit_packet_id,
+            )
+            .await?;
+        }
+
+        let is_foundry_side_effect_action = matches!(
+            request.tool.as_str(),
+            "apply_ontology_action" | "complete_with_action"
+        );
+        let nested_dep_ids =
+            parse_optional_gate_uuid_array_field(&request.args, "dependency_object_ids")?;
+        let nested_expected_revs = request.args.get("expected_source_revisions");
+        let nested_expected_rel = request
+            .args
+            .get("expected_release_id")
+            .and_then(Value::as_str);
+        let has_explicit_gate_metadata = !request.dependency_object_ids.is_empty()
+            || !nested_dep_ids.is_empty()
+            || request.expected_source_revisions.is_some()
+            || nested_expected_revs.is_some()
+            || request.expected_release_id.is_some()
+            || nested_expected_rel.is_some()
+            || request.verify_live_foundry.is_some();
+        if !is_foundry_side_effect_action && !has_explicit_gate_metadata {
+            return Ok(None);
+        }
+
+        let mut combined_dep_ids = request.dependency_object_ids.clone();
+        for id in nested_dep_ids {
+            if !combined_dep_ids.contains(&id) {
+                combined_dep_ids.push(id);
+            }
+        }
+        let effective_expected_revs = request
+            .expected_source_revisions
+            .as_ref()
+            .or(nested_expected_revs);
+        let effective_expected_rel = request
+            .expected_release_id
+            .as_deref()
+            .or(nested_expected_rel);
+
+        let context_packet = resolve_verified_context_packet_for_pre_action_gate(
+            state,
+            session_id,
+            task_grant,
+            explicit_packet_id,
+        )
+        .await?;
+
+        let scoped_server = state
+            .mcp_server_for_session_tool(session_id, &request.server, &request.tool)
+            .await
+            .ok()
+            .flatten();
+
+        let receipt = crate::foundry_bridge::evaluate_foundry_pre_action_gate(
+            state,
+            Some(session_id),
+            Some(agent),
+            context_packet.as_ref(),
+            scoped_server.as_ref(),
+            Some(&request.tool),
+            Some(&request.args),
+            &combined_dep_ids,
+            effective_expected_revs,
+            effective_expected_rel,
+            request.verify_live_foundry,
+            None,
+        )
+        .await?;
+        return Ok(Some(serde_json::to_value(receipt)?));
+    }
+
+    let explicit_packet_id = parse_optional_gate_uuid_field(args, "context_packet_id")?;
+    if task_grant.is_some() && explicit_packet_id.is_some() {
+        resolve_verified_context_packet_for_pre_action_gate(
+            state,
+            session_id,
+            task_grant,
+            explicit_packet_id,
+        )
+        .await?;
+    }
+    let explicit_dep_ids = parse_optional_gate_uuid_array_field(args, "dependency_object_ids")?;
+    let expected_revs = args.get("expected_source_revisions");
+    let expected_rel = args.get("expected_release_id").and_then(Value::as_str);
+    let verify_live = args.get("verify_live_foundry").and_then(Value::as_bool);
+    if explicit_dep_ids.is_empty()
+        && expected_revs.is_none()
+        && expected_rel.is_none()
+        && verify_live.is_none()
+    {
+        return Ok(None);
+    }
+    let context_packet = resolve_verified_context_packet_for_pre_action_gate(
+        state,
+        session_id,
+        task_grant,
+        explicit_packet_id,
     )
+    .await?;
+    let receipt = crate::foundry_bridge::evaluate_foundry_pre_action_gate(
+        state,
+        Some(session_id),
+        Some(agent),
+        context_packet.as_ref(),
+        None,
+        Some(tool_name),
+        Some(args),
+        &explicit_dep_ids,
+        expected_revs,
+        expected_rel,
+        verify_live,
+        None,
+    )
+    .await?;
+    Ok(Some(serde_json::to_value(receipt)?))
 }
 
 pub(crate) fn context_packet_replay_details(packet: &ContextPacket) -> Value {
@@ -3099,6 +3461,21 @@ pub(crate) fn mcp_call_target_binding(args: &Value) -> Result<Value, AppError> {
     let mut binding = serde_json::Map::new();
     binding.insert("server".to_string(), json!(request.server));
     binding.insert("tool".to_string(), json!(request.tool));
+    if let Some(pkt_id) = request.context_packet_id {
+        binding.insert("context_packet_id".to_string(), json!(pkt_id));
+    }
+    if !request.dependency_object_ids.is_empty() {
+        binding.insert(
+            "dependency_object_ids".to_string(),
+            json!(request.dependency_object_ids),
+        );
+    }
+    if let Some(ref revs) = request.expected_source_revisions {
+        binding.insert("expected_source_revisions".to_string(), revs.clone());
+    }
+    if let Some(ref rel) = request.expected_release_id {
+        binding.insert("expected_release_id".to_string(), json!(rel));
+    }
     if let Some(object) = request.args.as_object() {
         binding.insert(
             "payload_digest".to_string(),
@@ -3251,7 +3628,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
                 .to_string();
     }
     let agent = state.get_agent(session.agent_id).await?;
-    let semantic_context_gate = evaluate_semantic_context_gate(
+    let mut semantic_context_gate = evaluate_semantic_context_gate(
         state,
         &agent,
         task_grant.as_ref(),
@@ -3260,6 +3637,48 @@ pub(crate) async fn execute_tool_invocation_with_id(
         policy_decision.decision,
     )
     .await?;
+    let pre_action_dependency_gate = if policy_decision.decision != "denied" {
+        evaluate_pre_action_dependency_gate_for_tool(
+            state,
+            input.session_id,
+            &agent,
+            task_grant.as_ref(),
+            name,
+            &input.args,
+        )
+        .await?
+    } else {
+        None
+    };
+    if let Some(ref pre_gate) = pre_action_dependency_gate {
+        let pre_blocked = pre_gate.get("status").and_then(Value::as_str) == Some("blocked");
+        if pre_blocked {
+            if let Some(mut existing_gate) = semantic_context_gate.take() {
+                if existing_gate.get("status").and_then(Value::as_str) == Some("blocked") {
+                    let mut combined_blockers = existing_gate
+                        .get("blockers")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(extra) = pre_gate.get("blockers").and_then(Value::as_array) {
+                        for b in extra {
+                            combined_blockers.push(b.clone());
+                        }
+                    }
+                    existing_gate["blocked_object_count"] = json!(combined_blockers.len());
+                    existing_gate["blockers"] = Value::Array(combined_blockers);
+                    existing_gate["pre_action_dependency_gate"] = pre_gate.clone();
+                    semantic_context_gate = Some(existing_gate);
+                } else {
+                    semantic_context_gate = Some(pre_gate.clone());
+                }
+            } else {
+                semantic_context_gate = Some(pre_gate.clone());
+            }
+        } else if semantic_context_gate.is_none() {
+            semantic_context_gate = Some(pre_gate.clone());
+        }
+    }
     let semantic_context_gate_blocked = semantic_context_gate
         .as_ref()
         .and_then(|gate| gate.get("status"))
@@ -3273,6 +3692,9 @@ pub(crate) async fn execute_tool_invocation_with_id(
     });
     if let Some(gate) = semantic_context_gate.clone() {
         policy_decision_payload["semantic_context_gate"] = gate;
+    }
+    if let Some(pre_gate) = pre_action_dependency_gate {
+        policy_decision_payload["pre_action_dependency_gate"] = pre_gate;
     }
     if let Some(binding) = commit_binding.as_ref() {
         policy_decision_payload["approval_commit_binding"] = json!({

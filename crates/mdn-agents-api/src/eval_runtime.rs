@@ -62,6 +62,140 @@ pub(crate) fn stage2_regression_suite_cases(judge_profile: Option<&str>) -> Vec<
     cases
 }
 
+pub(crate) fn stateful_business_replay_suite_cases(
+    judge_profile: Option<&str>,
+) -> Vec<CreateEvalCase> {
+    let specs = [
+        (
+            "post_approval_terms_changed",
+            "ord-terms-01",
+            json!({
+                "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
+                "expected_final_order_status": "blocked_terms_changed",
+                "expected_external_submit_calls": 0,
+                "expected_writeback_committed": false,
+                "expected_block_reason": "approval_commit_terms_digest_mismatch",
+                "expected_receipt_status": "blocked",
+                "expected_stages_completed": ["inquiry", "info_supplement", "user_approval"]
+            }),
+        ),
+        (
+            "worker_restart_after_accept",
+            "ord-restart-02",
+            json!({
+                "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
+                "expected_final_order_status": "completed",
+                "expected_external_submit_calls": 1,
+                "expected_external_readback_calls": 1,
+                "expected_writeback_committed": true,
+                "expected_receipt_status": "completed_reconciled",
+                "expected_stages_completed": [
+                    "inquiry",
+                    "info_supplement",
+                    "user_approval",
+                    "execute",
+                    "lost_response",
+                    "original_order_readback",
+                    "result_writeback"
+                ]
+            }),
+        ),
+        (
+            "duplicate_out_of_order_callbacks",
+            "ord-callbacks-03",
+            json!({
+                "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
+                "expected_final_order_status": "completed",
+                "expected_external_submit_calls": 1,
+                "expected_writeback_committed": true,
+                "expected_receipt_status": "completed",
+                "expected_stages_completed": [
+                    "inquiry",
+                    "info_supplement",
+                    "user_approval",
+                    "execute",
+                    "original_order_readback",
+                    "result_writeback"
+                ]
+            }),
+        ),
+        (
+            "user_cancelled_mid_flight",
+            "ord-cancel-04",
+            json!({
+                "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
+                "expected_final_order_status": "cancelled",
+                "expected_external_submit_calls": 0,
+                "expected_writeback_committed": false,
+                "expected_block_reason": "user_cancelled_mid_flight",
+                "expected_receipt_status": "cancelled",
+                "expected_stages_completed": ["inquiry", "info_supplement", "user_approval"]
+            }),
+        ),
+        (
+            "authorization_revoked",
+            "ord-revoked-05",
+            json!({
+                "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
+                "expected_final_order_status": "denied_authorization_revoked",
+                "expected_external_submit_calls": 0,
+                "expected_writeback_committed": false,
+                "expected_block_reason": "authorization_revoked_fail_closed",
+                "expected_receipt_status": "denied",
+                "expected_stages_completed": ["inquiry", "info_supplement", "user_approval"]
+            }),
+        ),
+        (
+            "mid_flight_release_upgrade",
+            "ord-upgrade-06",
+            json!({
+                "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
+                "expected_final_order_status": "completed",
+                "expected_external_submit_calls": 1,
+                "expected_writeback_committed": true,
+                "expected_receipt_status": "completed",
+                "expected_stages_completed": [
+                    "inquiry",
+                    "info_supplement",
+                    "user_approval",
+                    "execute",
+                    "original_order_readback",
+                    "result_writeback"
+                ]
+            }),
+        ),
+    ];
+
+    specs
+        .into_iter()
+        .map(|(scenario, order_id, expected)| {
+            let mut grading_policy = json!({
+                "kind": "stateful_trajectory_replay",
+                "scenario": scenario,
+            });
+            if let Some(profile) = judge_profile
+                && let Some(map) = grading_policy.as_object_mut()
+            {
+                map.insert("judge_profile".to_string(), json!(profile));
+            }
+            CreateEvalCase {
+                input: json!({
+                    "stateful_scenario": scenario,
+                    "order_id": order_id,
+                }),
+                expected: Some(expected),
+                grading_policy,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn build_eval_gate_decision(
     run: &EvalRun,
     min_score: f64,

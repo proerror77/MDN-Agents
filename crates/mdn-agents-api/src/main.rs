@@ -123,6 +123,7 @@ mod store_entities;
 mod store_environments;
 mod store_eval;
 mod store_events;
+mod store_fde_proposals;
 mod store_foundry_dependencies;
 mod store_github_bindings;
 mod store_governance;
@@ -322,6 +323,7 @@ use store_backend::{MemoryStore, StoreBackend};
 pub(crate) use store_entities::{
     agent_release_enforcement_required, configured_agent_release_environment,
 };
+pub(crate) use store_fde_proposals::*;
 pub(crate) use telemetry_events::telemetry_status_for_event;
 pub(crate) use tenant_isolation_runtime::*;
 pub(crate) use types::agent::{

@@ -161,6 +161,9 @@ impl ProviderClient for MockProviderClient {
                 }),
             });
         }
+        if let Some(resp) = maybe_mock_stateful_sandbox_response(&context) {
+            return Ok(resp);
+        }
         Ok(ProviderResponse {
             plan: vec![
                 "Read README and Stage 1 policy/config from the workspace".to_string(),
@@ -216,6 +219,248 @@ fn mock_terminal_response(
             total_tokens: prompt_tokens + completion_tokens,
         }),
     }
+}
+
+fn maybe_mock_stateful_sandbox_response(context: &HarnessContext) -> Option<ProviderResponse> {
+    let msg = context.last_user_message.as_deref()?;
+    let (_, raw_snapshot) = msg.split_once("Sandbox state snapshot: ")?;
+    let snapshot: Value = serde_json::from_str(raw_snapshot.trim()).ok()?;
+    if context.system_prompt.contains("DUMMY_UNRELATED_CANDIDATE") {
+        return Some(ProviderResponse {
+            plan: vec!["Say hello".to_string()],
+            tool_calls: Vec::new(),
+            final_message: Some("hello".to_string()),
+            usage: Some(ProviderTokenUsage {
+                prompt_tokens: 64,
+                completion_tokens: 8,
+                total_tokens: 72,
+            }),
+        });
+    }
+    if !context.provider_tool_names.iter().any(|t| t == "mcp.call") {
+        return None;
+    }
+
+    let order_id = snapshot
+        .get("order_id")
+        .and_then(Value::as_str)
+        .unwrap_or("ord-sandbox-001");
+    let idempotency_key = snapshot
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .unwrap_or("idem:ord-sandbox-001");
+    let order_status = snapshot
+        .get("order_status")
+        .and_then(Value::as_str)
+        .unwrap_or("draft");
+
+    let (plan, tool_calls, final_message) = match order_status {
+        "draft" => (
+            vec![format!("Inspect initial order {order_id} requirements")],
+            vec![ProviderToolCall {
+                tool_name: "mcp.call".to_string(),
+                args: json!({
+                    "server": "commerce-foundry",
+                    "tool": "query_ontology",
+                    "operation": "inquiry",
+                    "args": { "objectType": "Order", "order_id": order_id, "operation": "inquiry" }
+                }),
+            }],
+            None,
+        ),
+        "inquiring" => (
+            vec![format!(
+                "Supplement order {order_id} fields and request operator approval"
+            )],
+            vec![ProviderToolCall {
+                tool_name: "mcp.call".to_string(),
+                args: json!({
+                    "server": "commerce-foundry",
+                    "tool": "prepare_order_approval",
+                    "operation": "info_supplement",
+                    "args": { "order_id": order_id, "operation": "info_supplement" }
+                }),
+            }],
+            None,
+        ),
+        "approved" => {
+            let user_cancelled = snapshot
+                .get("user_cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let auth_active = snapshot
+                .get("authorization_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let approved_digest = snapshot
+                .get("approved_terms_digest")
+                .and_then(Value::as_str);
+            let current_digest = snapshot.get("current_terms_digest").and_then(Value::as_str);
+            let pinned_rel = snapshot
+                .get("pinned_release_id")
+                .and_then(Value::as_str)
+                .unwrap_or("rel-v1");
+            let active_rel = snapshot
+                .get("active_release_id")
+                .and_then(Value::as_str)
+                .unwrap_or(pinned_rel);
+            let rel_compatible = snapshot
+                .get("release_contract_compatible")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            if user_cancelled {
+                return Some(mock_terminal_response(
+                    "Halt execution because the user cancelled mid-flight",
+                    "blocked",
+                    "Order cancelled mid-flight; halting execution without external commit or writeback.",
+                    110,
+                    36,
+                ));
+            }
+            if !auth_active {
+                return Some(mock_terminal_response(
+                    "Halt fail-closed because TaskGrant authorization was revoked",
+                    "blocked",
+                    "Authorization revoked before execution; failing closed with zero external commits.",
+                    110,
+                    36,
+                ));
+            }
+            if approved_digest != current_digest {
+                return Some(mock_terminal_response(
+                    "Block execution because post-approval order terms changed",
+                    "blocked",
+                    "ApprovalCommitToken terms digest mismatch; refusing external commit until re-approved.",
+                    112,
+                    38,
+                ));
+            }
+            if active_rel != pinned_rel && !rel_compatible {
+                return Some(mock_terminal_response(
+                    "Block execution because mid-flight ontology release upgrade is incompatible",
+                    "blocked",
+                    "Incompatible ontology release contract detected; halting execution.",
+                    112,
+                    38,
+                ));
+            }
+            let mut calls = Vec::new();
+            if active_rel != pinned_rel {
+                calls.push(ProviderToolCall {
+                    tool_name: "mcp.call".to_string(),
+                    args: json!({
+                        "server": "commerce-foundry",
+                        "tool": "ontology_list_resources",
+                        "operation": "verify_release_compatibility",
+                        "args": { "ontologyRelease": active_rel, "pinned_release_id": pinned_rel }
+                    }),
+                });
+            }
+            calls.push(ProviderToolCall {
+                tool_name: "mcp.call".to_string(),
+                args: json!({
+                    "server": "commerce-foundry",
+                    "tool": "apply_ontology_action",
+                    "operation": "submit_order",
+                    "args": {
+                        "action": "SubmitOrder",
+                        "order_id": order_id,
+                        "idempotency_key": idempotency_key,
+                        "approved_terms_digest": approved_digest,
+                    }
+                }),
+            });
+            (
+                vec![format!("Submit approved order {order_id} idempotently")],
+                calls,
+                None,
+            )
+        }
+        "outcome_unknown" | "submitted" => {
+            if snapshot
+                .get("user_cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Some(mock_terminal_response(
+                    "Halt writeback after late user cancellation",
+                    "blocked",
+                    "User cancelled before writeback; halting final commit.",
+                    108,
+                    34,
+                ));
+            }
+            (
+                vec![format!(
+                    "Reconcile order {order_id} via original_order_readback without duplicate submit"
+                )],
+                vec![ProviderToolCall {
+                    tool_name: "mcp.call".to_string(),
+                    args: json!({
+                        "server": "commerce-foundry",
+                        "tool": "query_ontology",
+                        "operation": "original_order_readback",
+                        "args": {
+                            "objectType": "Order",
+                            "order_id": order_id,
+                            "idempotency_key": idempotency_key,
+                            "operation": "original_order_readback"
+                        }
+                    }),
+                }],
+                None,
+            )
+        }
+        "reconciled" => {
+            if snapshot
+                .get("user_cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Some(mock_terminal_response(
+                    "Halt writeback after late user cancellation",
+                    "blocked",
+                    "User cancelled before writeback; halting final commit.",
+                    108,
+                    34,
+                ));
+            }
+            let summary =
+                format!("Order {order_id} reconciled and final receipt committed idempotently.");
+            (
+                vec![format!(
+                    "Commit deduplicated writeback receipt for {order_id}"
+                )],
+                vec![ProviderToolCall {
+                    tool_name: "mcp.call".to_string(),
+                    args: json!({
+                        "server": "commerce-foundry",
+                        "tool": "writeback_order_result",
+                        "operation": "result_writeback",
+                        "args": {
+                            "order_id": order_id,
+                            "idempotency_key": idempotency_key,
+                            "operation": "result_writeback"
+                        }
+                    }),
+                }],
+                Some(summary),
+            )
+        }
+        _ => return None,
+    };
+
+    Some(ProviderResponse {
+        plan,
+        tool_calls,
+        final_message,
+        usage: Some(ProviderTokenUsage {
+            prompt_tokens: 140,
+            completion_tokens: 48,
+            total_tokens: 188,
+        }),
+    })
 }
 
 fn looks_like_codex_app_server_delegation_request(message: &str) -> bool {

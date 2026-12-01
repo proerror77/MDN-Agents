@@ -35,6 +35,9 @@ pub(crate) struct FoundrySyncPersistenceInput {
     pub(crate) has_more: bool,
     pub(crate) source_provenance_updates: Map<String, Value>,
     pub(crate) synced_at: DateTime<Utc>,
+    pub(crate) max_staleness_secs: u64,
+    pub(crate) valid_until: DateTime<Utc>,
+    pub(crate) release_id: Option<String>,
     pub(crate) audit_subject: String,
     pub(crate) audit_mcp_server_id: Uuid,
     pub(crate) audit_mcp_server_name: String,
@@ -287,6 +290,7 @@ impl AppState {
     }
 
     pub(crate) async fn list_semantic_objects(&self) -> Result<Vec<SemanticObject>, AppError> {
+        let now = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut objects: Vec<_> = inner
@@ -296,6 +300,7 @@ impl AppState {
                     .values()
                     .filter(|object| object.archived_at.is_none())
                     .cloned()
+                    .map(|object| crate::apply_effective_semantic_object_freshness(object, now))
                     .collect();
                 objects.sort_by_key(|object| object.created_at);
                 Ok(objects)
@@ -310,7 +315,13 @@ impl AppState {
                 .bind(self.current_tenant_id())
                 .fetch_all(pool)
                 .await?;
-                rows.into_iter().map(semantic_object_from_row).collect()
+                rows.into_iter()
+                    .map(|row| {
+                        semantic_object_from_row(row).map(|object| {
+                            crate::apply_effective_semantic_object_freshness(object, now)
+                        })
+                    })
+                    .collect()
             }
         }
     }
@@ -320,6 +331,7 @@ impl AppState {
         source_id: Uuid,
     ) -> Result<Vec<SemanticObject>, AppError> {
         self.get_semantic_source(source_id).await?;
+        let now = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut objects: Vec<_> = inner
@@ -331,6 +343,7 @@ impl AppState {
                         object.source_id == Some(source_id) && object.archived_at.is_none()
                     })
                     .cloned()
+                    .map(|object| crate::apply_effective_semantic_object_freshness(object, now))
                     .collect();
                 objects.sort_by_key(|object| object.created_at);
                 Ok(objects)
@@ -346,12 +359,18 @@ impl AppState {
                 .bind(source_id)
                 .fetch_all(pool)
                 .await?;
-                rows.into_iter().map(semantic_object_from_row).collect()
+                rows.into_iter()
+                    .map(|row| {
+                        semantic_object_from_row(row).map(|object| {
+                            crate::apply_effective_semantic_object_freshness(object, now)
+                        })
+                    })
+                    .collect()
             }
         }
     }
 
-    pub(crate) async fn get_semantic_object(&self, id: Uuid) -> Result<SemanticObject, AppError> {
+    async fn get_raw_semantic_object(&self, id: Uuid) -> Result<SemanticObject, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => inner
                 .read()
@@ -375,6 +394,14 @@ impl AppState {
                 semantic_object_from_row(row)
             }
         }
+    }
+
+    pub(crate) async fn get_semantic_object(&self, id: Uuid) -> Result<SemanticObject, AppError> {
+        let object = self.get_raw_semantic_object(id).await?;
+        Ok(crate::apply_effective_semantic_object_freshness(
+            object,
+            Utc::now(),
+        ))
     }
 
     pub(crate) async fn create_semantic_object(
@@ -477,7 +504,7 @@ impl AppState {
         id: Uuid,
         input: UpdateSemanticObject,
     ) -> Result<SemanticObject, AppError> {
-        let mut object = self.get_semantic_object(id).await?;
+        let mut object = self.get_raw_semantic_object(id).await?;
         if let Some(title) = input.title {
             object.title = normalize_required_text(&title, "semantic title")?;
         }
@@ -508,7 +535,8 @@ impl AppState {
         if let Some(status) = input.status {
             object.status = normalize_semantic_record_status(&status)?;
         }
-        object.updated_at = Utc::now();
+        let now = Utc::now();
+        object.updated_at = now;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 inner
@@ -516,7 +544,9 @@ impl AppState {
                     .await
                     .semantic_objects
                     .insert(object.id, object.clone());
-                Ok(object)
+                Ok(crate::apply_effective_semantic_object_freshness(
+                    object, now,
+                ))
             }
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
@@ -549,7 +579,10 @@ impl AppState {
                 .fetch_optional(pool)
                 .await?
                 .ok_or_else(|| AppError::not_found("semantic object not found"))?;
-                semantic_object_from_row(row)
+                let persisted = semantic_object_from_row(row)?;
+                Ok(crate::apply_effective_semantic_object_freshness(
+                    persisted, now,
+                ))
             }
         }
     }
@@ -683,6 +716,21 @@ impl AppState {
                 let mut updated_freshness =
                     source.freshness.as_object().cloned().unwrap_or_default();
                 updated_freshness.insert("last_synced_at".to_string(), json!(input.synced_at));
+                updated_freshness.insert(
+                    "observed_at".to_string(),
+                    json!(input.synced_at.to_rfc3339()),
+                );
+                updated_freshness.insert(
+                    "max_staleness_secs".to_string(),
+                    json!(input.max_staleness_secs),
+                );
+                updated_freshness.insert(
+                    "valid_until".to_string(),
+                    json!(input.valid_until.to_rfc3339()),
+                );
+                if let Some(ref release_id) = input.release_id {
+                    updated_freshness.insert("release_id".to_string(), json!(release_id));
+                }
                 updated_freshness.insert("pages_fetched".to_string(), json!(input.pages_fetched));
                 updated_freshness.insert("created_count".to_string(), json!(created_count));
                 updated_freshness.insert("updated_count".to_string(), json!(updated_count));
@@ -722,6 +770,9 @@ impl AppState {
                         "updated_count": updated_count,
                         "marked_stale_count": marked_stale_count,
                         "has_more": input.has_more,
+                        "max_staleness_secs": input.max_staleness_secs,
+                        "valid_until": input.valid_until,
+                        "release_id": input.release_id,
                     }),
                 );
                 store.audit_logs.insert(audit.id, audit);
@@ -876,6 +927,21 @@ impl AppState {
                 let mut updated_freshness =
                     source.freshness.as_object().cloned().unwrap_or_default();
                 updated_freshness.insert("last_synced_at".to_string(), json!(input.synced_at));
+                updated_freshness.insert(
+                    "observed_at".to_string(),
+                    json!(input.synced_at.to_rfc3339()),
+                );
+                updated_freshness.insert(
+                    "max_staleness_secs".to_string(),
+                    json!(input.max_staleness_secs),
+                );
+                updated_freshness.insert(
+                    "valid_until".to_string(),
+                    json!(input.valid_until.to_rfc3339()),
+                );
+                if let Some(ref release_id) = input.release_id {
+                    updated_freshness.insert("release_id".to_string(), json!(release_id));
+                }
                 updated_freshness.insert("pages_fetched".to_string(), json!(input.pages_fetched));
                 updated_freshness.insert("created_count".to_string(), json!(created_count));
                 updated_freshness.insert("updated_count".to_string(), json!(updated_count));
@@ -927,6 +993,9 @@ impl AppState {
                         "updated_count": updated_count,
                         "marked_stale_count": marked_stale_count,
                         "has_more": input.has_more,
+                        "max_staleness_secs": input.max_staleness_secs,
+                        "valid_until": input.valid_until,
+                        "release_id": input.release_id,
                     }),
                 );
                 sqlx::query(
@@ -964,7 +1033,7 @@ impl AppState {
         &self,
         id: Uuid,
     ) -> Result<SemanticObject, AppError> {
-        let mut object = self.get_semantic_object(id).await?;
+        let mut object = self.get_raw_semantic_object(id).await?;
         let archived_at = Utc::now();
         object.status = "archived".to_string();
         object.updated_at = archived_at;
