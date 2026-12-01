@@ -18,9 +18,9 @@ dry_run_manifests=(
   deploy/k8s/agent-sandbox-egress-networkpolicy.yaml
   deploy/agent-sandbox-smoke/sandbox-claim.yaml
 )
-runner_source="crates/mandoforge-api/src/remote_computer_runner.rs"
-runtime_protocol_source="crates/mandoforge-api/src/sandbox_runtime_protocol.rs"
-runtime_launcher_source="crates/mandoforge-api/src/bin/mandoforge-sandbox-runtime.rs"
+runner_source="crates/mdn-agents-api/src/remote_computer_runner.rs"
+runtime_protocol_source="crates/mdn-agents-api/src/sandbox_runtime_protocol.rs"
+runtime_launcher_source="crates/mdn-agents-api/src/bin/mdn-agents-sandbox-runtime.rs"
 runtime_dockerfile="Dockerfile.agent-sandbox"
 runtime_build_script="scripts/build-agent-sandbox-runtime-image.sh"
 runtime_publish_workflow=".github/workflows/deploy.yml"
@@ -40,16 +40,16 @@ if [[ ! -f "$agent_sandbox_contract" ]]; then
   exit 1
 fi
 
-k8s_render="$(mktemp -t mandoforge-k8s-render.XXXXXX.out)"
-default_render="$(mktemp -t mandoforge-default-render.XXXXXX.out)"
-pilot_render="$(mktemp -t mandoforge-remote-computer-pilot-render.XXXXXX.out)"
-agent_sandbox_render="$(mktemp -t mandoforge-agent-sandbox-pilot-render.XXXXXX.out)"
-agent_sandbox_smoke_render="$(mktemp -t mandoforge-agent-sandbox-smoke-render.XXXXXX.out)"
-agent_sandbox_cache_render="$(mktemp -t mandoforge-agent-sandbox-cache-render.XXXXXX.out)"
-agent_sandbox_template_render="$(mktemp -t mandoforge-agent-sandbox-template-render.XXXXXX.out)"
-agent_sandbox_warm_pool_render="$(mktemp -t mandoforge-agent-sandbox-warm-pool-render.XXXXXX.out)"
-agent_sandbox_egress_render="$(mktemp -t mandoforge-agent-sandbox-egress-render.XXXXXX.out)"
-agent_sandbox_claim_render="$(mktemp -t mandoforge-agent-sandbox-claim-render.XXXXXX.out)"
+k8s_render="$(mktemp -t mdn-agents-k8s-render.XXXXXX.out)"
+default_render="$(mktemp -t mdn-agents-default-render.XXXXXX.out)"
+pilot_render="$(mktemp -t mdn-agents-remote-computer-pilot-render.XXXXXX.out)"
+agent_sandbox_render="$(mktemp -t mdn-agents-agent-sandbox-pilot-render.XXXXXX.out)"
+agent_sandbox_smoke_render="$(mktemp -t mdn-agents-agent-sandbox-smoke-render.XXXXXX.out)"
+agent_sandbox_cache_render="$(mktemp -t mdn-agents-agent-sandbox-cache-render.XXXXXX.out)"
+agent_sandbox_template_render="$(mktemp -t mdn-agents-agent-sandbox-template-render.XXXXXX.out)"
+agent_sandbox_warm_pool_render="$(mktemp -t mdn-agents-agent-sandbox-warm-pool-render.XXXXXX.out)"
+agent_sandbox_egress_render="$(mktemp -t mdn-agents-agent-sandbox-egress-render.XXXXXX.out)"
+agent_sandbox_claim_render="$(mktemp -t mdn-agents-agent-sandbox-claim-render.XXXXXX.out)"
 cleanup() {
   rm -f \
     "$k8s_render" \
@@ -146,31 +146,31 @@ verify_worker_runtime_contracts() {
   local worker_contract worker_manifest worker_name worker_service_name
   local policy_contract policy_manifest policy_name policy_app
 
-  config_json="$(render_named_resource_json deploy/k8s/configmap.yaml ConfigMap mandoforge-config)"
-  jq -e '.data.MANDOFORGE_WORKER_SUBJECT == "mandoforge-worker"' <<<"$config_json" >/dev/null \
+  config_json="$(render_named_resource_json deploy/k8s/configmap.yaml ConfigMap mdn-agents-config)"
+  jq -e '.data.MDN_AGENTS_WORKER_SUBJECT == "mdn-agents-worker"' <<<"$config_json" >/dev/null \
     || { echo "worker authorization subject must be a stable configured service identity" >&2; exit 1; }
 
-  api_json="$(render_named_resource_json deploy/k8s/api.yaml Deployment mandoforge-api)"
+  api_json="$(render_named_resource_json deploy/k8s/api.yaml Deployment mdn-agents-api)"
   jq -e '
     .spec.template.spec as $pod
     | [$pod.containers[]? | select(.name == "api")] as $containers
     | ($containers | length) == 1
-      and $containers[0].command == ["mandoforge-api"]
+      and $containers[0].command == ["mdn-agents-api"]
       and ([
         $containers[0].env[]?
-        | select(.name == "MANDOFORGE_PROCESS_ROLE")
-      ] == [{"name":"MANDOFORGE_PROCESS_ROLE","value":"api"}])
+        | select(.name == "MDN_AGENTS_PROCESS_ROLE")
+      ] == [{"name":"MDN_AGENTS_PROCESS_ROLE","value":"api"}])
       and any($containers[0].volumeMounts[]?;
-        .name == "workspaces" and .mountPath == "/var/lib/mandoforge/workspaces")
+        .name == "workspaces" and .mountPath == "/var/lib/mdn-agents/workspaces")
       and any($pod.volumes[]?;
         .name == "workspaces"
-        and .persistentVolumeClaim.claimName == "mandoforge-workspaces")
+        and .persistentVolumeClaim.claimName == "mdn-agents-workspaces")
   ' <<<"$api_json" >/dev/null \
     || { echo "API Deployment must bind the api role and shared workspace PVC to its api container" >&2; exit 1; }
 
   for worker_contract in \
-    'deploy/k8s/worker.yaml|mandoforge-worker|mandoforge-worker' \
-    'deploy/k8s/worker-isolated-pool.yaml|mandoforge-worker-isolated|mandoforge-worker-isolated'; do
+    'deploy/k8s/worker.yaml|mdn-agents-worker|mdn-agents-worker' \
+    'deploy/k8s/worker-isolated-pool.yaml|mdn-agents-worker-isolated|mdn-agents-worker-isolated'; do
     IFS='|' read -r worker_manifest worker_name worker_service_name <<<"$worker_contract"
     worker_json="$(render_named_resource_json "$worker_manifest" Deployment "$worker_name")"
     if ! jq -e --arg worker_service_name "$worker_service_name" '
@@ -178,36 +178,36 @@ verify_worker_runtime_contracts() {
       | [$pod.containers[]? | select(.name == "worker")] as $containers
       | ($pod.containers | length) == 1
         and ($containers | length) == 1
-        and $pod.serviceAccountName == "mandoforge-worker"
+        and $pod.serviceAccountName == "mdn-agents-worker"
         and $pod.automountServiceAccountToken == false
-        and $containers[0].command == ["mandoforge-api"]
+        and $containers[0].command == ["mdn-agents-api"]
         and ([
           $containers[0].env[]?
-          | select(.name == "MANDOFORGE_PROCESS_ROLE")
-        ] == [{"name":"MANDOFORGE_PROCESS_ROLE","value":"worker"}])
+          | select(.name == "MDN_AGENTS_PROCESS_ROLE")
+        ] == [{"name":"MDN_AGENTS_PROCESS_ROLE","value":"worker"}])
         and ([
           $containers[0].env[]?
-          | select(.name == "MANDOFORGE_SERVICE_NAME")
-        ] == [{"name":"MANDOFORGE_SERVICE_NAME","value":$worker_service_name}])
+          | select(.name == "MDN_AGENTS_SERVICE_NAME")
+        ] == [{"name":"MDN_AGENTS_SERVICE_NAME","value":$worker_service_name}])
         and ([$containers[0].envFrom[]? | select(has("secretRef"))] | length) == 0
         and ([$containers[0].env[]? | select(.valueFrom.secretKeyRef != null) | .name] | sort)
           == ([
             "DATABASE_URL",
             "DEEPSEEK_API_KEY",
-            "MANDOFORGE_PROVIDER_API_KEY",
-            "MANDOFORGE_VAULT_TOKEN",
-            "MANDOFORGE_WORKER_TOKEN"
+            "MDN_AGENTS_PROVIDER_API_KEY",
+            "MDN_AGENTS_VAULT_TOKEN",
+            "MDN_AGENTS_WORKER_TOKEN"
           ] | sort)
         and all($containers[0].env[]? | select(.valueFrom.secretKeyRef != null);
-          .valueFrom.secretKeyRef.name == "mandoforge-worker-secrets"
+          .valueFrom.secretKeyRef.name == "mdn-agents-worker-secrets"
           and .valueFrom.secretKeyRef.key == .name)
         and all($containers[0].env[]?;
           (.name | test("(ADMIN|SCHEDULER|CONTROLLER|KMS|POSTGRES_PASSWORD)")) | not)
         and any($containers[0].volumeMounts[]?;
-          .name == "workspaces" and .mountPath == "/var/lib/mandoforge/workspaces")
+          .name == "workspaces" and .mountPath == "/var/lib/mdn-agents/workspaces")
         and any($pod.volumes[]?;
           .name == "workspaces"
-          and .persistentVolumeClaim.claimName == "mandoforge-workspaces")
+          and .persistentVolumeClaim.claimName == "mdn-agents-workspaces")
         and ([
           $pod.containers[]?.volumeMounts[]?.mountPath,
           $pod.initContainers[]?.volumeMounts[]?.mountPath
@@ -217,21 +217,21 @@ verify_worker_runtime_contracts() {
           | select(has("serviceAccountToken"))
         ] | length == 0)
     ' <<<"$worker_json" >/dev/null; then
-      echo "$worker_manifest must bind the worker role, telemetry identity, worker-only secret whitelist, and shared workspace PVC to one mandoforge-api container" >&2
+      echo "$worker_manifest must bind the worker role, telemetry identity, worker-only secret whitelist, and shared workspace PVC to one mdn-agents-api container" >&2
       exit 1
     fi
   done
 
-  pvc_json="$(render_named_resource_json deploy/k8s/workspace-pvc.yaml PersistentVolumeClaim mandoforge-workspaces)"
+  pvc_json="$(render_named_resource_json deploy/k8s/workspace-pvc.yaml PersistentVolumeClaim mdn-agents-workspaces)"
   jq -e '
     .spec.accessModes == ["ReadWriteMany"]
-    and .spec.storageClassName == "mandoforge-shared-workspaces-rwx"
+    and .spec.storageClassName == "mdn-agents-shared-workspaces-rwx"
   ' <<<"$pvc_json" >/dev/null \
     || { echo "workspace PVC must use the shared RWX storage contract" >&2; exit 1; }
 
   for policy_contract in \
-    'deploy/k8s/worker-networkpolicy.yaml|mandoforge-worker-restricted|mandoforge-worker' \
-    'deploy/k8s/worker-isolated-pool-networkpolicy.yaml|mandoforge-worker-isolated|mandoforge-worker-isolated'; do
+    'deploy/k8s/worker-networkpolicy.yaml|mdn-agents-worker-restricted|mdn-agents-worker' \
+    'deploy/k8s/worker-isolated-pool-networkpolicy.yaml|mdn-agents-worker-isolated|mdn-agents-worker-isolated'; do
     IFS='|' read -r policy_manifest policy_name policy_app <<<"$policy_contract"
     policy_json="$(render_named_resource_json "$policy_manifest" NetworkPolicy "$policy_name")"
     if ! jq -e --arg policy_app "$policy_app" '
@@ -245,10 +245,10 @@ verify_worker_runtime_contracts() {
         and (($spec.ingress // []) | length) == 0
         and ($spec.egress | length) == 3
         and any($spec.egress[];
-          (.to // []) == [{"podSelector":{"matchLabels":{"app":"mandoforge-postgres"}}}]
+          (.to // []) == [{"podSelector":{"matchLabels":{"app":"mdn-agents-postgres"}}}]
           and ports_exact([{"protocol":"TCP","port":5432}]))
         and any($spec.egress[];
-          (.to // []) == [{"podSelector":{"matchLabels":{"app":"mandoforge-otel-collector"}}}]
+          (.to // []) == [{"podSelector":{"matchLabels":{"app":"mdn-agents-otel-collector"}}}]
           and ports_exact([{"protocol":"TCP","port":4318},{"protocol":"TCP","port":13133}]))
         and any($spec.egress[];
           (.to // []) == [{
@@ -271,30 +271,30 @@ kubectl kustomize deploy/agent-sandbox-smoke --load-restrictor LoadRestrictionsN
 
 if ! grep -q "kind: SandboxTemplate" "$k8s_render" \
   || ! grep -q "kind: SandboxWarmPool" "$k8s_render" \
-  || ! grep -q "name: mandoforge-agent-sandbox-egress" "$k8s_render"; then
+  || ! grep -q "name: mdn-agents-agent-sandbox-egress" "$k8s_render"; then
   echo "default production render must include Agent Sandbox template, warm pool, and network policy" >&2
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_REMOTE_COMPUTER_RUNNER: agent-sandbox" "$k8s_render"; then
+if ! grep -q "MDN_AGENTS_REMOTE_COMPUTER_RUNNER: agent-sandbox" "$k8s_render"; then
   echo "default production render must select the Agent Sandbox runner" >&2
   exit 1
 fi
 
-if grep -q "name: mandoforge-agent-remote-computer-template" "$k8s_render"; then
+if grep -q "name: mdn-agents-agent-remote-computer-template" "$k8s_render"; then
   echo "default production render must not include the legacy direct-Pod runtime template" >&2
   exit 1
 fi
 
-if ! grep -q "serviceAccountName: mandoforge-api" "$k8s_render" \
-  || ! grep -q "name: mandoforge-api-agent-sandbox" "$k8s_render"; then
+if ! grep -q "serviceAccountName: mdn-agents-api" "$k8s_render" \
+  || ! grep -q "name: mdn-agents-api-agent-sandbox" "$k8s_render"; then
   echo "API must use an explicit Agent Sandbox ServiceAccount and scoped RBAC" >&2
   exit 1
 fi
 
 role_json="$(render_manifest_json deploy/k8s/api-agent-sandbox-rbac.yaml \
   | jq -cs '[.[] | if .kind == "List" then .items[] else . end
-      | select(.kind == "Role" and .metadata.name == "mandoforge-api-agent-sandbox")][0]')"
+      | select(.kind == "Role" and .metadata.name == "mdn-agents-api-agent-sandbox")][0]')"
 if ! jq -e '
   def exact_rule($group; $resource; $verbs):
     .apiGroups == [$group]
@@ -313,29 +313,29 @@ fi
 
 verify_worker_runtime_contracts
 
-if ! grep -q 'MANDOFORGE_AGENT_SANDBOX_CONTROLLER_VERSION: "v0.5.1"' "$agent_sandbox_contract" \
-  || ! grep -q 'MANDOFORGE_AGENT_SANDBOX_EXTENSIONS_API: "extensions.agents.x-k8s.io/v1beta1"' "$agent_sandbox_contract" \
-  || ! grep -q 'MANDOFORGE_AGENT_SANDBOX_CORE_INSTALL_ASSET: "manifest.yaml"' "$agent_sandbox_contract" \
-  || ! grep -q 'MANDOFORGE_AGENT_SANDBOX_CORE_INSTALL_SHA256: "8cfdf0a878f66b91d2e7103e77859d1412d850ce3f5fe5c3fa134c36bd55504a"' "$agent_sandbox_contract" \
-  || ! grep -q 'MANDOFORGE_AGENT_SANDBOX_EXTENSIONS_INSTALL_ASSET: "extensions.yaml"' "$agent_sandbox_contract" \
-  || ! grep -q 'MANDOFORGE_AGENT_SANDBOX_EXTENSIONS_INSTALL_SHA256: "7c22b450e24ede3fddbcd5ae0ee7c78ea102d6c30635ff860cc486578a55932e"' "$agent_sandbox_contract"; then
+if ! grep -q 'MDN_AGENTS_AGENT_SANDBOX_CONTROLLER_VERSION: "v0.5.1"' "$agent_sandbox_contract" \
+  || ! grep -q 'MDN_AGENTS_AGENT_SANDBOX_EXTENSIONS_API: "extensions.agents.x-k8s.io/v1beta1"' "$agent_sandbox_contract" \
+  || ! grep -q 'MDN_AGENTS_AGENT_SANDBOX_CORE_INSTALL_ASSET: "manifest.yaml"' "$agent_sandbox_contract" \
+  || ! grep -q 'MDN_AGENTS_AGENT_SANDBOX_CORE_INSTALL_SHA256: "8cfdf0a878f66b91d2e7103e77859d1412d850ce3f5fe5c3fa134c36bd55504a"' "$agent_sandbox_contract" \
+  || ! grep -q 'MDN_AGENTS_AGENT_SANDBOX_EXTENSIONS_INSTALL_ASSET: "extensions.yaml"' "$agent_sandbox_contract" \
+  || ! grep -q 'MDN_AGENTS_AGENT_SANDBOX_EXTENSIONS_INSTALL_SHA256: "7c22b450e24ede3fddbcd5ae0ee7c78ea102d6c30635ff860cc486578a55932e"' "$agent_sandbox_contract"; then
   echo "Agent Sandbox controller contract must pin v0.5.1, v1beta1, and both release asset digests" >&2
   exit 1
 fi
 
 extract_rendered_resource "$agent_sandbox_render" PersistentVolumeClaim \
-  mandoforge-agent-sandbox-mandoforge-cache "$agent_sandbox_cache_render"
+  mdn-agents-agent-sandbox-mdn-agents-cache "$agent_sandbox_cache_render"
 extract_rendered_resource "$agent_sandbox_render" SandboxTemplate \
-  mandoforge-agent-runtime "$agent_sandbox_template_render"
+  mdn-agents-agent-runtime "$agent_sandbox_template_render"
 extract_rendered_resource "$agent_sandbox_render" SandboxWarmPool \
-  mandoforge-agent-runtime "$agent_sandbox_warm_pool_render"
+  mdn-agents-agent-runtime "$agent_sandbox_warm_pool_render"
 extract_rendered_resource "$agent_sandbox_render" NetworkPolicy \
-  mandoforge-agent-sandbox-egress "$agent_sandbox_egress_render"
+  mdn-agents-agent-sandbox-egress "$agent_sandbox_egress_render"
 extract_rendered_resource "$agent_sandbox_smoke_render" SandboxClaim \
-  mandoforge-agent-runtime-smoke "$agent_sandbox_claim_render"
+  mdn-agents-agent-runtime-smoke "$agent_sandbox_claim_render"
 
-if ! grep -q "name: mandoforge-remote-computer-state" "$k8s_render" \
-  || ! grep -q "name: mandoforge-remote-computer-state-contract" "$k8s_render"; then
+if ! grep -q "name: mdn-agents-remote-computer-state" "$k8s_render" \
+  || ! grep -q "name: mdn-agents-remote-computer-state-contract" "$k8s_render"; then
   echo "base Remote Computer render is missing the state PVC or state contract" >&2
   exit 1
 fi
@@ -345,12 +345,12 @@ if grep -Eq 'kind:[[:space:]]*Secret|replace-me|s3\.example\.com' "$default_rend
   exit 1
 fi
 
-if grep -q "mandoforge-api:8080" "$k8s_render" "$pilot_render" deploy/k8s/remote-computer-artifact-discovery-sidecar.yaml; then
-  echo "Remote Computer artifact sidecar must target the mandoforge-api service port 8787, not 8080" >&2
+if grep -q "mdn-agents-api:8080" "$k8s_render" "$pilot_render" deploy/k8s/remote-computer-artifact-discovery-sidecar.yaml; then
+  echo "Remote Computer artifact sidecar must target the mdn-agents-api service port 8787, not 8080" >&2
   exit 1
 fi
 
-if ! grep -q "http://mandoforge-api:8787" "$k8s_render"; then
+if ! grep -q "http://mdn-agents-api:8787" "$k8s_render"; then
   echo "base Remote Computer render is missing the in-cluster API URL on port 8787" >&2
   exit 1
 fi
@@ -360,7 +360,7 @@ if ! grep -q "driver: csi.juicefs.com" "$pilot_render"; then
   exit 1
 fi
 
-if ! grep -q "volumeName: mandoforge-remote-computer-state-juicefs-pv" "$pilot_render"; then
+if ! grep -q "volumeName: mdn-agents-remote-computer-state-juicefs-pv" "$pilot_render"; then
   echo "Remote Computer pilot render does not bind the Pod-mounted state PVC to the JuiceFS PV" >&2
   exit 1
 fi
@@ -371,9 +371,9 @@ if ! grep -q "kind: ScaledObject" "$pilot_render"; then
 fi
 
 if ! awk '
-  /name: mandoforge-agent-remote-computer-warm-pool/ { in_warm_pool = 1 }
+  /name: mdn-agents-agent-remote-computer-warm-pool/ { in_warm_pool = 1 }
   in_warm_pool && /name: artifact-discovery/ { found_sidecar = 1 }
-  in_warm_pool && /name: mandoforge-remote-computer-artifact-discovery/ { found_config = 1 }
+  in_warm_pool && /name: mdn-agents-remote-computer-artifact-discovery/ { found_config = 1 }
   END { exit !(found_sidecar && found_config) }
 ' "$pilot_render"; then
   echo "Remote Computer warm-pool render is missing artifact discovery sidecar parity" >&2
@@ -408,14 +408,14 @@ for runtime_contract in \
   'pnpm@${PNPM_VERSION}' \
   '@openai/codex@${CODEX_VERSION}' \
   '@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}' \
-  '/usr/local/bin/mandoforge-sandbox-runtime' \
+  '/usr/local/bin/mdn-agents-sandbox-runtime' \
   'env PATH=/usr/local/bin:/usr/bin:/bin rustc --version' \
   'env PATH=/usr/local/bin:/usr/bin:/bin claude --version' \
-  'MANDOFORGE_SHARED_CARGO_CACHE_ROOT=/cache/project/cargo' \
-  'MANDOFORGE_SOURCE_TREE' \
-  '.mandoforge-tracked-context' \
-  'git config --system --add safe.directory /opt/mandoforge-source' \
-  'git -C /opt/mandoforge-source init'; do
+  'MDN_AGENTS_SHARED_CARGO_CACHE_ROOT=/cache/project/cargo' \
+  'MDN_AGENTS_SOURCE_TREE' \
+  '.mdn-agents-tracked-context' \
+  'git config --system --add safe.directory /opt/mdn-agents-source' \
+  'git -C /opt/mdn-agents-source init'; do
   if ! grep -Fq "$runtime_contract" "$runtime_dockerfile"; then
     echo "Agent Sandbox runtime image is missing pinned contract: $runtime_contract" >&2
     exit 1
@@ -426,26 +426,26 @@ for build_contract in \
   'git diff --quiet --' \
   'git checkout-index --all --force' \
   'git write-tree' \
-  'MANDOFORGE_SOURCE_TREE' \
-  'mandoforge-agent-sandbox-runtime:0.1.8'; do
+  'MDN_AGENTS_SOURCE_TREE' \
+  'mdn-agents-agent-sandbox-runtime:0.1.8'; do
   if ! grep -Fq "$build_contract" "$runtime_build_script"; then
     echo "Agent Sandbox image builder is missing tracked-context contract: $build_contract" >&2
     exit 1
   fi
 done
 
-if ! grep -q 'image: ghcr.io/proerror77/mandoforge/mandoforge-agent-sandbox-runtime@sha256:24225491d9c9bffbef6bd13fe538da86c7fb2549e5641d9864f2ef593a5379e3' "$agent_sandbox_template_render" \
-  || grep -q 'mandoforge-adoption-api:latest' deploy/k8s/agent-sandbox-runtime.yaml; then
+if ! grep -q 'image: ghcr.io/proerror77/mdn-agents/mdn-agents-agent-sandbox-runtime@sha256:24225491d9c9bffbef6bd13fe538da86c7fb2549e5641d9864f2ef593a5379e3' "$agent_sandbox_template_render" \
+  || grep -q 'mdn-agents-adoption-api:latest' deploy/k8s/agent-sandbox-runtime.yaml; then
   echo "Agent Sandbox template must use the dedicated pinned runtime image" >&2
   exit 1
 fi
 
 for publish_contract in \
   'runtime_only:' \
-  'RUNTIME_IMAGE_NAME: ghcr.io/${{ github.repository }}/mandoforge-agent-sandbox-runtime' \
+  'RUNTIME_IMAGE_NAME: ghcr.io/proerror77/mdn-agents/mdn-agents-agent-sandbox-runtime' \
   'IMAGE_TAG: ${{ inputs.image_tag || github.sha }}' \
   'RUNTIME_IMAGE_TAG: ${{ inputs.runtime_image_tag }}' \
-  'MANDOFORGE_AGENT_SANDBOX_IMAGE="$RUNTIME_IMAGE_NAME:$RUNTIME_IMAGE_TAG"' \
+  'MDN_AGENTS_AGENT_SANDBOX_IMAGE="$RUNTIME_IMAGE_NAME:$RUNTIME_IMAGE_TAG"' \
   "if: inputs.runtime_only != 'true'" \
   "if: inputs.runtime_only == 'true' || inputs.publish_image == 'true'" \
   'docker push "$RUNTIME_IMAGE_NAME:$RUNTIME_IMAGE_TAG"'; do
@@ -471,8 +471,8 @@ fi
 for deployment_contract in \
   'needs: build-image' \
   'scripts/whiskey-adoption-deploy.sh' \
-  'IMAGE_TAG="${MANDOFORGE_IMAGE_TAG:-}"' \
-  'GIT_SHA="${MANDOFORGE_GIT_SHA:-}"' \
+  'IMAGE_TAG="${MDN_AGENTS_IMAGE_TAG:-}"' \
+  'GIT_SHA="${MDN_AGENTS_GIT_SHA:-}"' \
   'if [[ ! "$GIT_SHA" =~ ^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$ ]]; then' \
   'deployment-image.json' \
   'org.opencontainers.image.revision' \
@@ -488,7 +488,7 @@ done
 for adoption_identity_contract in \
   'org.opencontainers.image.version' \
   'org.opencontainers.image.revision' \
-  'MANDOFORGE_GIT_SHA="$git_sha"'; do
+  'MDN_AGENTS_GIT_SHA="$git_sha"'; do
   if ! grep -Fq "$adoption_identity_contract" "$whiskey_lark_docs_adopt_script"; then
     echo "Whiskey Lark docs adoption is missing image identity contract: $adoption_identity_contract" >&2
     exit 1
@@ -500,7 +500,7 @@ if grep -q "kind: SandboxClaim" "$agent_sandbox_render"; then
   exit 1
 fi
 
-if grep -Eq 'kind:[[:space:]]*Secret|replace-me|s3\.example\.com|mandoforge-agent-remote-computer-warm-pool|remote-computer-state-juicefs' "$agent_sandbox_render"; then
+if grep -Eq 'kind:[[:space:]]*Secret|replace-me|s3\.example\.com|mdn-agents-agent-remote-computer-warm-pool|remote-computer-state-juicefs' "$agent_sandbox_render"; then
   echo "Agent Sandbox pilot render must not inherit Remote Computer pilot secrets, JuiceFS, or legacy warm-pool resources" >&2
   exit 1
 fi
@@ -518,7 +518,7 @@ if ! grep -q "apiVersion: extensions.agents.x-k8s.io/v1beta1" "$agent_sandbox_te
 fi
 
 if ! grep -q "networkPolicyManagement: Unmanaged" "$agent_sandbox_template_render"; then
-  echo "Agent Sandbox template must delegate egress isolation to the reviewed MandoForge policies" >&2
+  echo "Agent Sandbox template must delegate egress isolation to the reviewed MDN Agents policies" >&2
   exit 1
 fi
 
@@ -528,9 +528,9 @@ if ! grep -q "volumeClaimTemplates:" "$agent_sandbox_template_render" \
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-agent-sandbox-mandoforge-cache" "$agent_sandbox_template_render" \
-  || ! grep -q "mandoforge.io/cache-scope: single-project" "$agent_sandbox_cache_render" \
-  || ! grep -q "MANDOFORGE_SHARED_CARGO_CACHE_ROOT" "$agent_sandbox_template_render" \
+if ! grep -q "claimName: mdn-agents-agent-sandbox-mdn-agents-cache" "$agent_sandbox_template_render" \
+  || ! grep -q "mdn-agents.io/cache-scope: single-project" "$agent_sandbox_cache_render" \
+  || ! grep -q "MDN_AGENTS_SHARED_CARGO_CACHE_ROOT" "$agent_sandbox_template_render" \
   || ! grep -q "SCCACHE_DIR" "$agent_sandbox_template_render" \
   || ! grep -q "PNPM_STORE_DIR" "$agent_sandbox_template_render" \
   || ! grep -q "UV_CACHE_DIR" "$agent_sandbox_template_render"; then
@@ -582,8 +582,8 @@ if ! jq -e '
     (.ports | sort_by([.protocol, .port])) == ($expected | sort_by([.protocol, .port]));
   .spec as $spec
   | $spec.podSelector.matchLabels == {
-      "app": "mandoforge-agent-remote-computer",
-      "mandoforge.io/runtime-substrate": "agent-sandbox"
+      "app": "mdn-agents-agent-remote-computer",
+      "mdn-agents.io/runtime-substrate": "agent-sandbox"
     }
     and ($spec.policyTypes | sort) == (["Ingress", "Egress"] | sort)
     and $spec.ingress == []
@@ -595,7 +595,7 @@ if ! jq -e '
       and ports_exact([{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]))
     and any($spec.egress[];
       (.to | length) == 1
-      and .to[0].podSelector.matchLabels.app == "mandoforge-api"
+      and .to[0].podSelector.matchLabels.app == "mdn-agents-api"
       and ports_exact([{"protocol":"TCP","port":8787}]))
     and any($spec.egress[];
       (.to | length) == 2
@@ -619,11 +619,11 @@ if ! grep -q "shutdownPolicy: Delete" "$agent_sandbox_claim_render" \
 fi
 
 for tracking_key in \
-  "mandoforge.io/session-id" \
-  "mandoforge.io/remote-computer-id" \
-  "mandoforge.io/tenant-id" \
-  "mandoforge.io/lease-id" \
-  "mandoforge.io/lifecycle"; do
+  "mdn-agents.io/session-id" \
+  "mdn-agents.io/remote-computer-id" \
+  "mdn-agents.io/tenant-id" \
+  "mdn-agents.io/lease-id" \
+  "mdn-agents.io/lifecycle"; do
   if ! grep -q "$tracking_key" "$runner_source"; then
     echo "Remote Computer runner is missing Kubernetes Pod tracking metadata: $tracking_key" >&2
     exit 1

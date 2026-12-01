@@ -1,6 +1,6 @@
 # main.rs B 方案重构计划
 
-目标：把 `crates/mandoforge-api/src/main.rs` 从巨型 composition 文件拆成稳定的类型层和 handler 层。采用 B 方案，但必须用 owner-domain-first 的方式执行，避免把 `common.rs` 变成新的 `main.rs`。
+目标：把 `crates/mdn-agents-api/src/main.rs` 从巨型 composition 文件拆成稳定的类型层和 handler 层。采用 B 方案，但必须用 owner-domain-first 的方式执行，避免把 `common.rs` 变成新的 `main.rs`。
 
 ## 当前前置条件
 
@@ -68,7 +68,7 @@ src/
 - [ ] Phase -1: 清理当前功能改动，单独验证并提交。
   - AgentVersion snapshot 字段和 migration 一起提交。
   - Ontology onboarding / workflow schedule / task_grant constraints migrations 修到可运行。
-  - 验证：`cargo check --manifest-path crates/mandoforge-api/Cargo.toml`，以及相关 targeted tests。
+  - 验证：`cargo check --manifest-path crates/mdn-agents-api/Cargo.toml`，以及相关 targeted tests。
 
 - [ ] Phase 0: 建立类型模块骨架，不移动任何类型。
   - 新增 `src/types/mod.rs`，先只放模块声明占位。
@@ -103,11 +103,11 @@ src/
 
 ## 每步检查
 
-- `cargo check --manifest-path crates/mandoforge-api/Cargo.toml`
+- `cargo check --manifest-path crates/mdn-agents-api/Cargo.toml`
 - 对应 targeted tests，例如：
-  - `cargo test --manifest-path crates/mandoforge-api/Cargo.toml reads_agent_versions_for_agent -- --nocapture`
-  - `cargo test --manifest-path crates/mandoforge-api/Cargo.toml workflow_run -- --nocapture`
-  - `cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_release -- --nocapture`
+  - `cargo test --manifest-path crates/mdn-agents-api/Cargo.toml reads_agent_versions_for_agent -- --nocapture`
+  - `cargo test --manifest-path crates/mdn-agents-api/Cargo.toml workflow_run -- --nocapture`
+  - `cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_release -- --nocapture`
 - `git diff --check`
 
 ## 禁止事项

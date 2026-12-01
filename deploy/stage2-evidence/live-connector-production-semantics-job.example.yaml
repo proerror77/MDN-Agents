@@ -1,16 +1,16 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: mandoforge-live-connector-production-semantics
+  name: mdn-agents-live-connector-production-semantics
   labels:
-    app.kubernetes.io/name: mandoforge
+    app.kubernetes.io/name: mdn-agents
     app.kubernetes.io/component: live-connector-production-semantics
 spec:
   backoffLimit: 0
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: mandoforge
+        app.kubernetes.io/name: mdn-agents
         app.kubernetes.io/component: live-connector-production-semantics
     spec:
       restartPolicy: Never
@@ -20,13 +20,13 @@ spec:
           type: RuntimeDefault
       containers:
         - name: live-connector-production-semantics
-          image: mandoforge-api:latest
+          image: mdn-agents-api:latest
           imagePullPolicy: IfNotPresent
           command:
             - /app/scripts/live-connector-production-semantics-gate.sh
           envFrom:
             - secretRef:
-                name: mandoforge-stage2-controller-env
+                name: mdn-agents-stage2-controller-env
           env:
             - name: EVIDENCE_DIR
               value: /evidence/live-connector-production-semantics-gate
@@ -53,4 +53,4 @@ spec:
       volumes:
         - name: evidence
           persistentVolumeClaim:
-            claimName: mandoforge-stage2-production-evidence
+            claimName: mdn-agents-stage2-production-evidence

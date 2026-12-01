@@ -5,7 +5,7 @@
 This design closes the gap between the current Agent Sandbox adapter pilot and
 a usable, governed remote CLI runtime.
 
-MandoForge remains the runtime truth and authority layer. It owns sessions,
+MDN Agents remains the runtime truth and authority layer. It owns sessions,
 event cursors, tool calls, policy, approvals, TaskGrants, execution jobs,
 Remote Computer leases, artifacts, and audit logs. Kubernetes SIG Agent
 Sandbox owns only the lower-level isolated environment lifecycle.
@@ -86,7 +86,7 @@ The alternatives were rejected for this slice:
 ## Architecture
 
 ```text
-MandoForge execution worker
+MDN Agents execution worker
   -> validate Session / Environment / TaskGrant / Approval
   -> claim or create Remote Computer lease
   -> AgentSandboxRunner.create_claim
@@ -102,7 +102,7 @@ MandoForge execution worker
 ```
 
 The Kubernetes API is never the source of business authorization. It is a
-reconciled execution substrate beneath the MandoForge state machine.
+reconciled execution substrate beneath the MDN Agents state machine.
 
 ## Runtime Identity
 
@@ -143,8 +143,8 @@ The claim request includes:
 - `warmPoolRef.name` selected by the bound Environment.
 - Tenant, project, environment, session, and Remote Computer tracking labels.
 - Claim annotations for non-label tracking fields. The pinned `v0.5.1`
-  controller rejects custom `mandoforge.io/*` fields in
-  `spec.additionalPodMetadata`, so that map remains empty and MandoForge DB plus
+  controller rejects custom `mdn-agents.io/*` fields in
+  `spec.additionalPodMetadata`, so that map remains empty and MDN Agents DB plus
   the Claim remain the tracking sources.
 - `spec.lifecycle.shutdownTime` calculated from the configured sandbox TTL.
 - `spec.lifecycle.shutdownPolicy: Delete`.
@@ -186,9 +186,9 @@ placement contract. The Agent Sandbox slice adds validated optional fields:
 {
   "profile": "agent-sandbox",
   "namespace": "agent-os",
-  "sandbox_warm_pool": "mandoforge-agent-runtime",
-  "cache_scope": "mandoforge",
-  "workspace_seed": "mandoforge"
+  "sandbox_warm_pool": "mdn-agents-agent-runtime",
+  "cache_scope": "mdn-agents",
+  "workspace_seed": "mdn-agents"
 }
 ```
 
@@ -196,7 +196,7 @@ The Environment namespace and warm pool override global defaults for normal
 session execution. Global values remain available only for explicit admin smoke
 operations and backward-compatible single-environment deployments.
 
-The initial pilot supports one MandoForge project cache. Broad multi-tenant use
+The initial pilot supports one MDN Agents project cache. Broad multi-tenant use
 requires separate namespaces or warm pools and cache claims per tenant/project.
 Labels alone are never described as an isolation boundary.
 
@@ -206,10 +206,10 @@ Kubernetes requires exec argv in query parameters. Therefore query argv must be
 fixed and contain no user or credential material:
 
 ```text
-/usr/local/bin/mandoforge-sandbox-runtime execute-json
+/usr/local/bin/mdn-agents-sandbox-runtime execute-json
 ```
 
-The exec WebSocket enables stdin. MandoForge sends one bounded, newline-
+The exec WebSocket enables stdin. MDN Agents sends one bounded, newline-
 terminated JSON envelope on stdin. The launcher reads exactly one envelope, so
 the client does not need to close the stdin channel before receiving output.
 
@@ -236,20 +236,20 @@ Add a dedicated runtime image instead of reusing the API image.
 
 The image contains:
 
-- `mandoforge-sandbox-runtime`.
+- `mdn-agents-sandbox-runtime`.
 - Bash, Git, CA certificates, curl, and jq.
 - The pinned Rust toolchain, Cargo, and sccache.
 - A pinned Node runtime and pnpm.
 - A pinned uv binary.
 - Pinned Codex and Claude Code CLI versions used by released runtime profiles.
 
-The MandoForge pilot image contains a clean source snapshot under
-`/opt/mandoforge-source`. It excludes host build output, `.mandoforge` state,
+The MDN Agents pilot image contains a clean source snapshot under
+`/opt/mdn-agents-source`. It excludes host build output, `.mdn-agents` state,
 credentials, and the host `.git` directory. Image construction creates a fresh
 snapshot repository so coding agents can inspect diffs without receiving host
 Git credentials or unrelated history.
 
-On first execution for a session, `mandoforge-sandbox-runtime` copies the seed
+On first execution for a session, `mdn-agents-sandbox-runtime` copies the seed
 into `/workspace/sessions/{session_id}`. Later jobs in the same session reuse
 that workspace and lease. Different sessions receive different PVC-backed
 directories and agent state.
@@ -272,7 +272,7 @@ caches:
 `RUSTC_WRAPPER=sccache`, so compiler outputs can be reused without sharing the
 mutable Cargo target tree.
 
-The current static PVC is explicitly MandoForge-project scoped. A different
+The current static PVC is explicitly MDN Agents-project scoped. A different
 tenant or project must use a different SandboxTemplate, WarmPool, and cache PVC
 before the feature can be enabled for that scope.
 
@@ -282,7 +282,7 @@ The deny-by-default policy remains the base. A separate Agent Sandbox egress
 policy permits only:
 
 - UDP/TCP DNS to the cluster DNS pods.
-- TCP 8787 to the MandoForge API for artifact/state callbacks.
+- TCP 8787 to the MDN Agents API for artifact/state callbacks.
 - External TCP 443 while excluding private, link-local, and metadata ranges.
 
 Vanilla NetworkPolicy cannot enforce DNS names. Production environments that
@@ -410,7 +410,7 @@ artifacts are absent.
 1. Correct Claim discovery, resource identity, lifecycle deadline, and
    idempotent mutations.
 2. Converge cancel, stale reclaim, terminal cleanup, and runtime rebind.
-3. Add the stdin exec protocol and `mandoforge-sandbox-runtime` binary.
+3. Add the stdin exec protocol and `mdn-agents-sandbox-runtime` binary.
 4. Add the dedicated runtime image, workspace seed, cache layout, and egress
    policy.
 5. Update docs, readiness wording, static gates, and live-cluster runbook.
@@ -421,7 +421,7 @@ merge.
 
 ## Non-Goals
 
-- Replacing MandoForge leases or events with Kubernetes CRDs.
+- Replacing MDN Agents leases or events with Kubernetes CRDs.
 - Adding a second business workflow orchestrator.
 - Supporting arbitrary dynamic Git credentials in SandboxClaims.
 - Claiming gVisor, Kata, or VM-grade isolation from a standard container
@@ -440,7 +440,7 @@ The hardening is complete when:
 - No prompt, file content, or runtime environment value appears in the Pod exec
   URI or audit projection.
 - Cancel, repeated cancel, expiry, terminal session, and retry converge across
-  Kubernetes resources and MandoForge lease/assignment state.
+  Kubernetes resources and MDN Agents lease/assignment state.
 - Claim TTL prevents unbounded orphan resources.
 - Shared caches are project-scoped and contain no mutable Cargo target tree.
 - Network egress is explicit and private cluster ranges remain denied.

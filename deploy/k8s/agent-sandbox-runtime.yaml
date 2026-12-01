@@ -1,11 +1,11 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: mandoforge-agent-sandbox-mandoforge-cache
+  name: mdn-agents-agent-sandbox-mdn-agents-cache
   labels:
-    mandoforge.io/profile: agent-sandbox-mandoforge-cache
-    mandoforge.io/cache-scope: single-project
-    mandoforge.io/project: mandoforge
+    mdn-agents.io/profile: agent-sandbox-mdn-agents-cache
+    mdn-agents.io/cache-scope: single-project
+    mdn-agents.io/project: mdn-agents
 spec:
   accessModes:
     - ReadWriteMany
@@ -16,20 +16,20 @@ spec:
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
 metadata:
-  name: mandoforge-agent-runtime
+  name: mdn-agents-agent-runtime
   labels:
-    app.kubernetes.io/name: mandoforge
-    mandoforge.io/runtime-substrate: agent-sandbox
+    app.kubernetes.io/name: mdn-agents
+    mdn-agents.io/runtime-substrate: agent-sandbox
 spec:
   networkPolicyManagement: Unmanaged
   podTemplate:
     metadata:
       labels:
-        app: mandoforge-agent-remote-computer
-        mandoforge.io/runtime-substrate: agent-sandbox
-        mandoforge.io/runtime-image: dedicated
+        app: mdn-agents-agent-remote-computer
+        mdn-agents.io/runtime-substrate: agent-sandbox
+        mdn-agents.io/runtime-image: dedicated
     spec:
-      serviceAccountName: mandoforge-remote-computer
+      serviceAccountName: mdn-agents-remote-computer
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -39,15 +39,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: remote-computer
-          image: ghcr.io/proerror77/mandoforge/mandoforge-agent-sandbox-runtime@sha256:24225491d9c9bffbef6bd13fe538da86c7fb2549e5641d9864f2ef593a5379e3
+          image: ghcr.io/proerror77/mdn-agents/mdn-agents-agent-sandbox-runtime@sha256:24225491d9c9bffbef6bd13fe538da86c7fb2549e5641d9864f2ef593a5379e3
           imagePullPolicy: IfNotPresent
           command: ["sleep", "infinity"]
           env:
-            - name: MANDOFORGE_REMOTE_COMPUTER_MODE
+            - name: MDN_AGENTS_REMOTE_COMPUTER_MODE
               value: "agent-sandbox"
-            - name: MANDOFORGE_WORKSPACE_ROOT
+            - name: MDN_AGENTS_WORKSPACE_ROOT
               value: "/workspace/sessions"
-            - name: MANDOFORGE_SHARED_CARGO_CACHE_ROOT
+            - name: MDN_AGENTS_SHARED_CARGO_CACHE_ROOT
               value: "/cache/project/cargo"
             - name: SCCACHE_DIR
               value: "/cache/project/sccache"
@@ -82,7 +82,7 @@ spec:
       volumes:
         - name: project-cache
           persistentVolumeClaim:
-            claimName: mandoforge-agent-sandbox-mandoforge-cache
+            claimName: mdn-agents-agent-sandbox-mdn-agents-cache
         - name: runtime-tmp
           emptyDir:
             sizeLimit: 1Gi
@@ -99,13 +99,13 @@ spec:
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
 metadata:
-  name: mandoforge-agent-runtime
+  name: mdn-agents-agent-runtime
   labels:
-    app.kubernetes.io/name: mandoforge
-    mandoforge.io/runtime-substrate: agent-sandbox
+    app.kubernetes.io/name: mdn-agents
+    mdn-agents.io/runtime-substrate: agent-sandbox
 spec:
   replicas: 1
   sandboxTemplateRef:
-    name: mandoforge-agent-runtime
+    name: mdn-agents-agent-runtime
   updateStrategy:
     type: Recreate

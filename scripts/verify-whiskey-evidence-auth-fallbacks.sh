@@ -12,8 +12,8 @@ for script in "${admin_evidence_scripts[@]}"; do
     echo "missing evidence gate script: $script" >&2
     exit 1
   fi
-  if ! grep -Fq 'MANDOFORGE_DEV_ADMIN_TOKEN' "$script"; then
-    echo "$script must use MANDOFORGE_DEV_ADMIN_TOKEN for Whiskey evidence auth" >&2
+  if ! grep -Fq 'MDN_AGENTS_DEV_ADMIN_TOKEN' "$script"; then
+    echo "$script must use MDN_AGENTS_DEV_ADMIN_TOKEN for Whiskey evidence auth" >&2
     exit 1
   fi
 done
@@ -24,9 +24,9 @@ for script in scripts/*.sh; do
       continue
       ;;
   esac
-  if grep -Fq 'MANDOFORGE_DEV_ADMIN_TOKEN:-${MANDOFORGE_WORKER_TOKEN' "$script" \
-    || grep -Fq 'read_env MANDOFORGE_WORKER_TOKEN' "$script"; then
-    echo "$script must not use MANDOFORGE_WORKER_TOKEN as an administrative fallback" >&2
+  if grep -Fq 'MDN_AGENTS_DEV_ADMIN_TOKEN:-${MDN_AGENTS_WORKER_TOKEN' "$script" \
+    || grep -Fq 'read_env MDN_AGENTS_WORKER_TOKEN' "$script"; then
+    echo "$script must not use MDN_AGENTS_WORKER_TOKEN as an administrative fallback" >&2
     exit 1
   fi
 done
@@ -50,7 +50,7 @@ if ! grep -Fq 'chmod 0600 "$REMOTE_ENV"' scripts/whiskey-remote-computer-k3s-clu
   exit 1
 fi
 
-if grep -Eq 'TOKEN="\$\{[^}]+:-whiskey-|set_env MANDOFORGE_SCHEDULER_TOKEN whiskey-' scripts/whiskey-adoption-deploy.sh; then
+if grep -Eq 'TOKEN="\$\{[^}]+:-whiskey-|set_env MDN_AGENTS_SCHEDULER_TOKEN whiskey-' scripts/whiskey-adoption-deploy.sh; then
   echo "Whiskey deploy must not ship predictable controller or scheduler token defaults" >&2
   exit 1
 fi

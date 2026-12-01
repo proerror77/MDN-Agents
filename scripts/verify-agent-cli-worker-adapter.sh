@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-PROFILE="${MANDOFORGE_AGENT_CLI_VERIFY_PROFILE:-fake-coder}"
+PROFILE="${MDN_AGENTS_AGENT_CLI_VERIFY_PROFILE:-fake-coder}"
 
 if ! command -v jq >/dev/null 2>&1; then
   echo "agent CLI worker adapter verification requires jq" >&2
@@ -17,15 +17,15 @@ shim="$shim_dir/fake-agent-cli"
 cat >"$shim" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-echo "profile=$MANDOFORGE_AGENT_CLI_PROFILE"
-echo "task=$MANDOFORGE_AGENT_TASK"
+echo "profile=$MDN_AGENTS_AGENT_CLI_PROFILE"
+echo "task=$MDN_AGENTS_AGENT_TASK"
 echo "argv=$*"
 SH
 chmod +x "$shim"
 
-export MANDOFORGE_AGENT_CLI_ALLOWED_PROFILES="$PROFILE"
-export "MANDOFORGE_AGENT_CLI_$(printf '%s' "$PROFILE" | tr '[:lower:]-' '[:upper:]_')_COMMAND=$shim"
-export "MANDOFORGE_AGENT_CLI_$(printf '%s' "$PROFILE" | tr '[:lower:]-' '[:upper:]_')_ARGS=--mode worker"
+export MDN_AGENTS_AGENT_CLI_ALLOWED_PROFILES="$PROFILE"
+export "MDN_AGENTS_AGENT_CLI_$(printf '%s' "$PROFILE" | tr '[:lower:]-' '[:upper:]_')_COMMAND=$shim"
+export "MDN_AGENTS_AGENT_CLI_$(printf '%s' "$PROFILE" | tr '[:lower:]-' '[:upper:]_')_ARGS=--mode worker"
 
 AGENT_ID="$(
   curl -fsS "$BASE_URL/api/agents" \
@@ -62,13 +62,13 @@ APPROVAL_ID="$(
 )"
 
 curl -fsS -X POST "$BASE_URL/api/approvals/$APPROVAL_ID/approve" \
-  -H 'x-mandoforge-subject: admin-1' \
-  -H 'x-mandoforge-roles: admin' >/dev/null
+  -H 'x-mdn-agents-subject: admin-1' \
+  -H 'x-mdn-agents-roles: admin' >/dev/null
 
 JOB_ID="$(
   curl -fsS "$BASE_URL/api/execution-jobs" \
-    -H 'x-mandoforge-subject: admin-1' \
-    -H 'x-mandoforge-roles: admin' \
+    -H 'x-mdn-agents-subject: admin-1' \
+    -H 'x-mdn-agents-roles: admin' \
     | jq -r --arg approval_id "$APPROVAL_ID" '
       map(select(.approval_id == $approval_id and .tool_name == "agent_cli.exec"))[0].id // empty
     '
@@ -79,14 +79,14 @@ if [[ -z "$JOB_ID" || "$JOB_ID" == "null" ]]; then
 fi
 
 curl -fsS -X POST "$BASE_URL/api/execution-jobs/$JOB_ID/run" \
-  -H 'x-mandoforge-worker-id: agent-cli-worker-verify' \
-  -H 'x-mandoforge-subject: admin-1' \
-  -H 'x-mandoforge-roles: admin' >/dev/null
+  -H 'x-mdn-agents-worker-id: agent-cli-worker-verify' \
+  -H 'x-mdn-agents-subject: admin-1' \
+  -H 'x-mdn-agents-roles: admin' >/dev/null
 
 TOOL_CALL="$(
   curl -fsS "$BASE_URL/api/sessions/$SESSION_ID/tool-calls" \
-    -H 'x-mandoforge-subject: admin-1' \
-    -H 'x-mandoforge-roles: admin' \
+    -H 'x-mdn-agents-subject: admin-1' \
+    -H 'x-mdn-agents-roles: admin' \
     | jq -c 'map(select(.tool_name == "agent_cli.exec"))[0]'
 )"
 echo "$TOOL_CALL" | jq -e --arg profile "$PROFILE" '
@@ -99,8 +99,8 @@ echo "$TOOL_CALL" | jq -e --arg profile "$PROFILE" '
 
 EVENT_TYPES="$(
   curl -fsS "$BASE_URL/api/sessions/$SESSION_ID/events" \
-    -H 'x-mandoforge-subject: admin-1' \
-    -H 'x-mandoforge-roles: admin' \
+    -H 'x-mdn-agents-subject: admin-1' \
+    -H 'x-mdn-agents-roles: admin' \
     | jq -r '[.[].event_type] | unique | join(",")'
 )"
 if [[ "$EVENT_TYPES" != *"execution.queued"* || "$EVENT_TYPES" != *"agent_cli.task.completed"* ]]; then

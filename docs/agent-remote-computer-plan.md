@@ -1,6 +1,6 @@
 # Agent Remote Computer Plan
 
-This plan records the architecture for running MandoForge agents in isolated Kubernetes environments. The production-default manifests now select Kubernetes SIG Agent Sandbox for `SandboxClaim`, Sandbox, Pod, per-sandbox PVC, and warm-pool lifecycle. MandoForge remains the authority for WorkflowRun, TaskGrant, policy, approval, context, execution jobs, leases, events, artifacts, and audit. Kubernetes `pods/exec` remains the execution transport behind explicit fail-closed gates. The repository still lacks production-target storage, network, load, state-sync, and rollback evidence, so selecting the substrate is not the same as enabling live execution.
+This plan records the architecture for running MDN Agents agents in isolated Kubernetes environments. The production-default manifests now select Kubernetes SIG Agent Sandbox for `SandboxClaim`, Sandbox, Pod, per-sandbox PVC, and warm-pool lifecycle. MDN Agents remains the authority for WorkflowRun, TaskGrant, policy, approval, context, execution jobs, leases, events, artifacts, and audit. Kubernetes `pods/exec` remains the execution transport behind explicit fail-closed gates. The repository still lacks production-target storage, network, load, state-sync, and rollback evidence, so selecting the substrate is not the same as enabling live execution.
 
 ## Managed Agents Alignment
 
@@ -28,7 +28,7 @@ Add an Agent Remote Computer layer that gives each approved agent run a leaseabl
 - A session workspace and filesystem.
 - Mounted Memory, Notes, Skills, and tool configuration state.
 - Shell, Codex, script, and MCP-adjacent execution capability.
-- Event, artifact, stdout, stderr, and state synchronization back into MandoForge.
+- Event, artifact, stdout, stderr, and state synchronization back into MDN Agents.
 - Kubernetes-native scaling, replacement, and warm-pool operations.
 
 The core runtime shape becomes:
@@ -45,7 +45,7 @@ Agent Session
   -> Artifact + Event + Audit sync
 ```
 
-## Why This Belongs In MandoForge
+## Why This Belongs In MDN Agents
 
 The current worker model proves the governance path: approval, queueing, lease, drain, retry, audit, and replay. The Remote Computer layer is the next execution substrate. It moves high-risk or long-running work out of the API process and out of generic workers into an environment that can be:
 
@@ -61,7 +61,7 @@ This matches the Generic Agent OS goal: agents are not just chat sessions; they 
 
 Covered today:
 
-- Execution jobs can be queued and drained by `mandoforge-worker`.
+- Execution jobs can be queued and drained by `mdn-agents-worker`.
 - Worker leases, retry counts, stale lease detection, and worker readiness are API-visible.
 - Docker Compose and Kubernetes skeletons exist.
 - Approved `shell.exec` can run through an optional Docker sandbox runner.
@@ -72,16 +72,16 @@ Covered today:
 - A JuiceFS CSI example manifest documents the target shared `/agent-state` provider shape, but it is not included in the default kustomization and must be configured explicitly before use.
 - A warm-pool Deployment example documents the cold-start mitigation shape, but it is not included in the default kustomization and does not yet assign sessions to prestarted Pods. It now keeps the same fail-closed artifact discovery sidecar shape as the regular Remote Computer Pod template so prewarmed Pods do not diverge from the eventual session Pod contract.
 - `deploy/agent-sandbox-pilot` is retained as a compatibility alias for the default bundle. The separate `deploy/agent-sandbox-smoke` overlay is the only tracked bundle that creates a live `SandboxClaim` example.
-- KEDA scales MandoForge queue workers from queue pressure. It does not own Workflow decisions, approvals, governance, or Sandbox lifecycle.
+- KEDA scales MDN Agents queue workers from queue pressure. It does not own Workflow decisions, approvals, governance, or Sandbox lifecycle.
 - The production-state gate is currently green only for the single-node local-hostpath Whiskey pilot; multi-node distributed Memory/Notes/Skills promotion still needs a shared filesystem and a live state-sync runner proof.
 - `remote_computers` and `remote_computer_leases` persist control-plane lease state.
 - Lease lifecycle APIs write `remote_computer.*` session events and audit logs without executing tools.
 - `RemoteComputerRunner` exists as a reserved/fail-closed boundary with Admin-only readiness, dry-run, and explicit mutate endpoints.
-- The production configuration selects `MANDOFORGE_REMOTE_COMPUTER_RUNNER=agent-sandbox`. The API creates a `SandboxClaim`, resolves the controller-managed Pod from the `agents.x-k8s.io/pod-name` annotation, persists the claim identity in Remote Computer metadata, and reuses Kubernetes `pods/exec`. The legacy direct-Pod mode remains in code as an explicit non-default fallback and has no create/delete RBAC in the default bundle.
+- The production configuration selects `MDN_AGENTS_REMOTE_COMPUTER_RUNNER=agent-sandbox`. The API creates a `SandboxClaim`, resolves the controller-managed Pod from the `agents.x-k8s.io/pod-name` annotation, persists the claim identity in Remote Computer metadata, and reuses Kubernetes `pods/exec`. The legacy direct-Pod mode remains in code as an explicit non-default fallback and has no create/delete RBAC in the default bundle.
 - Kubernetes dry-runs return the planned API path, namespace, pod name, and template path so future live calls have an auditable request plan before mutation is enabled.
-- Kubernetes live mutation is gated by both `MANDOFORGE_REMOTE_COMPUTER_MUTATION_ENABLED` and `MANDOFORGE_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED`; it remains Admin-only.
+- Kubernetes live mutation is gated by both `MDN_AGENTS_REMOTE_COMPUTER_MUTATION_ENABLED` and `MDN_AGENTS_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED`; it remains Admin-only.
 - `remote_computer_session_attachments` persists session-to-lease attach/release state and stale attach detection without moving tool execution into Pods.
-- `remote_computer_job_assignments` persists approved execution-job-to-lease handoff plans. Worker runs acknowledge handoff, emit a Pod exec transport plan, and can execute approved `file.write`, `shell.exec`, `codex.exec`, and `agent_cli.exec` inside the assigned Pod when `MANDOFORGE_REMOTE_COMPUTER_EXECUTION_TRANSPORT=kubernetes`, `MANDOFORGE_REMOTE_COMPUTER_EXECUTION_ENABLED=true`, and the Kubernetes runner live mutation gates are enabled.
+- `remote_computer_job_assignments` persists approved execution-job-to-lease handoff plans. Worker runs acknowledge handoff, emit a Pod exec transport plan, and can execute approved `file.write`, `shell.exec`, `codex.exec`, and `agent_cli.exec` inside the assigned Pod when `MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_TRANSPORT=kubernetes`, `MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_ENABLED=true`, and the Kubernetes runner live mutation gates are enabled.
 - Remote execution uses a session-scoped workspace under `/workspace/sessions/{session_id}` so multiple jobs in the same session reuse the same lease and directory, while concurrent jobs for the same session do not claim a second Pod.
 - `POST /api/remote-computers/reclaim-stale` reclaims stale attachments and expired leases with event/audit records and no tool execution.
 - `/api/scheduler/due-plan` and `/api/scheduler/run-due` include Remote Computer stale reclaim in the aggregate operations path.
@@ -89,25 +89,25 @@ Covered today:
 - Stale reclaim deletes the owning SandboxClaim in Agent Sandbox mode, allowing the controller to clean up the generated Sandbox, Pod, and private PVC.
 - The dedicated Agent Sandbox runtime image is built from a clean Git-index
   context and includes pinned Rust, Node, pnpm, uv, sccache, Codex CLI, Claude
-  Code, and the fixed MandoForge launcher. The runtime is non-root, has a
+  Code, and the fixed MDN Agents launcher. The runtime is non-root, has a
   read-only root filesystem, mounts only `/workspace/sessions` from the private
   workspace PVC, and mounts dependency caches under `/cache/project`.
 - `GET /api/remote-computers/readiness` now separates static Agent Sandbox
   contracts from live lifecycle evidence. Static readiness without a fresh,
-  complete `.mandoforge/agent-sandbox-runtime-evidence/summary.json` remains
+  complete `.mdn-agents/agent-sandbox-runtime-evidence/summary.json` remains
   `pilot_only`; malformed, stale, wrong-controller, or failed evidence remains
   production-blocking.
 - A live Docker Desktop drill against Agent Sandbox controller `v0.5.1` proved
   WarmPool Claim binding, generated Sandbox/Pod resolution, runtime versions,
   same-session lease/workspace reuse, cross-Sandbox workspace isolation,
   project-cache persistence, NetworkPolicy behavior, idempotent retry, TTL
-  cleanup, and terminal-session cleanup. It also proved the governed MandoForge
+  cleanup, and terminal-session cleanup. It also proved the governed MDN Agents
   path from pending approval through Postgres-backed execution job, Pod exec,
   durable events, artifact, and audit records. This is local pilot evidence,
   not multi-node or production storage evidence.
 - Out-of-cluster API processes can use
-  `MANDOFORGE_REMOTE_COMPUTER_CA_CERT_PATH` with a short-lived
-  `mandoforge-api` ServiceAccount token. Runtime Pods and queue workers keep token automount
+  `MDN_AGENTS_REMOTE_COMPUTER_CA_CERT_PATH` with a short-lived
+  `mdn-agents-api` ServiceAccount token. Runtime Pods and queue workers keep token automount
   disabled and do not receive runner permissions.
 
 Not covered today:
@@ -171,8 +171,8 @@ State categories:
 - `tool-config/`
 - `workspace/`
 - `artifacts/`
-- `.mandoforge/manifest.json`
-- `.mandoforge/events.jsonl`
+- `.mdn-agents/manifest.json`
+- `.mdn-agents/events.jsonl`
 
 Concurrency rule: first version should avoid multi-writer conflicts by assigning one active writer per session workspace. Shared Memory/Notes/Skills should be read-mostly, with writes routed through explicit runtime APIs or lock-aware sync jobs.
 
@@ -180,14 +180,14 @@ Concurrency rule: first version should avoid multi-writer conflicts by assigning
 
 The default Agent Sandbox bundle declares a one-replica `SandboxWarmPool` to
 reduce claim latency. It is an allocation optimization only; it does not own
-MandoForge queueing, governance, or session authority.
+MDN Agents queueing, governance, or session authority.
 
 Responsibilities:
 
 - Keep N controller-managed Sandboxes ready with the runtime image and cache mount initialized.
 - Bind a warm Sandbox to a claim without sharing the private workspace PVC across sessions.
 - Destroy or reset dirty environments according to the controller lifecycle contract.
-- Refill the pool independently from MandoForge queue-worker scaling.
+- Refill the pool independently from MDN Agents queue-worker scaling.
 
 ### Scaling
 
@@ -277,7 +277,7 @@ Stage 3 should productionize Agent Sandbox as the primary environment substrate.
 
 1. Promote target-cluster Agent Sandbox evidence into the production readiness gate.
 2. Execute `shell.exec`, `codex.exec`, `file.write`, and `agent_cli.exec` inside the claimed Sandbox behind explicit transport gates. The implementation exists; production hardening remains around state sync, artifact supervision, and incident runbooks.
-3. Add artifact and event sync from Pod to MandoForge.
+3. Add artifact and event sync from Pod to MDN Agents.
 4. Add claim cleanup sweeps and prove terminal, stale, retry, and controller-upgrade behavior.
 5. Harden the Agent Sandbox runner adapter with state-sync proof and production lifecycle validation.
 6. Validate KEDA worker scaling and tune SandboxWarmPool capacity from separate metrics.

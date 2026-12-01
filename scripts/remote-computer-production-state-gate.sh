@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/remote-computer-production-state}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/stage2-production-evidence}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/remote-computer-production-state}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/stage2-production-evidence}"
 REMOTE_EVIDENCE_DIR="${REMOTE_COMPUTER_EVIDENCE_DIR:-$SOURCE_EVIDENCE_DIR/remote-computer}"
 COMBINED_EVIDENCE_DIR="${WORKER_REMOTE_COMPUTER_EVIDENCE_DIR:-$SOURCE_EVIDENCE_DIR/worker-remote-computer}"
 LIFECYCLE_EVIDENCE_FILE="${REMOTE_COMPUTER_SESSION_POD_LIFECYCLE_EVIDENCE_FILE:-$SOURCE_EVIDENCE_DIR/remote-computer-session-pod-lifecycle-evidence.json}"
@@ -57,7 +57,7 @@ static_contract_check() {
 
   grep -q "remote-computer-production-state-gate.sh" docs/enterprise-product-completion-contract.md \
     || fail "enterprise completion contract must list the Remote Computer production state gate"
-  grep -q "remote-computer-production-state-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "remote-computer-production-state-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must list the Remote Computer production state gate"
   grep -q "remote-computer-production-state-gate.sh" scripts/production-launch-preflight.sh \
     || fail "production launch preflight must run the Remote Computer production state gate"
@@ -80,18 +80,18 @@ static_contract_check() {
     || fail "Remote Computer state contract must require runtime API or lock-aware sync writes"
   grep -q "one-active-writer-per-session" deploy/k8s/remote-computer-state-contract.yaml \
     || fail "Remote Computer state contract must preserve one active writer per session"
-  grep -q "mandoforge-agent-remote-computer-warm-pool" deploy/k8s/remote-computer-warm-pool.yaml \
+  grep -q "mdn-agents-agent-remote-computer-warm-pool" deploy/k8s/remote-computer-warm-pool.yaml \
     || fail "Remote Computer production bundle must include a warm-pool manifest"
-  grep -q "mandoforge-remote-computer-artifact-discovery" deploy/k8s/remote-computer-artifact-discovery-sidecar.yaml \
+  grep -q "mdn-agents-remote-computer-artifact-discovery" deploy/k8s/remote-computer-artifact-discovery-sidecar.yaml \
     || fail "Remote Computer artifact discovery sidecar manifest is missing"
 
   for tracking_key in \
-    "mandoforge.io/session-id" \
-    "mandoforge.io/remote-computer-id" \
-    "mandoforge.io/tenant-id" \
-    "mandoforge.io/lease-id" \
-    "mandoforge.io/lifecycle"; do
-    grep -q "$tracking_key" crates/mandoforge-api/src/remote_computer_runner.rs \
+    "mdn-agents.io/session-id" \
+    "mdn-agents.io/remote-computer-id" \
+    "mdn-agents.io/tenant-id" \
+    "mdn-agents.io/lease-id" \
+    "mdn-agents.io/lifecycle"; do
+    grep -q "$tracking_key" crates/mdn-agents-api/src/remote_computer_runner.rs \
       || fail "Remote Computer runner must stamp Pod tracking metadata: $tracking_key"
   done
   grep -q "REMOTE_COMPUTER_SESSION_POD_LIFECYCLE_EVIDENCE_FILE" deploy/stage2-evidence/remote-computer-production-state-job.example.yaml \
@@ -248,8 +248,8 @@ else
   lifecycle_remote_computer_id="$(json_string '.remote_computer_id' "$LIFECYCLE_EVIDENCE_FILE")"
   lifecycle_lease_id="$(json_string '.lease_id' "$LIFECYCLE_EVIDENCE_FILE")"
   lifecycle_pod_name="$(json_string '.pod_name' "$LIFECYCLE_EVIDENCE_FILE")"
-  lifecycle_label_session_id="$(json_string '.pod_labels["mandoforge.io/session-id"]' "$LIFECYCLE_EVIDENCE_FILE")"
-  lifecycle_label_remote_computer_id="$(json_string '.pod_labels["mandoforge.io/remote-computer-id"]' "$LIFECYCLE_EVIDENCE_FILE")"
+  lifecycle_label_session_id="$(json_string '.pod_labels["mdn-agents.io/session-id"]' "$LIFECYCLE_EVIDENCE_FILE")"
+  lifecycle_label_remote_computer_id="$(json_string '.pod_labels["mdn-agents.io/remote-computer-id"]' "$LIFECYCLE_EVIDENCE_FILE")"
   lifecycle_created="$(json_bool '.live_create.ok // (.live_create.status == "ok")' "$LIFECYCLE_EVIDENCE_FILE")"
   lifecycle_running="$(json_bool '.running // (.pod_phase == "Running")' "$LIFECYCLE_EVIDENCE_FILE")"
   lifecycle_approved_exec="$(json_bool '.approved_exec.ok // (.approved_exec.status == "ok")' "$LIFECYCLE_EVIDENCE_FILE")"

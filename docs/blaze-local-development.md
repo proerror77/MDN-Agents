@@ -12,8 +12,8 @@ Run from the repository root:
 ./scripts/blaze-dev.sh test test_name
 
 # Standard toolchain checks:
-cargo build --locked -p mandoforge-api --bin mandoforge-api
-cargo test --locked -p mandoforge-api --bin mandoforge-api
+cargo build --locked -p mdn-agents-api --bin mdn-agents-api
+cargo test --locked -p mdn-agents-api --bin mdn-agents-api
 ```
 
 The script also works from another directory when invoked by its absolute path.

@@ -43,9 +43,9 @@ observability_ops_script="scripts/observability-ops-production-gate.sh"
 remote_computer_script="scripts/remote-computer-evidence-gate.sh"
 worker_remote_computer_script="scripts/worker-remote-computer-evidence-gate.sh"
 remote_computer_production_state_script="scripts/remote-computer-production-state-gate.sh"
-remote_computer_runner_source="crates/mandoforge-api/src/remote_computer_runner.rs"
-execution_source="crates/mandoforge-api/src/execution.rs"
-runtime_protocol_source="crates/mandoforge-api/src/sandbox_runtime_protocol.rs"
+remote_computer_runner_source="crates/mdn-agents-api/src/remote_computer_runner.rs"
+execution_source="crates/mdn-agents-api/src/execution.rs"
+runtime_protocol_source="crates/mdn-agents-api/src/sandbox_runtime_protocol.rs"
 provider_script="scripts/provider-governance-evidence-gate.sh"
 tenant_script="scripts/tenant-isolation-evidence-gate.sh"
 vault_script="scripts/vault-evidence-gate.sh"
@@ -69,12 +69,12 @@ live_connector_semantics_script="scripts/live-connector-production-semantics-gat
 workflowpack_enterprise_lifecycle_script="scripts/workflowpack-enterprise-lifecycle-gate.sh"
 whiskey_deploy_script="scripts/whiskey-adoption-deploy.sh"
 whiskey_evidence_script="scripts/whiskey-adoption-evidence.sh"
-stage2_readiness_source="crates/mandoforge-api/src/stage2_readiness.rs"
-vault_types_source="crates/mandoforge-api/src/types/vault.rs"
-vault_runtime_source="crates/mandoforge-api/src/vault_kms_runtime.rs"
-policy_types_source="crates/mandoforge-api/src/types/policy.rs"
-policy_runtime_source="crates/mandoforge-api/src/policy_rollout_runtime.rs"
-usage_types_source="crates/mandoforge-api/src/types/usage.rs"
+stage2_readiness_source="crates/mdn-agents-api/src/stage2_readiness.rs"
+vault_types_source="crates/mdn-agents-api/src/types/vault.rs"
+vault_runtime_source="crates/mdn-agents-api/src/vault_kms_runtime.rs"
+policy_types_source="crates/mdn-agents-api/src/types/policy.rs"
+policy_runtime_source="crates/mdn-agents-api/src/policy_rollout_runtime.rs"
+usage_types_source="crates/mdn-agents-api/src/types/usage.rs"
 worker_isolated_pool_manifests=(
   deploy/k8s/worker-isolated-pool.yaml
   deploy/k8s/worker-isolated-pool-networkpolicy.yaml
@@ -268,11 +268,11 @@ if ! grep -q ".id // .config.pending_rollout.id // .rollout.id // .server.config
   exit 1
 fi
 
-stage2_render_file="$(mktemp -t mandoforge-stage2-evidence-kustomize.XXXXXX)"
-stage2_production_render_file="$(mktemp -t mandoforge-stage2-production-evidence-kustomize.XXXXXX)"
-deploy_render_file="$(mktemp -t mandoforge-deploy-kustomize.XXXXXX)"
-deploy_root_render_file="$(mktemp -t mandoforge-deploy-root-kustomize.XXXXXX)"
-remote_computer_pilot_render_file="$(mktemp -t mandoforge-remote-computer-pilot-kustomize.XXXXXX)"
+stage2_render_file="$(mktemp -t mdn-agents-stage2-evidence-kustomize.XXXXXX)"
+stage2_production_render_file="$(mktemp -t mdn-agents-stage2-production-evidence-kustomize.XXXXXX)"
+deploy_render_file="$(mktemp -t mdn-agents-deploy-kustomize.XXXXXX)"
+deploy_root_render_file="$(mktemp -t mdn-agents-deploy-root-kustomize.XXXXXX)"
+remote_computer_pilot_render_file="$(mktemp -t mdn-agents-remote-computer-pilot-kustomize.XXXXXX)"
 trap 'rm -f "$stage2_render_file" "$stage2_production_render_file" "$deploy_render_file" "$deploy_root_render_file" "$remote_computer_pilot_render_file"' EXIT
 
 "$remote_computer_manifest_script"
@@ -309,18 +309,18 @@ if [[ ! -s "$remote_computer_pilot_render_file" ]]; then
 fi
 
 stage2_production_job_count="$(grep -c '^kind: Job$' "$stage2_production_render_file")"
-stage2_production_admin_env_count="$(grep -c '^[[:space:]]*- name: MANDOFORGE_DEV_ADMIN_TOKEN$' "$stage2_production_render_file")"
-stage2_production_admin_key_count="$(grep -c '^[[:space:]]*key: MANDOFORGE_DEV_ADMIN_TOKEN$' "$stage2_production_render_file")"
+stage2_production_admin_env_count="$(grep -c '^[[:space:]]*- name: MDN_AGENTS_DEV_ADMIN_TOKEN$' "$stage2_production_render_file")"
+stage2_production_admin_key_count="$(grep -c '^[[:space:]]*key: MDN_AGENTS_DEV_ADMIN_TOKEN$' "$stage2_production_render_file")"
 if [[ "$stage2_production_job_count" == "0" \
   || "$stage2_production_admin_env_count" != "$stage2_production_job_count" \
   || "$stage2_production_admin_key_count" != "$stage2_production_job_count" ]]; then
-  echo "every Stage 2 production evidence Job must receive the API admin token from mandoforge-secrets" >&2
+  echo "every Stage 2 production evidence Job must receive the API admin token from mdn-agents-secrets" >&2
   exit 1
 fi
 
-if ! grep -q 'name: MANDOFORGE_DEV_ADMIN_TOKEN' "$stage2_render_file" \
-  || ! grep -q 'key: MANDOFORGE_DEV_ADMIN_TOKEN' "$stage2_render_file"; then
-  echo "Stage 2 evidence gate must receive the API admin token from mandoforge-secrets" >&2
+if ! grep -q 'name: MDN_AGENTS_DEV_ADMIN_TOKEN' "$stage2_render_file" \
+  || ! grep -q 'key: MDN_AGENTS_DEV_ADMIN_TOKEN' "$stage2_render_file"; then
+  echo "Stage 2 evidence gate must receive the API admin token from mdn-agents-secrets" >&2
   exit 1
 fi
 
@@ -341,81 +341,81 @@ if ! grep -q "secret-delivery-contract.yaml" deploy/k8s/kustomization.yaml; then
   exit 1
 fi
 
-if ! grep -q 'MANDOFORGE_SECRET_DELIVERY_REQUIRED: "true"' deploy/k8s/secret-delivery-contract.yaml \
-  || ! grep -q 'MANDOFORGE_SECRET_NAME: "mandoforge-secrets"' deploy/k8s/secret-delivery-contract.yaml \
-  || ! grep -q 'MANDOFORGE_DEV_ADMIN_TOKEN' deploy/k8s/secret-delivery-contract.yaml \
-  || ! grep -q 'MANDOFORGE_WORKER_SECRET_NAME: "mandoforge-worker-secrets"' deploy/k8s/secret-delivery-contract.yaml \
-  || ! grep -q 'MANDOFORGE_WORKER_SECRET_REQUIRED_KEYS: "DATABASE_URL,MANDOFORGE_WORKER_TOKEN"' deploy/k8s/secret-delivery-contract.yaml \
-  || ! grep -q 'MANDOFORGE_SECRET_MUST_NOT_BE_EXAMPLE: "true"' deploy/k8s/secret-delivery-contract.yaml; then
+if ! grep -q 'MDN_AGENTS_SECRET_DELIVERY_REQUIRED: "true"' deploy/k8s/secret-delivery-contract.yaml \
+  || ! grep -q 'MDN_AGENTS_SECRET_NAME: "mdn-agents-secrets"' deploy/k8s/secret-delivery-contract.yaml \
+  || ! grep -q 'MDN_AGENTS_DEV_ADMIN_TOKEN' deploy/k8s/secret-delivery-contract.yaml \
+  || ! grep -q 'MDN_AGENTS_WORKER_SECRET_NAME: "mdn-agents-worker-secrets"' deploy/k8s/secret-delivery-contract.yaml \
+  || ! grep -q 'MDN_AGENTS_WORKER_SECRET_REQUIRED_KEYS: "DATABASE_URL,MDN_AGENTS_WORKER_TOKEN"' deploy/k8s/secret-delivery-contract.yaml \
+  || ! grep -q 'MDN_AGENTS_SECRET_MUST_NOT_BE_EXAMPLE: "true"' deploy/k8s/secret-delivery-contract.yaml; then
   echo "secret delivery contract must require separate external control-plane and worker secret delivery" >&2
   exit 1
 fi
 
-if ! grep -q 'MANDOFORGE_DEV_ADMIN_TOKEN:' deploy/k8s/secret.example.yaml \
-  || ! grep -A6 'secretRef:' deploy/k8s/api.yaml | grep -q 'name: mandoforge-secrets'; then
-  echo "API admin auth must be delivered from the same mandoforge-secrets contract used by evidence Jobs" >&2
+if ! grep -q 'MDN_AGENTS_DEV_ADMIN_TOKEN:' deploy/k8s/secret.example.yaml \
+  || ! grep -A6 'secretRef:' deploy/k8s/api.yaml | grep -q 'name: mdn-agents-secrets'; then
+  echo "API admin auth must be delivered from the same mdn-agents-secrets contract used by evidence Jobs" >&2
   exit 1
 fi
 
-if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mandoforge"|postgres://mandoforge:mandoforge@' "$deploy_render_file"; then
+if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mdn-agents"|postgres://mdn-agents:mdn-agents@' "$deploy_render_file"; then
   echo "deploy/k8s render must not include example Secrets or default database credentials" >&2
   exit 1
 fi
 
-if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mandoforge"|postgres://mandoforge:mandoforge@|replace-me|s3\.example\.com' "$deploy_root_render_file"; then
+if grep -Eq 'kind:[[:space:]]*Secret|POSTGRES_PASSWORD:[[:space:]]*"mdn-agents"|postgres://mdn-agents:mdn-agents@|replace-me|s3\.example\.com' "$deploy_root_render_file"; then
   echo "deploy root render must not include example Secrets, placeholder storage credentials, or default database credentials" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-secret-delivery-contract" "$deploy_render_file"; then
+if ! grep -q "name: mdn-agents-secret-delivery-contract" "$deploy_render_file"; then
   echo "deploy/k8s render must include the secret delivery contract" >&2
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-workspaces" "$deploy_render_file"; then
+if ! grep -q "claimName: mdn-agents-workspaces" "$deploy_render_file"; then
   echo "deploy/k8s render must mount the API workspace PVC" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-stage2-production-evidence" "$deploy_render_file" \
-  || ! grep -q "MANDOFORGE_ENTERPRISE_PRODUCT_EVIDENCE_DIR: /evidence" "$deploy_render_file" \
+if ! grep -q "name: mdn-agents-stage2-production-evidence" "$deploy_render_file" \
+  || ! grep -q "MDN_AGENTS_ENTERPRISE_PRODUCT_EVIDENCE_DIR: /evidence" "$deploy_render_file" \
   || ! grep -q "mountPath: /evidence" "$deploy_render_file" \
   || ! grep -q "readOnly: true" "$deploy_render_file" \
-  || ! grep -q "claimName: mandoforge-stage2-production-evidence" "$deploy_render_file"; then
+  || ! grep -q "claimName: mdn-agents-stage2-production-evidence" "$deploy_render_file"; then
   echo "deploy/k8s render must expose the Stage 2 production evidence PVC read-only to the API" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-worker-isolated" "$deploy_render_file"; then
+if ! grep -q "name: mdn-agents-worker-isolated" "$deploy_render_file"; then
   echo "deploy/k8s render is missing isolated worker-pool Deployment/NetworkPolicy" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-worker-isolated-queue-depth" "$deploy_render_file"; then
+if ! grep -q "name: mdn-agents-worker-isolated-queue-depth" "$deploy_render_file"; then
   echo "deploy/k8s render is missing isolated worker-pool KEDA ScaledObject" >&2
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_TENANT_ID" "$deploy_render_file"; then
+if ! grep -q "MDN_AGENTS_TENANT_ID" "$deploy_render_file"; then
   echo "deploy/k8s render is missing configurable runtime tenant id" >&2
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_PROVIDER_RUNTIME_ENV: production" "$deploy_render_file"; then
+if ! grep -q "MDN_AGENTS_PROVIDER_RUNTIME_ENV: production" "$deploy_render_file"; then
   echo "deploy/k8s render must force provider runtime production mode" >&2
   exit 1
 fi
-if ! grep -q "MANDOFORGE_AGENT_RELEASE_ENVIRONMENT: production" "$deploy_render_file"; then
+if ! grep -q "MDN_AGENTS_AGENT_RELEASE_ENVIRONMENT: production" "$deploy_render_file"; then
   fail "rendered deployment must bind production sessions to production agent releases"
 fi
-if ! grep -q "MANDOFORGE_AGENT_RELEASE_ENFORCEMENT: required" "$deploy_render_file"; then
+if ! grep -q "MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT: required" "$deploy_render_file"; then
   fail "rendered deployment must require the agent release execution gate"
 fi
 for controller_flag in \
-  MANDOFORGE_AGENT_RELEASE_CONTROLLER_REQUIRED \
-  MANDOFORGE_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED \
-  MANDOFORGE_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED \
-  MANDOFORGE_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED; do
+  MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED \
+  MDN_AGENTS_AGENT_RELEASE_DEPLOYMENT_CONTROLLER_REQUIRED \
+  MDN_AGENTS_AGENT_RELEASE_ORCHESTRATION_CONTROLLER_REQUIRED \
+  MDN_AGENTS_AGENT_RELEASE_ROLLBACK_CONTROLLER_REQUIRED; do
   if ! grep -Eq "${controller_flag}:[[:space:]]*\"?true\"?" "$deploy_render_file"; then
     fail "rendered deployment must require ${controller_flag}"
   fi
@@ -426,52 +426,52 @@ if ! grep -q "kind: Job" "$stage2_render_file"; then
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-stage2-production-evidence-gate" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-stage2-production-evidence-gate" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the strict production Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-runtime-production-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-runtime-production-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the runtime production evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-stage2-completion-audit" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-stage2-completion-audit" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the completion audit Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-observability-collector-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-observability-collector-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the observability collector evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-observability-ops-production" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-observability-ops-production" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the observability ops production Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-remote-computer-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-remote-computer-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the Remote Computer evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-worker-remote-computer-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-worker-remote-computer-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the worker/Remote Computer evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-remote-computer-production-state" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-remote-computer-production-state" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the Remote Computer production state Job" >&2
   exit 1
 fi
 
 for tracking_key in \
-  "mandoforge.io/session-id" \
-  "mandoforge.io/remote-computer-id" \
-  "mandoforge.io/tenant-id" \
-  "mandoforge.io/lease-id" \
-  "mandoforge.io/lifecycle"; do
+  "mdn-agents.io/session-id" \
+  "mdn-agents.io/remote-computer-id" \
+  "mdn-agents.io/tenant-id" \
+  "mdn-agents.io/lease-id" \
+  "mdn-agents.io/lifecycle"; do
   if ! grep -q "$tracking_key" "$remote_computer_runner_source"; then
     echo "Remote Computer runner is missing Kubernetes Pod tracking metadata: $tracking_key" >&2
     exit 1
@@ -493,77 +493,77 @@ if grep -q "parse_kubernetes_exec_command" "$remote_computer_runner_source" \
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-live-connector-production-semantics" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-live-connector-production-semantics" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the live connector production semantics Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-provider-governance-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-provider-governance-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the provider governance evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-tenant-isolation-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-tenant-isolation-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the tenant isolation evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-vault-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-vault-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the Vault evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-approval-notification-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-approval-notification-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the approval notification evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-enterprise-security-production-controls" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-enterprise-security-production-controls" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the enterprise security production controls Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-product-surfaces-production" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-product-surfaces-production" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the product surfaces production Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-worker-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-worker-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the worker evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-scheduler-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-scheduler-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the scheduler evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-policy-rollout-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-policy-rollout-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the policy rollout evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-codex-app-server-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-codex-app-server-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the Codex App Server evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-mcp-gateway-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-mcp-gateway-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the MCP Gateway evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-eval-release-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-eval-release-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the eval/release evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-finance-evidence" "$stage2_production_render_file"; then
+if ! grep -q "name: mdn-agents-finance-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the finance evidence Job" >&2
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" "$stage2_production_render_file"; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" "$stage2_production_render_file"; then
   echo "Stage 2 production evidence kustomize render is missing the persistent evidence PVC mount" >&2
   exit 1
 fi
@@ -573,22 +573,22 @@ if ! grep -q "kind: Secret" deploy/stage2-evidence/stage2-controller-env-secret.
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-stage2-controller-env" deploy/stage2-evidence/stage2-controller-env-secret.example.yaml; then
+if ! grep -q "name: mdn-agents-stage2-controller-env" deploy/stage2-evidence/stage2-controller-env-secret.example.yaml; then
   echo "Stage 2 controller env Secret example has the wrong name" >&2
   exit 1
 fi
 
-if ! grep -q 'MANDOFORGE_DEV_ADMIN_TOKEN:' deploy/stage2-evidence/stage2-controller-env-secret.example.yaml; then
+if ! grep -q 'MDN_AGENTS_DEV_ADMIN_TOKEN:' deploy/stage2-evidence/stage2-controller-env-secret.example.yaml; then
   echo "Stage 2 controller env example must carry the API admin token for standalone evidence Job examples" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-stage2-production-evidence-gate" deploy/stage2-evidence/stage2-production-evidence-gate-job.example.yaml; then
+if ! grep -q "name: mdn-agents-stage2-production-evidence-gate" deploy/stage2-evidence/stage2-production-evidence-gate-job.example.yaml; then
   echo "Stage 2 production evidence Job example has the wrong name" >&2
   exit 1
 fi
 
-if ! grep -q "name: mandoforge-stage2-production-evidence" deploy/stage2-evidence/stage2-production-evidence-pvc.example.yaml; then
+if ! grep -q "name: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/stage2-production-evidence-pvc.example.yaml; then
   echo "Stage 2 production evidence PVC example has the wrong name" >&2
   exit 1
 fi
@@ -603,12 +603,12 @@ for stage2_evidence_pvc in \
   fi
 done
 
-if ! grep -q "name: mandoforge-stage2-controller-env" deploy/stage2-evidence/stage2-production-evidence-gate-job.example.yaml; then
+if ! grep -q "name: mdn-agents-stage2-controller-env" deploy/stage2-evidence/stage2-production-evidence-gate-job.example.yaml; then
   echo "Stage 2 production evidence Job example does not consume the controller env Secret" >&2
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/stage2-production-evidence-gate-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/stage2-production-evidence-gate-job.example.yaml; then
   echo "Stage 2 production evidence Job example does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -623,7 +623,7 @@ if ! grep -q "runtime-production-recovery-evidence.json" deploy/stage2-evidence/
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/runtime-production-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/runtime-production-evidence-job.example.yaml; then
   echo "runtime production evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -647,14 +647,14 @@ if ! grep -q 'scripts/enterprise-product-completion-contract-gate.sh)' scripts/p
 fi
 
 if ! grep -q 'stage2_capture_dir="${ENTERPRISE_PRODUCT_EVIDENCE_DIR:-' scripts/production-launch-preflight.sh \
-  || ! grep -q "MANDOFORGE_ENTERPRISE_PRODUCT_EVIDENCE_DIR" scripts/production-launch-preflight.sh \
+  || ! grep -q "MDN_AGENTS_ENTERPRISE_PRODUCT_EVIDENCE_DIR" scripts/production-launch-preflight.sh \
   || ! grep -q "STAGE2_EVIDENCE_DIR" scripts/production-launch-preflight.sh \
-  || ! grep -q 'default_stage2_capture_dir=".mandoforge/stage2-production-evidence"' scripts/production-launch-preflight.sh \
+  || ! grep -q 'default_stage2_capture_dir=".mdn-agents/stage2-production-evidence"' scripts/production-launch-preflight.sh \
   || ! grep -q '\[\[ "$EVIDENCE_DIR" == "/evidence" \]\]' scripts/production-launch-preflight.sh \
   || ! grep -q 'default_stage2_capture_dir="$EVIDENCE_DIR"' scripts/production-launch-preflight.sh \
   || ! grep -q 'mkdir -p "$stage2_capture_dir"' scripts/production-launch-preflight.sh \
   || ! grep -q 'SOURCE_EVIDENCE_DIR="$stage2_capture_dir"' scripts/production-launch-preflight.sh \
-  || ! grep -q 'MANDOFORGE_ENTERPRISE_PRODUCT_EVIDENCE_DIR="$stage2_capture_dir"' scripts/production-launch-preflight.sh \
+  || ! grep -q 'MDN_AGENTS_ENTERPRISE_PRODUCT_EVIDENCE_DIR="$stage2_capture_dir"' scripts/production-launch-preflight.sh \
   || ! grep -q 'ENTERPRISE_PRODUCT_COMPLETION_CHECKLIST="$stage2_capture_dir/enterprise-product-completion-contract-gate/checklist.json"' scripts/production-launch-preflight.sh \
   || ! grep -q 'SOURCE_EVIDENCE_DIR="$stage2_capture_dir/live-connector-production-semantics"' scripts/production-launch-preflight.sh \
   || ! grep -q 'SOURCE_EVIDENCE_DIR="$stage2_capture_dir/enterprise-security-production-controls"' scripts/production-launch-preflight.sh \
@@ -663,12 +663,12 @@ if ! grep -q 'stage2_capture_dir="${ENTERPRISE_PRODUCT_EVIDENCE_DIR:-' scripts/p
   exit 1
 fi
 
-if ! grep -q 'MANDOFORGE_ENTERPRISE_PRODUCT_EVIDENCE_DIR: "/evidence"' deploy/k8s/configmap.yaml \
+if ! grep -q 'MDN_AGENTS_ENTERPRISE_PRODUCT_EVIDENCE_DIR: "/evidence"' deploy/k8s/configmap.yaml \
   || ! grep -q "stage2-production-evidence-pvc.yaml" deploy/k8s/kustomization.yaml \
   || ! grep -q "name: stage2-production-evidence" deploy/k8s/api.yaml \
   || ! grep -q "mountPath: /evidence" deploy/k8s/api.yaml \
   || ! grep -q "readOnly: true" deploy/k8s/api.yaml \
-  || ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/k8s/api.yaml; then
+  || ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/k8s/api.yaml; then
   echo "API deployment must mount the Stage 2 production evidence PVC read-only for enterprise readiness readback" >&2
   exit 1
 fi
@@ -806,7 +806,7 @@ if ! grep -q "ENTERPRISE_PRODUCT_EVIDENCE_DIR" scripts/enterprise-product-comple
   || ! grep -q "expected_source" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "required_evidence_class" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "archive_metadata_ready()" scripts/enterprise-product-completion-contract-gate.sh \
-  || ! grep -q "MANDOFORGE_STAGE2_EVIDENCE_ARCHIVE_URI" scripts/enterprise-product-completion-contract-gate.sh \
+  || ! grep -q "MDN_AGENTS_STAGE2_EVIDENCE_ARCHIVE_URI" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q '"evidence_archive"' scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "scripts/production-deployment-safety-gate.sh" scripts/enterprise-product-completion-contract-gate.sh \
   || ! grep -q "scripts/live-connector-production-semantics-gate.sh" scripts/enterprise-product-completion-contract-gate.sh \
@@ -831,14 +831,14 @@ if ! grep -q "completion_checklist_ready()" scripts/enterprise-product-readiness
   exit 1
 fi
 
-if ! grep -q "enterprise_product_completion_checklist" crates/mandoforge-api/src/enterprise_product_readiness.rs \
-  || ! grep -q "enterprise_completion_archive_metadata" crates/mandoforge-api/src/enterprise_product_readiness.rs \
-  || ! grep -q "EnterpriseEvidenceArchiveMetadata" crates/mandoforge-api/src/enterprise_product_readiness.rs \
-  || ! grep -q "looks_production_archive_uri" crates/mandoforge-api/src/enterprise_product_readiness.rs \
-  || ! grep -q "looks_evidence_digest" crates/mandoforge-api/src/enterprise_product_readiness.rs \
-  || ! grep -q "checklist_lane_result_ready" crates/mandoforge-api/src/enterprise_product_readiness.rs \
-  || ! grep -q "checklist_evidence_summary_ready" crates/mandoforge-api/src/enterprise_product_readiness.rs \
-  || ! grep -q "enterprise-product-completion-contract-gate/checklist.json" crates/mandoforge-api/src/enterprise_product_readiness.rs; then
+if ! grep -q "enterprise_product_completion_checklist" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
+  || ! grep -q "enterprise_completion_archive_metadata" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
+  || ! grep -q "EnterpriseEvidenceArchiveMetadata" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
+  || ! grep -q "looks_production_archive_uri" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
+  || ! grep -q "looks_evidence_digest" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
+  || ! grep -q "checklist_lane_result_ready" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
+  || ! grep -q "checklist_evidence_summary_ready" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
+  || ! grep -q "enterprise-product-completion-contract-gate/checklist.json" crates/mdn-agents-api/src/enterprise_product_readiness.rs; then
   echo "enterprise readiness API must require the completion contract checklist and lane results before trusting customer-grade summaries" >&2
   exit 1
 fi
@@ -897,7 +897,7 @@ if ! grep -q "live-connector-production-semantics-gate.sh" deploy/stage2-evidenc
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/live-connector-production-semantics-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/live-connector-production-semantics-job.example.yaml; then
   echo "live connector production semantics Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -912,7 +912,7 @@ if ! grep -q "live-connector-production-semantics-gate.sh" scripts/production-la
   exit 1
 fi
 
-if ! grep -q "live-connector-production-semantics-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs; then
+if ! grep -q "live-connector-production-semantics-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs; then
   echo "enterprise readiness must require the live connector production semantics gate" >&2
   exit 1
 fi
@@ -957,7 +957,7 @@ if ! grep -q "production-deployment-safety-gate.sh" deploy/stage2-evidence/produ
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/production-deployment-safety-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/production-deployment-safety-job.example.yaml; then
   echo "production deployment safety Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -992,7 +992,7 @@ if ! grep -q "enterprise-security-production-controls-gate.sh" deploy/stage2-evi
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/enterprise-security-production-controls-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/enterprise-security-production-controls-job.example.yaml; then
   echo "enterprise security production controls Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1007,7 +1007,7 @@ if ! grep -q "enterprise-security-production-controls-gate.sh" scripts/productio
   exit 1
 fi
 
-if ! grep -q "enterprise-security-production-controls-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs; then
+if ! grep -q "enterprise-security-production-controls-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs; then
   echo "enterprise readiness must require the enterprise security production controls gate" >&2
   exit 1
 fi
@@ -1032,7 +1032,7 @@ if ! grep -q "product-surfaces-production-gate.sh" deploy/stage2-evidence/produc
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/product-surfaces-production-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/product-surfaces-production-job.example.yaml; then
   echo "product surfaces production Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1047,7 +1047,7 @@ if ! grep -q "product-surfaces-production-gate.sh" scripts/production-launch-pre
   exit 1
 fi
 
-if ! grep -q "product-surfaces-production-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs; then
+if ! grep -q "product-surfaces-production-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs; then
   echo "enterprise readiness must require the product surfaces production gate" >&2
   exit 1
 fi
@@ -1083,12 +1083,12 @@ if ! grep -q "AUDIT_DIR" deploy/stage2-evidence/stage2-completion-audit-job.exam
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_GATE_TOKEN" "$completion_audit_script" || ! grep -q "authorization: Bearer" "$completion_audit_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_GATE_TOKEN" "$completion_audit_script" || ! grep -q "authorization: Bearer" "$completion_audit_script"; then
   echo "Stage 2 completion audit gate must support shared-token authentication outside trusted ingress" >&2
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/stage2-completion-audit-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/stage2-completion-audit-job.example.yaml; then
   echo "Stage 2 completion audit Job does not persist the checklist to the production evidence PVC" >&2
   exit 1
 fi
@@ -1098,7 +1098,7 @@ if ! grep -q "observability-collector-evidence-gate.sh" deploy/stage2-evidence/o
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/observability-collector-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/observability-collector-evidence-job.example.yaml; then
   echo "Observability collector evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1148,7 +1148,7 @@ if ! grep -q "observability-ops-production-gate.sh" deploy/stage2-evidence/obser
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/observability-ops-production-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/observability-ops-production-job.example.yaml; then
   echo "Observability ops production Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1163,7 +1163,7 @@ if ! grep -q "observability-ops-production-gate.sh" scripts/production-launch-pr
   exit 1
 fi
 
-if ! grep -q "observability-ops-production-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs; then
+if ! grep -q "observability-ops-production-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs; then
   echo "enterprise readiness must require the observability ops production gate" >&2
   exit 1
 fi
@@ -1189,7 +1189,7 @@ if ! grep -q "remote-computer-evidence-gate.sh" deploy/stage2-evidence/remote-co
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/remote-computer-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/remote-computer-evidence-job.example.yaml; then
   echo "Remote Computer evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1224,7 +1224,7 @@ if ! grep -q "is_real_cluster_kind" "$remote_computer_script" || ! grep -q "stat
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID" "$remote_computer_script" || ! grep -q "expected_production_cluster_id" "$remote_computer_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID" "$remote_computer_script" || ! grep -q "expected_production_cluster_id" "$remote_computer_script"; then
   echo "Remote Computer evidence script must bind state-sync and sidecar evidence to the declared production cluster id" >&2
   exit 1
 fi
@@ -1334,7 +1334,7 @@ if ! grep -q "RUN_STAGE2_REMOTE_SIDECAR_RECOVERY" deploy/stage2-evidence/worker-
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/worker-remote-computer-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/worker-remote-computer-evidence-job.example.yaml; then
   echo "Worker/Remote Computer evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1344,7 +1344,7 @@ if ! grep -q "remote-computer-production-state-gate.sh" deploy/stage2-evidence/r
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/remote-computer-production-state-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/remote-computer-production-state-job.example.yaml; then
   echo "Remote Computer production state Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1412,7 +1412,7 @@ if ! grep -q "same_cluster_target" "$worker_remote_computer_script"; then
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID" "$worker_remote_computer_script" || ! grep -q "expected_production_cluster_id" "$worker_remote_computer_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID" "$worker_remote_computer_script" || ! grep -q "expected_production_cluster_id" "$worker_remote_computer_script"; then
   echo "Worker/Remote Computer evidence script must bind combined evidence to the declared production cluster id" >&2
   exit 1
 fi
@@ -1452,7 +1452,7 @@ if ! grep -q "provider-governance-evidence-gate.sh" deploy/stage2-evidence/provi
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/provider-governance-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/provider-governance-evidence-job.example.yaml; then
   echo "Provider governance evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1509,7 +1509,7 @@ if ! grep -q "tenant-isolation-evidence-gate.sh" deploy/stage2-evidence/tenant-i
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/tenant-isolation-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/tenant-isolation-evidence-job.example.yaml; then
   echo "Tenant isolation evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1569,7 +1569,7 @@ if ! grep -q "routing_deployment_id" "$tenant_script" || ! grep -q "pilot/mock/l
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_TENANT_DEPLOYMENT_ID" "$tenant_script" || ! grep -q "expected_tenant_deployment_id" "$tenant_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_TENANT_DEPLOYMENT_ID" "$tenant_script" || ! grep -q "expected_tenant_deployment_id" "$tenant_script"; then
   echo "Tenant isolation evidence script must bind routing evidence to the declared tenant deployment id" >&2
   exit 1
 fi
@@ -1629,7 +1629,7 @@ if ! grep -q "vault-evidence-gate.sh" deploy/stage2-evidence/vault-evidence-job.
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/vault-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/vault-evidence-job.example.yaml; then
   echo "Vault evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1724,7 +1724,7 @@ if ! grep -q "backend_id or key_id is pilot/mock/local" "$vault_script"; then
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_KMS_BACKEND_ID" "$vault_script" || ! grep -q "MANDOFORGE_KMS_KEY_ID" "$vault_script" || ! grep -q "expected_kms_backend_id" "$vault_script" || ! grep -q "expected_kms_key_id" "$vault_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_KMS_BACKEND_ID" "$vault_script" || ! grep -q "MDN_AGENTS_KMS_KEY_ID" "$vault_script" || ! grep -q "expected_kms_backend_id" "$vault_script" || ! grep -q "expected_kms_key_id" "$vault_script"; then
   echo "Vault evidence script must bind rotation and recovery evidence to the declared KMS backend and key ids" >&2
   exit 1
 fi
@@ -1884,7 +1884,7 @@ if ! grep -q "approval-notification-evidence-gate.sh" deploy/stage2-evidence/app
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/approval-notification-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/approval-notification-evidence-job.example.yaml; then
   echo "Approval notification evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1924,7 +1924,7 @@ if ! grep -q "worker-evidence-gate.sh" deploy/stage2-evidence/worker-evidence-jo
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/worker-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/worker-evidence-job.example.yaml; then
   echo "Worker evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -1964,7 +1964,7 @@ if ! grep -q "worker_cluster_id.*target_cluster_id" "$worker_script"; then
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_PRODUCTION_CLUSTER_ID" "$worker_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_PRODUCTION_CLUSTER_ID" "$worker_script"; then
   echo "Worker evidence script must compare controller evidence with the configured production cluster id" >&2
   exit 1
 fi
@@ -1979,7 +1979,7 @@ if ! grep -q "scheduler-evidence-gate.sh" deploy/stage2-evidence/scheduler-evide
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/scheduler-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/scheduler-evidence-job.example.yaml; then
   echo "Scheduler evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -2004,7 +2004,7 @@ if ! grep -q "/api/scheduler/deployment/validate" "$scheduler_script"; then
   exit 1
 fi
 
-if ! grep -q "x-mandoforge-scheduler-token" "$scheduler_script"; then
+if ! grep -q "x-mdn-agents-scheduler-token" "$scheduler_script"; then
   echo "Scheduler evidence script must support shared-token authentication" >&2
   exit 1
 fi
@@ -2024,7 +2024,7 @@ if ! grep -q "/api/scheduler/deployment/validate" scripts/stage2-production-evid
   exit 1
 fi
 
-if ! grep -q "x-mandoforge-scheduler-token" scripts/stage2-production-evidence-gate.sh; then
+if ! grep -q "x-mdn-agents-scheduler-token" scripts/stage2-production-evidence-gate.sh; then
   echo "Stage 2 production evidence gate must support scheduler shared-token authentication" >&2
   exit 1
 fi
@@ -2184,7 +2184,7 @@ if ! grep -q "workflowpack-enterprise-lifecycle-gate.sh" deploy/stage2-evidence/
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/workflowpack-enterprise-lifecycle-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/workflowpack-enterprise-lifecycle-job.example.yaml; then
   echo "WorkflowPack enterprise lifecycle Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -2302,7 +2302,7 @@ if ! grep -q "policy-rollout-evidence-gate.sh" deploy/stage2-evidence/policy-rol
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/policy-rollout-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/policy-rollout-evidence-job.example.yaml; then
   echo "Policy rollout evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -2387,12 +2387,12 @@ if ! grep -q "controller id is pilot/mock/local" "$policy_rollout_script"; then
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_POLICY_CONTROLLER_ID" "$policy_rollout_script" || ! grep -q "expected_policy_controller_id" "$policy_rollout_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_POLICY_CONTROLLER_ID" "$policy_rollout_script" || ! grep -q "expected_policy_controller_id" "$policy_rollout_script"; then
   echo "Policy rollout evidence script must bind controller evidence to the declared production controller id" >&2
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_POLICY_STORE_ID" "$policy_rollout_script" || ! grep -q "expected_policy_store_id" "$policy_rollout_script" || ! grep -q "MANDOFORGE_STAGE2_POLICY_DEPLOYMENT_ID" "$policy_rollout_script" || ! grep -q "expected_policy_deployment_id" "$policy_rollout_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_POLICY_STORE_ID" "$policy_rollout_script" || ! grep -q "expected_policy_store_id" "$policy_rollout_script" || ! grep -q "MDN_AGENTS_STAGE2_POLICY_DEPLOYMENT_ID" "$policy_rollout_script" || ! grep -q "expected_policy_deployment_id" "$policy_rollout_script"; then
   echo "Policy rollout evidence script must bind evidence to the declared production policy store and deployment ids" >&2
   exit 1
 fi
@@ -2492,7 +2492,7 @@ if ! grep -q "codex-app-server-evidence-gate.sh" deploy/stage2-evidence/codex-ap
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/codex-app-server-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/codex-app-server-evidence-job.example.yaml; then
   echo "Codex App Server evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -2537,7 +2537,7 @@ if ! grep -q "mcp-gateway-evidence-gate.sh" deploy/stage2-evidence/mcp-gateway-e
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/mcp-gateway-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/mcp-gateway-evidence-job.example.yaml; then
   echo "MCP Gateway evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -2598,7 +2598,7 @@ if ! grep -q "mcp-rollback-evidence.json" "$mcp_gateway_script"; then
 fi
 
 if ! grep -q "/api/organizations" "$mcp_gateway_script"; then
-  echo "MCP Gateway evidence script must auto-discover a team when MANDOFORGE_STAGE2_TEAM_ID is absent" >&2
+  echo "MCP Gateway evidence script must auto-discover a team when MDN_AGENTS_STAGE2_TEAM_ID is absent" >&2
   exit 1
 fi
 
@@ -2612,7 +2612,7 @@ if ! grep -q "eval-release-evidence-gate.sh" deploy/stage2-evidence/eval-release
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/eval-release-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/eval-release-evidence-job.example.yaml; then
   echo "eval/release evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -2702,7 +2702,7 @@ if ! grep -q "finance-evidence-gate.sh" deploy/stage2-evidence/finance-evidence-
   exit 1
 fi
 
-if ! grep -q "claimName: mandoforge-stage2-production-evidence" deploy/stage2-evidence/finance-evidence-job.example.yaml; then
+if ! grep -q "claimName: mdn-agents-stage2-production-evidence" deploy/stage2-evidence/finance-evidence-job.example.yaml; then
   echo "finance evidence Job does not persist evidence to the production evidence PVC" >&2
   exit 1
 fi
@@ -2862,7 +2862,7 @@ if ! grep -q "latest_reconciliation_reconciled" "$finance_script"; then
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_EVIDENCE_PVC:-mandoforge-stage2-production-evidence" "$archive_script"; then
+if ! grep -q "MDN_AGENTS_STAGE2_EVIDENCE_PVC:-mdn-agents-stage2-production-evidence" "$archive_script"; then
   echo "Stage 2 production evidence archive script does not default to the production evidence PVC" >&2
   exit 1
 fi
@@ -2908,7 +2908,7 @@ if ! grep -q "verification_required=true" "$archive_script" \
 fi
 
 if ! grep -q "ALLOW_LEGACY_STAGE2_ARCHIVE_MANIFEST" scripts/verify-stage2-evidence-archive.sh \
-  || ! grep -q "MANDOFORGE_STAGE2_ARCHIVE_SELF_TEST" scripts/verify-stage2-evidence-archive.sh \
+  || ! grep -q "MDN_AGENTS_STAGE2_ARCHIVE_SELF_TEST" scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "ALLOW_PENDING_STAGE2_ARCHIVE_MANIFEST" scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "mandatory verifier execution" scripts/verify-stage2-evidence-archive.sh \
   || ! grep -q "verification_status=passed" scripts/verify-stage2-evidence-archive.sh \
@@ -3468,7 +3468,7 @@ if ! grep -q "managed-workflow-lease-drill-a" scripts/managed-workflow-runtime-e
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_MANAGED_SESSION_RUNTIME_TARGET_ID" scripts/stage2-production-evidence-gate.sh; then
+if ! grep -q "MDN_AGENTS_STAGE2_MANAGED_SESSION_RUNTIME_TARGET_ID" scripts/stage2-production-evidence-gate.sh; then
   echo "Stage 2 production evidence gate must write the managed-session target id into the run manifest" >&2
   exit 1
 fi
@@ -3503,7 +3503,7 @@ if ! grep -q "managed-session processed cursor drift evidence" scripts/verify-st
   exit 1
 fi
 
-if ! grep -q "MANDOFORGE_STAGE2_MANAGED_SESSION_RUNTIME_TARGET_ID" scripts/stage2-production-evidence-preflight.sh; then
+if ! grep -q "MDN_AGENTS_STAGE2_MANAGED_SESSION_RUNTIME_TARGET_ID" scripts/stage2-production-evidence-preflight.sh; then
   echo "Stage 2 preflight must require a managed-session runtime target id" >&2
   exit 1
 fi
@@ -3531,12 +3531,12 @@ fi
 
 if ! grep -q "stage2-production-evidence-preflight.json" scripts/stage2-completion-audit-gate.sh \
   || ! grep -q "strict Stage 2 production evidence preflight summary is incomplete" scripts/stage2-completion-audit-gate.sh \
-  || ! grep -q "stage2-production-evidence-preflight.json" crates/mandoforge-api/src/stage2_readiness.rs; then
+  || ! grep -q "stage2-production-evidence-preflight.json" crates/mdn-agents-api/src/stage2_readiness.rs; then
   echo "Stage 2 readiness and completion audit must require strict production evidence preflight success before archive verification" >&2
   exit 1
 fi
 
-if ! grep -q "require_production_identity MANDOFORGE_KMS_KEY_ID" scripts/stage2-production-evidence-preflight.sh; then
+if ! grep -q "require_production_identity MDN_AGENTS_KMS_KEY_ID" scripts/stage2-production-evidence-preflight.sh; then
   echo "Stage 2 preflight must require a production KMS key id" >&2
   exit 1
 fi

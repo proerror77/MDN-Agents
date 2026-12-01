@@ -1,9 +1,9 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: mandoforge-stage2-production-evidence
+  name: mdn-agents-stage2-production-evidence
   labels:
-    app.kubernetes.io/name: mandoforge
+    app.kubernetes.io/name: mdn-agents
     app.kubernetes.io/component: stage2-production-evidence-gate
 spec:
   accessModes:

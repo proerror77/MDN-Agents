@@ -111,9 +111,9 @@ async function uploadFinanceExportToLark(filename, csv) {
 
 async function handleExportDelivery(request, response) {
   const payload = await readJson(request);
-  const validType = payload.type === "mandoforge.usage_finance_export";
+  const validType = payload.type === "mdn-agents.usage_finance_export";
   const csvBytes = typeof payload.csv === "string" ? Buffer.byteLength(payload.csv) : 0;
-  const filenameMatches = payload.filename === "mandoforge-usage-export.csv";
+  const filenameMatches = payload.filename === "mdn-agents-usage-export.csv";
   const eligible = validType && filenameMatches && csvBytes > 0;
   let uploaded = null;
   if (eligible) {
@@ -175,7 +175,7 @@ async function handleClose(request, response) {
     return;
   }
   const payload = await readJson(request);
-  const validType = payload.type === "mandoforge.finance_close";
+  const validType = payload.type === "mdn-agents.finance_close";
   const exportDelivered = payload.finance_export_delivery_status === "delivered"
     || payload.after?.production_close?.export_recent === true
     || exportState.delivery_count > 0;
@@ -224,7 +224,7 @@ async function handleReconciliation(request, response) {
     return;
   }
   const payload = await readJson(request);
-  const validType = payload.type === "mandoforge.finance_reconciliation";
+  const validType = payload.type === "mdn-agents.finance_reconciliation";
   const productionClose = payload.summary?.production_close || {};
   const closeEvidenceReady =
     productionClose.latest_close_controller_closed === true || closeState.close_count > 0;

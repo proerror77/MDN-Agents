@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/product-surfaces-production-gate}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/stage2-production-evidence}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/product-surfaces-production-gate}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/stage2-production-evidence}"
 PRODUCT_SURFACES_EVIDENCE_FILE="${PRODUCT_SURFACES_EVIDENCE_FILE:-$SOURCE_EVIDENCE_DIR/product-surfaces/summary.json}"
 STATIC_ONLY="${STATIC_ONLY:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
@@ -51,7 +51,7 @@ static_contract_check() {
 
   grep -q "product-surfaces-production-gate.sh" docs/enterprise-product-completion-contract.md \
     || fail "enterprise completion contract must list the product surfaces production gate"
-  grep -q "product-surfaces-production-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "product-surfaces-production-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must list the product surfaces production gate"
   grep -q "product-surfaces-production-gate.sh" scripts/production-launch-preflight.sh \
     || fail "production launch preflight must run the product surfaces production gate"

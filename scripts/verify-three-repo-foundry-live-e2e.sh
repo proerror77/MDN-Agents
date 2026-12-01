@@ -4,8 +4,8 @@ set -euo pipefail
 # Live 3-repository end-to-end integration verification:
 #   operation-forge-ontology (synthetic CRM Turtle snapshot)
 #     -> Forge/mdn-foundry (MDNCompany 0.3.0 + sync-crm-state.mjs)
-#     -> live MDN-Man-Do-Nothing-Foundry v0.10.0 Gateway (disposable Postgres 17)
-#     -> live mandoforge-api + live HashiCorp Vault KV v2 (disposable Postgres 17)
+#     -> live MDN-Foundry v0.10.0 Gateway (disposable Postgres 17)
+#     -> live mdn-agents-api + live HashiCorp Vault KV v2 (disposable Postgres 17)
 #
 # Runs exclusively against disposable loopback Docker containers with synthetic data.
 # Never reads or writes resident ~/.mdn-company, production CRM files, or production DBs.
@@ -13,10 +13,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATIC_ONLY="${STATIC_ONLY:-0}"
 FORCE_STANDALONE="${FORCE_STANDALONE:-0}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT_DIR/.mandoforge/three-repo-foundry-e2e}"
-MDN_FOUNDRY_ENGINE_DIR="${MDN_FOUNDRY_ENGINE_DIR:-${HOME}/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT_DIR/.mdn-agents/three-repo-foundry-e2e}"
+MDN_FOUNDRY_ENGINE_DIR="${MDN_FOUNDRY_ENGINE_DIR:-${HOME}/Documents/MDN-Foundry/dist/engine}"
 FORGE_MDN_FOUNDRY_DIR="${FORGE_MDN_FOUNDRY_DIR:-}"
-MANDOFORGE_BIN="${MANDOFORGE_BIN:-$ROOT_DIR/target/debug/mandoforge-api}"
+MDN_AGENTS_BIN="${MDN_AGENTS_BIN:-$ROOT_DIR/target/debug/mdn-agents-api}"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17}"
 VAULT_IMAGE="${VAULT_IMAGE:-hashicorp/vault:1.17}"
 
@@ -46,8 +46,8 @@ if [[ "$STATIC_ONLY" == "1" ]]; then
   bash -n "$0"
   node --check "$ROOT_DIR/scripts/lib/mdn-foundry-e2e-harness.mjs"
   test -f "$ROOT_DIR/docs/three-repo-integration-architecture.md"
-  test -f "$ROOT_DIR/crates/mandoforge-api/src/foundry_bridge.rs"
-  test -f "$ROOT_DIR/crates/mandoforge-api/src/mcp_gateway.rs"
+  test -f "$ROOT_DIR/crates/mdn-agents-api/src/foundry_bridge.rs"
+  test -f "$ROOT_DIR/crates/mdn-agents-api/src/mcp_gateway.rs"
   mkdir -p "$EVIDENCE_DIR"
   cat >"$EVIDENCE_DIR/static-summary.json" <<EOF
 {
@@ -82,9 +82,9 @@ if [[ "$FORCE_STANDALONE" != "1" ]]; then
   fi
 fi
 
-if [[ ! -x "$MANDOFORGE_BIN" ]]; then
-  echo "Building mandoforge-api binary..."
-  (cd "$ROOT_DIR" && cargo build -p mandoforge-api --bin mandoforge-api)
+if [[ ! -x "$MDN_AGENTS_BIN" ]]; then
+  echo "Building mdn-agents-api binary..."
+  (cd "$ROOT_DIR" && cargo build -p mdn-agents-api --bin mdn-agents-api)
 fi
 
 WORK_DIR=""
@@ -225,7 +225,7 @@ if [[ "$PG_READY" != "1" ]]; then
   echo "error: timed out waiting for disposable Postgres 17 (${PG_CONTAINER})" >&2
   exit 1
 fi
-docker exec "$PG_CONTAINER" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE mandoforge;" >/dev/null
+docker exec "$PG_CONTAINER" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE mdn-agents;" >/dev/null
 docker exec "$PG_CONTAINER" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE mdn_foundry;" >/dev/null
 
 VAULT_DEV_ROOT_TOKEN_ID="$VAULT_ROOT_TOKEN" docker run -d --rm --name "$VAULT_CONTAINER" \
@@ -267,7 +267,7 @@ curl -sf -K "$VAULT_CURLRC" -X POST "${VAULT_ADDR}/v1/secret/data/mcp/mdn-foundr
   -H "Content-Type: application/json" \
   --data-binary @- <<<"$VAULT_SEED_JSON" >/dev/null
 
-echo "[2/7] Starting real MDN-Man-Do-Nothing-Foundry v0.10.0 Gateway harness..."
+echo "[2/7] Starting real MDN-Foundry v0.10.0 Gateway harness..."
 FOUNDRY_READY_FILE="${WORK_DIR}/foundry-ready.json"
 FOUNDRY_LOG="${WORK_DIR}/foundry.log"
 HARNESS_ARGS=(
@@ -335,35 +335,35 @@ if [[ "$INITIAL_GATE_PASSED" != "false" ]]; then
 fi
 echo "  Foundry live: mode=${FOUNDRY_MODE} ontology=${FOUNDRY_ONTOLOGY_ID} url=${FOUNDRY_BASE_URL} opp=${FOUNDRY_OPP_ID} (rev ${FOUNDRY_OPP_REV})"
 
-echo "[3/7] Starting real mandoforge-api binary with Postgres 17 + Vault KV v2..."
+echo "[3/7] Starting real mdn-agents-api binary with Postgres 17 + Vault KV v2..."
 API_PORT="$(find_free_port)"
 API_BASE_URL="http://127.0.0.1:${API_PORT}"
-API_LOG="${WORK_DIR}/mandoforge-api.log"
+API_LOG="${WORK_DIR}/mdn-agents-api.log"
 mkdir -p "${WORK_DIR}/workspaces"
 (
   cd "$ROOT_DIR"
   unset \
-    MANDOFORGE_PROCESS_ROLE \
-    MANDOFORGE_PROVIDER_RUNTIME_ENV \
-    MANDOFORGE_AGENT_RELEASE_ENFORCEMENT \
-    MANDOFORGE_DEV_ADMIN_TOKEN \
-    MANDOFORGE_WORKER_TOKEN \
-    MANDOFORGE_EXECUTION_MODE \
-    MANDOFORGE_EXECUTION_WORKER \
-    MANDOFORGE_TRUST_X_MANDOFORGE_SUBJECT \
-    MANDOFORGE_TRUST_X_MANDOFORGE_TENANT_ID \
-    MANDOFORGE_ALLOW_IN_MEMORY_STORE \
-    MANDOFORGE_VAULT_NAMESPACE
-  export MANDOFORGE_ADDR="127.0.0.1:${API_PORT}"
-  export MANDOFORGE_WORKSPACE_ROOT="${WORK_DIR}/workspaces"
-  export DATABASE_URL="postgres://postgres:synthetic-only@127.0.0.1:${PG_PORT}/mandoforge"
-  export MANDOFORGE_INSECURE_DEV_AUTH="true"
-  export MANDOFORGE_SECRET_PROVIDER="vault"
-  export MANDOFORGE_VAULT_ADDR="${VAULT_ADDR}"
-  export MANDOFORGE_VAULT_TOKEN="${VAULT_ROOT_TOKEN}"
-  export MANDOFORGE_VAULT_MOUNT="secret"
-  export MANDOFORGE_MCP_ALLOWED_HOSTS="127.0.0.1"
-  exec "$MANDOFORGE_BIN"
+    MDN_AGENTS_PROCESS_ROLE \
+    MDN_AGENTS_PROVIDER_RUNTIME_ENV \
+    MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT \
+    MDN_AGENTS_DEV_ADMIN_TOKEN \
+    MDN_AGENTS_WORKER_TOKEN \
+    MDN_AGENTS_EXECUTION_MODE \
+    MDN_AGENTS_EXECUTION_WORKER \
+    MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT \
+    MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID \
+    MDN_AGENTS_ALLOW_IN_MEMORY_STORE \
+    MDN_AGENTS_VAULT_NAMESPACE
+  export MDN_AGENTS_ADDR="127.0.0.1:${API_PORT}"
+  export MDN_AGENTS_WORKSPACE_ROOT="${WORK_DIR}/workspaces"
+  export DATABASE_URL="postgres://postgres:synthetic-only@127.0.0.1:${PG_PORT}/mdn-agents"
+  export MDN_AGENTS_INSECURE_DEV_AUTH="true"
+  export MDN_AGENTS_SECRET_PROVIDER="vault"
+  export MDN_AGENTS_VAULT_ADDR="${VAULT_ADDR}"
+  export MDN_AGENTS_VAULT_TOKEN="${VAULT_ROOT_TOKEN}"
+  export MDN_AGENTS_VAULT_MOUNT="secret"
+  export MDN_AGENTS_MCP_ALLOWED_HOSTS="127.0.0.1"
+  exec "$MDN_AGENTS_BIN"
 ) >"$API_LOG" 2>&1 &
 API_PID=$!
 
@@ -372,14 +372,14 @@ for _ in $(seq 1 90); do
     break
   fi
   if ! kill -0 "$API_PID" 2>/dev/null; then
-    echo "error: mandoforge-api exited prematurely:" >&2
+    echo "error: mdn-agents-api exited prematurely:" >&2
     dump_redacted_file "$API_LOG"
     exit 1
   fi
   sleep 0.5
 done
 if ! curl -sf "${API_BASE_URL}/healthz" >/dev/null 2>&1; then
-  echo "error: timed out waiting for mandoforge-api on ${API_BASE_URL}/healthz:" >&2
+  echo "error: timed out waiting for mdn-agents-api on ${API_BASE_URL}/healthz:" >&2
   dump_redacted_file "$API_LOG"
   exit 1
 fi
@@ -393,8 +393,8 @@ mf_post() {
   local code
   code="$(curl -sS -o "$out_file" -w "%{http_code}" -X POST "${API_BASE_URL}${path}" \
     -H "content-type: application/json" \
-    -H "x-mandoforge-subject: ${subject}" \
-    -H "x-mandoforge-roles: ${roles}" \
+    -H "x-mdn-agents-subject: ${subject}" \
+    -H "x-mdn-agents-roles: ${roles}" \
     --data-binary @- <<<"$body")"
   if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
     echo "error: POST ${path} failed with HTTP ${code}:" >&2
@@ -412,8 +412,8 @@ mf_post_empty() {
   local out_file="${WORK_DIR}/resp.json"
   local code
   code="$(curl -sS -o "$out_file" -w "%{http_code}" -X POST "${API_BASE_URL}${path}" \
-    -H "x-mandoforge-subject: ${subject}" \
-    -H "x-mandoforge-roles: ${roles}")"
+    -H "x-mdn-agents-subject: ${subject}" \
+    -H "x-mdn-agents-roles: ${roles}")"
   if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
     echo "error: POST ${path} failed with HTTP ${code}:" >&2
     dump_redacted_file "$out_file"
@@ -432,8 +432,8 @@ mf_patch() {
   local code
   code="$(curl -sS -o "$out_file" -w "%{http_code}" -X PATCH "${API_BASE_URL}${path}" \
     -H "content-type: application/json" \
-    -H "x-mandoforge-subject: ${subject}" \
-    -H "x-mandoforge-roles: ${roles}" \
+    -H "x-mdn-agents-subject: ${subject}" \
+    -H "x-mdn-agents-roles: ${roles}" \
     --data-binary @- <<<"$body")"
   if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
     echo "error: PATCH ${path} failed with HTTP ${code}:" >&2
@@ -451,8 +451,8 @@ mf_get() {
   local out_file="${WORK_DIR}/resp.json"
   local code
   code="$(curl -sS -o "$out_file" -w "%{http_code}" "${API_BASE_URL}${path}" \
-    -H "x-mandoforge-subject: ${subject}" \
-    -H "x-mandoforge-roles: ${roles}")"
+    -H "x-mdn-agents-subject: ${subject}" \
+    -H "x-mdn-agents-roles: ${roles}")"
   if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
     echo "error: GET ${path} failed with HTTP ${code}:" >&2
     dump_redacted_file "$out_file"
@@ -708,7 +708,7 @@ mf_post "/api/policy/revisions/${POLICY_REV_ID}/gate" '{
 }' >/dev/null
 mf_post "/api/policy/revisions/${POLICY_REV_ID}/activate" '{}' >/dev/null
 
-ACTION_REQ_ID="mandoforge-e2e-advance-${RUN_SUFFIX}"
+ACTION_REQ_ID="mdn-agents-e2e-advance-${RUN_SUFFIX}"
 TOOL_EXEC_RESP="$(mf_post "/api/tools/mcp.call/execute" "$(jq -n \
   --arg sid "$WF_SESSION_ID" \
   --arg tgid "$TASK_GRANT_ID" \
@@ -727,7 +727,7 @@ TOOL_EXEC_RESP="$(mf_post "/api/tools/mcp.call/execute" "$(jq -n \
           opportunity:{type:"Opportunity",id:$opp},
           expectedRevision:$rev,
           stage:"qualified",
-          nextAction:"Executive architecture briefing scheduled via MandoForge"
+          nextAction:"Executive architecture briefing scheduled via MDN Agents"
         }
       }
     }
@@ -755,7 +755,7 @@ if [[ "$(printf '%s\n' "$APPROVE_RESP" | jq -r '.status')" != "approved" ]]; the
   exit 1
 fi
 
-# Verify MandoForge recorded ApprovalCommitToken consumption on the completed mcp.call tool call!
+# Verify MDN Agents recorded ApprovalCommitToken consumption on the completed mcp.call tool call!
 WF_TOOL_CALLS="$(mf_get "/api/sessions/${WF_SESSION_ID}/tool-calls")"
 APPROVAL_COMMIT_TOKEN_ID="$(jq_req '[.[] | select(.tool_name == "mcp.call" and .status == "completed")][0].result.approval_commit_token_id' "$WF_TOOL_CALLS")"
 
@@ -794,7 +794,7 @@ TRACE_CORR_RESP="$(mf_post "/api/workflow-runs/${WF_RUN_ID}/foundry-trace-correl
     request_id:$req,
     bundle_digest:$bd
   }')")"
-EXPECTED_EXTERNAL_RUN_ID="mandoforge:workflow_run:${WF_RUN_ID}"
+EXPECTED_EXTERNAL_RUN_ID="mdn-agents:workflow_run:${WF_RUN_ID}"
 if [[ "$(printf '%s\n' "$TRACE_CORR_RESP" | jq -r '.external_run_id')" != "$EXPECTED_EXTERNAL_RUN_ID" ]]; then
   echo "error: unexpected trace correlation response: $TRACE_CORR_RESP" >&2
   exit 1

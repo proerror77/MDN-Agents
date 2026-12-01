@@ -1,8 +1,8 @@
 /target/
 /.git
 **/.git
-/.mandoforge/
-**/.mandoforge/
+/.mdn-agents/
+**/.mdn-agents/
 /.superpowers/
 **/.superpowers/
 /web-ui/node_modules/

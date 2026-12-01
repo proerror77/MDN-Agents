@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: mandoforge-postgres
+  name: mdn-agents-postgres
 spec:
   selector:
-    app: mandoforge-postgres
+    app: mdn-agents-postgres
   ports:
     - name: postgres
       port: 5432
@@ -13,17 +13,17 @@ spec:
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: mandoforge-postgres
+  name: mdn-agents-postgres
 spec:
-  serviceName: mandoforge-postgres
+  serviceName: mdn-agents-postgres
   replicas: 1
   selector:
     matchLabels:
-      app: mandoforge-postgres
+      app: mdn-agents-postgres
   template:
     metadata:
       labels:
-        app: mandoforge-postgres
+        app: mdn-agents-postgres
     spec:
       containers:
         - name: postgres
@@ -35,24 +35,24 @@ spec:
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
-                  name: mandoforge-secrets
+                  name: mdn-agents-secrets
                   key: POSTGRES_USER
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: mandoforge-secrets
+                  name: mdn-agents-secrets
                   key: POSTGRES_PASSWORD
             - name: POSTGRES_DB
               valueFrom:
                 secretKeyRef:
-                  name: mandoforge-secrets
+                  name: mdn-agents-secrets
                   key: POSTGRES_DB
           volumeMounts:
             - name: postgres-data
               mountPath: /var/lib/postgresql/data
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "mandoforge", "-d", "mandoforge"]
+              command: ["pg_isready", "-U", "mdn-agents", "-d", "mdn-agents"]
             initialDelaySeconds: 5
             periodSeconds: 5
   volumeClaimTemplates:

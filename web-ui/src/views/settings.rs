@@ -26,7 +26,7 @@ pub(crate) struct SettingsProps {
 
 #[component]
 pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
-    let token_saved = storage_get("mandoforge.adminToken")
+    let token_saved = storage_get("mdn-agents.adminToken")
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false);
     let token_input = use_state(get_admin_token);
@@ -192,8 +192,8 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                         <label>
                             <span>{ props.lang.text("Domain scope", "领域 scope") }</span>
                             <input
-                                id="mandoforge-semantic-domain-scope"
-                                name="mandoforge-semantic-domain-scope"
+                                id="mdn-agents-semantic-domain-scope"
+                                name="mdn-agents-semantic-domain-scope"
                                 value={(*semantic_domain_scope).clone()}
                                 placeholder={DEFAULT_SEMANTIC_DOMAIN_SCOPE}
                                 oninput={settings_input(semantic_domain_scope.clone())}
@@ -202,8 +202,8 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                         <label>
                             <span>{ props.lang.text("Workflow scope", "流程 scope") }</span>
                             <input
-                                id="mandoforge-semantic-workflow-scope"
-                                name="mandoforge-semantic-workflow-scope"
+                                id="mdn-agents-semantic-workflow-scope"
+                                name="mdn-agents-semantic-workflow-scope"
                                 value={(*semantic_workflow_scope).clone()}
                                 placeholder={DEFAULT_SEMANTIC_WORKFLOW_SCOPE}
                                 oninput={settings_input(semantic_workflow_scope.clone())}
@@ -212,8 +212,8 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                         <label>
                             <span>{ props.lang.text("Deployment target", "部署目标") }</span>
                             <input
-                                id="mandoforge-deployment-target"
-                                name="mandoforge-deployment-target"
+                                id="mdn-agents-deployment-target"
+                                name="mdn-agents-deployment-target"
                                 value={(*deployment_target).clone()}
                                 placeholder={DEFAULT_DEPLOYMENT_TARGET}
                                 oninput={settings_input(deployment_target.clone())}
@@ -249,10 +249,10 @@ pub(crate) fn SettingsView(props: &SettingsProps) -> Html {
                         onsubmit={Callback::from(|event: SubmitEvent| event.prevent_default())}
                     >
                         <input
-                            id="mandoforge-admin-token"
-                            name="mandoforge-admin-token"
+                            id="mdn-agents-admin-token"
+                            name="mdn-agents-admin-token"
                             value={(*token_input).clone()}
-                            placeholder="MANDOFORGE_DEV_ADMIN_TOKEN"
+                            placeholder="MDN_AGENTS_DEV_ADMIN_TOKEN"
                             type="password"
                             oninput={{
                                 let token_input = token_input.clone();

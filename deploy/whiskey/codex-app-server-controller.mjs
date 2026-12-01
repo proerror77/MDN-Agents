@@ -78,7 +78,7 @@ async function openCodexSocket() {
         id: 1,
         method: "initialize",
         params: {
-          clientInfo: { name: "mandoforge-whiskey-controller", version: "0.1.0" },
+          clientInfo: { name: "mdn-agents-whiskey-controller", version: "0.1.0" },
           capabilities: { experimentalApi: true, optOutNotificationMethods: [] },
         },
       });
@@ -216,7 +216,7 @@ async function createThread(body) {
         sandbox: body.sandbox || "workspace-write",
         model: body.model || null,
         modelProvider: body.modelProvider || null,
-        serviceName: "mandoforge",
+        serviceName: "mdn-agents",
         ephemeral: true,
         sessionStartSource: "startup",
         threadSource: "user",

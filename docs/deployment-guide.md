@@ -11,10 +11,10 @@ create session -> run harness -> policy approval -> approve -> execute tool -> a
 Start the API:
 
 ```bash
-MANDOFORGE_INSECURE_DEV_AUTH=1 \
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_ALLOW_HOST_SHELL_EXEC=1 \
-cargo run -p mandoforge-api
+MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=1 \
+cargo run -p mdn-agents-api
 ```
 
 In another shell, run the full demo:
@@ -28,12 +28,12 @@ Expected evidence:
 - `event_types` includes `approval.requested`, `approval.approved`, `policy.requires_approval`, `tool.result`, and `artifact.created`.
 - `tool_calls` includes completed `shell.exec` and completed `file.write`.
 - `artifacts` includes `diagnostics.md`.
-- `workspace_file` points to `.mandoforge/workspaces/<session_id>/diagnostics.md`.
+- `workspace_file` points to `.mdn-agents/workspaces/<session_id>/diagnostics.md`.
 
 To refresh generic demo facts in Postgres:
 
 ```bash
-DATABASE_URL=postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge \
+DATABASE_URL=postgres://mdn-agents:mdn-agents@127.0.0.1:5432/mdn-agents \
   COUNT=96 \
   ./scripts/seed-platform-events.sh
 ```
@@ -41,7 +41,7 @@ DATABASE_URL=postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge \
 To verify the API is using Postgres for `sql.query`:
 
 ```bash
-DATABASE_URL=postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge \
+DATABASE_URL=postgres://mdn-agents:mdn-agents@127.0.0.1:5432/mdn-agents \
 BASE_URL=http://127.0.0.1:8787 \
 ./scripts/verify-postgres-sql-query.sh
 ```
@@ -59,22 +59,22 @@ Use **Run Diagnostics Demo** to inspect the timeline, approval queue, artifact d
 To use a real OpenAI-compatible provider instead of the deterministic mock:
 
 ```bash
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_PROVIDER_BASE_URL=https://api.openai.com \
-MANDOFORGE_PROVIDER_API_KEY=... \
-MANDOFORGE_PROVIDER_MODEL=gpt-5.5-mini \
-cargo run -p mandoforge-api
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_PROVIDER_BASE_URL=https://api.openai.com \
+MDN_AGENTS_PROVIDER_API_KEY=... \
+MDN_AGENTS_PROVIDER_MODEL=gpt-5.5-mini \
+cargo run -p mdn-agents-api
 ```
 
-In development mode, missing provider env vars fall back to the deterministic mock. In production mode (`MANDOFORGE_PROVIDER_RUNTIME_ENV=production`), session execution requires a stored active non-mock provider.
+In development mode, missing provider env vars fall back to the deterministic mock. In production mode (`MDN_AGENTS_PROVIDER_RUNTIME_ENV=production`), session execution requires a stored active non-mock provider.
 
 To run approved `shell.exec` calls through Docker instead of the host shell:
 
 ```bash
-MANDOFORGE_ALLOW_IN_MEMORY_STORE=1 \
-MANDOFORGE_SHELL_RUNNER=docker \
-MANDOFORGE_SHELL_DOCKER_IMAGE=alpine:3.20 \
-cargo run -p mandoforge-api
+MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 \
+MDN_AGENTS_SHELL_RUNNER=docker \
+MDN_AGENTS_SHELL_DOCKER_IMAGE=alpine:3.20 \
+cargo run -p mdn-agents-api
 ```
 
 The Docker runner mounts only the session workspace at `/workspace`, disables container networking, and applies basic CPU/memory limits. `shell.exec` remains approval-gated in either runner mode.
@@ -103,11 +103,11 @@ Docker Compose uses Postgres through `DATABASE_URL`, so the demo validates migra
 
 Database migrations use a global checksum ledger and therefore must see every
 tenant. Local single-tenant setups may reuse `DATABASE_URL`. A tenant-routed
-deployment must also set `MANDOFORGE_MIGRATION_DATABASE_URL` to a distinct
+deployment must also set `MDN_AGENTS_MIGRATION_DATABASE_URL` to a distinct
 Postgres role with `BYPASSRLS`; the runtime role must not be superuser and must
 not have `BYPASSRLS`. Startup fails instead of recording a migration that only
 updated the configured tenant. The Whiskey Compose deployment accepts that
-runtime credential through `MANDOFORGE_DATABASE_URL` and passes the migration
+runtime credential through `MDN_AGENTS_DATABASE_URL` and passes the migration
 credential only to the API service.
 
 Run the full live gate after starting the API with Postgres and Docker shell runner mode:
@@ -122,7 +122,7 @@ Or let the gate start Compose Postgres and a host API process for the live check
 RUN_LIVE=1 START_LIVE_STACK=1 ./scripts/stage1-final-gate.sh
 ```
 
-The self-start mode keeps the API on the host so `MANDOFORGE_SHELL_RUNNER=docker` can call the host Docker CLI.
+The self-start mode keeps the API on the host so `MDN_AGENTS_SHELL_RUNNER=docker` can call the host Docker CLI.
 
 ## Kubernetes Skeleton
 
@@ -130,13 +130,13 @@ The Kubernetes manifests are under `deploy/k8s`.
 
 ```bash
 kubectl apply -k deploy/k8s
-kubectl -n agent-os port-forward svc/mandoforge-api 8787:8787
+kubectl -n agent-os port-forward svc/mdn-agents-api 8787:8787
 BASE_URL=http://127.0.0.1:8787 ./scripts/stage1-demo.sh
 ```
 
 Before shared-cluster use:
 
-- Do not apply `deploy/k8s/secret.example.yaml` or `deploy/k8s/worker-secret.example.yaml` to production. The default manifests include only `deploy/k8s/secret-delivery-contract.yaml`; create separate `mandoforge-secrets` and worker-only `mandoforge-worker-secrets` through a reviewed delivery path. Worker Pods must receive only `DATABASE_URL`, `MANDOFORGE_WORKER_TOKEN`, and the explicitly allowed optional provider/Vault keys.
+- Do not apply `deploy/k8s/secret.example.yaml` or `deploy/k8s/worker-secret.example.yaml` to production. The default manifests include only `deploy/k8s/secret-delivery-contract.yaml`; create separate `mdn-agents-secrets` and worker-only `mdn-agents-worker-secrets` through a reviewed delivery path. Worker Pods must receive only `DATABASE_URL`, `MDN_AGENTS_WORKER_TOKEN`, and the explicitly allowed optional provider/Vault keys.
 - Keep the checked-in fail-closed worker NetworkPolicies. Add reviewed provider, HTTP, or MCP egress through a destination-aware CNI policy or egress proxy; do not replace it with unrestricted public CIDRs.
 - Review the workspace PVC, backup policy, and retention policy.
 - Split sandbox and Codex execution into separate worker Deployments.

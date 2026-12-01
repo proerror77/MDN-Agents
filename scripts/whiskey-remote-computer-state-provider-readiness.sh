@@ -2,9 +2,9 @@
 set -euo pipefail
 
 REMOTE_HOST="${WHISKEY_REMOTE_HOST:-wishky-2-1}"
-REMOTE_ROOT="${WHISKEY_REMOTE_ROOT:-/opt/mandoforge-adoption}"
+REMOTE_ROOT="${WHISKEY_REMOTE_ROOT:-/opt/mdn-agents-adoption}"
 NAMESPACE="${WHISKEY_REMOTE_COMPUTER_NAMESPACE:-agent-os}"
-OUTPUT_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mandoforge/remote-adoption/whiskey}"
+OUTPUT_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mdn-agents/remote-adoption/whiskey}"
 OUTPUT_MODE="text"
 
 while [[ $# -gt 0 ]]; do
@@ -60,7 +60,7 @@ k3s_verify_json="$(printf '%s\n' "$k3s_verify_output" | sed -n 's/^json=//p' | t
 remote_payload="$(ssh "$REMOTE_HOST" "REMOTE_ROOT='$REMOTE_ROOT' NAMESPACE='$NAMESPACE' bash -s" <<'REMOTE'
 set -euo pipefail
 
-remote_root="${REMOTE_ROOT:-/opt/mandoforge-adoption}"
+remote_root="${REMOTE_ROOT:-/opt/mdn-agents-adoption}"
 namespace="${NAMESPACE:-agent-os}"
 remote_env="$remote_root/whiskey.env"
 
@@ -76,27 +76,27 @@ read_env() {
   fi
 }
 
-api_port="$(read_env MANDOFORGE_API_HOST_PORT)"
+api_port="$(read_env MDN_AGENTS_API_HOST_PORT)"
 if [[ -z "$api_port" ]]; then
   api_port="18787"
 fi
 
-api_token="$(read_env MANDOFORGE_DEV_ADMIN_TOKEN)"
+api_token="$(read_env MDN_AGENTS_DEV_ADMIN_TOKEN)"
 if [[ -z "$api_token" ]]; then
-  api_token="$(docker inspect mandoforge-adoption-api-1 --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^MANDOFORGE_DEV_ADMIN_TOKEN=//p' | head -n 1 || true)"
+  api_token="$(docker inspect mdn-agents-adoption-api-1 --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^MDN_AGENTS_DEV_ADMIN_TOKEN=//p' | head -n 1 || true)"
 fi
-[[ -n "$api_token" ]] || { echo "MANDOFORGE_DEV_ADMIN_TOKEN is required for state-provider readiness" >&2; exit 1; }
+[[ -n "$api_token" ]] || { echo "MDN_AGENTS_DEV_ADMIN_TOKEN is required for state-provider readiness" >&2; exit 1; }
 auth_headers=(-H "authorization: Bearer $api_token")
 
 readiness_json="$(curl -fsS "${auth_headers[@]}" "http://127.0.0.1:${api_port}/api/remote-computers/readiness")"
 runner_json="$(curl -fsS "${auth_headers[@]}" "http://127.0.0.1:${api_port}/api/remote-computers/runner/readiness")"
 
-secret_json="$(kubectl -n "$namespace" get secret mandoforge-remote-computer-juicefs -o json 2>/dev/null || true)"
-pvc_json="$(kubectl -n "$namespace" get pvc mandoforge-remote-computer-state -o json 2>/dev/null || true)"
-pv_json="$(kubectl get pv mandoforge-remote-computer-state-juicefs-pv -o json 2>/dev/null || true)"
+secret_json="$(kubectl -n "$namespace" get secret mdn-agents-remote-computer-juicefs -o json 2>/dev/null || true)"
+pvc_json="$(kubectl -n "$namespace" get pvc mdn-agents-remote-computer-state -o json 2>/dev/null || true)"
+pv_json="$(kubectl get pv mdn-agents-remote-computer-state-juicefs-pv -o json 2>/dev/null || true)"
 pv_provider="unknown"
 if [[ -n "$pv_json" ]]; then
-  pv_provider="$(printf '%s\n' "$pv_json" | jq -r '.metadata.annotations["mandoforge.io/provider"] // (if .spec.hostPath then "local-hostpath" elif .spec.csi.driver == "csi.juicefs.com" then "juicefs" else "unknown" end)')"
+  pv_provider="$(printf '%s\n' "$pv_json" | jq -r '.metadata.annotations["mdn-agents.io/provider"] // (if .spec.hostPath then "local-hostpath" elif .spec.csi.driver == "csi.juicefs.com" then "juicefs" else "unknown" end)')"
 fi
 disk_kib_total="$(df -Pk / | awk 'NR==2 {print $2}')"
 disk_kib_used="$(df -Pk / | awk 'NR==2 {print $3}')"
@@ -133,17 +133,17 @@ jq -n \
   --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg remote_host "$(hostname)" \
   --arg namespace "$namespace" \
-  --arg state_provider_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_STATE_PROVIDER)" \
-  --arg conflict_policy_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_STATE_CONFLICT_POLICY)" \
-  --arg lock_manager_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_STATE_LOCK_MANAGER)" \
-  --arg state_sync_controller_required_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_STATE_SYNC_CONTROLLER_REQUIRED)" \
-  --arg state_sync_controller_url_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_STATE_SYNC_CONTROLLER_URL)" \
-  --arg runner_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_RUNNER)" \
-  --arg execution_transport_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_EXECUTION_TRANSPORT)" \
-  --arg mutation_enabled_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_MUTATION_ENABLED)" \
-  --arg live_mutation_enabled_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED)" \
-  --arg execution_enabled_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_EXECUTION_ENABLED)" \
-  --arg sidecar_replacement_enabled_env "$(read_env MANDOFORGE_REMOTE_COMPUTER_SIDECAR_REPLACEMENT_ENABLED)" \
+  --arg state_provider_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_STATE_PROVIDER)" \
+  --arg conflict_policy_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_STATE_CONFLICT_POLICY)" \
+  --arg lock_manager_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_STATE_LOCK_MANAGER)" \
+  --arg state_sync_controller_required_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_STATE_SYNC_CONTROLLER_REQUIRED)" \
+  --arg state_sync_controller_url_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_STATE_SYNC_CONTROLLER_URL)" \
+  --arg runner_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_RUNNER)" \
+  --arg execution_transport_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_TRANSPORT)" \
+  --arg mutation_enabled_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_MUTATION_ENABLED)" \
+  --arg live_mutation_enabled_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED)" \
+  --arg execution_enabled_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_ENABLED)" \
+  --arg sidecar_replacement_enabled_env "$(read_env MDN_AGENTS_REMOTE_COMPUTER_SIDECAR_REPLACEMENT_ENABLED)" \
   --argjson secret_present "$secret_present" \
   --argjson placeholder_secret "$placeholder_secret" \
   --arg decoded_metaurl "$decoded_metaurl" \
@@ -295,17 +295,17 @@ jq \
   | .next_actions = (
       []
       + ["render a combined reviewable state-provider bundle with scripts/render-whiskey-remote-computer-unblock-bundle.sh <juicefs-env-file> <runtime-env-file> <output-dir>"]
-      + (if .readiness.state_filesystem.distributed_filesystem_configured != true then ["set MANDOFORGE_REMOTE_COMPUTER_STATE_PROVIDER to juicefs, cephfs, longhorn-rwx, or another real shared-state provider"] else [] end)
+      + (if .readiness.state_filesystem.distributed_filesystem_configured != true then ["set MDN_AGENTS_REMOTE_COMPUTER_STATE_PROVIDER to juicefs, cephfs, longhorn-rwx, or another real shared-state provider"] else [] end)
       + (if .pv.provider == "juicefs" and .juicefs_secret.present == true and .juicefs_secret.placeholder_values_detected == true then ["render a non-placeholder JuiceFS Secret/PV manifest with scripts/render-remote-computer-juicefs-profile.sh <env-file>"] else [] end)
       + (if .pv.provider == "juicefs" and .juicefs_secret.present == true and .juicefs_secret.placeholder_values_detected == true then ["replace placeholder JuiceFS secret values in deploy/k8s/remote-computer-state-juicefs-profile.yaml before reapplying the profile"] else [] end)
       + (if .pvc.present == true and .pv.present == true and .pvc.storage_class_key != .pv.storage_class_key then ["apply the latest state PVC binding manifest fix; if Kubernetes rejects the immutable PVC field, request approval before replacing the existing Pending PVC"] else [] end)
-      + (if .readiness.state_filesystem.lock_manager_configured != true then ["enable MANDOFORGE_REMOTE_COMPUTER_STATE_LOCK_MANAGER and validate lock-aware shared-write coordination"] else [] end)
+      + (if .readiness.state_filesystem.lock_manager_configured != true then ["enable MDN_AGENTS_REMOTE_COMPUTER_STATE_LOCK_MANAGER and validate lock-aware shared-write coordination"] else [] end)
       + (if .runner.mode != "kubernetes" or .runner.mutation_enabled != true or .runner.live_mutation_enabled != true or .readiness.execution_transport.execution_enabled != true then ["render the Whiskey runtime env overrides with scripts/render-remote-computer-runtime-env.sh <env-file>"] else [] end)
-      + (if .runner.mode != "kubernetes" then ["set MANDOFORGE_REMOTE_COMPUTER_RUNNER=kubernetes"] else [] end)
-      + (if .runner.mutation_enabled != true then ["set MANDOFORGE_REMOTE_COMPUTER_MUTATION_ENABLED=true"] else [] end)
-      + (if .runner.live_mutation_enabled != true then ["set MANDOFORGE_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED=true"] else [] end)
-      + (if .readiness.execution_transport.execution_enabled != true then ["set MANDOFORGE_REMOTE_COMPUTER_EXECUTION_TRANSPORT=kubernetes and MANDOFORGE_REMOTE_COMPUTER_EXECUTION_ENABLED=true"] else [] end)
-      + (if .env.sidecar_replacement_enabled != "true" then ["enable MANDOFORGE_REMOTE_COMPUTER_SIDECAR_REPLACEMENT_ENABLED=true only after live runner mutation is validated"] else [] end)
+      + (if .runner.mode != "kubernetes" then ["set MDN_AGENTS_REMOTE_COMPUTER_RUNNER=kubernetes"] else [] end)
+      + (if .runner.mutation_enabled != true then ["set MDN_AGENTS_REMOTE_COMPUTER_MUTATION_ENABLED=true"] else [] end)
+      + (if .runner.live_mutation_enabled != true then ["set MDN_AGENTS_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED=true"] else [] end)
+      + (if .readiness.execution_transport.execution_enabled != true then ["set MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_TRANSPORT=kubernetes and MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_ENABLED=true"] else [] end)
+      + (if .env.sidecar_replacement_enabled != "true" then ["enable MDN_AGENTS_REMOTE_COMPUTER_SIDECAR_REPLACEMENT_ENABLED=true only after live runner mutation is validated"] else [] end)
       + ["apply the rendered provider and runtime bundle with scripts/whiskey-remote-computer-k3s-cluster-stage.sh --juicefs-profile <rendered-yaml> --runtime-env-file <rendered-env> --apply-manifests --run-evidence"]
       + ["rerun scripts/whiskey-remote-computer-k3s-cluster-stage.sh --apply-manifests --run-evidence after the state provider and runner gates are configured"]
     )

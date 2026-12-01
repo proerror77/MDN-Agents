@@ -45,12 +45,12 @@ load_env_file() {
 
 load_env_file "$env_file"
 
-pv_name="${MANDOFORGE_REMOTE_COMPUTER_LOCAL_HOSTPATH_PV_NAME:-mandoforge-remote-computer-state-juicefs-pv}"
-host_path="${MANDOFORGE_REMOTE_COMPUTER_LOCAL_HOSTPATH_PATH:-}"
-capacity="${MANDOFORGE_REMOTE_COMPUTER_LOCAL_HOSTPATH_CAPACITY:-20Gi}"
+pv_name="${MDN_AGENTS_REMOTE_COMPUTER_LOCAL_HOSTPATH_PV_NAME:-mdn-agents-remote-computer-state-juicefs-pv}"
+host_path="${MDN_AGENTS_REMOTE_COMPUTER_LOCAL_HOSTPATH_PATH:-}"
+capacity="${MDN_AGENTS_REMOTE_COMPUTER_LOCAL_HOSTPATH_CAPACITY:-20Gi}"
 
 if [[ -z "$host_path" ]]; then
-  echo "missing required local hostPath value: MANDOFORGE_REMOTE_COMPUTER_LOCAL_HOSTPATH_PATH" >&2
+  echo "missing required local hostPath value: MDN_AGENTS_REMOTE_COMPUTER_LOCAL_HOSTPATH_PATH" >&2
   exit 1
 fi
 
@@ -60,9 +60,9 @@ kind: PersistentVolume
 metadata:
   name: ${pv_name}
   annotations:
-    mandoforge.io/profile: remote-computer-state
-    mandoforge.io/provider: local-hostpath
-    mandoforge.io/scope: single-node-pilot
+    mdn-agents.io/profile: remote-computer-state
+    mdn-agents.io/provider: local-hostpath
+    mdn-agents.io/scope: single-node-pilot
 spec:
   storageClassName: ""
   capacity:

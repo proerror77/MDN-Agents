@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REMOTE_HOST="${WHISKEY_REMOTE_HOST:-wishky-2-1}"
-OUTPUT_DIR="${WHISKEY_REMOTE_COMPUTER_PREFLIGHT_DIR:-.mandoforge/remote-adoption/whiskey}"
+OUTPUT_DIR="${WHISKEY_REMOTE_COMPUTER_PREFLIGHT_DIR:-.mdn-agents/remote-adoption/whiskey}"
 MODE="dry_run"
 
 while [[ $# -gt 0 ]]; do
@@ -45,8 +45,8 @@ remote_payload="$(ssh "$REMOTE_HOST" "MODE='$MODE' bash -s" <<'REMOTE'
 set -euo pipefail
 
 mode="${MODE:-dry_run}"
-modules_file="/etc/modules-load.d/mandoforge-remote-computer.conf"
-sysctl_file="/etc/sysctl.d/99-mandoforge-remote-computer.conf"
+modules_file="/etc/modules-load.d/mdn-agents-remote-computer.conf"
+sysctl_file="/etc/sysctl.d/99-mdn-agents-remote-computer.conf"
 modules_line="br_netfilter"
 sysctl_lines=$'net.bridge.bridge-nf-call-iptables = 1\nnet.ipv4.ip_forward = 1'
 

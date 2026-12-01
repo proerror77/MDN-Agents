@@ -2,9 +2,9 @@
 
 ## Goal
 
-Add `Workflow Pack` / `Domain Pack` as a first-class MandoForge product concept.
+Add `Workflow Pack` / `Domain Pack` as a first-class MDN Agents product concept.
 
-MandoForge should not copy a vertical legal AI product. The useful abstraction is an installable, versioned, auditable industry workflow package that runs on top of the Agent OS kernel.
+MDN Agents should not copy a vertical legal AI product. The useful abstraction is an installable, versioned, auditable industry workflow package that runs on top of the Agent OS kernel.
 
 The executable managed-workflow target is specified in
 [Managed Agent Workflow Architecture](managed-agent-workflow-architecture.md).
@@ -53,7 +53,7 @@ Observed reusable patterns:
 - Managed-agent cookbooks separate orchestrators from leaf workers and route work through typed handoffs.
 - Regulated or high-impact outputs stay draft-only until a qualified human reviews them.
 
-This maps cleanly to MandoForge's Agent OS direction: workflow behavior should be portable across UI, model provider, and execution substrate as long as the runtime can enforce policy, approval, audit, and replay.
+This maps cleanly to MDN Agents's Agent OS direction: workflow behavior should be portable across UI, model provider, and execution substrate as long as the runtime can enforce policy, approval, audit, and replay.
 
 ## New Product Concept
 
@@ -279,7 +279,7 @@ Do not start by building a complete legal suite. Start with packs that match the
 
 - Define `WorkflowPack` metadata and package layout through `schemas/workflow-pack-manifest.schema.json` and [WorkflowPack Manifest Contract](workflow-pack-manifest-contract.md).
 - Add manifest schema for pack id, version, capabilities, required connectors, policies, evals, profiles, worker roles, handoff rules, and release gates.
-- Add Rust validation plus a test fixture for package structure in `crates/mandoforge-api/src/workflow_pack.rs` and `packs/ai-governance/package.yaml`.
+- Add Rust validation plus a test fixture for package structure in `crates/mdn-agents-api/src/workflow_pack.rs` and `packs/ai-governance/package.yaml`.
 - Validate the contract with `scripts/verify-workflow-pack-manifest.sh`.
 - Document install/update/uninstall semantics in [WorkflowPack Manifest Contract](workflow-pack-manifest-contract.md).
 

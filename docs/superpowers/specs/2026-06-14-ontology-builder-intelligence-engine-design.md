@@ -2,7 +2,7 @@
 
 ## Summary
 
-The current Ontology Builder slice gives MandoForge a governed control plane:
+The current Ontology Builder slice gives MDN Agents a governed control plane:
 seed packs, dataset profiles, curated dataset review, prompt packets, ontology
 proposals, review graph, human review, materialization, and compiled agent tool
 specs.
@@ -21,7 +21,7 @@ The correct product shape is LLM recommendation + deterministic validation
 
 Public and benchmark-oriented results can look strong, but private enterprise
 data, undocumented tables, internal acronyms, and hidden business process
-semantics create a large accuracy drop. Therefore MandoForge should treat AI as
+semantics create a large accuracy drop. Therefore MDN Agents should treat AI as
 a proposal generator and validator assistant, never as the source of truth.
 
 Target flow:
@@ -48,7 +48,7 @@ DatasetSnapshot / DocumentSnapshot / ApiSnapshot
 - Store every confidence score with evidence, reviewer outcome, and later
   runtime outcome.
 - Keep Action Type transaction semantics explicit; do not assume a vendor-like
-  behavior that is not implemented in MandoForge.
+  behavior that is not implemented in MDN Agents.
 - Reuse `semantic_sources`, `semantic_objects`, `semantic_links`,
   `context_packets`, audit logs, approvals, and the existing ontology registry.
 
@@ -61,7 +61,7 @@ that first recognizes entities, then extracts relationships, then guesses
 hierarchy. That shape compounds errors and grows poorly when relation
 candidates approach quadratic scale.
 
-MandoForge should add a `SubgraphProposalEngine` that generates one bounded
+MDN Agents should add a `SubgraphProposalEngine` that generates one bounded
 business subgraph at a time:
 
 ```text
@@ -148,13 +148,13 @@ The output contract:
 }
 ```
 
-Unlike Graphiti's free-form relation type strings, MandoForge must constrain
+Unlike Graphiti's free-form relation type strings, MDN Agents must constrain
 relationship proposals through the ontology registry and review graph. Free-form
 labels can be draft evidence, but published link types must be registry-backed.
 
 ### Palantir-Style Object, Link, Action Boundary
 
-MandoForge should keep the same conceptual split:
+MDN Agents should keep the same conceptual split:
 
 ```text
 Object Type: business entity
@@ -168,8 +168,8 @@ Audit: immutable execution and review trace
 Rejected assumptions:
 
 - Do not assume Action Type execution is an atomic transaction unless
-  MandoForge implements it.
-- Do not assume writes immediately propagate everywhere unless MandoForge
+  MDN Agents implements it.
+- Do not assume writes immediately propagate everywhere unless MDN Agents
   implements propagation, invalidation, and conflict handling.
 
 ### DeepOnto Placement
@@ -308,7 +308,7 @@ action proposals with one of these transaction profiles:
 
 ```text
 local_serializable:
-  single MandoForge/Postgres transaction
+  single MDN Agents/Postgres transaction
 
 event_sourced:
   immutable action event, projected state, replayable audit
@@ -330,7 +330,7 @@ MVP policy:
 - every action proposal must declare reads, effects, policy, executor, audit
   event, and transaction profile
 
-## Runtime Placement In MandoForge
+## Runtime Placement In MDN Agents
 
 The intelligence engine should be introduced as a layer above the existing
 semantic primitives:
@@ -422,5 +422,5 @@ The UI must help the operator answer:
 - What is the minimum transaction profile needed before enabling a live Tmall
   or ERP write action?
 - How should reviewer feedback be weighted when different users disagree?
-- When should MandoForge introduce a graph projection store instead of relying
+- When should MDN Agents introduce a graph projection store instead of relying
   only on semantic objects and links?

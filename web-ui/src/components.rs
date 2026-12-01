@@ -379,7 +379,7 @@ pub(crate) fn VersionBlock(props: &VersionBlockProps) -> Html {
     let version = &props.version;
     html! {
         <div class="version-block">
-            <div><span>{ "Service" }</span><strong>{ label_or(&version.service, "mandoforge-api") }</strong></div>
+            <div><span>{ "Service" }</span><strong>{ label_or(&version.service, "mdn-agents-api") }</strong></div>
             <div><span>{ "Image tag" }</span><strong>{ version.image_tag.clone().unwrap_or_else(|| "not reported".to_string()) }</strong></div>
             <div><span>{ "Git SHA" }</span><strong>{ version.git_sha.clone().unwrap_or_else(|| "not reported".to_string()) }</strong></div>
             <div><span>{ "Build time" }</span><strong>{ version.build_time.clone().unwrap_or_else(|| "not reported".to_string()) }</strong></div>

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SYNC_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mandoforge/remote-adoption/whiskey}"
+SYNC_DIR="${WHISKEY_LOCAL_SYNC_DIR:-.mdn-agents/remote-adoption/whiskey}"
 OUTPUT_MODE="text"
 LARK_DOCS_QUERY="${WHISKEY_MCP_LARK_DOCS_QUERY:-README}"
 
@@ -37,7 +37,7 @@ find_latest() {
   find "$SYNC_DIR" -maxdepth 1 -type f -name "$pattern" -print | sort | tail -n 1
 }
 
-latest_full_archive="$(find_latest 'mandoforge-whiskey-pilot-*.tar.gz')"
+latest_full_archive="$(find_latest 'mdn-agents-whiskey-pilot-*.tar.gz')"
 latest_strict_archive="$(find_latest 'stage2-production-whiskey-*.tar.gz')"
 latest_k3s_plan="$(find_latest 'remote-computer-k3s-constrained-pilot-*.json')"
 latest_lark_scope="$(find_latest 'whiskey-mcp-lark-docs-scope-*.json')"

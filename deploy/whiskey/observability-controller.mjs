@@ -4,7 +4,7 @@ import http from "node:http";
 const listenHost = process.env.OBSERVABILITY_CONTROLLER_HOST || "127.0.0.1";
 const listenPort = Number(process.env.OBSERVABILITY_CONTROLLER_PORT || "18794");
 const controllerToken = process.env.OBSERVABILITY_CONTROLLER_TOKEN || "";
-const serviceName = process.env.OBSERVABILITY_CONTROLLER_SERVICE_NAME || "mandoforge-api";
+const serviceName = process.env.OBSERVABILITY_CONTROLLER_SERVICE_NAME || "mdn-agents-api";
 
 const receivedSignals = {
   logs: 0,
@@ -74,7 +74,7 @@ async function handleOtlpSignal(request, response, signal) {
 
 async function handleDeploymentValidation(request, response) {
   const payload = await readJson(request);
-  const typeError = validatePayloadType(payload, "mandoforge.observability_collector_deployment");
+  const typeError = validatePayloadType(payload, "mdn-agents.observability_collector_deployment");
   if (typeError) {
     writeJson(response, 422, typeError);
     return;
@@ -113,7 +113,7 @@ async function handleClusterValidation(request, response) {
   const payload = await readJson(request);
   const typeError = validatePayloadType(
     payload,
-    "mandoforge.observability_collector_cluster_rollout",
+    "mdn-agents.observability_collector_cluster_rollout",
   );
   if (typeError) {
     writeJson(response, 422, typeError);
@@ -145,7 +145,7 @@ async function handleClusterValidation(request, response) {
 
 async function handleRemediation(request, response) {
   const payload = await readJson(request);
-  const typeError = validatePayloadType(payload, "mandoforge.observability_remediation");
+  const typeError = validatePayloadType(payload, "mdn-agents.observability_remediation");
   if (typeError) {
     writeJson(response, 422, typeError);
     return;

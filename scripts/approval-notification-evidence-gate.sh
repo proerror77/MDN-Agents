@@ -2,21 +2,21 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-approval-notification-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/approval-notification-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-approval-notification-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/approval-notification-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_APPROVAL_DELIVERY="${RUN_STAGE2_APPROVAL_DELIVERY:-0}"
 DELIVERY_OBSERVER_URL="${APPROVAL_NOTIFICATION_DELIVERY_OBSERVER_URL:-}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=()
 if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -223,8 +223,8 @@ fetch_json GET /api/approvals/notifications/runs >/dev/null
 fetch_json POST /api/approvals/notifications/deployment/validate >/dev/null
 fetch_json POST /api/approvals/notifications/ops/validate >/dev/null
 
-if [[ -z "$DELIVERY_OBSERVER_URL" && -n "${MANDOFORGE_APPROVAL_WEBHOOK_URL:-}" ]]; then
-  DELIVERY_OBSERVER_URL="${MANDOFORGE_APPROVAL_WEBHOOK_URL%/approval/webhook}/healthz"
+if [[ -z "$DELIVERY_OBSERVER_URL" && -n "${MDN_AGENTS_APPROVAL_WEBHOOK_URL:-}" ]]; then
+  DELIVERY_OBSERVER_URL="${MDN_AGENTS_APPROVAL_WEBHOOK_URL%/approval/webhook}/healthz"
   DELIVERY_OBSERVER_URL="${DELIVERY_OBSERVER_URL/host.docker.internal/172.17.0.1}"
 fi
 

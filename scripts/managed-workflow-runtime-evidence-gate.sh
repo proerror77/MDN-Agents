@@ -4,13 +4,13 @@ set -euo pipefail
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
 # Artifact sync validates files in the API's session workspace. Use its shared
 # workspace root when the API is configured with a non-default location.
-WORKSPACE_ROOT="${MANDOFORGE_WORKSPACE_ROOT:-.mandoforge/workspaces}"
-SUBJECT="${MANDOFORGE_WORKFLOW_RUNTIME_GATE_SUBJECT:-managed-workflow-runtime-evidence-gate}"
-ROLES="${MANDOFORGE_WORKFLOW_RUNTIME_GATE_ROLES:-admin}"
-AUTH_TOKEN="${MANDOFORGE_WORKFLOW_RUNTIME_GATE_TOKEN:-${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}}"
-SCHEDULER_TOKEN="${MANDOFORGE_SCHEDULER_TOKEN:-}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/managed-workflow-runtime-evidence}"
-RUN_ID="${MANDOFORGE_WORKFLOW_RUNTIME_GATE_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM:-0}}"
+WORKSPACE_ROOT="${MDN_AGENTS_WORKSPACE_ROOT:-.mdn-agents/workspaces}"
+SUBJECT="${MDN_AGENTS_WORKFLOW_RUNTIME_GATE_SUBJECT:-managed-workflow-runtime-evidence-gate}"
+ROLES="${MDN_AGENTS_WORKFLOW_RUNTIME_GATE_ROLES:-admin}"
+AUTH_TOKEN="${MDN_AGENTS_WORKFLOW_RUNTIME_GATE_TOKEN:-${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}}"
+SCHEDULER_TOKEN="${MDN_AGENTS_SCHEDULER_TOKEN:-}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/managed-workflow-runtime-evidence}"
+RUN_ID="${MDN_AGENTS_WORKFLOW_RUNTIME_GATE_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM:-0}}"
 
 # Stage 2 metadata contract required artifacts:
 # local-script-scripts-managed-workflow-runtime-evidence-gate.sh.json
@@ -58,16 +58,16 @@ fetch_json() {
   if [[ -n "$AUTH_TOKEN" ]]; then
     request_auth_headers+=(
       -H "authorization: Bearer $AUTH_TOKEN"
-      -H "x-mandoforge-subject: $request_subject"
+      -H "x-mdn-agents-subject: $request_subject"
     )
   else
     request_auth_headers+=(
-      -H "x-mandoforge-subject: $request_subject"
-      -H "x-mandoforge-roles: $ROLES"
+      -H "x-mdn-agents-subject: $request_subject"
+      -H "x-mdn-agents-roles: $ROLES"
     )
   fi
   if [[ -n "$SCHEDULER_TOKEN" ]]; then
-    request_auth_headers+=(-H "x-mandoforge-scheduler-token: $SCHEDULER_TOKEN")
+    request_auth_headers+=(-H "x-mdn-agents-scheduler-token: $SCHEDULER_TOKEN")
   fi
 
   if [[ "$method" == "GET" ]]; then

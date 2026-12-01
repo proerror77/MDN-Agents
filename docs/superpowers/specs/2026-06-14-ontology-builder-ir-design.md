@@ -2,7 +2,7 @@
 
 ## Summary
 
-MandoForge already has the right runtime substrate for enterprise ontology
+MDN Agents already has the right runtime substrate for enterprise ontology
 onboarding: semantic sources, semantic objects, semantic links, context packets,
 ontology registry validation, policy, approval, audit, and tool calls. The next
 architecture step is not to add a separate graph product. It is to extract the
@@ -15,7 +15,7 @@ ideas are its explicit pipeline stages, curated dataset review, mapping drafts,
 link inference, and separate logic/action review lifecycles. The parts not
 adopted are its FastAPI service split, Neo4j/Chroma operational stack, and
 visual pipeline canvas. Those are product choices outside the current
-MandoForge Agent OS boundary.
+MDN Agents Agent OS boundary.
 
 Target flow:
 
@@ -42,7 +42,7 @@ changes.
 ## Goals
 
 - Make ontology onboarding industry-neutral instead of demo-specific.
-- Preserve MandoForge's proposal-first governance: generated ontology changes
+- Preserve MDN Agents's proposal-first governance: generated ontology changes
   do not mutate published semantic memory until reviewed.
 - Add a curated dataset boundary between profiling and ontology proposals.
 - Add a promptable, typed IR that AI and deterministic validators can both use.
@@ -73,7 +73,7 @@ changes.
 - Ontology building blocks:
   Entity/Object, Relation/Link, Logic Rule, and Action.
 
-Its implementation also shows practical mechanics MandoForge should adapt:
+Its implementation also shows practical mechanics MDN Agents should adapt:
 
 - Curated datasets carry schema, quality score, status, version, and review
   records.
@@ -87,7 +87,7 @@ Its implementation also shows practical mechanics MandoForge should adapt:
 
 The main anti-pattern to avoid is a single `build_all` service that maps
 entities, writes relations, discovers logic, creates actions, writes vectors,
-and mutates graph state in one pass. In MandoForge, those steps must remain
+and mutates graph state in one pass. In MDN Agents, those steps must remain
 separate proposal compilers connected through review, policy, and audit.
 
 ## Architecture

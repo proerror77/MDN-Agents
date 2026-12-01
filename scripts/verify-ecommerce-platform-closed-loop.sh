@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/ecommerce-platform-closed-loop}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/ecommerce-platform-closed-loop}"
 
 if ! command -v ruby >/dev/null 2>&1; then
   echo "ecommerce platform closed-loop verification requires ruby" >&2
@@ -20,73 +20,73 @@ SPECS = [
     pack: "ecommerce-tmall",
     connector_id: "tmall-top",
     connector_path: "packs/ecommerce-tmall/connectors/tmall-top.yaml",
-    sandbox_env: "MANDOFORGE_TMALL_TOP_SANDBOX_BASE_URL",
-    live_env: "MANDOFORGE_TMALL_TOP_LIVE_BASE_URL",
-    token_env: "MANDOFORGE_TMALL_TOP_TOKEN_REFRESH_CONTROLLER_URL",
-    rate_env: "MANDOFORGE_TMALL_TOP_RATE_LIMIT_POLICY",
-    reconciliation_env: "MANDOFORGE_TMALL_TOP_RECONCILIATION_CONTROLLER_URL",
-    webhook_env: "MANDOFORGE_TMALL_TOP_WEBHOOK_INGESTION_URL",
-    compensation_env: "MANDOFORGE_TMALL_TOP_COMPENSATION_POLICY"
+    sandbox_env: "MDN_AGENTS_TMALL_TOP_SANDBOX_BASE_URL",
+    live_env: "MDN_AGENTS_TMALL_TOP_LIVE_BASE_URL",
+    token_env: "MDN_AGENTS_TMALL_TOP_TOKEN_REFRESH_CONTROLLER_URL",
+    rate_env: "MDN_AGENTS_TMALL_TOP_RATE_LIMIT_POLICY",
+    reconciliation_env: "MDN_AGENTS_TMALL_TOP_RECONCILIATION_CONTROLLER_URL",
+    webhook_env: "MDN_AGENTS_TMALL_TOP_WEBHOOK_INGESTION_URL",
+    compensation_env: "MDN_AGENTS_TMALL_TOP_COMPENSATION_POLICY"
   },
   {
     pack: "ecommerce-taobao",
     connector_id: "taobao-open-platform",
     connector_path: "packs/ecommerce-taobao/connectors/taobao-open-platform.yaml",
-    sandbox_env: "MANDOFORGE_TAOBAO_TOP_SANDBOX_BASE_URL",
-    live_env: "MANDOFORGE_TAOBAO_TOP_LIVE_BASE_URL",
-    token_env: "MANDOFORGE_TAOBAO_TOP_TOKEN_REFRESH_CONTROLLER_URL",
-    rate_env: "MANDOFORGE_TAOBAO_TOP_RATE_LIMIT_POLICY",
-    reconciliation_env: "MANDOFORGE_TAOBAO_TOP_RECONCILIATION_CONTROLLER_URL",
-    webhook_env: "MANDOFORGE_TAOBAO_TOP_WEBHOOK_INGESTION_URL",
-    compensation_env: "MANDOFORGE_TAOBAO_TOP_COMPENSATION_POLICY"
+    sandbox_env: "MDN_AGENTS_TAOBAO_TOP_SANDBOX_BASE_URL",
+    live_env: "MDN_AGENTS_TAOBAO_TOP_LIVE_BASE_URL",
+    token_env: "MDN_AGENTS_TAOBAO_TOP_TOKEN_REFRESH_CONTROLLER_URL",
+    rate_env: "MDN_AGENTS_TAOBAO_TOP_RATE_LIMIT_POLICY",
+    reconciliation_env: "MDN_AGENTS_TAOBAO_TOP_RECONCILIATION_CONTROLLER_URL",
+    webhook_env: "MDN_AGENTS_TAOBAO_TOP_WEBHOOK_INGESTION_URL",
+    compensation_env: "MDN_AGENTS_TAOBAO_TOP_COMPENSATION_POLICY"
   },
   {
     pack: "ecommerce-xiaohongshu",
     connector_id: "xiaohongshu-shop",
     connector_path: "packs/ecommerce-xiaohongshu/connectors/xiaohongshu-shop.yaml",
-    sandbox_env: "MANDOFORGE_XHS_SANDBOX_BASE_URL",
-    live_env: "MANDOFORGE_XHS_LIVE_BASE_URL",
-    token_env: "MANDOFORGE_XHS_TOKEN_REFRESH_CONTROLLER_URL",
-    rate_env: "MANDOFORGE_XHS_RATE_LIMIT_POLICY",
-    reconciliation_env: "MANDOFORGE_XHS_RECONCILIATION_CONTROLLER_URL",
-    webhook_env: "MANDOFORGE_XHS_WEBHOOK_INGESTION_URL",
-    compensation_env: "MANDOFORGE_XHS_COMPENSATION_POLICY"
+    sandbox_env: "MDN_AGENTS_XHS_SANDBOX_BASE_URL",
+    live_env: "MDN_AGENTS_XHS_LIVE_BASE_URL",
+    token_env: "MDN_AGENTS_XHS_TOKEN_REFRESH_CONTROLLER_URL",
+    rate_env: "MDN_AGENTS_XHS_RATE_LIMIT_POLICY",
+    reconciliation_env: "MDN_AGENTS_XHS_RECONCILIATION_CONTROLLER_URL",
+    webhook_env: "MDN_AGENTS_XHS_WEBHOOK_INGESTION_URL",
+    compensation_env: "MDN_AGENTS_XHS_COMPENSATION_POLICY"
   },
   {
     pack: "ecommerce-xianyu",
     connector_id: "xianyu-goofish",
     connector_path: "packs/ecommerce-xianyu/connectors/xianyu-goofish.yaml",
-    sandbox_env: "MANDOFORGE_XIANYU_REPLAY_BASE_URL",
-    live_env: "MANDOFORGE_XIANYU_LIVE_BASE_URL",
-    token_env: "MANDOFORGE_XIANYU_SESSION_REFRESH_CONTROLLER_URL",
-    rate_env: "MANDOFORGE_XIANYU_RATE_LIMIT_POLICY",
-    reconciliation_env: "MANDOFORGE_XIANYU_RECONCILIATION_CONTROLLER_URL",
-    webhook_env: "MANDOFORGE_XIANYU_EVENT_INGESTION_URL",
-    compensation_env: "MANDOFORGE_XIANYU_COMPENSATION_POLICY"
+    sandbox_env: "MDN_AGENTS_XIANYU_REPLAY_BASE_URL",
+    live_env: "MDN_AGENTS_XIANYU_LIVE_BASE_URL",
+    token_env: "MDN_AGENTS_XIANYU_SESSION_REFRESH_CONTROLLER_URL",
+    rate_env: "MDN_AGENTS_XIANYU_RATE_LIMIT_POLICY",
+    reconciliation_env: "MDN_AGENTS_XIANYU_RECONCILIATION_CONTROLLER_URL",
+    webhook_env: "MDN_AGENTS_XIANYU_EVENT_INGESTION_URL",
+    compensation_env: "MDN_AGENTS_XIANYU_COMPENSATION_POLICY"
   },
   {
     pack: "ecommerce-tiktok-shop",
     connector_id: "tiktok-shop-open-api",
     connector_path: "packs/ecommerce-tiktok-shop/connectors/tiktok-shop-open-api.yaml",
-    sandbox_env: "MANDOFORGE_TIKTOK_SHOP_SANDBOX_BASE_URL",
-    live_env: "MANDOFORGE_TIKTOK_SHOP_LIVE_BASE_URL",
-    token_env: "MANDOFORGE_TIKTOK_SHOP_TOKEN_REFRESH_CONTROLLER_URL",
-    rate_env: "MANDOFORGE_TIKTOK_SHOP_RATE_LIMIT_POLICY",
-    reconciliation_env: "MANDOFORGE_TIKTOK_SHOP_RECONCILIATION_CONTROLLER_URL",
-    webhook_env: "MANDOFORGE_TIKTOK_SHOP_WEBHOOK_INGESTION_URL",
-    compensation_env: "MANDOFORGE_TIKTOK_SHOP_COMPENSATION_POLICY"
+    sandbox_env: "MDN_AGENTS_TIKTOK_SHOP_SANDBOX_BASE_URL",
+    live_env: "MDN_AGENTS_TIKTOK_SHOP_LIVE_BASE_URL",
+    token_env: "MDN_AGENTS_TIKTOK_SHOP_TOKEN_REFRESH_CONTROLLER_URL",
+    rate_env: "MDN_AGENTS_TIKTOK_SHOP_RATE_LIMIT_POLICY",
+    reconciliation_env: "MDN_AGENTS_TIKTOK_SHOP_RECONCILIATION_CONTROLLER_URL",
+    webhook_env: "MDN_AGENTS_TIKTOK_SHOP_WEBHOOK_INGESTION_URL",
+    compensation_env: "MDN_AGENTS_TIKTOK_SHOP_COMPENSATION_POLICY"
   },
   {
     pack: "ecommerce-amazon",
     connector_id: "amazon-selling-partner-api",
     connector_path: "packs/ecommerce-amazon/connectors/amazon-selling-partner-api.yaml",
-    sandbox_env: "MANDOFORGE_AMAZON_SPAPI_SANDBOX_BASE_URL",
-    live_env: "MANDOFORGE_AMAZON_SPAPI_LIVE_BASE_URL",
-    token_env: "MANDOFORGE_AMAZON_SPAPI_TOKEN_REFRESH_CONTROLLER_URL",
-    rate_env: "MANDOFORGE_AMAZON_SPAPI_RATE_LIMIT_POLICY",
-    reconciliation_env: "MANDOFORGE_AMAZON_SPAPI_RECONCILIATION_CONTROLLER_URL",
-    webhook_env: "MANDOFORGE_AMAZON_SPAPI_WEBHOOK_INGESTION_URL",
-    compensation_env: "MANDOFORGE_AMAZON_SPAPI_COMPENSATION_POLICY"
+    sandbox_env: "MDN_AGENTS_AMAZON_SPAPI_SANDBOX_BASE_URL",
+    live_env: "MDN_AGENTS_AMAZON_SPAPI_LIVE_BASE_URL",
+    token_env: "MDN_AGENTS_AMAZON_SPAPI_TOKEN_REFRESH_CONTROLLER_URL",
+    rate_env: "MDN_AGENTS_AMAZON_SPAPI_RATE_LIMIT_POLICY",
+    reconciliation_env: "MDN_AGENTS_AMAZON_SPAPI_RECONCILIATION_CONTROLLER_URL",
+    webhook_env: "MDN_AGENTS_AMAZON_SPAPI_WEBHOOK_INGESTION_URL",
+    compensation_env: "MDN_AGENTS_AMAZON_SPAPI_COMPENSATION_POLICY"
   }
 ].freeze
 
@@ -159,7 +159,7 @@ SPECS.each do |spec|
   assert(failures, adapter["runtime"] == "native.connector.call", "#{spec[:connector_id]} adapter runtime must be native.connector.call")
   assert(failures, adapter["live_execution"] == "approval_commit_only", "#{spec[:connector_id]} live execution must be approval_commit_only")
   assert(failures, adapter["dry_run_supported"] == true, "#{spec[:connector_id]} must support dry_run")
-  assert(failures, adapter.dig("live_runtime", "enable_env") == "MANDOFORGE_NATIVE_CONNECTOR_LIVE_ENABLED", "#{spec[:connector_id]} must use the shared live runtime gate")
+  assert(failures, adapter.dig("live_runtime", "enable_env") == "MDN_AGENTS_NATIVE_CONNECTOR_LIVE_ENABLED", "#{spec[:connector_id]} must use the shared live runtime gate")
   assert(failures, Array(adapter.dig("live_runtime", "required_env")).any?, "#{spec[:connector_id]} live runtime must declare required_env")
 
   read_operations = Array(connector["read_operations"])

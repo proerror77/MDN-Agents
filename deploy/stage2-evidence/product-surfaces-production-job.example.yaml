@@ -1,16 +1,16 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: mandoforge-product-surfaces-production
+  name: mdn-agents-product-surfaces-production
   labels:
-    app.kubernetes.io/name: mandoforge
+    app.kubernetes.io/name: mdn-agents
     app.kubernetes.io/component: product-surfaces-production
 spec:
   backoffLimit: 0
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: mandoforge
+        app.kubernetes.io/name: mdn-agents
         app.kubernetes.io/component: product-surfaces-production
     spec:
       restartPolicy: Never
@@ -20,16 +20,16 @@ spec:
           type: RuntimeDefault
       containers:
         - name: product-surfaces-production
-          image: mandoforge-api:latest
+          image: mdn-agents-api:latest
           imagePullPolicy: IfNotPresent
           command:
             - /app/scripts/product-surfaces-production-gate.sh
           envFrom:
             - secretRef:
-                name: mandoforge-stage2-controller-env
+                name: mdn-agents-stage2-controller-env
           env:
             - name: BASE_URL
-              value: http://mandoforge-api:8787
+              value: http://mdn-agents-api:8787
             - name: EVIDENCE_DIR
               value: /evidence/product-surfaces-production-gate
             - name: SOURCE_EVIDENCE_DIR
@@ -57,4 +57,4 @@ spec:
       volumes:
         - name: evidence
           persistentVolumeClaim:
-            claimName: mandoforge-stage2-production-evidence
+            claimName: mdn-agents-stage2-production-evidence

@@ -28,8 +28,8 @@ resources:
   - eval-release-evidence-job.yaml
   - finance-evidence-job.yaml
 images:
-  - name: mandoforge-api
-    newName: ghcr.io/proerror77/mandoforge/mandoforge-api
+  - name: mdn-agents-api
+    newName: ghcr.io/proerror77/mdn-agents/mdn-agents-api
     newTag: latest
 patches:
   - target:
@@ -40,8 +40,8 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
-          name: MANDOFORGE_DEV_ADMIN_TOKEN
+          name: MDN_AGENTS_DEV_ADMIN_TOKEN
           valueFrom:
             secretKeyRef:
-              name: mandoforge-secrets
-              key: MANDOFORGE_DEV_ADMIN_TOKEN
+              name: mdn-agents-secrets
+              key: MDN_AGENTS_DEV_ADMIN_TOKEN

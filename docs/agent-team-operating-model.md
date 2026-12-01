@@ -1,6 +1,6 @@
 # Agent Team Operating Model
 
-This document defines how MandoForge should use parallel agents after Stage 2. The goal is faster delivery without turning the repo into a merge-conflict factory.
+This document defines how MDN Agents should use parallel agents after Stage 2. The goal is faster delivery without turning the repo into a merge-conflict factory.
 
 ## Default Shape
 
@@ -13,7 +13,7 @@ Lane agents own bounded modules and evidence gates.
 The integration owner owns shared wiring and mainline health.
 ```
 
-Avoid having multiple agents edit `crates/mandoforge-api/src/main.rs`, shared `AppState` fields, migration numbering, or global readiness summaries at the same time.
+Avoid having multiple agents edit `crates/mdn-agents-api/src/main.rs`, shared `AppState` fields, migration numbering, or global readiness summaries at the same time.
 
 ## Lanes
 
@@ -21,8 +21,8 @@ Avoid having multiple agents edit `crates/mandoforge-api/src/main.rs`, shared `A
 
 Owns:
 
-- `crates/mandoforge-api/src/authorization.rs`
-- `crates/mandoforge-api/src/store_governance.rs`
+- `crates/mdn-agents-api/src/authorization.rs`
+- `crates/mdn-agents-api/src/store_governance.rs`
 - tenant/RLS migrations
 - tenant isolation readiness and evidence gates
 - organization, team, project, membership, invitation flows
@@ -44,12 +44,12 @@ Avoid:
 
 Owns:
 
-- `crates/mandoforge-api/src/policy.rs`
-- `crates/mandoforge-api/src/store_approvals.rs`
-- `crates/mandoforge-api/src/store_approval_groups.rs`
-- `crates/mandoforge-api/src/store_approval_notification_channels.rs`
-- `crates/mandoforge-api/src/store_policy_revisions.rs`
-- `crates/mandoforge-api/src/store_releases.rs`
+- `crates/mdn-agents-api/src/policy.rs`
+- `crates/mdn-agents-api/src/store_approvals.rs`
+- `crates/mdn-agents-api/src/store_approval_groups.rs`
+- `crates/mdn-agents-api/src/store_approval_notification_channels.rs`
+- `crates/mdn-agents-api/src/store_policy_revisions.rs`
+- `crates/mdn-agents-api/src/store_releases.rs`
 - policy, approval, and eval/release evidence gates
 
 Good tasks:
@@ -68,12 +68,12 @@ Avoid:
 
 Owns:
 
-- `crates/mandoforge-api/src/execution.rs`
-- `crates/mandoforge-api/src/execution_queue.rs`
-- `crates/mandoforge-api/src/shell_runner.rs`
-- `crates/mandoforge-api/src/codex_app_server.rs`
-- `crates/mandoforge-api/src/store_codex_app_server.rs`
-- `crates/mandoforge-api/src/bin/mandoforge-worker.rs`
+- `crates/mdn-agents-api/src/execution.rs`
+- `crates/mdn-agents-api/src/execution_queue.rs`
+- `crates/mdn-agents-api/src/shell_runner.rs`
+- `crates/mdn-agents-api/src/codex_app_server.rs`
+- `crates/mdn-agents-api/src/store_codex_app_server.rs`
+- `crates/mdn-agents-api/src/bin/mdn-agents-worker.rs`
 - worker and Codex evidence gates
 
 Good tasks:
@@ -93,8 +93,8 @@ Avoid:
 
 Owns:
 
-- `crates/mandoforge-api/src/remote_computer_runner.rs`
-- `crates/mandoforge-api/src/store_remote_computers.rs`
+- `crates/mdn-agents-api/src/remote_computer_runner.rs`
+- `crates/mdn-agents-api/src/store_remote_computers.rs`
 - Remote Computer migrations
 - `deploy/k8s/*remote-computer*`
 - Remote Computer evidence gates
@@ -117,15 +117,15 @@ Avoid:
 
 Owns:
 
-- `crates/mandoforge-api/src/provider.rs`
-- `crates/mandoforge-api/src/mcp_gateway.rs`
-- `crates/mandoforge-api/src/secrets.rs`
-- `crates/mandoforge-api/src/eval_judge.rs`
-- `crates/mandoforge-api/src/observability.rs`
-- `crates/mandoforge-api/src/store_secret_records.rs`
-- `crates/mandoforge-api/src/store_eval.rs`
-- `crates/mandoforge-api/src/store_usage_rollups.rs`
-- `crates/mandoforge-api/src/store_cost_alert_routes.rs`
+- `crates/mdn-agents-api/src/provider.rs`
+- `crates/mdn-agents-api/src/mcp_gateway.rs`
+- `crates/mdn-agents-api/src/secrets.rs`
+- `crates/mdn-agents-api/src/eval_judge.rs`
+- `crates/mdn-agents-api/src/observability.rs`
+- `crates/mdn-agents-api/src/store_secret_records.rs`
+- `crates/mdn-agents-api/src/store_eval.rs`
+- `crates/mdn-agents-api/src/store_usage_rollups.rs`
+- `crates/mdn-agents-api/src/store_cost_alert_routes.rs`
 - provider, MCP, secrets, observability, scheduler, and release/eval gates
 
 Good tasks:
@@ -146,7 +146,7 @@ Avoid:
 
 Treat these as integration-owner territory:
 
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 - shared request/response types
 - `AppState`
 - global readiness summaries
@@ -181,7 +181,7 @@ Every lane runs before handoff:
 
 ```bash
 cargo fmt --all -- --check
-cargo check -p mandoforge-api
+cargo check -p mdn-agents-api
 ```
 
 Also run the lane-specific core verifier for the area being changed.
@@ -199,7 +199,7 @@ scripts/verify-remote-computer-k8s-manifests.sh
 The integration owner runs:
 
 ```bash
-cargo test -p mandoforge-api -- --test-threads=1
+cargo test -p mdn-agents-api -- --test-threads=1
 scripts/stage1-final-gate.sh
 ```
 
@@ -214,7 +214,7 @@ Before pushing main:
 cargo test --workspace --locked --all-targets -- --test-threads=1
 scripts/verify-observability-k8s-manifests.sh
 scripts/verify-remote-computer-k8s-manifests.sh
-kubectl kustomize deploy/k8s >/tmp/mandoforge-kustomize.out
+kubectl kustomize deploy/k8s >/tmp/mdn-agents-kustomize.out
 ```
 
 ## Suitable Parallel Work

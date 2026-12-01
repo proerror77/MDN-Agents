@@ -5,7 +5,7 @@ description: >
   Automated issue triage and pull-request review loop for GitHub repositories.
   Triggered by GitHub webhooks; runs multi-step agents that fetch context,
   analyze content, and post structured feedback as comments.
-author: mandoforge
+author: mdn-agents
 license: MIT
 
 workflows:

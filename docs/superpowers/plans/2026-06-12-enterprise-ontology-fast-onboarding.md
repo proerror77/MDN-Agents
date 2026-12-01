@@ -4,7 +4,7 @@
 
 **Goal:** Build the first ecommerce demo slice of Enterprise Ontology Fast-Onboarding, from eight sample datasets to reviewed ontology proposals, materialized semantic objects/links, and generated agent tool specs.
 
-**Architecture:** Add a deterministic demo onboarding pipeline inside `mandoforge-api` that reuses the existing semantic store and audit log. The API creates demo runs, profiles datasets, generates evidence-backed proposals, records human review decisions, materializes approved proposals into `semantic_objects` and `semantic_links`, and exposes generated tool specs. The Yew Semantic view gets a compact operator surface for starting runs, reviewing proposals, materializing approved items, and previewing tool specs.
+**Architecture:** Add a deterministic demo onboarding pipeline inside `mdn-agents-api` that reuses the existing semantic store and audit log. The API creates demo runs, profiles datasets, generates evidence-backed proposals, records human review decisions, materializes approved proposals into `semantic_objects` and `semantic_links`, and exposes generated tool specs. The Yew Semantic view gets a compact operator surface for starting runs, reviewing proposals, materializing approved items, and previewing tool specs.
 
 **Tech Stack:** Rust, Axum, serde/serde_json, existing `AppState` store methods, Yew/Trunk frontend, shell verification script with `curl` and `jq`.
 
@@ -12,7 +12,7 @@
 
 ## File Structure
 
-- Modify `crates/mandoforge-api/src/main.rs`
+- Modify `crates/mdn-agents-api/src/main.rs`
   - Add onboarding request/response structs near the existing ontology structs.
   - Add demo dataset fixtures, profiler, mapping/proposal generation, review, materialization, and tool spec helpers near the existing semantic ontology builder functions.
   - Add Axum routes under `/api/ontology/onboarding/*`.
@@ -34,11 +34,11 @@
 ## Task 1: Backend Demo Model And Profiler
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 
 - [ ] **Step 1: Add failing unit test for demo profiling**
 
-Add this test inside `#[cfg(test)] mod tests` in `crates/mandoforge-api/src/main.rs`:
+Add this test inside `#[cfg(test)] mod tests` in `crates/mdn-agents-api/src/main.rs`:
 
 ```rust
 #[test]
@@ -76,7 +76,7 @@ fn ontology_onboarding_demo_profiles_have_expected_tables_and_evidence() {
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_demo_profiles_have_expected_tables_and_evidence -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_demo_profiles_have_expected_tables_and_evidence -- --nocapture
 ```
 
 Expected: FAIL with missing `ontology_demo_datasets` or `ontology_profile_demo_datasets`.
@@ -254,7 +254,7 @@ Add `ontology_demo_dataset(...)`, `ontology_profile_demo_datasets(...)`, uniquen
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_demo_profiles_have_expected_tables_and_evidence -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_demo_profiles_have_expected_tables_and_evidence -- --nocapture
 ```
 
 Expected: PASS.
@@ -262,14 +262,14 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/mandoforge-api/src/main.rs
+git add crates/mdn-agents-api/src/main.rs
 git commit -m "Add ontology onboarding demo profiler"
 ```
 
 ## Task 2: Proposal Generation
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 
 - [ ] **Step 1: Add failing proposal generation test**
 
@@ -323,7 +323,7 @@ fn ontology_onboarding_demo_generates_required_proposals() {
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_demo_generates_required_proposals -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_demo_generates_required_proposals -- --nocapture
 ```
 
 Expected: FAIL with missing `OntologyOnboardingProposalDraft` or `ontology_generate_demo_proposals`.
@@ -385,7 +385,7 @@ Each action `content` must include `inputs`, `reads`, `effects`, `policy`,
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_demo_generates_required_proposals -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_demo_generates_required_proposals -- --nocapture
 ```
 
 Expected: PASS.
@@ -393,14 +393,14 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/mandoforge-api/src/main.rs
+git add crates/mdn-agents-api/src/main.rs
 git commit -m "Generate ontology onboarding proposals"
 ```
 
 ## Task 3: Onboarding API, Review, And Materialization
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 
 - [ ] **Step 1: Add failing async API lifecycle test**
 
@@ -471,7 +471,7 @@ If `test_app_state()` does not exist, use the local test helper that creates an 
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_demo_review_and_materialize_flow -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_demo_review_and_materialize_flow -- --nocapture
 ```
 
 Expected: FAIL with missing lifecycle helpers.
@@ -573,7 +573,7 @@ Implement handlers with `Permission::AgentsWrite` for mutations and `Permission:
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_demo_review_and_materialize_flow -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_demo_review_and_materialize_flow -- --nocapture
 ```
 
 Expected: PASS.
@@ -581,14 +581,14 @@ Expected: PASS.
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/mandoforge-api/src/main.rs
+git add crates/mdn-agents-api/src/main.rs
 git commit -m "Add ontology onboarding API lifecycle"
 ```
 
 ## Task 4: Tool Spec Compiler
 
 **Files:**
-- Modify: `crates/mandoforge-api/src/main.rs`
+- Modify: `crates/mdn-agents-api/src/main.rs`
 
 - [ ] **Step 1: Add failing tool spec test**
 
@@ -635,7 +635,7 @@ async fn ontology_onboarding_generates_agent_tool_specs() {
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_generates_agent_tool_specs -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_generates_agent_tool_specs -- --nocapture
 ```
 
 Expected: FAIL with missing `OntologyOnboardingToolSpec`.
@@ -679,7 +679,7 @@ Return write-like tools as `approval_required=true` and `read_only=false`.
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding_generates_agent_tool_specs -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding_generates_agent_tool_specs -- --nocapture
 ```
 
 Expected: PASS.
@@ -687,7 +687,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/mandoforge-api/src/main.rs
+git add crates/mdn-agents-api/src/main.rs
 git commit -m "Compile ontology onboarding tool specs"
 ```
 
@@ -865,10 +865,10 @@ Create `scripts/verify-enterprise-ontology-fast-onboarding.sh`:
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_ONTOLOGY_ONBOARDING_GATE_SUBJECT:-ontology-onboarding-gate}"
-ROLES="${MANDOFORGE_ONTOLOGY_ONBOARDING_GATE_ROLES:-admin}"
-AUTH_TOKEN="${MANDOFORGE_ONTOLOGY_ONBOARDING_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-${MANDOFORGE_WORKER_TOKEN:-}}}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/enterprise-ontology-fast-onboarding}"
+SUBJECT="${MDN_AGENTS_ONTOLOGY_ONBOARDING_GATE_SUBJECT:-ontology-onboarding-gate}"
+ROLES="${MDN_AGENTS_ONTOLOGY_ONBOARDING_GATE_ROLES:-admin}"
+AUTH_TOKEN="${MDN_AGENTS_ONTOLOGY_ONBOARDING_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-${MDN_AGENTS_WORKER_TOKEN:-}}}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/enterprise-ontology-fast-onboarding}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -887,8 +887,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -974,7 +974,7 @@ git commit -m "Add ontology onboarding verification gate"
 Run:
 
 ```bash
-cargo test --manifest-path crates/mandoforge-api/Cargo.toml ontology_onboarding -- --nocapture
+cargo test --manifest-path crates/mdn-agents-api/Cargo.toml ontology_onboarding -- --nocapture
 ```
 
 Expected: PASS.
@@ -984,7 +984,7 @@ Expected: PASS.
 Run:
 
 ```bash
-cargo check --manifest-path crates/mandoforge-api/Cargo.toml
+cargo check --manifest-path crates/mdn-agents-api/Cargo.toml
 ```
 
 Expected: PASS.
@@ -1008,7 +1008,7 @@ Run:
 NO_COLOR=false trunk build --release --manifest-path web-ui/Cargo.toml
 ```
 
-Expected: `web/index.html` and hashed `web/mandoforge-web-ui-*` assets update if frontend code changed.
+Expected: `web/index.html` and hashed `web/mdn-agents-web-ui-*` assets update if frontend code changed.
 
 - [ ] **Step 5: Run static UI gates**
 
@@ -1026,10 +1026,10 @@ Expected: PASS.
 Start the API in another shell:
 
 ```bash
-MANDOFORGE_INSECURE_DEV_AUTH=1 \
-MANDOFORGE_STORE_BACKEND=memory \
-MANDOFORGE_EXECUTION_QUEUE_BACKEND=memory \
-cargo run --manifest-path crates/mandoforge-api/Cargo.toml
+MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+MDN_AGENTS_STORE_BACKEND=memory \
+MDN_AGENTS_EXECUTION_QUEUE_BACKEND=memory \
+cargo run --manifest-path crates/mdn-agents-api/Cargo.toml
 ```
 
 Then run:
@@ -1038,14 +1038,14 @@ Then run:
 ./scripts/verify-enterprise-ontology-fast-onboarding.sh
 ```
 
-Expected: PASS and evidence under `.mandoforge/enterprise-ontology-fast-onboarding/`.
+Expected: PASS and evidence under `.mdn-agents/enterprise-ontology-fast-onboarding/`.
 
 - [ ] **Step 7: Clean local evidence and generated build directories**
 
 Run:
 
 ```bash
-rm -rf .mandoforge/enterprise-ontology-fast-onboarding web-ui/target
+rm -rf .mdn-agents/enterprise-ontology-fast-onboarding web-ui/target
 ```
 
 - [ ] **Step 8: Run diff checks**

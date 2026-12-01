@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-const BACKEND_ROOT = "crates/mandoforge-api/src";
+const BACKEND_ROOT = "crates/mdn-agents-api/src";
 const BACKEND_ENTRYPOINT = `${BACKEND_ROOT}/main.rs`;
 const BACKEND_HANDLERS = `${BACKEND_ROOT}/handlers`;
 const FRONTEND_ROOT = "web-ui/src";
@@ -186,8 +186,8 @@ async function assertLiveEndpoints(baseUrl) {
       method,
       headers: {
         "content-type": "application/json",
-        "x-mandoforge-subject": "ui-truth-gate",
-        "x-mandoforge-roles": "admin",
+        "x-mdn-agents-subject": "ui-truth-gate",
+        "x-mdn-agents-roles": "admin",
       },
       body: body ? JSON.stringify(body) : undefined,
     });

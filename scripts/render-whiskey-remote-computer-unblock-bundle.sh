@@ -3,7 +3,7 @@ set -euo pipefail
 
 JUICEFS_ENV_FILE="${1:-deploy/k8s/remote-computer-state-juicefs.env.example}"
 RUNTIME_ENV_FILE="${2:-deploy/whiskey/remote-computer-runtime.env.example}"
-OUTPUT_DIR="${3:-.mandoforge/remote-adoption/whiskey/remote-computer-unblock-bundle}"
+OUTPUT_DIR="${3:-.mdn-agents/remote-adoption/whiskey/remote-computer-unblock-bundle}"
 
 if [[ ! -f "$JUICEFS_ENV_FILE" ]]; then
   echo "missing JuiceFS env file: $JUICEFS_ENV_FILE" >&2
@@ -48,7 +48,7 @@ checklist_txt="$OUTPUT_DIR/remote-computer-unblock-checklist.txt"
   echo
   echo "apply_sequence:"
   echo "- review rendered files"
-  echo "- copy rendered runtime env lines into /opt/mandoforge-adoption/whiskey.env on Whiskey"
+  echo "- copy rendered runtime env lines into /opt/mdn-agents-adoption/whiskey.env on Whiskey"
   echo "- apply rendered JuiceFS Secret/PV manifest to the cluster"
   echo "- apply deploy/k8s/remote-computer-state-juicefs-pvc-patch.yaml through the pilot kustomization or equivalent patch path"
   echo "- rerun scripts/whiskey-remote-computer-k3s-cluster-stage.sh --apply-manifests --run-evidence"

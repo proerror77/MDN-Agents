@@ -508,7 +508,7 @@ fn mark_desktop_notification_forwarded(key: &str) {
 }
 
 fn desktop_notification_storage_key(key: &str) -> String {
-    format!("mandoforge.nativeNotificationForwarded.{key}")
+    format!("mdn-agents.nativeNotificationForwarded.{key}")
 }
 
 fn desktop_notification_forward_pending(key: &str) -> bool {
@@ -540,5 +540,5 @@ fn clear_desktop_notification_forward_pending(key: &str) {
 }
 
 fn desktop_notification_pending_storage_key(key: &str) -> String {
-    format!("mandoforge.nativeNotificationPending.{key}")
+    format!("mdn-agents.nativeNotificationPending.{key}")
 }

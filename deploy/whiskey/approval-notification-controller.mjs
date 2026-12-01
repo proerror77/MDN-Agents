@@ -133,7 +133,7 @@ function validatePayloadType(payload, expectedType) {
 async function handleWebhookDelivery(request, response) {
   const payload = await readJson(request);
   const targetCount = Number(payload.target_count || 0);
-  const deliveryEligible = payload.type === "mandoforge.approval_requested" && targetCount > 0;
+  const deliveryEligible = payload.type === "mdn-agents.approval_requested" && targetCount > 0;
   let forwarded = null;
   try {
     if (deliveryEligible) {
@@ -181,7 +181,7 @@ async function handleWebhookDelivery(request, response) {
 
 async function handleDeploymentValidation(request, response) {
   const payload = await readJson(request);
-  const typeError = validatePayloadType(payload, "mandoforge.approval_notification_deployment");
+  const typeError = validatePayloadType(payload, "mdn-agents.approval_notification_deployment");
   if (typeError) {
     writeJson(response, 422, typeError);
     return;
@@ -216,7 +216,7 @@ async function handleDeploymentValidation(request, response) {
 
 async function handleOpsValidation(request, response) {
   const payload = await readJson(request);
-  const typeError = validatePayloadType(payload, "mandoforge.approval_notification_ops");
+  const typeError = validatePayloadType(payload, "mdn-agents.approval_notification_ops");
   if (typeError) {
     writeJson(response, 422, typeError);
     return;

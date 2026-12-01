@@ -2,15 +2,15 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Align the public MandoForge architecture docs, roadmap, Remote Computer plan, and verification script with the approved Full Agent OS narrative.
+**Goal:** Align the public MDN Agents architecture docs, roadmap, Remote Computer plan, and verification script with the approved Full Agent OS narrative.
 
 **Architecture:** This is the first implementation slice for `docs/superpowers/specs/2026-07-09-full-agent-os-narrative-design.md`. It deliberately updates documentation and a lightweight verification gate only; runtime code, schemas, and UI are separate slices so K Agent, TaskGrant, Ontology Action Contract, and WorkflowPack changes can each receive their own focused plan.
 
-**Tech Stack:** Markdown, Bash, existing MandoForge docs, existing evidence-gate script conventions.
+**Tech Stack:** Markdown, Bash, existing MDN Agents docs, existing evidence-gate script conventions.
 
 ## Global Constraints
 
-- MandoForge is a runtime-centered Enterprise Agent OS, not a Claude Managed Agents clone, a Palantir AIP clone, or a general enterprise data platform.
+- MDN Agents is a runtime-centered Enterprise Agent OS, not a Claude Managed Agents clone, a Palantir AIP clone, or a general enterprise data platform.
 - Product center: Manager Runtime and Managed Runtime.
 - CMA reference boundary: `Agent -> Environment -> Session -> Events -> Threads`.
 - AIP reference boundary: Context Engineering, ontology-backed actions, purpose-based governance, package/release/deploy, Human+AI applications, and operational automation.
@@ -86,7 +86,7 @@ In `README.md`, replace the existing `## Agent OS Stack` stack diagram with this
 ````markdown
 ## Agent OS Stack
 
-MandoForge is a runtime-centered Enterprise Agent OS. The center is the Manager
+MDN Agents is a runtime-centered Enterprise Agent OS. The center is the Manager
 Runtime and Managed Runtime: who started work, who decomposed it, who was
 assigned, which agent ran, which environment ran it, which context it saw, which
 tool it called, whether the call was authorized, who approved it, what happened,
@@ -178,7 +178,7 @@ In `docs/architecture.md`, replace the existing `## Product Stack` diagram with 
 ````markdown
 ## Product Stack
 
-MandoForge is organized around Manager Runtime and Managed Runtime, not around a
+MDN Agents is organized around Manager Runtime and Managed Runtime, not around a
 single backend, data platform, or sandbox substrate.
 
 ```text
@@ -223,7 +223,7 @@ Core ownership:
 
 - Manager Agents coordinate WorkItems, Assignments, Reviews, ManagerPlans, and
   child specialist threads. They do not own a second runtime orchestrator.
-- MandoForge Managed Runtime owns sessions, event logs, threads, runtime turns,
+- MDN Agents Managed Runtime owns sessions, event logs, threads, runtime turns,
   tool calls, approvals, artifacts, cursor/resume, streaming, and worker leases.
 - Governance owns Policy, RBAC, TaskGrant, Approval, ApprovalCommitToken, Audit,
   Eval, Release, and Rollback.
@@ -236,7 +236,7 @@ Core ownership:
   validity, WorkflowPack release, or audit truth.
 - Codex CLI, Claude Code CLI, Claude Managed Agents, Codex App Server, Remote
   Computer, MCP, SQL, shell, and native APIs are execution substrates or runtime
-  adapters called by MandoForge.
+  adapters called by MDN Agents.
 ```
 
 Expected result: architecture doc states what each layer owns and does not own.
@@ -278,11 +278,11 @@ Execution Substrate
 
 Claude Managed Agents remains a useful reference for the Managed Runtime Layer:
 Agent, Environment, Session, Events, and Threads. It is not the complete
-MandoForge architecture.
+MDN Agents architecture.
 
 Palantir AIP remains a useful reference for enterprise operation patterns:
 context engineering, purpose-based controls, package/release/deploy, and
-Human+AI operation surfaces. MandoForge does not copy AIP's ontology-centered
+Human+AI operation surfaces. MDN Agents does not copy AIP's ontology-centered
 data-platform boundary.
 ````
 

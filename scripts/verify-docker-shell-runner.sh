@@ -2,12 +2,12 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_DOCKER_SHELL_VERIFY_SUBJECT:-docker-shell-runner-verification}"
-ROLES="${MANDOFORGE_DOCKER_SHELL_VERIFY_ROLES:-admin}"
+SUBJECT="${MDN_AGENTS_DOCKER_SHELL_VERIFY_SUBJECT:-docker-shell-runner-verification}"
+ROLES="${MDN_AGENTS_DOCKER_SHELL_VERIFY_ROLES:-admin}"
 
 auth_headers=(
-  -H "x-mandoforge-subject: $SUBJECT"
-  -H "x-mandoforge-roles: $ROLES"
+  -H "x-mdn-agents-subject: $SUBJECT"
+  -H "x-mdn-agents-roles: $ROLES"
 )
 
 if ! command -v jq >/dev/null 2>&1; then

@@ -1,13 +1,13 @@
 # Managed Agent Workflow Architecture
 
-This document defines the target architecture for MandoForge as a Managed Agent
+This document defines the target architecture for MDN Agents as a Managed Agent
 Workflow Runtime. It is based on the current repository state and the reference
 patterns in `anthropics/claude-for-legal` at commit
 `b0aeeba7fea60a5de911549f2852fa5b078c7d76`.
 
 ## Decision Summary
 
-MandoForge should not be modeled as one digital employee, one vertical agent, or
+MDN Agents should not be modeled as one digital employee, one vertical agent, or
 one tool-calling demo. The durable product model is:
 
 ```text
@@ -53,12 +53,12 @@ between domain assets and managed-agent deployment shape:
 - Cross-agent handoff is allowlisted, typed, schema checked, and audited.
 - Connector output is data, not instruction.
 
-MandoForge should absorb those boundaries but not copy the prompt-first
-`steering-examples.json` control plane. MandoForge already has a stronger
+MDN Agents should absorb those boundaries but not copy the prompt-first
+`steering-examples.json` control plane. MDN Agents already has a stronger
 native contract: `package.yaml`, workflow files, agent manifests, typed
 handoffs, sessions, threads, events, policy, approval, artifacts, and audit.
 
-## Current MandoForge Baseline
+## Current MDN Agents Baseline
 
 The repository already has the managed runtime kernel:
 
@@ -271,7 +271,7 @@ It should include:
 `WorkflowRun` is the UI anchor. Operators should not have to infer a workflow
 from unrelated session logs.
 
-For delegated runtime runs, MandoForge owns the envelope and governance state,
+For delegated runtime runs, MDN Agents owns the envelope and governance state,
 while the external runtime owns inner planning, dynamic fan-out/fan-in, and
 subagent execution. The worker may call Claude Code, Codex App Server, Codex
 CLI, or another released adapter, but all output must be ingested according to
@@ -642,7 +642,7 @@ an unbounded background process. It can read completed runs, propose memory
 candidates, summarize lessons, and create eval cases, but it cannot silently
 promote memory or change policies. The runtime-owned submission boundary is
 `POST /api/sessions/:id/semantic-synthesis-runs`: worker agents provide the
-structured synthesis, while MandoForge records the report artifact, opens
+structured synthesis, while MDN Agents records the report artifact, opens
 pending writeback candidates, and keeps final memory promotion behind review.
 
 The scheduler path now recognizes released/active Workflow Pack runtime objects
@@ -973,7 +973,7 @@ Acceptance:
 - Do not rely on UI hiding to enforce safety.
 - Do not make connector writes safe merely because an agent asked nicely.
 - Do not promote raw session summaries into shared memory automatically.
-- Do not constrain MandoForge to the single-level callable-agent limit of a
+- Do not constrain MDN Agents to the single-level callable-agent limit of a
   specific external managed-agent product.
 
 ## MVP Choice
@@ -982,7 +982,7 @@ The first E2E pack should be AI Governance Pack.
 
 Reason:
 
-- It matches MandoForge's current strengths: draft outputs, approval, audit,
+- It matches MDN Agents's current strengths: draft outputs, approval, audit,
   connector provenance, policy gating, evals, and release gates.
 - It avoids the operational fragility of social publishing or ad mutation as
   the first proof.

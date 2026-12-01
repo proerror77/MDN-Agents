@@ -8,7 +8,7 @@ The first implementation is intentionally contract-first: it validates package s
 
 This contract follows the provider-neutral harness rule from
 `agents-best-practices`: models and pack authors may propose actions, workflow
-plans, connector bindings, and domain policies, but the MandoForge runtime owns
+plans, connector bindings, and domain policies, but the MDN Agents runtime owns
 validation, authorization, execution, audit, and observation.
 
 For Workflow Packs, that means:
@@ -31,7 +31,7 @@ Reference: <https://github.com/DenisSergeevitch/agents-best-practices>
 ## Files
 
 - Manifest schema: `schemas/workflow-pack-manifest.schema.json`
-- Rust validator: `crates/mandoforge-api/src/workflow_pack.rs`
+- Rust validator: `crates/mdn-agents-api/src/workflow_pack.rs`
 - Example pack: `packs/ai-governance/package.yaml`
 - Verification entrypoint: `scripts/verify-workflow-pack-manifest.sh`
 
@@ -39,7 +39,7 @@ Reference: <https://github.com/DenisSergeevitch/agents-best-practices>
 
 Every pack manifest must declare:
 
-- `schema_version`: currently `workflowpack.mandoforge.dev/v1`.
+- `schema_version`: currently `workflowpack.mdn-agents.dev/v1`.
 - `kind`: `WorkflowPack` or `DomainPack`.
 - `id`, `name`, `version`, and `description`.
 - Capabilities.

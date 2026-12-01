@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-WORKSPACE_ROOT="${MANDOFORGE_WORKSPACE_ROOT:-.mandoforge/agent-os-core-evidence-workspaces}"
+WORKSPACE_ROOT="${MDN_AGENTS_WORKSPACE_ROOT:-.mdn-agents/agent-os-core-evidence-workspaces}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -44,10 +44,10 @@ require_csv_item() {
 require_cmd jq
 require_cmd curl
 
-output_file="$(mktemp -t mandoforge-agent-os-core-evidence.XXXXXX)"
+output_file="$(mktemp -t mdn-agents-agent-os-core-evidence.XXXXXX)"
 trap 'rm -f "$output_file"' EXIT
 
-BASE_URL="$BASE_URL" MANDOFORGE_WORKSPACE_ROOT="$WORKSPACE_ROOT" \
+BASE_URL="$BASE_URL" MDN_AGENTS_WORKSPACE_ROOT="$WORKSPACE_ROOT" \
   ./scripts/stage1-demo.sh | tee "$output_file"
 BASE_URL="$BASE_URL" ./scripts/verify-runtime-adapter-turn-metadata.sh
 

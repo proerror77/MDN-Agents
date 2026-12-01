@@ -4,7 +4,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 const INDEX_FILE = process.env.INDEX_FILE ?? "web/index.html";
-const API_FILE = process.env.API_FILE ?? "crates/mandoforge-api/src/http_shell.rs";
+const API_FILE = process.env.API_FILE ?? "crates/mdn-agents-api/src/http_shell.rs";
 const CSP_VALUE = process.env.CSP_VALUE;
 
 function read(path) {

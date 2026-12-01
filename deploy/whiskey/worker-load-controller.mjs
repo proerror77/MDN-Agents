@@ -48,8 +48,8 @@ async function apiFetch(path) {
   const headers = apiToken
     ? { authorization: `Bearer ${apiToken}` }
     : {
-        "x-mandoforge-subject": apiSubject,
-        "x-mandoforge-roles": apiRoles,
+        "x-mdn-agents-subject": apiSubject,
+        "x-mdn-agents-roles": apiRoles,
       };
   try {
     const response = await fetch(`${apiBaseUrl}${path}`, {
@@ -143,7 +143,7 @@ const server = http.createServer(async (request, response) => {
 
   try {
     const payload = await readJson(request);
-    if (payload.type !== "mandoforge.worker_load_validation") {
+    if (payload.type !== "mdn-agents.worker_load_validation") {
       writeJson(response, 422, {
         status: "failed",
         message: "unexpected validation payload type",

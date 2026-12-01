@@ -56,8 +56,8 @@ permissions:
   contents: read
 
 env:
-  IMAGE_NAME: ghcr.io/${{ github.repository }}/mandoforge-api
-  RUNTIME_IMAGE_NAME: ghcr.io/${{ github.repository }}/mandoforge-agent-sandbox-runtime
+  IMAGE_NAME: ghcr.io/proerror77/mdn-agents/mdn-agents-api
+  RUNTIME_IMAGE_NAME: ghcr.io/proerror77/mdn-agents/mdn-agents-agent-sandbox-runtime
 
 jobs:
   build-image:
@@ -81,7 +81,7 @@ jobs:
           [[ "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
           [[ "$RUNTIME_IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
       - name: Build Agent Sandbox runtime image
-        run: MANDOFORGE_AGENT_SANDBOX_IMAGE="$RUNTIME_IMAGE_NAME:$RUNTIME_IMAGE_TAG" scripts/build-agent-sandbox-runtime-image.sh --platform linux/amd64
+        run: MDN_AGENTS_AGENT_SANDBOX_IMAGE="$RUNTIME_IMAGE_NAME:$RUNTIME_IMAGE_TAG" scripts/build-agent-sandbox-runtime-image.sh --platform linux/amd64
       - uses: dtolnay/rust-toolchain@1.97.0
         if: inputs.runtime_only != 'true'
         with:
@@ -120,9 +120,9 @@ jobs:
           echo "build_time=$build_time" >> "$GITHUB_OUTPUT"
           docker build \
             --platform linux/amd64 \
-            --build-arg MANDOFORGE_IMAGE_TAG="$IMAGE_TAG" \
-            --build-arg MANDOFORGE_GIT_SHA="${{ github.sha }}" \
-            --build-arg MANDOFORGE_BUILD_TIME="$build_time" \
+            --build-arg MDN_AGENTS_IMAGE_TAG="$IMAGE_TAG" \
+            --build-arg MDN_AGENTS_GIT_SHA="${{ github.sha }}" \
+            --build-arg MDN_AGENTS_BUILD_TIME="$build_time" \
             -t "$IMAGE_NAME:$IMAGE_TAG" \
             .
       - name: Login to GHCR
@@ -148,7 +148,7 @@ jobs:
       contents: read
     env:
       IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
-      MANDOFORGE_BUILD_TIME: ${{ needs.build-image.outputs.build_time }}
+      MDN_AGENTS_BUILD_TIME: ${{ needs.build-image.outputs.build_time }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -193,7 +193,7 @@ jobs:
 
           WHISKEY_REMOTE_HOST=whiskey-ci \
             WHISKEY_REMOTE_ROOT="$remote_root" \
-            MANDOFORGE_IMAGE_TAG="$IMAGE_TAG" \
-            MANDOFORGE_GIT_SHA="${{ github.sha }}" \
-            MANDOFORGE_BUILD_TIME="${MANDOFORGE_BUILD_TIME:-}" \
+            MDN_AGENTS_IMAGE_TAG="$IMAGE_TAG" \
+            MDN_AGENTS_GIT_SHA="${{ github.sha }}" \
+            MDN_AGENTS_BUILD_TIME="${MDN_AGENTS_BUILD_TIME:-}" \
             scripts/whiskey-adoption-deploy.sh

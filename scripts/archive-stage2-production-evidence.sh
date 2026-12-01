@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-namespace="${MANDOFORGE_K8S_NAMESPACE:-agent-os}"
-pvc_name="${MANDOFORGE_STAGE2_EVIDENCE_PVC:-mandoforge-stage2-production-evidence}"
-pod_name="${MANDOFORGE_STAGE2_EVIDENCE_ARCHIVE_POD:-mandoforge-stage2-evidence-archive}"
-archive_path="${1:-.mandoforge/stage2-production-evidence-$(date -u +%Y%m%dT%H%M%SZ).tar.gz}"
-image="${MANDOFORGE_STAGE2_EVIDENCE_ARCHIVE_IMAGE:-busybox:1.36}"
+namespace="${MDN_AGENTS_K8S_NAMESPACE:-agent-os}"
+pvc_name="${MDN_AGENTS_STAGE2_EVIDENCE_PVC:-mdn-agents-stage2-production-evidence}"
+pod_name="${MDN_AGENTS_STAGE2_EVIDENCE_ARCHIVE_POD:-mdn-agents-stage2-evidence-archive}"
+archive_path="${1:-.mdn-agents/stage2-production-evidence-$(date -u +%Y%m%dT%H%M%SZ).tar.gz}"
+image="${MDN_AGENTS_STAGE2_EVIDENCE_ARCHIVE_IMAGE:-busybox:1.36}"
 VERIFY_ARCHIVE="${VERIFY_STAGE2_EVIDENCE_ARCHIVE:-1}"
 ALLOW_UNVERIFIED_ARCHIVE="${ALLOW_UNVERIFIED_STAGE2_EVIDENCE_ARCHIVE:-0}"
 
@@ -80,7 +80,7 @@ metadata:
   name: ${pod_name}
   namespace: ${namespace}
   labels:
-    app.kubernetes.io/name: mandoforge
+    app.kubernetes.io/name: mdn-agents
     app.kubernetes.io/component: stage2-production-evidence-archive
 spec:
   restartPolicy: Never

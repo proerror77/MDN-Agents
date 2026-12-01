@@ -2,15 +2,15 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-policy-rollout-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/policy-rollout-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-policy-rollout-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/policy-rollout-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_POLICY_DUE_RUN="${RUN_STAGE2_POLICY_DUE_RUN:-1}"
-EXPECTED_POLICY_CONTROLLER_ID="${MANDOFORGE_STAGE2_POLICY_CONTROLLER_ID:-}"
-EXPECTED_POLICY_STORE_ID="${MANDOFORGE_STAGE2_POLICY_STORE_ID:-}"
-EXPECTED_POLICY_DEPLOYMENT_ID="${MANDOFORGE_STAGE2_POLICY_DEPLOYMENT_ID:-}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+EXPECTED_POLICY_CONTROLLER_ID="${MDN_AGENTS_STAGE2_POLICY_CONTROLLER_ID:-}"
+EXPECTED_POLICY_STORE_ID="${MDN_AGENTS_STAGE2_POLICY_STORE_ID:-}"
+EXPECTED_POLICY_DEPLOYMENT_ID="${MDN_AGENTS_STAGE2_POLICY_DEPLOYMENT_ID:-}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=(
 )
@@ -18,8 +18,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -429,26 +429,26 @@ write_summary() {
     fi
     if [[ -n "$EXPECTED_POLICY_CONTROLLER_ID" ]]; then
       if ! is_production_identity "$EXPECTED_POLICY_CONTROLLER_ID"; then
-        echo "- configured MANDOFORGE_STAGE2_POLICY_CONTROLLER_ID is pilot/mock/local: $EXPECTED_POLICY_CONTROLLER_ID"
+        echo "- configured MDN_AGENTS_STAGE2_POLICY_CONTROLLER_ID is pilot/mock/local: $EXPECTED_POLICY_CONTROLLER_ID"
       fi
       if [[ "$controller_id" != "$EXPECTED_POLICY_CONTROLLER_ID" ]]; then
-        echo "- policy rollout controller id does not match MANDOFORGE_STAGE2_POLICY_CONTROLLER_ID"
+        echo "- policy rollout controller id does not match MDN_AGENTS_STAGE2_POLICY_CONTROLLER_ID"
       fi
     fi
     if [[ -n "$EXPECTED_POLICY_STORE_ID" ]]; then
       if ! is_production_identity "$EXPECTED_POLICY_STORE_ID"; then
-        echo "- configured MANDOFORGE_STAGE2_POLICY_STORE_ID is pilot/mock/local: $EXPECTED_POLICY_STORE_ID"
+        echo "- configured MDN_AGENTS_STAGE2_POLICY_STORE_ID is pilot/mock/local: $EXPECTED_POLICY_STORE_ID"
       fi
       if [[ "$controller_policy_store_id" != "$EXPECTED_POLICY_STORE_ID" ]]; then
-        echo "- policy rollout policy_store_id does not match MANDOFORGE_STAGE2_POLICY_STORE_ID"
+        echo "- policy rollout policy_store_id does not match MDN_AGENTS_STAGE2_POLICY_STORE_ID"
       fi
     fi
     if [[ -n "$EXPECTED_POLICY_DEPLOYMENT_ID" ]]; then
       if ! is_production_identity "$EXPECTED_POLICY_DEPLOYMENT_ID"; then
-        echo "- configured MANDOFORGE_STAGE2_POLICY_DEPLOYMENT_ID is pilot/mock/local: $EXPECTED_POLICY_DEPLOYMENT_ID"
+        echo "- configured MDN_AGENTS_STAGE2_POLICY_DEPLOYMENT_ID is pilot/mock/local: $EXPECTED_POLICY_DEPLOYMENT_ID"
       fi
       if [[ "$controller_deployment_id" != "$EXPECTED_POLICY_DEPLOYMENT_ID" ]]; then
-        echo "- policy rollout deployment_id does not match MANDOFORGE_STAGE2_POLICY_DEPLOYMENT_ID"
+        echo "- policy rollout deployment_id does not match MDN_AGENTS_STAGE2_POLICY_DEPLOYMENT_ID"
       fi
     fi
     if ! is_production_rollout_scope "$controller_rollout_scope"; then

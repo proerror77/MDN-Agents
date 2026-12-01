@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE="${MANDOFORGE_AGENT_SANDBOX_IMAGE:-ghcr.io/proerror77/mandoforge/mandoforge-agent-sandbox-runtime:0.1.8}"
+IMAGE="${MDN_AGENTS_AGENT_SANDBOX_IMAGE:-ghcr.io/proerror77/mdn-agents/mdn-agents-agent-sandbox-runtime:0.1.8}"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 
 cd "$REPO_ROOT"
@@ -24,16 +24,16 @@ if git ls-files --stage | grep -q '^160000 '; then
 fi
 
 source_tree="$(git write-tree)"
-context_dir="$(mktemp -d -t mandoforge-agent-sandbox-context.XXXXXX)"
+context_dir="$(mktemp -d -t mdn-agents-agent-sandbox-context.XXXXXX)"
 cleanup() { rm -rf "$context_dir"; }
 trap cleanup EXIT
 
 git checkout-index --all --force --prefix="$context_dir/"
-printf '%s\n' "$source_tree" >"$context_dir/.mandoforge-tracked-context"
+printf '%s\n' "$source_tree" >"$context_dir/.mdn-agents-tracked-context"
 
 docker build \
   --progress=plain \
-  --build-arg "MANDOFORGE_SOURCE_TREE=$source_tree" \
+  --build-arg "MDN_AGENTS_SOURCE_TREE=$source_tree" \
   --file "$context_dir/Dockerfile.agent-sandbox" \
   --tag "$IMAGE" \
   "$@" \

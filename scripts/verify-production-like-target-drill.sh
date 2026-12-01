@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 STATIC_ONLY="${STATIC_ONLY:-0}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT_DIR/.mandoforge/production-like-target-drill}"
-API_BIN="${MANDOFORGE_API_BIN:-$ROOT_DIR/target/debug/mandoforge-api}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT_DIR/.mdn-agents/production-like-target-drill}"
+API_BIN="${MDN_AGENTS_API_BIN:-$ROOT_DIR/target/debug/mdn-agents-api}"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17}"
 VAULT_IMAGE="${VAULT_IMAGE:-hashicorp/vault:1.17}"
 OIDC_PROXY_SCRIPT="$ROOT_DIR/scripts/lib/oidc-ingress-drill-proxy.mjs"
@@ -140,10 +140,10 @@ require_cmd curl
 docker info >/dev/null 2>&1 || fail "Docker daemon is not running"
 
 if [[ ! -x "$API_BIN" ]]; then
-  echo "Building mandoforge-api binary..." >&2
-  cargo build -p mandoforge-api --bin mandoforge-api --locked >/dev/null
+  echo "Building mdn-agents-api binary..." >&2
+  cargo build -p mdn-agents-api --bin mdn-agents-api --locked >/dev/null
 fi
-[[ -x "$API_BIN" ]] || fail "mandoforge-api binary not found at $API_BIN"
+[[ -x "$API_BIN" ]] || fail "mdn-agents-api binary not found at $API_BIN"
 
 WORK_DIR="$(mktemp -d)"
 chmod 700 "$WORK_DIR"
@@ -205,21 +205,21 @@ pg_exec_admin() {
   local db="$1"
   shift
   PGPASSWORD="$PG_ADMIN_PASS" docker exec -i -e PGPASSWORD "$PG_CONTAINER" \
-    psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U mandoforge -d "$db" "$@"
+    psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U mdn-agents -d "$db" "$@"
 }
 
 echo "[1/9] Starting disposable Postgres 17 + strict NOBYPASSRLS runtime role..." >&2
 POSTGRES_PASSWORD="$PG_ADMIN_PASS" docker run -d --name "$PG_CONTAINER" \
-  -e POSTGRES_USER=mandoforge \
+  -e POSTGRES_USER=mdn-agents \
   -e POSTGRES_PASSWORD \
-  -e POSTGRES_DB=mandoforge \
+  -e POSTGRES_DB=mdn-agents \
   -p "127.0.0.1:${PG_PORT}:5432" \
   "$POSTGRES_IMAGE" >/dev/null
 
 PG_READY=0
 for _ in $(seq 1 60); do
-  if docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -U mandoforge >/dev/null 2>&1 \
-    && pg_exec_admin mandoforge -c "SELECT 1" >/dev/null 2>&1; then
+  if docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -U mdn-agents >/dev/null 2>&1 \
+    && pg_exec_admin mdn-agents -c "SELECT 1" >/dev/null 2>&1; then
     PG_READY=1
     break
   fi
@@ -230,21 +230,21 @@ done
 # Provision non-superuser NOBYPASSRLS runtime role so forced RLS is genuinely enforced by Postgres.
 # Pass PG_APP_PASS strictly via env + psql \getenv so it never appears on docker/psql CLI argv.
 PGPASSWORD="$PG_ADMIN_PASS" PG_APP_PASS="$PG_APP_PASS" docker exec -i -e PGPASSWORD -e PG_APP_PASS "$PG_CONTAINER" \
-  psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U mandoforge -d mandoforge >/dev/null <<'SQL'
+  psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U mdn-agents -d mdn-agents >/dev/null <<'SQL'
 \getenv app_pass PG_APP_PASS
-CREATE ROLE mandoforge_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'app_pass';
-GRANT CONNECT ON DATABASE mandoforge TO mandoforge_app;
-GRANT USAGE ON SCHEMA public TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA public
-  GRANT USAGE, SELECT ON SEQUENCES TO mandoforge_app;
-CREATE SCHEMA IF NOT EXISTS generic_demo AUTHORIZATION mandoforge;
-GRANT USAGE ON SCHEMA generic_demo TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA generic_demo
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA generic_demo
-  GRANT USAGE, SELECT ON SEQUENCES TO mandoforge_app;
+CREATE ROLE mdn_agents_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'app_pass';
+GRANT CONNECT ON DATABASE mdn-agents TO mdn_agents_app;
+GRANT USAGE ON SCHEMA public TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO mdn_agents_app;
+CREATE SCHEMA IF NOT EXISTS generic_demo AUTHORIZATION mdn-agents;
+GRANT USAGE ON SCHEMA generic_demo TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA generic_demo
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA generic_demo
+  GRANT USAGE, SELECT ON SEQUENCES TO mdn_agents_app;
 SQL
 
 echo "[2/9] Starting disposable HashiCorp Vault 1.17 (KV v2)..." >&2
@@ -268,8 +268,8 @@ for _ in $(seq 1 60); do
 done
 [[ "$VAULT_READY" == "1" ]] || fail "HashiCorp Vault did not become ready"
 
-PRIMARY_APP_DB_URL="postgres://mandoforge_app:${PG_APP_PASS}@127.0.0.1:${PG_PORT}/mandoforge"
-PRIMARY_MIGRATION_DB_URL="postgres://mandoforge:${PG_ADMIN_PASS}@127.0.0.1:${PG_PORT}/mandoforge"
+PRIMARY_APP_DB_URL="postgres://mdn_agents_app:${PG_APP_PASS}@127.0.0.1:${PG_PORT}/mdn-agents"
+PRIMARY_MIGRATION_DB_URL="postgres://mdn-agents:${PG_ADMIN_PASS}@127.0.0.1:${PG_PORT}/mdn-agents"
 API_BASE="http://127.0.0.1:${API_PORT}"
 
 start_api() {
@@ -296,45 +296,45 @@ start_api() {
     done < <(compgen -e)
     export PATH="$_mf_path" \
       HOME="$_mf_home" \
-      MANDOFORGE_ADDR="$_mf_addr" \
-      MANDOFORGE_PROCESS_ROLE=api \
-      MANDOFORGE_EXECUTION_WORKER=queue \
-      MANDOFORGE_INSECURE_DEV_AUTH=false \
-      MANDOFORGE_TRUST_X_MANDOFORGE_SUBJECT=1 \
-      MANDOFORGE_TRUST_X_MANDOFORGE_TENANT_ID=1 \
-      MANDOFORGE_TENANT_ROUTING_MODE=tenant_routed \
-      MANDOFORGE_TENANT_ID="$_mf_tenant" \
-      MANDOFORGE_MIGRATIONS_DIR="$_mf_mig_dir" \
-      MANDOFORGE_WORKSPACE_ROOT="$_mf_ws" \
-      MANDOFORGE_ALLOW_HOST_SHELL_EXEC=0 \
-      MANDOFORGE_SECRET_PROVIDER=vault \
-      MANDOFORGE_VAULT_ADDR="$_mf_vaddr" \
-      MANDOFORGE_VAULT_MOUNT=secret \
-      MANDOFORGE_VAULT_TOKEN="$_mf_vtok" \
+      MDN_AGENTS_ADDR="$_mf_addr" \
+      MDN_AGENTS_PROCESS_ROLE=api \
+      MDN_AGENTS_EXECUTION_WORKER=queue \
+      MDN_AGENTS_INSECURE_DEV_AUTH=false \
+      MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT=1 \
+      MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID=1 \
+      MDN_AGENTS_TENANT_ROUTING_MODE=tenant_routed \
+      MDN_AGENTS_TENANT_ID="$_mf_tenant" \
+      MDN_AGENTS_MIGRATIONS_DIR="$_mf_mig_dir" \
+      MDN_AGENTS_WORKSPACE_ROOT="$_mf_ws" \
+      MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=0 \
+      MDN_AGENTS_SECRET_PROVIDER=vault \
+      MDN_AGENTS_VAULT_ADDR="$_mf_vaddr" \
+      MDN_AGENTS_VAULT_MOUNT=secret \
+      MDN_AGENTS_VAULT_TOKEN="$_mf_vtok" \
       DATABASE_URL="$_mf_adb" \
-      MANDOFORGE_MIGRATION_DATABASE_URL="$_mf_mdb"
+      MDN_AGENTS_MIGRATION_DATABASE_URL="$_mf_mdb"
     exec "$_mf_bin"
   ) >"$log_file" 2>&1 &
   API_PID="$!"
   local ok=0
   local last_code="000"
   for _ in $(seq 1 120); do
-    last_code="$(curl -sS -o /dev/null -w "%{http_code}" -H "x-mandoforge-tenant-id: $TENANT_A_ID" "$API_BASE/healthz" 2>/dev/null || echo "000")"
+    last_code="$(curl -sS -o /dev/null -w "%{http_code}" -H "x-mdn-agents-tenant-id: $TENANT_A_ID" "$API_BASE/healthz" 2>/dev/null || echo "000")"
     if [[ "$last_code" == "200" ]]; then
       ok=1
       break
     fi
     if ! kill -0 "$API_PID" 2>/dev/null; then
-      echo "mandoforge-api exited early:" >&2
+      echo "mdn-agents-api exited early:" >&2
       cat "$log_file" >&2
-      fail "mandoforge-api startup failed"
+      fail "mdn-agents-api startup failed"
     fi
     sleep 0.25
   done
   if [[ "$ok" != "1" ]]; then
-    echo "mandoforge-api last /healthz status: $last_code" >&2
+    echo "mdn-agents-api last /healthz status: $last_code" >&2
     cat "$log_file" >&2
-    fail "mandoforge-api did not pass /healthz"
+    fail "mdn-agents-api did not pass /healthz"
   fi
   local unrouted_code
   unrouted_code="$(curl -sS -o /dev/null -w "%{http_code}" "$API_BASE/healthz")"
@@ -365,19 +365,19 @@ start_worker() {
     done < <(compgen -e)
     export PATH="$_mf_path" \
       HOME="$_mf_home" \
-      MANDOFORGE_PROCESS_ROLE=worker \
-      MANDOFORGE_EXECUTION_WORKER=queue \
-      MANDOFORGE_INSECURE_DEV_AUTH=false \
-      MANDOFORGE_TENANT_ROUTING_MODE=single_runtime_tenant \
-      MANDOFORGE_TENANT_ID="$_mf_tenant" \
-      MANDOFORGE_MIGRATIONS_DIR="$_mf_mig_dir" \
-      MANDOFORGE_WORKSPACE_ROOT="$_mf_ws" \
-      MANDOFORGE_ALLOW_HOST_SHELL_EXEC=0 \
-      MANDOFORGE_WORKER_TOKEN="$_mf_wtok" \
-      MANDOFORGE_SECRET_PROVIDER=vault \
-      MANDOFORGE_VAULT_ADDR="$_mf_vaddr" \
-      MANDOFORGE_VAULT_MOUNT=secret \
-      MANDOFORGE_VAULT_TOKEN="$_mf_vtok" \
+      MDN_AGENTS_PROCESS_ROLE=worker \
+      MDN_AGENTS_EXECUTION_WORKER=queue \
+      MDN_AGENTS_INSECURE_DEV_AUTH=false \
+      MDN_AGENTS_TENANT_ROUTING_MODE=single_runtime_tenant \
+      MDN_AGENTS_TENANT_ID="$_mf_tenant" \
+      MDN_AGENTS_MIGRATIONS_DIR="$_mf_mig_dir" \
+      MDN_AGENTS_WORKSPACE_ROOT="$_mf_ws" \
+      MDN_AGENTS_ALLOW_HOST_SHELL_EXEC=0 \
+      MDN_AGENTS_WORKER_TOKEN="$_mf_wtok" \
+      MDN_AGENTS_SECRET_PROVIDER=vault \
+      MDN_AGENTS_VAULT_ADDR="$_mf_vaddr" \
+      MDN_AGENTS_VAULT_MOUNT=secret \
+      MDN_AGENTS_VAULT_TOKEN="$_mf_vtok" \
       WORKER_ID="$_mf_wid" \
       POLL_INTERVAL_SECONDS=0.5 \
       DATABASE_URL="$_mf_adb"
@@ -392,11 +392,11 @@ start_worker() {
   fi
 }
 
-echo "[3/9] Booting mandoforge-api (API role, queue worker mode, OIDC trusted ingress, tenant_routed)..." >&2
+echo "[3/9] Booting mdn-agents-api (API role, queue worker mode, OIDC trusted ingress, tenant_routed)..." >&2
 start_api "$PRIMARY_APP_DB_URL" "$PRIMARY_MIGRATION_DB_URL" "$WORK_DIR/api-primary.log"
 
-# Seed Tenant A & Tenant B plus Postgres RBAC memberships (strictly no x-mandoforge-roles).
-pg_exec_admin mandoforge \
+# Seed Tenant A & Tenant B plus Postgres RBAC memberships (strictly no x-mdn-agents-roles).
+pg_exec_admin mdn-agents \
   -v tenant_a="$TENANT_A_ID" \
   -v tenant_b="$TENANT_B_ID" >/dev/null <<'SQL'
 INSERT INTO tenants (id, name, slug) VALUES
@@ -434,7 +434,7 @@ chmod 600 "$MINT_SPEC"
 node "$OIDC_PROXY_SCRIPT" \
   --upstream-url "$API_BASE" \
   --listen-port 0 \
-  --audience "mandoforge-pilot-api" \
+  --audience "mdn-agents-pilot-api" \
   --mint-spec-file "$MINT_SPEC" \
   --tokens-file "$TOKENS_FILE" \
   --ready-file "$PROXY_READY_FILE" >"$WORK_DIR/oidc-proxy.log" 2>&1 &
@@ -511,29 +511,29 @@ assert_http "unknown_subject_no_membership" "403" "$(http_status_and_body "$PROB
 assert_http "operator_blocked_from_admin_policy" "403" "$(http_status_and_body "$PROBE_BODY" "$OP_A_RC" "$PROXY_BASE/api/policy/runtime")"
 assert_http "direct_spoofed_roles_header_blocked" "403" "$(
   curl -sS -o "$PROBE_BODY" -w "%{http_code}" \
-    -H "x-mandoforge-subject: oidc-operator-a" \
-    -H "x-mandoforge-tenant-id: $TENANT_A_ID" \
-    -H "x-mandoforge-roles: admin" \
+    -H "x-mdn-agents-subject: oidc-operator-a" \
+    -H "x-mdn-agents-tenant-id: $TENANT_A_ID" \
+    -H "x-mdn-agents-roles: admin" \
     "$API_BASE/api/policy/runtime"
 )"
 assert_http "direct_unauthenticated_no_subject" "401" "$(
   curl -sS -o "$PROBE_BODY" -w "%{http_code}" \
-    -H "x-mandoforge-tenant-id: $TENANT_A_ID" \
+    -H "x-mdn-agents-tenant-id: $TENANT_A_ID" \
     "$API_BASE/api/sessions"
 )"
 # Positive header-stripping proof: valid Admin A JWT with spoofed subject/tenant/roles MUST still return 200
-# (fails with 403 if ANY of x-mandoforge-subject, x-mandoforge-tenant-id, or x-mandoforge-roles leaks upstream).
+# (fails with 403 if ANY of x-mdn-agents-subject, x-mdn-agents-tenant-id, or x-mdn-agents-roles leaks upstream).
 assert_http "proxy_strips_spoofed_headers_positive" "200" "$(
   http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" \
-    -H "x-mandoforge-subject: oidc-unknown-a" \
-    -H "x-mandoforge-tenant-id: $TENANT_B_ID" \
-    -H "x-mandoforge-roles: admin" \
+    -H "x-mdn-agents-subject: oidc-unknown-a" \
+    -H "x-mdn-agents-tenant-id: $TENANT_B_ID" \
+    -H "x-mdn-agents-roles: admin" \
     "$PROXY_BASE/api/policy/runtime"
 )"
-# Negative escalation proof: valid Operator A JWT with ONLY spoofed x-mandoforge-subject MUST remain 403.
+# Negative escalation proof: valid Operator A JWT with ONLY spoofed x-mdn-agents-subject MUST remain 403.
 assert_http "proxy_blocks_operator_subject_spoof" "403" "$(
   http_status_and_body "$PROBE_BODY" "$OP_A_RC" \
-    -H "x-mandoforge-subject: oidc-admin-a" \
+    -H "x-mdn-agents-subject: oidc-admin-a" \
     "$PROXY_BASE/api/policy/runtime"
 )"
 assert_http "oidc_admin_a_authorized" "200" "$(http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" "$PROXY_BASE/api/policy/runtime")"
@@ -729,7 +729,7 @@ assert_http "check_queued_resume_job" "200" "$(http_status_and_body "$PROBE_BODY
 RESUME_JOB_ID="$(jq -r --arg sid "$SESSION_A_ID" '[.[] | select(.session_id == $sid and .status == "queued")][0].id // empty' "$PROBE_BODY")"
 [[ -n "$RESUME_JOB_ID" ]] || fail "expected queued continuation session_loop_job while worker was down"
 
-# Prove MANDOFORGE_PROCESS_ROLE=api blocks direct HTTP execution of queued session-loop jobs.
+# Prove MDN_AGENTS_PROCESS_ROLE=api blocks direct HTTP execution of queued session-loop jobs.
 assert_http "api_role_blocks_http_job_run" "403" "$(
   http_status_and_body "$PROBE_BODY" "$ADMIN_A_RC" \
     -X POST \
@@ -795,39 +795,39 @@ PRE_BACKUP_AUDIT_COUNT="$(jq 'length' "$PROBE_BODY")"
 
 echo "[8/9] Running real Postgres 17 pg_dump -> restore into clean DB -> reboot API -> verify 100% readback parity..." >&2
 
-BACKUP_SQL="$WORK_DIR/mandoforge-backup.sql"
+BACKUP_SQL="$WORK_DIR/mdn-agents-backup.sql"
 PGPASSWORD="$PG_ADMIN_PASS" docker exec -e PGPASSWORD "$PG_CONTAINER" \
-  pg_dump -h 127.0.0.1 -p 5432 -U mandoforge -d mandoforge >"$BACKUP_SQL"
+  pg_dump -h 127.0.0.1 -p 5432 -U mdn-agents -d mdn-agents >"$BACKUP_SQL"
 BACKUP_BYTES="$(wc -c <"$BACKUP_SQL" | tr -d ' ')"
 [[ "$BACKUP_BYTES" -gt 1024 ]] || fail "pg_dump output unexpectedly small (${BACKUP_BYTES} bytes)"
 BACKUP_SHA256="$(node -e "const fs=require('node:fs'),c=require('node:crypto');process.stdout.write(c.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'))" "$BACKUP_SQL")"
 
-pg_exec_admin postgres -c "CREATE DATABASE mandoforge_restored OWNER mandoforge;" >/dev/null
-pg_exec_admin mandoforge_restored <"$BACKUP_SQL" >/dev/null
-pg_exec_admin mandoforge_restored >/dev/null <<'SQL'
-GRANT CONNECT ON DATABASE mandoforge_restored TO mandoforge_app;
-GRANT USAGE ON SCHEMA public TO mandoforge_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mandoforge_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA public
-  GRANT USAGE, SELECT ON SEQUENCES TO mandoforge_app;
-GRANT USAGE ON SCHEMA generic_demo TO mandoforge_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA generic_demo TO mandoforge_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA generic_demo TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA generic_demo
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mandoforge_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE mandoforge IN SCHEMA generic_demo
-  GRANT USAGE, SELECT ON SEQUENCES TO mandoforge_app;
+pg_exec_admin postgres -c "CREATE DATABASE mdn_agents_restored OWNER mdn-agents;" >/dev/null
+pg_exec_admin mdn_agents_restored <"$BACKUP_SQL" >/dev/null
+pg_exec_admin mdn_agents_restored >/dev/null <<'SQL'
+GRANT CONNECT ON DATABASE mdn_agents_restored TO mdn_agents_app;
+GRANT USAGE ON SCHEMA public TO mdn_agents_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mdn_agents_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO mdn_agents_app;
+GRANT USAGE ON SCHEMA generic_demo TO mdn_agents_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA generic_demo TO mdn_agents_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA generic_demo TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA generic_demo
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mdn_agents_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE mdn-agents IN SCHEMA generic_demo
+  GRANT USAGE, SELECT ON SEQUENCES TO mdn_agents_app;
 SQL
 
-# Stop primary API and boot a fresh mandoforge-api pointed strictly at mandoforge_restored (same port behind running RS256 OIDC proxy!).
+# Stop primary API and boot a fresh mdn-agents-api pointed strictly at mdn_agents_restored (same port behind running RS256 OIDC proxy!).
 stop_pid "$API_PID"
 API_PID=""
 
-RESTORED_APP_DB_URL="postgres://mandoforge_app:${PG_APP_PASS}@127.0.0.1:${PG_PORT}/mandoforge_restored"
-RESTORED_MIGRATION_DB_URL="postgres://mandoforge:${PG_ADMIN_PASS}@127.0.0.1:${PG_PORT}/mandoforge_restored"
+RESTORED_APP_DB_URL="postgres://mdn_agents_app:${PG_APP_PASS}@127.0.0.1:${PG_PORT}/mdn_agents_restored"
+RESTORED_MIGRATION_DB_URL="postgres://mdn-agents:${PG_ADMIN_PASS}@127.0.0.1:${PG_PORT}/mdn_agents_restored"
 start_api "$RESTORED_APP_DB_URL" "$RESTORED_MIGRATION_DB_URL" "$WORK_DIR/api-restored.log"
 
 # Verify ALL durable state survived pg_dump/restore intact via RS256 OIDC Admin A & Tenant B RLS!

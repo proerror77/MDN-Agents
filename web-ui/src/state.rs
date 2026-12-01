@@ -207,15 +207,15 @@ pub(crate) fn storage_get(key: &str) -> Option<String> {
 
 pub(crate) fn initial_active_view() -> View {
     if let Some(hash_view) = location_hash_view() {
-        storage_set("mandoforge.activeView", hash_view.id());
+        storage_set("mdn-agents.activeView", hash_view.id());
         return hash_view;
     }
 
-    let stored = storage_get("mandoforge.activeView");
-    let migrated = storage_get("mandoforge.overviewDefaultMigrated").is_some();
+    let stored = storage_get("mdn-agents.activeView");
+    let migrated = storage_get("mdn-agents.overviewDefaultMigrated").is_some();
     if stored.as_deref() == Some("agents") && !migrated {
         persist_active_view(View::Overview);
-        storage_set("mandoforge.overviewDefaultMigrated", "1");
+        storage_set("mdn-agents.overviewDefaultMigrated", "1");
         return View::Overview;
     }
     stored
@@ -238,13 +238,13 @@ fn location_hash_view() -> Option<View> {
 
 pub(crate) fn initial_critical_notifications_muted() -> bool {
     matches!(
-        storage_get("mandoforge.criticalNotificationsMuted").as_deref(),
+        storage_get("mdn-agents.criticalNotificationsMuted").as_deref(),
         Some("1" | "true" | "muted")
     )
 }
 
 pub(crate) fn initial_ui_lang() -> UiLang {
-    match storage_get("mandoforge.uiLang").as_deref() {
+    match storage_get("mdn-agents.uiLang").as_deref() {
         Some("zh" | "zh-CN" | "中文") => UiLang::Zh,
         _ => UiLang::En,
     }
@@ -259,7 +259,7 @@ pub(crate) fn storage_set(key: &str, value: &str) {
 }
 
 pub(crate) fn persist_active_view(view: View) {
-    storage_set("mandoforge.activeView", view.id());
+    storage_set("mdn-agents.activeView", view.id());
     if let Some(window) = web_sys::window() {
         let _ = window.location().set_hash(view.id());
     }

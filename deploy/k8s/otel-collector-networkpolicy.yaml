@@ -1,24 +1,24 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: mandoforge-otel-collector
+  name: mdn-agents-otel-collector
 spec:
   podSelector:
     matchLabels:
-      app: mandoforge-otel-collector
+      app: mdn-agents-otel-collector
   policyTypes:
     - Ingress
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              app: mandoforge-api
+              app: mdn-agents-api
         - podSelector:
             matchLabels:
-              app: mandoforge-worker
+              app: mdn-agents-worker
         - podSelector:
             matchLabels:
-              app: mandoforge-worker-isolated
+              app: mdn-agents-worker-isolated
       ports:
         - protocol: TCP
           port: 4318

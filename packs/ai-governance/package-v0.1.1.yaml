@@ -1,4 +1,4 @@
-schema_version: workflowpack.mandoforge.dev/v1
+schema_version: workflowpack.mdn-agents.dev/v1
 kind: WorkflowPack
 id: ai-governance
 name: AI Governance Pack

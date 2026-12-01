@@ -26,7 +26,7 @@
 
 - [x] Remove Node/Vite/React metadata.
 - [x] Add Yew dependencies and Trunk output config.
-- [x] Keep the page title `MandoForge Agent OS Console` and root mount point.
+- [x] Keep the page title `MDN Agents Agent OS Console` and root mount point.
 
 ### Task 2: Implement Yew Data Layer
 

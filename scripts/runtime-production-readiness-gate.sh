@@ -2,8 +2,8 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/runtime-production-evidence}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/stage2-production-evidence}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/runtime-production-evidence}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/stage2-production-evidence}"
 RUNTIME_RECOVERY_EVIDENCE_FILE="${RUNTIME_PRODUCTION_RECOVERY_EVIDENCE_FILE:-$SOURCE_EVIDENCE_DIR/runtime-production-recovery-evidence.json}"
 STAGE2_ARCHIVE="${RUNTIME_PRODUCTION_STAGE2_ARCHIVE:-}"
 STATIC_ONLY="${STATIC_ONLY:-0}"
@@ -46,7 +46,7 @@ static_contract_check() {
 
   grep -q "runtime-production-readiness-gate.sh" docs/enterprise-product-completion-contract.md \
     || fail "enterprise completion contract must list the runtime production gate"
-  grep -q "runtime-production-readiness-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "runtime-production-readiness-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must list the runtime production gate"
   grep -q "runtime-production-readiness-gate.sh" scripts/production-launch-preflight.sh \
     || fail "production launch preflight must run the runtime production gate"

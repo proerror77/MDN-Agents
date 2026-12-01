@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-WORKSPACE_ROOT="${MANDOFORGE_WORKSPACE_ROOT:-.mandoforge/workspaces}"
+WORKSPACE_ROOT="${MDN_AGENTS_WORKSPACE_ROOT:-.mdn-agents/workspaces}"
 
 if ! command -v jq >/dev/null 2>&1; then
   echo "execution worker loop verification requires jq" >&2
@@ -61,11 +61,11 @@ if [[ -e "$WORKSPACE_FILE" ]]; then
   exit 1
 fi
 
-BASE_URL="$BASE_URL" MAX_JOBS=1 POLL_INTERVAL_SECONDS=0 ./scripts/execution-worker-loop.sh >/tmp/mandoforge-execution-worker-loop.log
+BASE_URL="$BASE_URL" MAX_JOBS=1 POLL_INTERVAL_SECONDS=0 ./scripts/execution-worker-loop.sh >/tmp/mdn-agents-execution-worker-loop.log
 
 if [[ ! -f "$WORKSPACE_FILE" ]]; then
   echo "expected external worker loop to write $WORKSPACE_FILE" >&2
-  cat /tmp/mandoforge-execution-worker-loop.log >&2
+  cat /tmp/mdn-agents-execution-worker-loop.log >&2
   exit 1
 fi
 if [[ "$(cat "$WORKSPACE_FILE")" != "$CONTENT" ]]; then

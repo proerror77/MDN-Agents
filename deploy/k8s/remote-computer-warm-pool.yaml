@@ -1,20 +1,20 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: mandoforge-agent-remote-computer-warm-pool
+  name: mdn-agents-agent-remote-computer-warm-pool
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: mandoforge-agent-remote-computer
+      app: mdn-agents-agent-remote-computer
       pool: warm
   template:
     metadata:
       labels:
-        app: mandoforge-agent-remote-computer
+        app: mdn-agents-agent-remote-computer
         pool: warm
     spec:
-      serviceAccountName: mandoforge-remote-computer
+      serviceAccountName: mdn-agents-remote-computer
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -22,15 +22,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: remote-computer
-          image: mandoforge-adoption-api:latest
+          image: mdn-agents-adoption-api:latest
           imagePullPolicy: IfNotPresent
           command: ["sleep", "infinity"]
           env:
-            - name: MANDOFORGE_REMOTE_COMPUTER_MODE
+            - name: MDN_AGENTS_REMOTE_COMPUTER_MODE
               value: "warm-pool-skeleton"
-            - name: MANDOFORGE_WORKSPACE_ROOT
+            - name: MDN_AGENTS_WORKSPACE_ROOT
               value: "/workspace"
-            - name: MANDOFORGE_SESSION_WORKSPACE
+            - name: MDN_AGENTS_SESSION_WORKSPACE
               value: "/workspace"
           securityContext:
             allowPrivilegeEscalation: false
@@ -45,7 +45,7 @@ spec:
             - name: state
               mountPath: /agent-state
             - name: state-contract
-              mountPath: /agent-state/.mandoforge/contract
+              mountPath: /agent-state/.mdn-agents/contract
               readOnly: true
             - name: workspace
               mountPath: /workspace
@@ -59,17 +59,17 @@ spec:
         - name: artifact-discovery
           image: python:3.12-alpine
           imagePullPolicy: IfNotPresent
-          command: ["python", "/opt/mandoforge/discover-artifacts.py"]
+          command: ["python", "/opt/mdn-agents/discover-artifacts.py"]
           env:
-            - name: MANDOFORGE_ARTIFACT_DISCOVERY_ENABLED
+            - name: MDN_AGENTS_ARTIFACT_DISCOVERY_ENABLED
               value: "false"
-            - name: MANDOFORGE_API_URL
-              value: "http://mandoforge-api:8787"
-            - name: MANDOFORGE_ARTIFACT_DIR
+            - name: MDN_AGENTS_API_URL
+              value: "http://mdn-agents-api:8787"
+            - name: MDN_AGENTS_ARTIFACT_DIR
               value: "/workspace/artifacts"
-            - name: MANDOFORGE_ARTIFACT_DISCOVERY_INTERVAL_SECONDS
+            - name: MDN_AGENTS_ARTIFACT_DISCOVERY_INTERVAL_SECONDS
               value: "30"
-            - name: MANDOFORGE_ARTIFACT_DISCOVERY_MAX_FILES
+            - name: MDN_AGENTS_ARTIFACT_DISCOVERY_MAX_FILES
               value: "50"
           securityContext:
             allowPrivilegeEscalation: false
@@ -85,7 +85,7 @@ spec:
               mountPath: /workspace
               readOnly: true
             - name: artifact-discovery
-              mountPath: /opt/mandoforge
+              mountPath: /opt/mdn-agents
               readOnly: true
           resources:
             requests:
@@ -97,12 +97,12 @@ spec:
       volumes:
         - name: state
           persistentVolumeClaim:
-            claimName: mandoforge-remote-computer-state
+            claimName: mdn-agents-remote-computer-state
         - name: state-contract
           configMap:
-            name: mandoforge-remote-computer-state-contract
+            name: mdn-agents-remote-computer-state-contract
         - name: workspace
           emptyDir: {}
         - name: artifact-discovery
           configMap:
-            name: mandoforge-remote-computer-artifact-discovery
+            name: mdn-agents-remote-computer-artifact-discovery

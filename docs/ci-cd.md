@@ -1,6 +1,6 @@
 # CI/CD
 
-Mandoforge keeps the default CI path fast and moves full evidence runs to explicit workflows.
+MDN Agents keeps the default CI path fast and moves full evidence runs to explicit workflows.
 
 ## Fast CI
 
@@ -39,7 +39,7 @@ To update the Whiskey adoption stack through GitHub Actions, run the workflow wi
 - `deploy_whiskey`: `true`.
 - `whiskey_remote_host`: the Whiskey host or IP, unless the `WHISKEY_REMOTE_HOST` secret is configured.
 - `whiskey_remote_user`: optional; falls back to `WHISKEY_REMOTE_USER`, then `root`.
-- `whiskey_remote_root`: defaults to `/opt/mandoforge-adoption`.
+- `whiskey_remote_root`: defaults to `/opt/mdn-agents-adoption`.
 
 Whiskey deployment also requires the `WHISKEY_SSH_PRIVATE_KEY` repository or environment secret. The workflow pushes the image with GitHub's package token, then runs `scripts/whiskey-adoption-deploy.sh` over SSH so Whiskey only pulls and restarts the adoption stack; it does not compile Rust on the Whiskey host. The deployment fails unless both the running container's image-baked tag/revision labels and the runtime endpoint match the requested image tag and exact Git SHA. The inspected image metadata is archived separately from the runtime response.
 

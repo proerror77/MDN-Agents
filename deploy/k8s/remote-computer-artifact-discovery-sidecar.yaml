@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: mandoforge-remote-computer-artifact-discovery
+  name: mdn-agents-remote-computer-artifact-discovery
 data:
   discover-artifacts.py: |
     import json
@@ -11,19 +11,19 @@ data:
     import urllib.request
     from pathlib import Path
 
-    enabled = os.getenv("MANDOFORGE_ARTIFACT_DISCOVERY_ENABLED", "false").lower() in {
+    enabled = os.getenv("MDN_AGENTS_ARTIFACT_DISCOVERY_ENABLED", "false").lower() in {
         "1",
         "true",
         "yes",
         "on",
     }
-    api_url = os.getenv("MANDOFORGE_API_URL", "http://mandoforge-api:8787").rstrip("/")
-    session_id = os.getenv("MANDOFORGE_SESSION_ID", "")
-    remote_computer_id = os.getenv("MANDOFORGE_REMOTE_COMPUTER_ID", "")
-    assignment_id = os.getenv("MANDOFORGE_ASSIGNMENT_ID", "")
-    artifact_dir = Path(os.getenv("MANDOFORGE_ARTIFACT_DIR", "/workspace/artifacts"))
-    interval_seconds = int(os.getenv("MANDOFORGE_ARTIFACT_DISCOVERY_INTERVAL_SECONDS", "30"))
-    max_files = int(os.getenv("MANDOFORGE_ARTIFACT_DISCOVERY_MAX_FILES", "50"))
+    api_url = os.getenv("MDN_AGENTS_API_URL", "http://mdn-agents-api:8787").rstrip("/")
+    session_id = os.getenv("MDN_AGENTS_SESSION_ID", "")
+    remote_computer_id = os.getenv("MDN_AGENTS_REMOTE_COMPUTER_ID", "")
+    assignment_id = os.getenv("MDN_AGENTS_ASSIGNMENT_ID", "")
+    artifact_dir = Path(os.getenv("MDN_AGENTS_ARTIFACT_DIR", "/workspace/artifacts"))
+    interval_seconds = int(os.getenv("MDN_AGENTS_ARTIFACT_DISCOVERY_INTERVAL_SECONDS", "30"))
+    max_files = int(os.getenv("MDN_AGENTS_ARTIFACT_DISCOVERY_MAX_FILES", "50"))
     seen = {}
 
     def artifact_type(path):
@@ -62,8 +62,8 @@ data:
             data=json.dumps(heartbeat_payload).encode("utf-8"),
             headers={
                 "content-type": "application/json",
-                "x-mandoforge-subject": "remote-computer-artifact-sidecar",
-                "x-mandoforge-roles": "operator",
+                "x-mdn-agents-subject": "remote-computer-artifact-sidecar",
+                "x-mdn-agents-roles": "operator",
             },
             method="POST",
         )
@@ -112,8 +112,8 @@ data:
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "content-type": "application/json",
-                "x-mandoforge-subject": "remote-computer-artifact-sidecar",
-                "x-mandoforge-roles": "operator",
+                "x-mdn-agents-subject": "remote-computer-artifact-sidecar",
+                "x-mdn-agents-roles": "operator",
             },
             method="POST",
         )

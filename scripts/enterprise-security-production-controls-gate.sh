@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/enterprise-security-production-controls-gate}"
-SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mandoforge/enterprise-security-production-controls}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/enterprise-security-production-controls-gate}"
+SOURCE_EVIDENCE_DIR="${SOURCE_EVIDENCE_DIR:-.mdn-agents/enterprise-security-production-controls}"
 CONTROLS_EVIDENCE_FILE="${ENTERPRISE_SECURITY_CONTROLS_EVIDENCE_FILE:-$SOURCE_EVIDENCE_DIR/summary.json}"
 STATIC_ONLY="${STATIC_ONLY:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
@@ -51,7 +51,7 @@ static_contract_check() {
 
   grep -q "enterprise-security-production-controls-gate.sh" docs/enterprise-product-completion-contract.md \
     || fail "enterprise completion contract must list the production controls gate"
-  grep -q "enterprise-security-production-controls-gate.sh" crates/mandoforge-api/src/enterprise_product_readiness.rs \
+  grep -q "enterprise-security-production-controls-gate.sh" crates/mdn-agents-api/src/enterprise_product_readiness.rs \
     || fail "enterprise readiness must list the production controls gate"
   grep -q "enterprise-security-production-controls-gate.sh" scripts/production-launch-preflight.sh \
     || fail "production launch preflight must run the production controls gate"
@@ -60,13 +60,13 @@ static_contract_check() {
   grep -q "enterprise-security-production-controls-job" deploy/stage2-production-evidence/kustomization.yaml \
     || fail "Stage 2 production evidence bundle must include the enterprise security production controls Job"
 
-  grep -q "identity-provisioning" crates/mandoforge-api/src/enterprise_security_readiness.rs \
+  grep -q "identity-provisioning" crates/mdn-agents-api/src/enterprise_security_readiness.rs \
     || fail "enterprise security readiness must include identity provisioning"
-  grep -q "audit-export-siem" crates/mandoforge-api/src/enterprise_security_readiness.rs \
+  grep -q "audit-export-siem" crates/mdn-agents-api/src/enterprise_security_readiness.rs \
     || fail "enterprise security readiness must include SIEM audit export"
-  grep -q "data-governance" crates/mandoforge-api/src/enterprise_security_readiness.rs \
+  grep -q "data-governance" crates/mdn-agents-api/src/enterprise_security_readiness.rs \
     || fail "enterprise security readiness must include data governance"
-  grep -q "approval-break-glass" crates/mandoforge-api/src/enterprise_security_readiness.rs \
+  grep -q "approval-break-glass" crates/mdn-agents-api/src/enterprise_security_readiness.rs \
     || fail "enterprise security readiness must include break-glass controls"
 }
 

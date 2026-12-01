@@ -16,7 +16,7 @@ Objective: complete Stage 1 of the generic Agent OS Kernel MVP.
 | Tool Router can execute read-only `sql.query` | In-memory/API path and SQL safety tests pass; `RUN_LIVE=1 START_LIVE_STACK=1 ./scripts/stage1-final-gate.sh` verified live Postgres rows through `scripts/verify-postgres-sql-query.sh`. | Covered |
 | `shell.exec` triggers approval | `stage1-demo.sh` shows `policy.requires_approval` and pending approval before approval. | Covered |
 | Approval can resume the session | `stage1-demo.sh` approves `shell.exec`, drains the session loop, and returns to `session.status_idle`. | Covered |
-| `file.write` can create `diagnostics.md` | `stage1-demo.sh` creates `.mandoforge/verify-workspaces/<session_id>/diagnostics.md`. | Covered |
+| `file.write` can create `diagnostics.md` | `stage1-demo.sh` creates `.mdn-agents/verify-workspaces/<session_id>/diagnostics.md`. | Covered |
 | All important events enter `session_events` | `stage1-demo.sh` output includes `agent.plan`, `agent.final`, `approval.approved`, `approval.requested`, `artifact.created`, `llm.request`, `llm.response`, `policy.allowed`, `policy.requires_approval`, `session.status_idle`, `tool.call`, `tool.result`, and `user.message`. | Covered |
 | All tool calls enter `tool_calls` | `stage1-demo.sh` output includes `file.read`, `sql.get_schema`, `sql.query`, `shell.exec`, and `file.write` with completed status. | Covered |
 | All critical actions enter `audit_logs` | `stage1-demo.sh` output includes `approval.approved`, `approval.requested`, `artifact.created`, `policy.requires_approval`, `session.started`, and `tool.completed`. | Covered |
@@ -33,12 +33,12 @@ Latest passing checks:
 
 ```bash
 cargo fmt --all -- --check
-cargo check -p mandoforge-api
-cargo test -p mandoforge-api -- --test-threads=1
+cargo check -p mdn-agents-api
+cargo test -p mdn-agents-api -- --test-threads=1
 bash -n scripts/stage1-demo.sh && bash -n scripts/agent-os-core-evidence-gate.sh && bash -n scripts/verify-runtime-adapter-turn-metadata.sh && bash -n scripts/seed-platform-events.sh && bash -n scripts/smoke.sh && bash -n scripts/verify-postgres-sql-query.sh && bash -n scripts/verify-docker-shell-runner.sh
 ./scripts/stage1-final-gate.sh
-BASE_URL=http://127.0.0.1:8788 MANDOFORGE_WORKSPACE_ROOT=.mandoforge/verify-workspaces ./scripts/agent-os-core-evidence-gate.sh
-BASE_URL=http://127.0.0.1:8788 MANDOFORGE_WORKSPACE_ROOT=.mandoforge/verify-workspaces ./scripts/stage1-demo.sh
+BASE_URL=http://127.0.0.1:8788 MDN_AGENTS_WORKSPACE_ROOT=.mdn-agents/verify-workspaces ./scripts/agent-os-core-evidence-gate.sh
+BASE_URL=http://127.0.0.1:8788 MDN_AGENTS_WORKSPACE_ROOT=.mdn-agents/verify-workspaces ./scripts/stage1-demo.sh
 ```
 
 Latest Agent OS core evidence:
@@ -50,7 +50,7 @@ event_types=agent.final,agent.plan,agent.tool_result,agent.tool_use,approval.app
 tool_calls=file.write:completed,shell.exec:completed,sql.query:completed,sql.get_schema:completed,file.read:completed
 artifacts=diagnostics.md,diagnostics.md,diagnostics.md
 audit_actions=approval.approved,approval.requested,artifact.created,policy.requires_approval,session.started,tool.completed
-workspace_file=.mandoforge/agent-os-core-run-workspaces/6eb0d7ec-7f79-4521-947b-53e7a4e386c5/diagnostics.md
+workspace_file=.mdn-agents/agent-os-core-run-workspaces/6eb0d7ec-7f79-4521-947b-53e7a4e386c5/diagnostics.md
 agent os core evidence gate ok
 event_log_evidence=session_events
 tool_action_evidence=tool_calls

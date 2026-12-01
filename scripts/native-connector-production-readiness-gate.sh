@@ -2,10 +2,10 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_NATIVE_CONNECTOR_GATE_SUBJECT:-native-connector-production-gate}"
-ROLES="${MANDOFORGE_NATIVE_CONNECTOR_GATE_ROLES:-admin}"
-AUTH_TOKEN="${MANDOFORGE_NATIVE_CONNECTOR_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/native-connector-production-readiness}"
+SUBJECT="${MDN_AGENTS_NATIVE_CONNECTOR_GATE_SUBJECT:-native-connector-production-gate}"
+ROLES="${MDN_AGENTS_NATIVE_CONNECTOR_GATE_ROLES:-admin}"
+AUTH_TOKEN="${MDN_AGENTS_NATIVE_CONNECTOR_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/native-connector-production-readiness}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 
 required_connectors=(
@@ -39,8 +39,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 

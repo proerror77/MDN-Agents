@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-DATABASE_URL="${DATABASE_URL:-postgres://mandoforge:mandoforge@127.0.0.1:5432/mandoforge}"
+DATABASE_URL="${DATABASE_URL:-postgres://mdn-agents:mdn-agents@127.0.0.1:5432/mdn-agents}"
 
 if ! command -v jq >/dev/null 2>&1; then
   echo "postgres sql.query verification requires jq" >&2

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mandoforge.dev/schemas/workflow-pack-manifest.schema.json",
-  "title": "MandoForge WorkflowPack Manifest",
+  "$id": "https://mdn-agents.dev/schemas/workflow-pack-manifest.schema.json",
+  "title": "MDN Agents WorkflowPack Manifest",
   "type": "object",
   "required": [
     "schema_version",
@@ -24,7 +24,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "const": "workflowpack.mandoforge.dev/v1"
+      "const": "workflowpack.mdn-agents.dev/v1"
     },
     "kind": {
       "enum": ["WorkflowPack", "DomainPack"]

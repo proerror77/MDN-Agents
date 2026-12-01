@@ -22,8 +22,8 @@ Agent OS core is complete when the runtime can prove what agents did:
 
 ```bash
 cargo fmt --all -- --check
-cargo check -p mandoforge-api --bins
-cargo test -p mandoforge-api -- --test-threads=1
+cargo check -p mdn-agents-api --bins
+cargo test -p mdn-agents-api -- --test-threads=1
 bash -n scripts/stage1-demo.sh scripts/agent-os-core-evidence-gate.sh scripts/verify-runtime-adapter-turn-metadata.sh scripts/stage1-final-gate.sh
 shellcheck scripts/stage1-demo.sh scripts/agent-os-core-evidence-gate.sh scripts/verify-runtime-adapter-turn-metadata.sh scripts/stage1-final-gate.sh
 git diff --check

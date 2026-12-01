@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: mandoforge-otel-collector-config
+  name: mdn-agents-otel-collector-config
 data:
   collector.yaml: |
     receivers:
@@ -45,10 +45,10 @@ data:
 apiVersion: v1
 kind: Service
 metadata:
-  name: mandoforge-otel-collector
+  name: mdn-agents-otel-collector
 spec:
   selector:
-    app: mandoforge-otel-collector
+    app: mdn-agents-otel-collector
   ports:
     - name: otlp-http
       port: 4318
@@ -60,16 +60,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: mandoforge-otel-collector
+  name: mdn-agents-otel-collector
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: mandoforge-otel-collector
+      app: mdn-agents-otel-collector
   template:
     metadata:
       labels:
-        app: mandoforge-otel-collector
+        app: mdn-agents-otel-collector
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -123,6 +123,6 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: mandoforge-otel-collector-config
+            name: mdn-agents-otel-collector-config
         - name: tmp
           emptyDir: {}

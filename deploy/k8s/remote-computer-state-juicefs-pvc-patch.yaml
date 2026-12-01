@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: mandoforge-remote-computer-state
+  name: mdn-agents-remote-computer-state
   annotations:
-    mandoforge.io/profile: remote-computer-state
-    mandoforge.io/provider: juicefs
+    mdn-agents.io/profile: remote-computer-state
+    mdn-agents.io/provider: juicefs
 spec:
   storageClassName: ""
-  volumeName: mandoforge-remote-computer-state-juicefs-pv
+  volumeName: mdn-agents-remote-computer-state-juicefs-pv

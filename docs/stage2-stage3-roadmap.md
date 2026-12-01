@@ -1,6 +1,6 @@
 # Agent OS Product Roadmap
 
-This roadmap tracks the product architecture for MandoForge as an Agent OS.
+This roadmap tracks the product architecture for MDN Agents as an Agent OS.
 
 ## Architecture
 
@@ -31,9 +31,9 @@ Enterprise Data Foundation
 
 Claude Managed Agents remains a useful reference for the Managed Runtime Layer:
 Agent, Environment, Session, Events, and Threads. It is not the complete
-MandoForge architecture.
+MDN Agents architecture.
 
-MandoForge Agent Runtime owns the session/evidence system and calls Codex CLI,
+MDN Agents Agent Runtime owns the session/evidence system and calls Codex CLI,
 Claude Code CLI, Codex App Server, and future runtimes as adapters. Manager
 Agents are managed agents running on that runtime. They coordinate WorkItems,
 Assignments, Reviews, and child specialist threads; they are not a second

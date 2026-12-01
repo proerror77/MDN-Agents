@@ -2,14 +2,14 @@ use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const ADMIN_TOKEN_KEY: &str = "mandoforge.adminToken";
+const ADMIN_TOKEN_KEY: &str = "mdn-agents.adminToken";
 
 pub const DEFAULT_SEMANTIC_DOMAIN_SCOPE: &str = "commerce";
 pub const DEFAULT_SEMANTIC_WORKFLOW_SCOPE: &str = "operations";
 pub const DEFAULT_DEPLOYMENT_TARGET: &str = "production";
-pub const SEMANTIC_DOMAIN_SCOPE_KEY: &str = "mandoforge.semantic.domainScope";
-pub const SEMANTIC_WORKFLOW_SCOPE_KEY: &str = "mandoforge.semantic.workflowScope";
-pub const DEPLOYMENT_TARGET_KEY: &str = "mandoforge.deployment.target";
+pub const SEMANTIC_DOMAIN_SCOPE_KEY: &str = "mdn-agents.semantic.domainScope";
+pub const SEMANTIC_WORKFLOW_SCOPE_KEY: &str = "mdn-agents.semantic.workflowScope";
+pub const DEPLOYMENT_TARGET_KEY: &str = "mdn-agents.deployment.target";
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Agent {
@@ -1897,13 +1897,13 @@ mod task_flow_tests {
             "mcp_server_id": "srv-1",
             "mcp_server_name": "mdn-foundry",
             "tool_name": "ontology_record_trace_correlation",
-            "external_run_id": "mandoforge:workflow_run:wf-1",
-            "source_system": "mandoforge",
+            "external_run_id": "mdn-agents:workflow_run:wf-1",
+            "source_system": "mdn-agents",
             "pinned_ontology": "MDNCompany",
             "recorded_at": "2026-11-30T00:00:00Z"
         }))
         .unwrap();
-        assert_eq!(trace.external_run_id, "mandoforge:workflow_run:wf-1");
+        assert_eq!(trace.external_run_id, "mdn-agents:workflow_run:wf-1");
         let bundle_eval: FoundryBundleEvaluationReceiptInfo = serde_json::from_value(json!({
             "proposal_id": "prop-1",
             "mcp_server_id": "srv-1",

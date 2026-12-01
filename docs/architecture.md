@@ -1,6 +1,6 @@
 # Agent OS Architecture
 
-MandoForge is an Agent OS kernel and middleware layer. It is not a vertical
+MDN Agents is an Agent OS kernel and middleware layer. It is not a vertical
 agent app, and it is not an enterprise production-evidence checklist.
 
 ## Product Stack
@@ -50,11 +50,11 @@ observability.
 
 Core ownership:
 
-- MandoForge Agent Runtime owns sessions, event logs, policy, approval, audit,
+- MDN Agents Agent Runtime owns sessions, event logs, policy, approval, audit,
   artifacts, threads, cursor/resume, streaming, and worker leases.
 - Codex CLI, Claude Code CLI, Codex App Server, and future agent runtimes are
-  runtime adapters called by MandoForge.
-- Manager Agents are managed agents running on MandoForge. They coordinate work
+  runtime adapters called by MDN Agents.
+- Manager Agents are managed agents running on MDN Agents. They coordinate work
   through WorkItems, Assignments, Reviews, and child threads; they do not own a
   separate runtime orchestrator.
 
@@ -98,11 +98,11 @@ Rules:
   transient provider state.
 
 The runtime session loop calls an LLM or CLI-backed runtime adapter to execute
-an agent turn. The adapter may run its own local agent loop, but MandoForge stays
+an agent turn. The adapter may run its own local agent loop, but MDN Agents stays
 the supervisor and evidence layer:
 
 ```text
-MandoForge Agent Runtime
+MDN Agents Agent Runtime
   -> runtime profile
   -> runtime adapter
       -> Codex CLI
@@ -112,7 +112,7 @@ MandoForge Agent Runtime
   -> normalized session events, tool calls, artifacts, and audit logs
 ```
 
-MandoForge should not reimplement the Codex or Claude Code agent loop. It should
+MDN Agents should not reimplement the Codex or Claude Code agent loop. It should
 prepare context, call the selected CLI/runtime adapter, ingest structured output,
 enforce policy/approval, and persist the evidence.
 
@@ -213,7 +213,7 @@ Rules:
 
 ## Runtime Adapter Boundary
 
-Runtime adapters are the execution backends for MandoForge Agent Runtime. They
+Runtime adapters are the execution backends for MDN Agents Agent Runtime. They
 normalize external agent runtimes into the Agent OS event model.
 
 Targets:
@@ -243,7 +243,7 @@ Adapter rules:
   toward direct Environment-owned runtime adapters.
 - The adapter can call the model and run its local loop, but session state,
   policy, approval, audit, artifacts, streaming, and replay remain owned by
-  MandoForge.
+  MDN Agents.
 
 ## Collaboration Layer
 
@@ -263,7 +263,7 @@ should map into these objects before manager agents act on them.
 
 ## Manager Agent / Work Coordination Layer
 
-Manager Agents are pack-defined managed agents that run on MandoForge Agent
+Manager Agents are pack-defined managed agents that run on MDN Agents Agent
 Runtime. They perform work orchestration inside a Workflow Pack, not runtime
 orchestration and not platform-owned business control.
 
@@ -294,7 +294,7 @@ Rules:
 
 ## Delegated Runtime Workflow Envelope
 
-MandoForge should not reimplement every inner multi-agent workflow that Codex or
+MDN Agents should not reimplement every inner multi-agent workflow that Codex or
 Claude Code can already execute. The platform owns the outer enterprise
 control plane:
 
@@ -306,8 +306,8 @@ control plane:
 
 `WorkflowDefinition.execution_strategy` selects the control boundary:
 
-- `native_steps`: MandoForge materializes and schedules the declared step graph.
-- `delegated_runtime`: MandoForge creates one governed runtime envelope and
+- `native_steps`: MDN Agents materializes and schedules the declared step graph.
+- `delegated_runtime`: MDN Agents creates one governed runtime envelope and
   delegates inner planning, fan-out/fan-in, and subagent execution to a runtime
   adapter such as `claude_code`, `codex_app_server`, or `codex_cli`.
 The delegated path records `runtime_adapter`, `runtime_mode`,
@@ -315,7 +315,7 @@ The delegated path records `runtime_adapter`, `runtime_mode`,
 Each `WorkflowRun` snapshots those values with `delegation_status`,
 `external_run_ref`, `runtime_event_cursor`, and `runtime_envelope`. Workers may
 call the external runtime, but they still receive a TaskGrant and must stream or
-normalize runtime output back into MandoForge session events, artifacts, and
+normalize runtime output back into MDN Agents session events, artifacts, and
 audit records. Runtime scripts or external agents must not become a side channel
 around policy, approval, memory scope, connector scope, or worker leases.
 
@@ -366,7 +366,7 @@ pending writeback candidates; one-shot schedules are de-duplicated by audit
 evidence, and recurring schedules require an explicit interval policy.
 
 Workflow Pack workflows may declare `semantic_synthesis_schedule` directly in
-their workflow YAML. During stage/release materialization MandoForge turns that
+their workflow YAML. During stage/release materialization MDN Agents turns that
 declaration into a schedule runtime object bound to the staged
 `workflow_definition_id`. If the schedule uses `session_selector.source:
 completed_workflow_runs`, the scheduler selects completed workflow runs for that
@@ -394,8 +394,8 @@ Focused local checks:
 
 ```bash
 cargo fmt --all -- --check
-cargo check -p mandoforge-api --bins
-cargo test -p mandoforge-api -- --test-threads=1
+cargo check -p mdn-agents-api --bins
+cargo test -p mdn-agents-api -- --test-threads=1
 bash -n scripts/stage1-demo.sh scripts/agent-os-core-evidence-gate.sh scripts/stage1-final-gate.sh
 shellcheck scripts/stage1-demo.sh scripts/agent-os-core-evidence-gate.sh scripts/stage1-final-gate.sh
 git diff --check

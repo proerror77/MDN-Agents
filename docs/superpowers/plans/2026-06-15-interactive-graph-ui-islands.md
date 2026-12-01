@@ -23,7 +23,7 @@ The broader target is a reusable interaction pattern for other graph surfaces:
 - The console shell is Rust/Yew/Trunk under `web-ui/`.
 - Trunk emits static assets into `web/`, and the API serves them through
   `ServeDir::new("web")`.
-- The Content Security Policy in `crates/mandoforge-api/src/main.rs` allows
+- The Content Security Policy in `crates/mdn-agents-api/src/main.rs` allows
   self-hosted scripts but pins the generated Trunk bootstrap hash.
 - The Ontology page currently uses a Yew/SVG topology implementation. It has
   node selection and batch approval, but it is not a true graph component.
@@ -103,14 +103,14 @@ Suggested files:
 - `web-ui/src/views/semantic.rs`
 - `web-ui/src/styles.css`
 - `web-ui/index.html`
-- `crates/mandoforge-api/src/main.rs`
+- `crates/mdn-agents-api/src/main.rs`
 
 The public JS wrapper should expose a small stable API:
 
 ```javascript
-window.MandoForgeOntologyGraph.mount(element, graphData, callbacks)
-window.MandoForgeOntologyGraph.update(instance, graphData)
-window.MandoForgeOntologyGraph.destroy(instance)
+window.MDN AgentsOntologyGraph.mount(element, graphData, callbacks)
+window.MDN AgentsOntologyGraph.update(instance, graphData)
+window.MDN AgentsOntologyGraph.destroy(instance)
 ```
 
 Yew should call this through `wasm-bindgen` or `js_sys`, not through ad hoc DOM
@@ -297,24 +297,24 @@ Local code checks:
 ```bash
 cargo check --manifest-path web-ui/Cargo.toml
 cd web-ui && env -u NO_COLOR trunk build --release
-cargo check --manifest-path crates/mandoforge-api/Cargo.toml
+cargo check --manifest-path crates/mdn-agents-api/Cargo.toml
 git diff --check
 ```
 
 Static asset checks:
 
 - Confirm `web/` contains the vendored JS and updated generated assets.
-- Update the CSP bootstrap hash in `crates/mandoforge-api/src/main.rs` if Trunk
+- Update the CSP bootstrap hash in `crates/mdn-agents-api/src/main.rs` if Trunk
   changes the generated inline bootstrap.
 - Confirm no CDN URLs are introduced.
 
 Runtime checks:
 
 ```bash
-MANDOFORGE_INSECURE_DEV_AUTH=1 \
-MANDOFORGE_STORE_BACKEND=memory \
-MANDOFORGE_EXECUTION_QUEUE_BACKEND=memory \
-cargo run --manifest-path crates/mandoforge-api/Cargo.toml
+MDN_AGENTS_INSECURE_DEV_AUTH=1 \
+MDN_AGENTS_STORE_BACKEND=memory \
+MDN_AGENTS_EXECUTION_QUEUE_BACKEND=memory \
+cargo run --manifest-path crates/mdn-agents-api/Cargo.toml
 ```
 
 Then verify in Chrome DevTools or the in-app browser at:

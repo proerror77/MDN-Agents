@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REMOTE_HOST="${WHISKEY_REMOTE_HOST:-wishky-2-1}"
-OUTPUT_DIR="${WHISKEY_REMOTE_COMPUTER_PREFLIGHT_DIR:-.mandoforge/remote-adoption/whiskey}"
+OUTPUT_DIR="${WHISKEY_REMOTE_COMPUTER_PREFLIGHT_DIR:-.mdn-agents/remote-adoption/whiskey}"
 MODE="dry_run"
 INSTALL_CHANNEL="${WHISKEY_K3S_CHANNEL:-stable}"
 

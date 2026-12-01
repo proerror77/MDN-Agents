@@ -37,7 +37,7 @@ Stage 1 explicitly does not build commerce, finance, support, or other vertical 
 
 ## Architecture Slice
 
-- `mandoforge-api`: Axum API server for agents, sessions, tools, artifacts, approvals, and SSE.
+- `mdn-agents-api`: Axum API server for agents, sessions, tools, artifacts, approvals, and SSE.
 - Runtime store: Postgres via SQLx with in-memory fallback for local demos.
 - Event store: append-only `session_events`.
 - Tool router target: `file.read`, `file.write`, `sql.query`, `shell.exec`, `codex.exec`, `approval.request`, `artifact.create`.

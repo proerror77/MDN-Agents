@@ -1,14 +1,14 @@
 # Agent Sandbox Runtime Drill
 
-This runbook validates the MandoForge production-default Agent Sandbox
-substrate without changing the source-of-truth boundary. MandoForge API/Postgres owns sessions, policy,
+This runbook validates the MDN Agents production-default Agent Sandbox
+substrate without changing the source-of-truth boundary. MDN Agents API/Postgres owns sessions, policy,
 approvals, execution jobs, leases, events, artifacts, and audit logs. The
 Kubernetes SIG Agent Sandbox controller owns `SandboxClaim`, `Sandbox`, Pod,
 per-sandbox PVC, and warm-pool mechanics only.
 
 The readiness endpoint remains `pilot_only` until a fresh successful summary is
-present at `.mandoforge/agent-sandbox-runtime-evidence/summary.json` (or at
-`MANDOFORGE_AGENT_SANDBOX_EVIDENCE_FILE`). The summary is ignored by Git and
+present at `.mdn-agents/agent-sandbox-runtime-evidence/summary.json` (or at
+`MDN_AGENTS_AGENT_SANDBOX_EVIDENCE_FILE`). The summary is ignored by Git and
 must not contain credentials, prompts, file contents, or tenant data.
 
 ## Pinned Contract
@@ -16,7 +16,7 @@ must not contain credentials, prompts, file contents, or tenant data.
 - Agent Sandbox controller: `v0.5.1`.
 - Kubernetes API: `agents.x-k8s.io/v1beta1` and
   `extensions.agents.x-k8s.io/v1beta1`.
-- Runtime image: `ghcr.io/proerror77/mandoforge/mandoforge-agent-sandbox-runtime@sha256:24225491d9c9bffbef6bd13fe538da86c7fb2549e5641d9864f2ef593a5379e3`,
+- Runtime image: `ghcr.io/proerror77/mdn-agents/mdn-agents-agent-sandbox-runtime@sha256:24225491d9c9bffbef6bd13fe538da86c7fb2549e5641d9864f2ef593a5379e3`,
   published from the Git index by `scripts/build-agent-sandbox-runtime-image.sh`.
 - Environment profile:
 
@@ -24,16 +24,16 @@ must not contain credentials, prompts, file contents, or tenant data.
 {
   "profile": "agent-sandbox",
   "namespace": "agent-os",
-  "sandbox_warm_pool": "mandoforge-agent-runtime",
-  "cache_scope": "mandoforge",
-  "workspace_seed": "mandoforge"
+  "sandbox_warm_pool": "mdn-agents-agent-runtime",
+  "cache_scope": "mdn-agents",
+  "workspace_seed": "mdn-agents"
 }
 ```
 
 `workspace_seed` identifies the source snapshot seeded into a new workspace.
 `cache_scope` identifies the project-level dependency cache. Neither field is a
-secret. The runner records both on the Claim and in MandoForge DB metadata; it
-does not copy custom `mandoforge.io/*` metadata into
+secret. The runner records both on the Claim and in MDN Agents DB metadata; it
+does not copy custom `mdn-agents.io/*` metadata into
 `spec.additionalPodMetadata`, because the controller validates propagated Pod
 metadata against an allowlist.
 
@@ -82,9 +82,9 @@ kubectl apply --server-side --dry-run=server -k deploy/k8s
 kubectl apply -k deploy/k8s
 ```
 
-The runtime Pod service account is `mandoforge-remote-computer` with token
+The runtime Pod service account is `mdn-agents-remote-computer` with token
 automount disabled. The runner executes in the API process through
-`mandoforge-api`, whose Role permits SandboxClaim lifecycle, Sandbox/Pod lookup,
+`mdn-agents-api`, whose Role permits SandboxClaim lifecycle, Sandbox/Pod lookup,
 and `pods/exec`, but not direct Pod create/delete. Queue workers call the API and
 do not mount Kubernetes credentials.
 
@@ -96,7 +96,7 @@ shared cache provider. Docker Desktop's default local-path provisioner supports
 5 GiB claim labeled:
 
 ```yaml
-mandoforge.io/local-drill-override: docker-desktop-rwo
+mdn-agents.io/local-drill-override: docker-desktop-rwo
 ```
 
 Do not commit that override and do not use it as production RWX evidence.
@@ -109,7 +109,7 @@ Apply `deploy/agent-sandbox-smoke` and record Claim creation through Ready:
 started_at="$(date +%s)"
 kubectl apply -k deploy/agent-sandbox-smoke
 kubectl -n agent-os wait --for=condition=Ready \
-  sandboxclaim/mandoforge-agent-runtime-smoke --timeout=120s
+  sandboxclaim/mdn-agents-agent-runtime-smoke --timeout=120s
 ready_at="$(date +%s)"
 echo "claim_ready_seconds=$((ready_at-started_at))"
 ```
@@ -118,19 +118,19 @@ Resolve the generated names from status and the Sandbox annotation, never by
 assuming Claim, Sandbox, and Pod names are equal:
 
 ```bash
-sandbox="$(kubectl -n agent-os get sandboxclaim mandoforge-agent-runtime-smoke \
+sandbox="$(kubectl -n agent-os get sandboxclaim mdn-agents-agent-runtime-smoke \
   -o jsonpath='{.status.sandbox.name}')"
 pod="$(kubectl -n agent-os get sandbox "$sandbox" \
   -o jsonpath='{.metadata.annotations.agents\.x-k8s\.io/pod-name}')"
 kubectl -n agent-os get \
-  sandboxclaim/mandoforge-agent-runtime-smoke \
+  sandboxclaim/mdn-agents-agent-runtime-smoke \
   "sandbox/$sandbox" "pod/$pod"
 ```
 
 Inside the Pod, verify UID/GID 1000, read-only root filesystem, runtime
 versions, and the fixed launcher. Run two governed operations with one session
 UUID and confirm a marker remains. Start a different session through the
-MandoForge allocation path and confirm it binds a different Claim/Sandbox and
+MDN Agents allocation path and confirm it binds a different Claim/Sandbox and
 PVC; in that second Pod, confirm the first Sandbox workspace is not present
 while `/cache/project` retains a non-sensitive dependency-cache marker.
 
@@ -146,7 +146,7 @@ the session workspace and are absent from a second Sandbox.
 The tracked policies must prove all of the following from the runtime Pod:
 
 - DNS to cluster DNS works.
-- MandoForge API ingress is reachable only through Pods carrying the expected
+- MDN Agents API ingress is reachable only through Pods carrying the expected
   API labels and port.
 - An unlabeled private Pod is unreachable.
 - `169.254.0.0/16`, including cloud metadata addresses, is unreachable.
@@ -161,31 +161,31 @@ exempt traffic to the node or host-network API endpoint. Keep the runtime Pod
 uncredentialed and use a host firewall/Cilium host policy when a network-level
 API-server block is required.
 
-## MandoForge Approval And Exec Check
+## MDN Agents Approval And Exec Check
 
-Run MandoForge against Postgres with `MANDOFORGE_EXECUTION_WORKER=queue` and the
+Run MDN Agents against Postgres with `MDN_AGENTS_EXECUTION_WORKER=queue` and the
 full explicit execution gates. For an out-of-cluster API process, use a
-short-lived `mandoforge-api` ServiceAccount token and the cluster CA:
+short-lived `mdn-agents-api` ServiceAccount token and the cluster CA:
 
 ```bash
 kubectl config view --raw --minify \
   -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' \
-  | base64 --decode > /tmp/mandoforge-kubernetes-ca.crt
-kubectl -n agent-os create token mandoforge-api --duration=1h \
-  > /tmp/mandoforge-kubernetes-api-token
+  | base64 --decode > /tmp/mdn-agents-kubernetes-ca.crt
+kubectl -n agent-os create token mdn-agents-api --duration=1h \
+  > /tmp/mdn-agents-kubernetes-api-token
 chmod 600 \
-  /tmp/mandoforge-kubernetes-ca.crt \
-  /tmp/mandoforge-kubernetes-api-token
+  /tmp/mdn-agents-kubernetes-ca.crt \
+  /tmp/mdn-agents-kubernetes-api-token
 
-export MANDOFORGE_REMOTE_COMPUTER_RUNNER=agent-sandbox
-export MANDOFORGE_REMOTE_COMPUTER_NAMESPACE=agent-os
-export MANDOFORGE_REMOTE_COMPUTER_KUBE_API_URL="$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')"
-export MANDOFORGE_REMOTE_COMPUTER_BEARER_TOKEN_PATH=/tmp/mandoforge-kubernetes-api-token
-export MANDOFORGE_REMOTE_COMPUTER_CA_CERT_PATH=/tmp/mandoforge-kubernetes-ca.crt
-export MANDOFORGE_REMOTE_COMPUTER_MUTATION_ENABLED=true
-export MANDOFORGE_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED=true
-export MANDOFORGE_REMOTE_COMPUTER_EXECUTION_ENABLED=true
-export MANDOFORGE_REMOTE_COMPUTER_EXECUTION_TRANSPORT=kubernetes
+export MDN_AGENTS_REMOTE_COMPUTER_RUNNER=agent-sandbox
+export MDN_AGENTS_REMOTE_COMPUTER_NAMESPACE=agent-os
+export MDN_AGENTS_REMOTE_COMPUTER_KUBE_API_URL="$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')"
+export MDN_AGENTS_REMOTE_COMPUTER_BEARER_TOKEN_PATH=/tmp/mdn-agents-kubernetes-api-token
+export MDN_AGENTS_REMOTE_COMPUTER_CA_CERT_PATH=/tmp/mdn-agents-kubernetes-ca.crt
+export MDN_AGENTS_REMOTE_COMPUTER_MUTATION_ENABLED=true
+export MDN_AGENTS_REMOTE_COMPUTER_LIVE_MUTATION_ENABLED=true
+export MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_ENABLED=true
+export MDN_AGENTS_REMOTE_COMPUTER_EXECUTION_TRANSPORT=kubernetes
 ```
 
 Create an active `remote_computer` Environment with the profile above, create a
@@ -243,9 +243,9 @@ Write a tenant-safe summary with this required shape:
 ```
 
 The readiness API rejects missing checks, false checks, malformed timestamps,
-evidence older than `MANDOFORGE_AGENT_SANDBOX_EVIDENCE_MAX_AGE_HOURS` (168 by
+evidence older than `MDN_AGENTS_AGENT_SANDBOX_EVIDENCE_MAX_AGE_HOURS` (168 by
 default), and controller versions different from
-`MANDOFORGE_AGENT_SANDBOX_CONTROLLER_VERSION` (`v0.5.1` by default).
+`MDN_AGENTS_AGENT_SANDBOX_CONTROLLER_VERSION` (`v0.5.1` by default).
 `validation_scope=local_pilot` keeps overall readiness `pilot_only` even when
 all live checks pass. Only a rerun on the intended production cluster with
 `validation_scope=production_target` can clear the Agent Sandbox production
@@ -259,10 +259,10 @@ runtime.
 
 1. Set the three mutation/execution gates to `false` and restart the API and workers.
 2. Send terminal session events or delete only Claims labeled
-   `mandoforge.io/runtime-substrate=agent-sandbox` in the validated namespace.
+   `mdn-agents.io/runtime-substrate=agent-sandbox` in the validated namespace.
 3. Wait for generated Sandboxes, Pods, and per-sandbox PVCs to disappear.
 4. Delete the smoke overlay. Delete `deploy/k8s` only when the namespace is a disposable drill environment; it is now the default application bundle.
 5. Remove the short-lived API token and CA files.
-6. Keep MandoForge DB events and audit logs; they are the durable history.
+6. Keep MDN Agents DB events and audit logs; they are the durable history.
 
 Do not delete the controller or CRDs until no other namespace uses them.

@@ -2,22 +2,22 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-mcp-gateway-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-TEAM_ID="${MANDOFORGE_STAGE2_TEAM_ID:-}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/mcp-gateway-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-mcp-gateway-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+TEAM_ID="${MDN_AGENTS_STAGE2_TEAM_ID:-}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/mcp-gateway-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_MCP_DUE_RUN="${RUN_STAGE2_MCP_DUE_RUN:-0}"
 RUN_MCP_ROLLBACK="${RUN_STAGE2_MCP_ROLLBACK:-0}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
 
 auth_headers=()
 if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -87,7 +87,7 @@ write_team_discovery() {
 
 discover_team_id() {
   if [[ -n "$TEAM_ID" ]]; then
-    write_team_discovery "configured" "MANDOFORGE_STAGE2_TEAM_ID" "$TEAM_ID"
+    write_team_discovery "configured" "MDN_AGENTS_STAGE2_TEAM_ID" "$TEAM_ID"
     return 0
   fi
 
@@ -106,7 +106,7 @@ discover_team_id() {
   done < <(jq -r 'map(select((.archived_at // null) == null)) | .[].id' "$organizations_file")
 
   write_team_discovery "unavailable" "api" ""
-  echo "MCP Gateway evidence gate could not discover an active team; set MANDOFORGE_STAGE2_TEAM_ID or create an organization team first" >&2
+  echo "MCP Gateway evidence gate could not discover an active team; set MDN_AGENTS_STAGE2_TEAM_ID or create an organization team first" >&2
   exit 1
 }
 

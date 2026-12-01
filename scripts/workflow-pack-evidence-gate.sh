@@ -2,9 +2,9 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_WORKFLOW_PACK_GATE_SUBJECT:-workflow-pack-evidence-gate}"
-ROLES="${MANDOFORGE_WORKFLOW_PACK_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/workflow-pack-evidence}"
+SUBJECT="${MDN_AGENTS_WORKFLOW_PACK_GATE_SUBJECT:-workflow-pack-evidence-gate}"
+ROLES="${MDN_AGENTS_WORKFLOW_PACK_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/workflow-pack-evidence}"
 MANIFEST_PATH="${WORKFLOW_PACK_MANIFEST_PATH:-packs/ai-governance/package.yaml}"
 UPDATE_MANIFEST_PATH="${WORKFLOW_PACK_UPDATE_MANIFEST_PATH:-}"
 UPDATE_VERSION="${WORKFLOW_PACK_UPDATE_VERSION:-0.1.1}"
@@ -16,15 +16,15 @@ REQUIRE_CONNECTOR_BINDING="${WORKFLOW_PACK_REQUIRE_CONNECTOR_BINDING:-0}"
 WORKFLOW_PACK_MCP_CALL_URL="${WORKFLOW_PACK_MCP_CALL_URL:-}"
 WORKFLOW_PACK_MCP_QUERY="${WORKFLOW_PACK_MCP_QUERY:-OpenAI}"
 WORKFLOW_PACK_REQUIRE_LIVE_CONNECTOR_AUTH="${WORKFLOW_PACK_REQUIRE_LIVE_CONNECTOR_AUTH:-0}"
-AUTH_TOKEN="${MANDOFORGE_WORKFLOW_PACK_GATE_TOKEN:-${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}}"
+AUTH_TOKEN="${MDN_AGENTS_WORKFLOW_PACK_GATE_TOKEN:-${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}}"
 
 auth_headers=()
 if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -302,7 +302,7 @@ if [[ "$REQUIRE_CONNECTOR_BINDING" == "1" && ( -z "$CONNECTOR_TEAM_ID" || -z "$C
   exit 1
 fi
 if [[ -z "$WORKFLOW_PACK_MCP_CALL_URL" ]]; then
-  gateway_base="${MANDOFORGE_MCP_GATEWAY_URL:-}"
+  gateway_base="${MDN_AGENTS_MCP_GATEWAY_URL:-}"
   if [[ -n "$gateway_base" ]]; then
     WORKFLOW_PACK_MCP_CALL_URL="${gateway_base/host.docker.internal/172.17.0.1}/v1/call"
   fi

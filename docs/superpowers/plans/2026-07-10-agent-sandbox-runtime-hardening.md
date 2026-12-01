@@ -3,7 +3,7 @@
 > **For agentic workers:** Use `superpowers:subagent-driven-development` and
 > complete each task with an implementer review and a task-scoped code review.
 
-**Goal:** Make the opt-in Agent Sandbox path a correct, governed MandoForge
+**Goal:** Make the opt-in Agent Sandbox path a correct, governed MDN Agents
 execution substrate without moving session, policy, approval, lease, event, or
 audit truth into Kubernetes.
 
@@ -23,7 +23,7 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 
 ## Global Constraints
 
-- MandoForge API/DB remains authoritative for authorization, sessions, events,
+- MDN Agents API/DB remains authoritative for authorization, sessions, events,
   tool calls, approvals, leases, assignments, artifacts, and audit.
 - Agent Sandbox is only an Environment-selected execution substrate.
 - Keep the existing four runtime gates fail closed. Do not enable Agent Sandbox
@@ -46,7 +46,7 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
    warm-pool Sandbox names work.
 2. Claim requests contain tracking metadata and a bounded lifecycle deadline;
    custom Pod metadata remains empty when the pinned controller allowlist does
-   not accept the MandoForge keys; create 409 and delete 404/410 converge
+   not accept the MDN Agents keys; create 409 and delete 404/410 converge
    idempotently.
 3. `remote_computers.metadata.runtime_identity` records schema version,
    substrate, namespace, claim/Sandbox/Pod names, and lifecycle deadline.
@@ -56,7 +56,7 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
    and later re-provisioning converge Remote Computer, lease, assignment,
    Kubernetes resource, event, and audit state.
 6. Pod exec URIs contain only
-   `/usr/local/bin/mandoforge-sandbox-runtime execute-json`; one bounded JSON
+   `/usr/local/bin/mdn-agents-sandbox-runtime execute-json`; one bounded JSON
    envelope is sent through WebSocket stdin.
 7. The launcher rejects oversized input, paths outside
    `/workspace/sessions/<uuid>`, invalid environment keys, unsupported
@@ -64,7 +64,7 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 8. The dedicated image contains the launcher and pinned CLI/toolchain profile,
    seeds a clean source snapshot once per session, shares dependency/sccache
    stores, and keeps Cargo target output in the session workspace.
-9. Agent Sandbox egress is deny-by-default plus DNS, MandoForge API TCP 8787,
+9. Agent Sandbox egress is deny-by-default plus DNS, MDN Agents API TCP 8787,
    and external TCP 443 excluding private/link-local/metadata CIDRs.
 10. Rust tests, formatting, shell syntax, manifest verifiers, Kustomize renders,
     static production preflight, and the available live-cluster drill pass.
@@ -73,14 +73,14 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 
 **Files:**
 
-- Modify: `crates/mandoforge-api/src/remote_computer_runner.rs:695-811`
-- Modify: `crates/mandoforge-api/src/remote_computer_runner.rs:1329-1407`
-- Modify: `crates/mandoforge-api/src/remote_computer_runtime.rs:1-47`
-- Modify: `crates/mandoforge-api/src/execution.rs:1200-1609`
-- Modify: `crates/mandoforge-api/src/store_environments.rs:452-487`
-- Test: `crates/mandoforge-api/src/remote_computer_runner.rs:1692`
-- Test: `crates/mandoforge-api/src/main_tests/environment_tests.rs`
-- Test: `crates/mandoforge-api/src/main_tests/remote_computer_execution_tests.rs`
+- Modify: `crates/mdn-agents-api/src/remote_computer_runner.rs:695-811`
+- Modify: `crates/mdn-agents-api/src/remote_computer_runner.rs:1329-1407`
+- Modify: `crates/mdn-agents-api/src/remote_computer_runtime.rs:1-47`
+- Modify: `crates/mdn-agents-api/src/execution.rs:1200-1609`
+- Modify: `crates/mdn-agents-api/src/store_environments.rs:452-487`
+- Test: `crates/mdn-agents-api/src/remote_computer_runner.rs:1692`
+- Test: `crates/mdn-agents-api/src/main_tests/environment_tests.rs`
+- Test: `crates/mdn-agents-api/src/main_tests/remote_computer_execution_tests.rs`
 
 - [ ] Add failing tests for generated Sandbox names, claim annotation fallback,
       controller terminal conditions, create 409, delete 404/410, TTL fields,
@@ -98,9 +98,9 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 - [ ] Persist the complete identity before lease creation and select create and
       delete API paths from identity/substrate, not mutable global mode.
 - [ ] Run:
-      `cargo test -p mandoforge-api remote_computer_runner::tests -- --nocapture`
+      `cargo test -p mdn-agents-api remote_computer_runner::tests -- --nocapture`
 - [ ] Run:
-      `cargo test -p mandoforge-api environment_tests -- --nocapture`
+      `cargo test -p mdn-agents-api environment_tests -- --nocapture`
 - [ ] Commit only Task 1 files with message
       `Harden Agent Sandbox resource identity`.
 
@@ -108,16 +108,16 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 
 **Files:**
 
-- Modify: `crates/mandoforge-api/src/remote_computer_runtime.rs`
-- Modify: `crates/mandoforge-api/src/store_remote_computers.rs:19-380`
-- Modify: `crates/mandoforge-api/src/execution.rs:996-1613`
-- Modify: `crates/mandoforge-api/src/handlers/execution_jobs.rs:500-592`
-- Modify: `crates/mandoforge-api/src/remote_computer_supervision_runtime.rs:59-192`
+- Modify: `crates/mdn-agents-api/src/remote_computer_runtime.rs`
+- Modify: `crates/mdn-agents-api/src/store_remote_computers.rs:19-380`
+- Modify: `crates/mdn-agents-api/src/execution.rs:996-1613`
+- Modify: `crates/mdn-agents-api/src/handlers/execution_jobs.rs:500-592`
+- Modify: `crates/mdn-agents-api/src/remote_computer_supervision_runtime.rs:59-192`
 - Modify as required by the existing terminal-session route:
-  `crates/mandoforge-api/src/handlers/sessions.rs`
-- Test: `crates/mandoforge-api/src/main_tests/remote_computer_lease_tests.rs`
-- Test: `crates/mandoforge-api/src/main_tests/remote_computer_lifecycle_tests.rs`
-- Test: `crates/mandoforge-api/src/main_tests/remote_computer_execution_tests.rs`
+  `crates/mdn-agents-api/src/handlers/sessions.rs`
+- Test: `crates/mdn-agents-api/src/main_tests/remote_computer_lease_tests.rs`
+- Test: `crates/mdn-agents-api/src/main_tests/remote_computer_lifecycle_tests.rs`
+- Test: `crates/mdn-agents-api/src/main_tests/remote_computer_execution_tests.rs`
 
 - [ ] Add failing tests for cancel, repeated cancel, delete failure retry,
       expired reclaim, terminal-session cleanup, global mode changes, and
@@ -134,11 +134,11 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 - [ ] Ensure lease-creation failure removes only a resource created by the
       current attempt and preserves primary plus cleanup error details.
 - [ ] Run:
-      `cargo test -p mandoforge-api remote_computer_lease_tests -- --nocapture`
+      `cargo test -p mdn-agents-api remote_computer_lease_tests -- --nocapture`
 - [ ] Run:
-      `cargo test -p mandoforge-api remote_computer_lifecycle_tests -- --nocapture`
+      `cargo test -p mdn-agents-api remote_computer_lifecycle_tests -- --nocapture`
 - [ ] Run:
-      `cargo test -p mandoforge-api remote_computer_execution_tests -- --nocapture`
+      `cargo test -p mdn-agents-api remote_computer_execution_tests -- --nocapture`
 - [ ] Commit only Task 2 files with message
       `Converge Remote Computer runtime cleanup`.
 
@@ -146,15 +146,15 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 
 **Files:**
 
-- Create: `crates/mandoforge-api/src/sandbox_runtime_protocol.rs`
-- Create: `crates/mandoforge-api/src/bin/mandoforge-sandbox-runtime.rs`
-- Modify: `crates/mandoforge-api/src/remote_computer_runner.rs:842-1110`
-- Modify: `crates/mandoforge-api/src/remote_computer_runtime.rs:9-41`
-- Modify: `crates/mandoforge-api/src/execution.rs:1783-2730`
-- Test: `crates/mandoforge-api/src/remote_computer_runner.rs`
-- Test: colocated tests in `mandoforge-sandbox-runtime.rs` or the shared
+- Create: `crates/mdn-agents-api/src/sandbox_runtime_protocol.rs`
+- Create: `crates/mdn-agents-api/src/bin/mdn-agents-sandbox-runtime.rs`
+- Modify: `crates/mdn-agents-api/src/remote_computer_runner.rs:842-1110`
+- Modify: `crates/mdn-agents-api/src/remote_computer_runtime.rs:9-41`
+- Modify: `crates/mdn-agents-api/src/execution.rs:1783-2730`
+- Test: `crates/mdn-agents-api/src/remote_computer_runner.rs`
+- Test: colocated tests in `mdn-agents-sandbox-runtime.rs` or the shared
   protocol module
-- Test: `crates/mandoforge-api/src/main_tests/remote_computer_execution_tests.rs`
+- Test: `crates/mdn-agents-api/src/main_tests/remote_computer_execution_tests.rs`
 
 - [ ] Add failing tests proving sensitive sentinel strings are absent from the
       exec URI and audit response while the WebSocket receives them on stdin.
@@ -167,13 +167,13 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
       process execution. Validate the workspace UUID path, operation, timeout,
       output/input limits, environment names, and file-write relative path.
 - [ ] Seed `/workspace/sessions/<session_id>` atomically from
-      `/opt/mandoforge-source` when absent, then reuse it for the session.
+      `/opt/mdn-agents-source` when absent, then reuse it for the session.
 - [ ] Redact the request metadata and exec output from runner responses used by
       events/audit while retaining lengths, status, and identifiers.
 - [ ] Run:
-      `cargo test -p mandoforge-api sandbox_runtime -- --nocapture`
+      `cargo test -p mdn-agents-api sandbox_runtime -- --nocapture`
 - [ ] Run:
-      `cargo test -p mandoforge-api remote_computer_execution_tests -- --nocapture`
+      `cargo test -p mdn-agents-api remote_computer_execution_tests -- --nocapture`
 - [ ] Commit only Task 3 files with message
       `Secure Agent Sandbox exec transport`.
 
@@ -193,14 +193,14 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
       the dedicated image using upstream release sources; do not reuse the API
       image or install tools at Pod startup.
 - [ ] Copy the launcher and a clean source seed into the image. Confirm target,
-      credentials, `.mandoforge`, and host `.git` state are excluded; initialize
+      credentials, `.mdn-agents`, and host `.git` state are excluded; initialize
       a fresh non-credentialed Git snapshot for agent diff inspection.
 - [ ] Keep Cargo registry/git, sccache, pnpm, and uv stores on the project cache
       PVC. Remove shared `CARGO_TARGET_DIR`; let the launcher set it under the
       session workspace and set `RUSTC_WRAPPER=sccache`.
 - [ ] Align all workspace/artifact paths to `/workspace/sessions/<session_id>`
       or disable a sidecar path that cannot be safely session-bound.
-- [ ] Add additive Agent Sandbox egress policy for cluster DNS, MandoForge API,
+- [ ] Add additive Agent Sandbox egress policy for cluster DNS, MDN Agents API,
       and external HTTPS with private/link-local/metadata exclusions. Keep the
       existing deny-by-default policy.
 - [ ] Extend the existing manifest verifier instead of creating another static
@@ -218,8 +218,8 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 
 **Files:**
 
-- Modify: `crates/mandoforge-api/src/remote_computer_readiness.rs`
-- Modify: `crates/mandoforge-api/src/main_tests.rs` readiness assertions
+- Modify: `crates/mdn-agents-api/src/remote_computer_readiness.rs`
+- Modify: `crates/mdn-agents-api/src/main_tests.rs` readiness assertions
 - Modify: `docs/agent-remote-computer-plan.md`
 - Create: `docs/runbooks/agent-sandbox-runtime-drill.md`
 - Modify: `scripts/production-launch-preflight.sh` only if its current output
@@ -240,8 +240,8 @@ Kubernetes Agent Sandbox v1beta1, Kustomize, Bash, Docker.
 
 ```bash
 cargo fmt --all -- --check
-cargo check -p mandoforge-api --bins
-cargo test -p mandoforge-api
+cargo check -p mdn-agents-api --bins
+cargo test -p mdn-agents-api
 bash -n scripts/verify-remote-computer-k8s-manifests.sh
 bash -n scripts/verify-stage2-evidence-k8s-manifests.sh
 bash -n scripts/production-launch-preflight.sh

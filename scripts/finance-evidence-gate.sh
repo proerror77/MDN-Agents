@@ -2,16 +2,16 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
-SUBJECT="${MANDOFORGE_STAGE2_GATE_SUBJECT:-finance-evidence-gate}"
-ROLES="${MANDOFORGE_STAGE2_GATE_ROLES:-admin}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-.mandoforge/finance-evidence}"
+SUBJECT="${MDN_AGENTS_STAGE2_GATE_SUBJECT:-finance-evidence-gate}"
+ROLES="${MDN_AGENTS_STAGE2_GATE_ROLES:-admin}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/finance-evidence}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 RUN_FINANCE_CONTROLLERS="${RUN_STAGE2_FINANCE_CONTROLLERS:-1}"
 RUN_FINANCE_EXPORT="${RUN_STAGE2_FINANCE_EXPORT:-1}"
 DELIVERY_OBSERVER_URL="${FINANCE_EXPORT_DELIVERY_OBSERVER_URL:-}"
 DELIVERY_OBSERVER_TOKEN="${FINANCE_EXPORT_DELIVERY_OBSERVER_TOKEN:-}"
-AUTH_TOKEN="${MANDOFORGE_STAGE2_GATE_TOKEN:-${MANDOFORGE_DEV_ADMIN_TOKEN:-}}"
-EXPECTED_FINANCE_SYSTEM_ID="${MANDOFORGE_STAGE2_FINANCE_SYSTEM_ID:-}"
+AUTH_TOKEN="${MDN_AGENTS_STAGE2_GATE_TOKEN:-${MDN_AGENTS_DEV_ADMIN_TOKEN:-}}"
+EXPECTED_FINANCE_SYSTEM_ID="${MDN_AGENTS_STAGE2_FINANCE_SYSTEM_ID:-}"
 
 auth_headers=(
 )
@@ -19,8 +19,8 @@ if [[ -n "$AUTH_TOKEN" ]]; then
   auth_headers+=(-H "authorization: Bearer $AUTH_TOKEN")
 else
   auth_headers+=(
-    -H "x-mandoforge-subject: $SUBJECT"
-    -H "x-mandoforge-roles: $ROLES"
+    -H "x-mdn-agents-subject: $SUBJECT"
+    -H "x-mdn-agents-roles: $ROLES"
   )
 fi
 
@@ -632,8 +632,8 @@ curl -fsS "$BASE_URL/healthz" >/dev/null
 fetch_json GET /api/usage/finance-summary >/dev/null
 fetch_json GET /api/usage/finance-operations/summary >/dev/null
 
-if [[ -z "$DELIVERY_OBSERVER_URL" && -n "$DELIVERY_OBSERVER_TOKEN" && -n "${MANDOFORGE_USAGE_EXPORT_WEBHOOK_URL:-}" ]]; then
-  DELIVERY_OBSERVER_URL="${MANDOFORGE_USAGE_EXPORT_WEBHOOK_URL%/finance/export}/healthz"
+if [[ -z "$DELIVERY_OBSERVER_URL" && -n "$DELIVERY_OBSERVER_TOKEN" && -n "${MDN_AGENTS_USAGE_EXPORT_WEBHOOK_URL:-}" ]]; then
+  DELIVERY_OBSERVER_URL="${MDN_AGENTS_USAGE_EXPORT_WEBHOOK_URL%/finance/export}/healthz"
   DELIVERY_OBSERVER_URL="${DELIVERY_OBSERVER_URL/host.docker.internal/172.17.0.1}"
 fi
 
