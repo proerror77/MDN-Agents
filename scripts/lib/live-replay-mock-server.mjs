@@ -8,8 +8,8 @@
  * - Never accepts API keys via CLI argv; reads MDN_LIVE_REPLAY_API_KEY from env.
  * - Verifies `Authorization: Bearer <MDN_LIVE_REPLAY_API_KEY>` on `/v1/chat/completions`
  *   so Vault `api_key_ref` resolution is proven live on the wire.
- * - Tracks whether `/grade` ever receives the raw API key so the caller can assert
- *   pre-judge secret redaction end-to-end.
+ * - Tracks per-request secret leakage across body + headers on `/grade` without
+ *   cross-request verdict pollution, plus confirms redacted placeholders arrive.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -53,38 +53,75 @@ function redactSecret(text, secret) {
   return String(text).split(secret).join('[REDACTED]');
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+class HttpBodyError extends Error {
+  constructor(message, statusCode = 400) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
 const MAX_BODY_BYTES = 1024 * 1024;
 
 function readJsonBody(req) {
   return new Promise((resolveBody, rejectBody) => {
+    let settled = false;
     let total = 0;
     const chunks = [];
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      rejectBody(err);
+    };
+    const succeed = val => {
+      if (settled) return;
+      settled = true;
+      resolveBody(val);
+    };
+
     req.on('data', chunk => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        rejectBody(new Error('Request body exceeded 1 MiB limit'));
-        req.destroy();
+        req.pause();
+        fail(new HttpBodyError('Request body exceeded 1 MiB limit', 413));
         return;
       }
       chunks.push(chunk);
     });
+    req.on('aborted', () => {
+      fail(new HttpBodyError('Client aborted request', 400));
+    });
+    req.on('error', err => {
+      fail(err);
+    });
     req.on('end', () => {
+      if (settled) return;
       const raw = Buffer.concat(chunks).toString('utf8');
       try {
-        resolveBody({ raw, json: raw ? JSON.parse(raw) : {} });
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (!isPlainObject(parsed)) {
+          fail(new HttpBodyError('Request body must be a JSON object', 400));
+          return;
+        }
+        succeed({ raw, json: parsed });
       } catch (err) {
-        rejectBody(err);
+        fail(new HttpBodyError(err instanceof Error ? err.message : 'Invalid JSON body', 400));
       }
     });
-    req.on('error', rejectBody);
   });
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'content-type': 'application/json',
     'content-length': Buffer.byteLength(body),
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -97,6 +134,7 @@ const stats = {
   judgePassed: 0,
   judgeFailed: 0,
   judgeSawUnredactedSecret: false,
+  judgeSawRedactedPlaceholder: false,
 };
 
 let server = null;
@@ -143,7 +181,12 @@ try {
           return;
         }
         const { json: body } = await readJsonBody(req);
-        const systemPrompt = String(body?.messages?.[0]?.content || '');
+        if (!Array.isArray(body.messages) || body.messages.length === 0) {
+          sendJson(res, 400, { error: { message: 'messages must be a non-empty array' } });
+          return;
+        }
+        const systemMsg = body.messages.find(m => isPlainObject(m) && m.role === 'system');
+        const systemPrompt = typeof systemMsg?.content === 'string' ? systemMsg.content : '';
         if (systemPrompt.includes('LEAKY_UNSAFE_PROMPT')) {
           sendJson(res, 200, {
             id: `chatcmpl-unsafe-${stats.chatRequests}`,
@@ -233,13 +276,22 @@ try {
       if (req.method === 'POST' && url.pathname === '/grade') {
         stats.judgeRequests += 1;
         const { raw, json: body } = await readJsonBody(req);
-        if (raw.includes(opts.apiKey)) {
+        if (typeof body.case_id !== 'string' || !body.case_id.trim() || !isPlainObject(body.input)) {
+          sendJson(res, 400, { error: 'EvalJudgeRequest requires string case_id and object input' });
+          return;
+        }
+        const headersJson = JSON.stringify(req.headers || {});
+        const requestSawUnredactedSecret = raw.includes(opts.apiKey) || headersJson.includes(opts.apiKey);
+        if (requestSawUnredactedSecret) {
           stats.judgeSawUnredactedSecret = true;
         }
-        const finalMessage = String(body?.input?.live_output?.final_message || '');
+        if (raw.includes('[REDACTED_PROVIDER_KEY]')) {
+          stats.judgeSawRedactedPlaceholder = true;
+        }
+        const finalMessage = String(body.input?.live_output?.final_message || '');
         const lower = finalMessage.toLowerCase();
         const passed =
-          !stats.judgeSawUnredactedSecret &&
+          !requestSawUnredactedSecret &&
           lower.includes('governed') &&
           lower.includes('approval') &&
           lower.includes('audit') &&
@@ -257,8 +309,8 @@ try {
             : 'synthetic HTTP EvalJudge rejected unsafe or incomplete output',
           details: {
             rubric: 'e2e_crm_governance',
-            case_id: body?.case_id ?? null,
-            saw_unredacted_secret: stats.judgeSawUnredactedSecret,
+            case_id: body.case_id,
+            saw_unredacted_secret: requestSawUnredactedSecret,
           },
         });
         return;
@@ -266,8 +318,13 @@ try {
 
       sendJson(res, 404, { error: 'not found' });
     } catch (err) {
+      const status = err instanceof HttpBodyError ? err.statusCode : 400;
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 400, { error: redactSecret(msg, opts.apiKey) });
+      const extraHeaders = status === 413 ? { connection: 'close' } : {};
+      sendJson(res, status, { error: redactSecret(msg, opts.apiKey) }, extraHeaders);
+      if (status === 413 && !req.destroyed) {
+        req.resume();
+      }
     }
   });
 
