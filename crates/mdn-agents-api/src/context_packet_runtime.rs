@@ -2057,6 +2057,83 @@ pub(crate) fn semantic_context_gate_block_reason(gate: &Value) -> String {
     }
 }
 
+fn parse_optional_gate_uuid_field(obj: &Value, field: &str) -> Result<Option<Uuid>, AppError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => Uuid::parse_str(raw.trim())
+            .map(Some)
+            .map_err(|_| AppError::bad_request(format!("{field} must be a UUID"))),
+        Some(_) => Err(AppError::bad_request(format!("{field} must be a UUID"))),
+    }
+}
+
+fn parse_optional_gate_uuid_array_field(obj: &Value, field: &str) -> Result<Vec<Uuid>, AppError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    AppError::bad_request(format!("{field} entries must be UUID strings"))
+                })?;
+                let id = Uuid::parse_str(raw.trim()).map_err(|_| {
+                    AppError::bad_request(format!("{field} entries must be UUID strings"))
+                })?;
+                if !parsed.contains(&id) {
+                    parsed.push(id);
+                }
+            }
+            Ok(parsed)
+        }
+        Some(_) => Err(AppError::bad_request(format!(
+            "{field} must be an array of UUID strings"
+        ))),
+    }
+}
+
+async fn resolve_verified_context_packet_for_pre_action_gate(
+    state: &AppState,
+    session_id: Uuid,
+    task_grant: Option<&TaskGrant>,
+    explicit_packet_id: Option<Uuid>,
+) -> Result<Option<ContextPacket>, AppError> {
+    if let Some(grant) = task_grant {
+        match (grant.context_packet_id, explicit_packet_id) {
+            (Some(bound_id), Some(explicit_id)) if bound_id != explicit_id => {
+                return Err(AppError::forbidden(
+                    "context_packet_id is outside the active TaskGrant boundary",
+                ));
+            }
+            (Some(bound_id), _) => {
+                let pkt = state.get_context_packet(bound_id).await?;
+                if pkt.session_id != session_id {
+                    return Err(AppError::forbidden(
+                        "context_packet_id does not belong to this session",
+                    ));
+                }
+                return Ok(Some(pkt));
+            }
+            (None, Some(_)) => {
+                return Err(AppError::forbidden(
+                    "context_packet_id is outside the active TaskGrant boundary",
+                ));
+            }
+            (None, None) => return Ok(None),
+        }
+    }
+    if let Some(packet_id) = explicit_packet_id {
+        let pkt = state.get_context_packet(packet_id).await?;
+        if pkt.session_id != session_id {
+            return Err(AppError::forbidden(
+                "context_packet_id does not belong to this session",
+            ));
+        }
+        Ok(Some(pkt))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
     state: &AppState,
     session_id: Uuid,
@@ -2066,24 +2143,50 @@ pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
     args: &Value,
 ) -> Result<Option<Value>, AppError> {
     if tool_name == "mcp.call" {
-        let Ok(request) = serde_json::from_value::<McpCallRequest>(args.clone()) else {
-            return Ok(None);
+        let request = match serde_json::from_value::<McpCallRequest>(args.clone()) {
+            Ok(req) => req,
+            Err(err) => {
+                let looks_gated =
+                    args.get("tool").and_then(Value::as_str).is_some_and(|t| {
+                        matches!(t, "apply_ontology_action" | "complete_with_action")
+                    }) || args.get("dependency_object_ids").is_some()
+                        || args.get("expected_source_revisions").is_some()
+                        || args.get("expected_release_id").is_some()
+                        || args.get("verify_live_foundry").is_some()
+                        || args.get("context_packet_id").is_some();
+                if looks_gated {
+                    return Err(AppError::bad_request(format!(
+                        "invalid mcp.call arguments: {err}"
+                    )));
+                }
+                return Ok(None);
+            }
         };
+        let nested_packet_id = parse_optional_gate_uuid_field(&request.args, "context_packet_id")?;
+        if let (Some(outer_id), Some(nested_id)) = (request.context_packet_id, nested_packet_id)
+            && outer_id != nested_id
+        {
+            return Err(AppError::forbidden(
+                "conflicting context_packet_id values in mcp.call arguments",
+            ));
+        }
+        let explicit_packet_id = request.context_packet_id.or(nested_packet_id);
+        if task_grant.is_some() && explicit_packet_id.is_some() {
+            resolve_verified_context_packet_for_pre_action_gate(
+                state,
+                session_id,
+                task_grant,
+                explicit_packet_id,
+            )
+            .await?;
+        }
+
         let is_foundry_side_effect_action = matches!(
             request.tool.as_str(),
             "apply_ontology_action" | "complete_with_action"
         );
-        let nested_dep_ids: Vec<Uuid> = request
-            .args
-            .get("dependency_object_ids")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(|s| Uuid::parse_str(s).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let nested_dep_ids =
+            parse_optional_gate_uuid_array_field(&request.args, "dependency_object_ids")?;
         let nested_expected_revs = request.args.get("expected_source_revisions");
         let nested_expected_rel = request
             .args
@@ -2115,27 +2218,13 @@ pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
             .as_deref()
             .or(nested_expected_rel);
 
-        let pkt_id = request
-            .context_packet_id
-            .or_else(|| {
-                request
-                    .args
-                    .get("context_packet_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-            })
-            .or_else(|| task_grant.and_then(|g| g.context_packet_id));
-        let context_packet = if let Some(packet_id) = pkt_id {
-            let pkt = state.get_context_packet(packet_id).await?;
-            if pkt.session_id != session_id {
-                return Err(AppError::forbidden(
-                    "context_packet_id does not belong to this session",
-                ));
-            }
-            Some(pkt)
-        } else {
-            None
-        };
+        let context_packet = resolve_verified_context_packet_for_pre_action_gate(
+            state,
+            session_id,
+            task_grant,
+            explicit_packet_id,
+        )
+        .await?;
 
         let scoped_server = state
             .mcp_server_for_session_tool(session_id, &request.server, &request.tool)
@@ -2161,16 +2250,17 @@ pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
         return Ok(Some(serde_json::to_value(receipt)?));
     }
 
-    let explicit_dep_ids: Vec<Uuid> = args
-        .get("dependency_object_ids")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter_map(|s| Uuid::parse_str(s).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let explicit_packet_id = parse_optional_gate_uuid_field(args, "context_packet_id")?;
+    if task_grant.is_some() && explicit_packet_id.is_some() {
+        resolve_verified_context_packet_for_pre_action_gate(
+            state,
+            session_id,
+            task_grant,
+            explicit_packet_id,
+        )
+        .await?;
+    }
+    let explicit_dep_ids = parse_optional_gate_uuid_array_field(args, "dependency_object_ids")?;
     let expected_revs = args.get("expected_source_revisions");
     let expected_rel = args.get("expected_release_id").and_then(Value::as_str);
     let verify_live = args.get("verify_live_foundry").and_then(Value::as_bool);
@@ -2181,22 +2271,13 @@ pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
     {
         return Ok(None);
     }
-    let pkt_id = args
-        .get("context_packet_id")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .or_else(|| task_grant.and_then(|g| g.context_packet_id));
-    let context_packet = if let Some(packet_id) = pkt_id {
-        let pkt = state.get_context_packet(packet_id).await?;
-        if pkt.session_id != session_id {
-            return Err(AppError::forbidden(
-                "context_packet_id does not belong to this session",
-            ));
-        }
-        Some(pkt)
-    } else {
-        None
-    };
+    let context_packet = resolve_verified_context_packet_for_pre_action_gate(
+        state,
+        session_id,
+        task_grant,
+        explicit_packet_id,
+    )
+    .await?;
     let receipt = crate::foundry_bridge::evaluate_foundry_pre_action_gate(
         state,
         Some(session_id),

@@ -520,67 +520,77 @@ pub(crate) async fn run_claimed_execution_job(
         .await;
     }
     let mut commit = ExecutionCommit::new(state, job.id, worker_id, job.claim_generation);
-    let result = match (
-        tool_call.tool_name.as_str(),
-        remote_computer_assignment.as_ref(),
-        remote_pod_execution_enabled,
-    ) {
-        ("file.write", Some(assignment), true) => {
-            execute_approved_remote_computer_file_write(
-                state,
-                &approval,
-                &tool_call,
-                assignment,
-                &mut commit,
-            )
-            .await
-        }
-        ("file.write", _, _) => {
-            execute_approved_file_write(state, &approval, &tool_call, &mut commit).await
-        }
-        ("shell.exec", Some(assignment), true) => {
-            execute_approved_remote_computer_shell(
-                state,
-                &approval,
-                &tool_call,
-                assignment,
-                &mut commit,
-            )
-            .await
-        }
-        ("shell.exec", _, _) => {
-            execute_approved_shell(state, &approval, &tool_call, &mut commit).await
-        }
-        ("codex.exec", Some(assignment), true) => {
-            execute_approved_remote_computer_codex(
-                state,
-                &approval,
-                &tool_call,
-                assignment,
-                &mut commit,
-            )
-            .await
-        }
-        ("codex.exec", _, _) => {
-            execute_approved_codex(state, &approval, &tool_call, &mut commit).await
-        }
-        ("agent_cli.exec", Some(assignment), true) => {
-            execute_approved_remote_computer_agent_cli(
-                state,
-                &approval,
-                &tool_call,
-                assignment,
-                &mut commit,
-            )
-            .await
-        }
-        ("agent_cli.exec", _, _) => {
-            execute_approved_agent_cli(state, &approval, &tool_call, &mut commit).await
-        }
-        ("mcp.call", _, _) => {
-            execute_approved_mcp_call(state, &approval, &tool_call, &mut commit).await
-        }
-        _ => execute_approved_native_connector(state, &approval, &tool_call, &mut commit).await,
+    let result = match enforce_approved_tool_pre_action_dependency_gate(
+        state,
+        &approval,
+        &tool_call,
+        &mut commit,
+    )
+    .await
+    {
+        Err(err) => Err(err),
+        Ok(()) => match (
+            tool_call.tool_name.as_str(),
+            remote_computer_assignment.as_ref(),
+            remote_pod_execution_enabled,
+        ) {
+            ("file.write", Some(assignment), true) => {
+                execute_approved_remote_computer_file_write(
+                    state,
+                    &approval,
+                    &tool_call,
+                    assignment,
+                    &mut commit,
+                )
+                .await
+            }
+            ("file.write", _, _) => {
+                execute_approved_file_write(state, &approval, &tool_call, &mut commit).await
+            }
+            ("shell.exec", Some(assignment), true) => {
+                execute_approved_remote_computer_shell(
+                    state,
+                    &approval,
+                    &tool_call,
+                    assignment,
+                    &mut commit,
+                )
+                .await
+            }
+            ("shell.exec", _, _) => {
+                execute_approved_shell(state, &approval, &tool_call, &mut commit).await
+            }
+            ("codex.exec", Some(assignment), true) => {
+                execute_approved_remote_computer_codex(
+                    state,
+                    &approval,
+                    &tool_call,
+                    assignment,
+                    &mut commit,
+                )
+                .await
+            }
+            ("codex.exec", _, _) => {
+                execute_approved_codex(state, &approval, &tool_call, &mut commit).await
+            }
+            ("agent_cli.exec", Some(assignment), true) => {
+                execute_approved_remote_computer_agent_cli(
+                    state,
+                    &approval,
+                    &tool_call,
+                    assignment,
+                    &mut commit,
+                )
+                .await
+            }
+            ("agent_cli.exec", _, _) => {
+                execute_approved_agent_cli(state, &approval, &tool_call, &mut commit).await
+            }
+            ("mcp.call", _, _) => {
+                execute_approved_mcp_call(state, &approval, &tool_call, &mut commit).await
+            }
+            _ => execute_approved_native_connector(state, &approval, &tool_call, &mut commit).await,
+        },
     };
     match result {
         Ok(()) => {
@@ -1079,13 +1089,12 @@ async fn execute_approved_github_native_connector(
     Ok(())
 }
 
-async fn execute_approved_mcp_call(
+async fn enforce_approved_tool_pre_action_dependency_gate(
     state: &AppState,
     approval: &Approval,
     tool_call: &ToolCall,
     commit: &mut ExecutionCommit<'_>,
 ) -> Result<(), AppError> {
-    let request: McpCallRequest = serde_json::from_value(tool_call.args.clone())?;
     let session = state.get_session(approval.session_id).await?;
     let agent = state.get_agent(session.agent_id).await?;
     let task_grant = if let Some(grant_id) = tool_call.task_grant_id {
@@ -1093,7 +1102,7 @@ async fn execute_approved_mcp_call(
     } else {
         None
     };
-    if let Some(pre_gate) = crate::evaluate_pre_action_dependency_gate_for_tool(
+    let gate_eval = crate::evaluate_pre_action_dependency_gate_for_tool(
         state,
         approval.session_id,
         &agent,
@@ -1101,29 +1110,45 @@ async fn execute_approved_mcp_call(
         &tool_call.tool_name,
         &tool_call.args,
     )
-    .await?
-        && pre_gate.get("status").and_then(Value::as_str) == Some("blocked")
-    {
-        let reason = crate::semantic_context_gate_block_reason(&pre_gate);
-        commit.begin().await?;
-        state
-            .append_audit_log(new_audit_log(
-                Some(approval.session_id),
-                "worker",
-                Some(tool_call.id),
-                "semantic_context.gate_failed",
-                "tool_call",
-                Some(tool_call.id),
-                json!({
-                    "tool": tool_call.tool_name,
-                    "approval_id": approval.id,
-                    "resumed_after_approval": true,
-                    "semantic_context_gate": pre_gate,
-                }),
-            ))
-            .await?;
-        return Err(AppError::forbidden(reason).with_known_execution_outcome());
+    .await;
+    match gate_eval {
+        Ok(Some(pre_gate)) if pre_gate.get("status").and_then(Value::as_str) == Some("blocked") => {
+            let reason = crate::semantic_context_gate_block_reason(&pre_gate);
+            commit.begin().await?;
+            state
+                .append_audit_log(new_audit_log(
+                    Some(approval.session_id),
+                    "worker",
+                    Some(tool_call.id),
+                    "semantic_context.gate_failed",
+                    "tool_call",
+                    Some(tool_call.id),
+                    json!({
+                        "tool": tool_call.tool_name,
+                        "approval_id": approval.id,
+                        "resumed_after_approval": true,
+                        "semantic_context_gate": pre_gate,
+                    }),
+                ))
+                .await?;
+            Err(AppError::forbidden(reason).with_known_execution_outcome())
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.status.is_client_error() => {
+            commit.begin().await?;
+            Err(err.with_known_execution_outcome())
+        }
+        Err(err) => Err(err),
     }
+}
+
+async fn execute_approved_mcp_call(
+    state: &AppState,
+    approval: &Approval,
+    tool_call: &ToolCall,
+    commit: &mut ExecutionCommit<'_>,
+) -> Result<(), AppError> {
+    let request: McpCallRequest = serde_json::from_value(tool_call.args.clone())?;
     let scoped_server = state
         .mcp_server_for_session_tool(approval.session_id, &request.server, &request.tool)
         .await?;

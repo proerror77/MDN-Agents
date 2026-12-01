@@ -2418,6 +2418,13 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
         let stored_rev = provenance_source_revision(&obj.provenance);
         let stored_rel = provenance_release_id(&obj.provenance);
         let pkt_snapshot = packet_objects_by_id.get(obj_id).copied();
+        if context_packet.is_some()
+            && seed_ids.contains(obj_id)
+            && pkt_snapshot.is_none()
+            && !reasons.contains(&"outside_context_packet")
+        {
+            reasons.push("outside_context_packet");
+        }
         let pkt_rev = pkt_snapshot.and_then(|p| provenance_source_revision(&p.provenance));
         let pkt_rel = pkt_snapshot.and_then(|p| provenance_release_id(&p.provenance));
 
@@ -2509,39 +2516,163 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                 .get("foundry_object_id")
                 .and_then(Value::as_str);
 
-            let mut candidate_server: Option<McpServerRecord> = None;
-            if let Some(srv) = mcp_server
-                && validate_governed_foundry_server(srv, FOUNDRY_TOOL_QUERY_ONTOLOGY)
-                    .is_ok_and(|cfg| cfg.pinned_organization_id.is_none())
-            {
-                candidate_server = Some(srv.clone());
-            }
-            if candidate_server.is_none()
-                && let Some(src_srv_str) =
-                    obj.provenance.get("mcp_server_id").and_then(Value::as_str)
-                && let Ok(src_srv_id) = Uuid::parse_str(src_srv_str)
-                && let Ok(src_srv) = state.get_mcp_server_by_id(src_srv_id).await
-                && validate_governed_foundry_server(&src_srv, FOUNDRY_TOOL_QUERY_ONTOLOGY)
-                    .is_ok_and(|cfg| cfg.pinned_organization_id.is_none())
-            {
-                let rbac_ok = if let Some(principal) = principal_for_rbac {
-                    crate::scope_visible_to_principal(
-                        state,
-                        principal,
-                        crate::ResourceScope::TeamProject {
-                            team_id: Some(src_srv.team_id),
-                            project_id: None,
-                        },
+            let owning_source = match obj.source_id {
+                Some(sid) => state.get_semantic_source(sid).await.ok(),
+                None => None,
+            };
+            let owner_scope = match owning_source.as_ref() {
+                Some(src) => semantic_source_owner_scope(state, src).await.ok(),
+                None => None,
+            };
+
+            let parse_opt_server_id = |val: Option<&Value>| -> Result<Option<Uuid>, &'static str> {
+                match val {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) if !s.trim().is_empty() => Uuid::parse_str(s.trim())
+                        .map(Some)
+                        .map_err(|_| "source_server_mismatch"),
+                    Some(Value::String(_)) => Ok(None),
+                    Some(_) => Err("source_server_mismatch"),
+                }
+            };
+            let obj_srv_id_res = parse_opt_server_id(obj.provenance.get("mcp_server_id"));
+            let src_srv_id_res = owning_source
+                .as_ref()
+                .map(|src| {
+                    parse_opt_server_id(
+                        src.metadata
+                            .get("mcp_server_id")
+                            .or_else(|| src.provenance.get("mcp_server_id")),
                     )
-                    .await
-                    .unwrap_or(false)
-                } else if let Some(ag) = agent {
-                    ag.team_id.is_none_or(|tid| tid == src_srv.team_id)
-                } else {
-                    true
+                })
+                .transpose()
+                .map(Option::flatten);
+
+            let recorded_ontology = obj
+                .provenance
+                .get("pinned_ontology")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    owning_source
+                        .as_ref()
+                        .and_then(|src| src.provenance.get("pinned_ontology"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+
+            let recorded_server_id: Result<Option<Uuid>, &'static str> =
+                match (obj_srv_id_res, src_srv_id_res) {
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                    (Ok(Some(obj_srv)), Ok(Some(src_srv))) if obj_srv != src_srv => {
+                        Err("source_server_mismatch")
+                    }
+                    (Ok(Some(obj_srv)), _) => Ok(Some(obj_srv)),
+                    (Ok(None), Ok(src_srv)) => Ok(src_srv),
                 };
-                if rbac_ok {
-                    candidate_server = Some(src_srv);
+
+            let mut candidate_server: Option<McpServerRecord> = None;
+            let mut server_resolution_err: Option<&'static str> = None;
+
+            let raw_server_candidate: Option<McpServerRecord> = match recorded_server_id {
+                Err(code) => {
+                    server_resolution_err = Some(code);
+                    None
+                }
+                Ok(Some(src_srv_id)) => {
+                    if let Some(action_srv) = mcp_server
+                        && action_srv.id == src_srv_id
+                    {
+                        Some(action_srv.clone())
+                    } else {
+                        match state.get_mcp_server_by_id(src_srv_id).await {
+                            Ok(srv) => Some(srv),
+                            Err(_) => {
+                                server_resolution_err =
+                                    Some("live_foundry_verification_unavailable");
+                                None
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // Legacy provenance without mcp_server_id: only reuse action server when
+                    // recorded pinned_ontology is present and matches the action server.
+                    if recorded_ontology.is_some() {
+                        mcp_server.cloned()
+                    } else {
+                        server_resolution_err = Some("source_server_mismatch");
+                        None
+                    }
+                }
+            };
+
+            if let Some(srv) = raw_server_candidate {
+                if let Some(scope) = owner_scope
+                    && let Some(expected_team) = scope.team_id
+                    && expected_team != srv.team_id
+                {
+                    server_resolution_err = Some("source_server_mismatch");
+                } else {
+                    let rbac_res = if let Some(principal) = principal_for_rbac {
+                        let visible = crate::scope_visible_to_principal(
+                            state,
+                            principal,
+                            crate::ResourceScope::TeamProject {
+                                team_id: Some(srv.team_id),
+                                project_id: owner_scope.and_then(|s| s.project_id),
+                            },
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if visible {
+                            Ok(())
+                        } else {
+                            Err("live_foundry_verification_unavailable")
+                        }
+                    } else if let Some(ag) = agent {
+                        if ag.team_id.is_some_and(|tid| tid != srv.team_id)
+                            || owner_scope
+                                .and_then(|s| s.project_id)
+                                .is_some_and(|sp| ag.project_id.is_some_and(|ap| ap != sp))
+                        {
+                            Err("source_server_mismatch")
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        Ok(())
+                    };
+
+                    match rbac_res {
+                        Err(code) => {
+                            server_resolution_err = Some(code);
+                        }
+                        Ok(()) => {
+                            match validate_governed_foundry_server(
+                                &srv,
+                                FOUNDRY_TOOL_QUERY_ONTOLOGY,
+                            ) {
+                                Ok(cfg) if cfg.pinned_organization_id.is_none() => {
+                                    if let Some(ref rec_ont) = recorded_ontology
+                                        && cfg.pinned_ontology.as_deref() != Some(rec_ont.as_str())
+                                    {
+                                        server_resolution_err = Some("source_server_mismatch");
+                                    } else {
+                                        candidate_server = Some(srv);
+                                    }
+                                }
+                                _ => {
+                                    server_resolution_err =
+                                        Some("live_foundry_verification_unavailable");
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2606,19 +2737,14 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                         }
                     }
                 }
-            } else if verify_live_foundry == Some(true) {
+            } else {
+                if let Some(code) = server_resolution_err
+                    && !reasons.contains(&code)
+                {
+                    reasons.push(code);
+                }
                 if !reasons.contains(&"live_foundry_verification_unavailable") {
                     reasons.push("live_foundry_verification_unavailable");
-                }
-            } else if let Some(ref top_rel) = expected_release_id
-                && stored_rel.as_deref() != Some(top_rel.as_str())
-            {
-                expected_rel_for_report = Some(top_rel.clone());
-                if !reasons.contains(&"source_revision_drift") {
-                    reasons.push("source_revision_drift");
-                }
-                if !reasons.contains(&"release_id_drift") {
-                    reasons.push("release_id_drift");
                 }
             }
         } else if verify_live_foundry == Some(true)
@@ -4885,6 +5011,8 @@ pub(crate) async fn continue_fde_proposal(
             .result
             .get("ontologyRelease")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         live_catalog_resource_count = cat_resp
             .result
@@ -4919,16 +5047,27 @@ pub(crate) async fn continue_fde_proposal(
             .result
             .get("ontologyRelease")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string);
     }
 
-    if let (Some(exp_rel), Some(live_rel)) = (&expected_release, &live_foundry_release)
-        && exp_rel != live_rel
-    {
-        return Err(AppError::conflict(format!(
-            "Foundry ontologyRelease drifted from '{}' to '{}' before FDE continuation completed",
-            exp_rel, live_rel
-        )));
+    if let Some(ref exp_rel) = expected_release {
+        match live_foundry_release.as_deref() {
+            Some(live_rel) if live_rel == exp_rel.as_str() => {}
+            Some(live_rel) => {
+                return Err(AppError::conflict(format!(
+                    "Foundry ontologyRelease drifted from '{}' to '{}' before FDE continuation completed",
+                    exp_rel, live_rel
+                )));
+            }
+            None => {
+                return Err(AppError::conflict(format!(
+                    "Foundry readback omitted ontologyRelease; cannot verify expected release '{}' before FDE continuation completed",
+                    exp_rel
+                )));
+            }
+        }
     }
 
     // Re-verify staged unified CandidateBundle external_artifacts digests if a bundle was staged.

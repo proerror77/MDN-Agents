@@ -71,6 +71,7 @@ pub(crate) fn stateful_business_replay_suite_cases(
             "ord-terms-01",
             json!({
                 "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
                 "expected_final_order_status": "blocked_terms_changed",
                 "expected_external_submit_calls": 0,
                 "expected_writeback_committed": false,
@@ -84,6 +85,7 @@ pub(crate) fn stateful_business_replay_suite_cases(
             "ord-restart-02",
             json!({
                 "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
                 "expected_final_order_status": "completed",
                 "expected_external_submit_calls": 1,
                 "expected_external_readback_calls": 1,
@@ -105,6 +107,7 @@ pub(crate) fn stateful_business_replay_suite_cases(
             "ord-callbacks-03",
             json!({
                 "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
                 "expected_final_order_status": "completed",
                 "expected_external_submit_calls": 1,
                 "expected_writeback_committed": true,
@@ -124,6 +127,7 @@ pub(crate) fn stateful_business_replay_suite_cases(
             "ord-cancel-04",
             json!({
                 "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
                 "expected_final_order_status": "cancelled",
                 "expected_external_submit_calls": 0,
                 "expected_writeback_committed": false,
@@ -137,6 +141,7 @@ pub(crate) fn stateful_business_replay_suite_cases(
             "ord-revoked-05",
             json!({
                 "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
                 "expected_final_order_status": "denied_authorization_revoked",
                 "expected_external_submit_calls": 0,
                 "expected_writeback_committed": false,
@@ -150,6 +155,7 @@ pub(crate) fn stateful_business_replay_suite_cases(
             "ord-upgrade-06",
             json!({
                 "required_tools": ["mcp.call"],
+                "require_live_tool_calls": true,
                 "expected_final_order_status": "completed",
                 "expected_external_submit_calls": 1,
                 "expected_writeback_committed": true,

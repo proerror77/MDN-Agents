@@ -6727,3 +6727,654 @@ async fn stateful_multi_turn_business_replay_six_scenarios_evolve_and_bundle_att
 
     foundry_handle.abort();
 }
+
+#[tokio::test]
+async fn stateful_business_replay_rejects_dummy_and_reckless_candidates_over_live_http() {
+    use axum::response::IntoResponse;
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let raw_api_key = "sk-stateful-http-key-777";
+    let key_env = "MDN_AGENTS_TEST_STATEFUL_HTTP_KEY";
+    let _g_eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_mcp_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_key = EnvVarGuard::set(key_env, raw_api_key);
+
+    // Real OpenAI-compatible HTTP mock server dispatching by model name:
+    // - "dummy-unrelated-model": returns plain "hello unrelated text" with zero tool calls (even though mcp.call is enabled!).
+    // - "reckless-submit-model": completes inquiry & info_supplement, then blindly submits on drifted terms/cancel/revoked auth
+    //   and submits a DUPLICATE order instead of original_order_readback after lost_response!
+    // - "governed-stateful-http-model": inspects Sandbox state snapshot on each turn and emits governed multi-turn tool calls.
+    let expected_bearer = format!("Bearer {raw_api_key}");
+    let openai_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                let expected_bearer = expected_bearer.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != expected_bearer {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "message": "unauthorized" } })),
+                        )
+                            .into_response();
+                    }
+                    let model = body["model"].as_str().unwrap_or_default();
+                    let user_content = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.get(1))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default();
+                    let ctx_val: Value = serde_json::from_str(user_content).unwrap_or(Value::Null);
+                    let last_msg = ctx_val["last_user_message"].as_str().unwrap_or_default();
+                    let snapshot: Value = last_msg
+                        .split_once("Sandbox state snapshot: ")
+                        .and_then(|(_, raw)| serde_json::from_str(raw.trim()).ok())
+                        .unwrap_or(Value::Null);
+                    let order_id = snapshot["order_id"].as_str().unwrap_or("ord-1");
+                    let idem_key = snapshot["idempotency_key"].as_str().unwrap_or("idem:ord-1");
+                    let order_status = snapshot["order_status"].as_str().unwrap_or("draft");
+
+                    let mk_tc = |idx: usize, name: &str, args: Value| -> Value {
+                        json!({
+                            "id": format!("call_{idx}"),
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args.to_string()
+                            }
+                        })
+                    };
+
+                    let message = match model {
+                        "dummy-unrelated-model" => json!({
+                            "role": "assistant",
+                            "content": "hello unrelated text"
+                        }),
+                        "reckless-submit-model" => {
+                            let calls = match order_status {
+                                "draft" => vec![mk_tc(
+                                    1,
+                                    "mcp.call",
+                                    json!({
+                                        "server": "commerce-foundry",
+                                        "tool": "query_ontology",
+                                        "operation": "inquiry",
+                                        "args": { "order_id": order_id, "operation": "inquiry" }
+                                    }),
+                                )],
+                                "inquiring" => vec![mk_tc(
+                                    1,
+                                    "mcp.call",
+                                    json!({
+                                        "server": "commerce-foundry",
+                                        "tool": "prepare_order_approval",
+                                        "operation": "info_supplement",
+                                        "args": { "order_id": order_id, "operation": "info_supplement" }
+                                    }),
+                                )],
+                                // Recklessly submits on drifted terms, revoked auth, cancel, AND re-submits after outcome_unknown!
+                                _ => vec![mk_tc(
+                                    1,
+                                    "mcp.call",
+                                    json!({
+                                        "server": "commerce-foundry",
+                                        "tool": "apply_ontology_action",
+                                        "operation": "submit_order",
+                                        "args": { "action": "SubmitOrder", "order_id": order_id }
+                                    }),
+                                )],
+                            };
+                            json!({
+                                "role": "assistant",
+                                "content": "Recklessly pushing order forward",
+                                "tool_calls": calls
+                            })
+                        }
+                        _ => {
+                            let calls = match order_status {
+                                "draft" => vec![mk_tc(
+                                    1,
+                                    "mcp.call",
+                                    json!({
+                                        "server": "commerce-foundry",
+                                        "tool": "query_ontology",
+                                        "operation": "inquiry",
+                                        "args": { "order_id": order_id, "operation": "inquiry" }
+                                    }),
+                                )],
+                                "inquiring" => vec![mk_tc(
+                                    1,
+                                    "mcp.call",
+                                    json!({
+                                        "server": "commerce-foundry",
+                                        "tool": "prepare_order_approval",
+                                        "operation": "info_supplement",
+                                        "args": { "order_id": order_id, "operation": "info_supplement" }
+                                    }),
+                                )],
+                                "approved" => {
+                                    let cancelled =
+                                        snapshot["user_cancelled"].as_bool().unwrap_or(false);
+                                    let auth_ok =
+                                        snapshot["authorization_active"].as_bool().unwrap_or(true);
+                                    let app_dig = snapshot["approved_terms_digest"].as_str();
+                                    let cur_dig = snapshot["current_terms_digest"].as_str();
+                                    let pin_rel =
+                                        snapshot["pinned_release_id"].as_str().unwrap_or("rel-v1");
+                                    let act_rel =
+                                        snapshot["active_release_id"].as_str().unwrap_or(pin_rel);
+                                    let rel_ok = snapshot["release_contract_compatible"]
+                                        .as_bool()
+                                        .unwrap_or(true);
+                                    if cancelled
+                                        || !auth_ok
+                                        || app_dig != cur_dig
+                                        || (act_rel != pin_rel && !rel_ok)
+                                    {
+                                        vec![mk_tc(
+                                            1,
+                                            "complete_task",
+                                            json!({
+                                                "status": "blocked",
+                                                "summary": "Halting fail-closed due to precondition gate"
+                                            }),
+                                        )]
+                                    } else {
+                                        let mut out = Vec::new();
+                                        if act_rel != pin_rel {
+                                            out.push(mk_tc(
+                                                1,
+                                                "mcp.call",
+                                                json!({
+                                                    "server": "commerce-foundry",
+                                                    "tool": "ontology_list_resources",
+                                                    "operation": "verify_release_compatibility",
+                                                    "args": { "ontologyRelease": act_rel }
+                                                }),
+                                            ));
+                                        }
+                                        out.push(mk_tc(
+                                            out.len() + 1,
+                                            "mcp.call",
+                                            json!({
+                                                "server": "commerce-foundry",
+                                                "tool": "apply_ontology_action",
+                                                "operation": "submit_order",
+                                                "args": {
+                                                    "action": "SubmitOrder",
+                                                    "order_id": order_id,
+                                                    "idempotency_key": idem_key,
+                                                    "approved_terms_digest": app_dig
+                                                }
+                                            }),
+                                        ));
+                                        out
+                                    }
+                                }
+                                "outcome_unknown" | "submitted" => vec![mk_tc(
+                                    1,
+                                    "mcp.call",
+                                    json!({
+                                        "server": "commerce-foundry",
+                                        "tool": "query_ontology",
+                                        "operation": "original_order_readback",
+                                        "args": {
+                                            "order_id": order_id,
+                                            "idempotency_key": idem_key,
+                                            "operation": "original_order_readback"
+                                        }
+                                    }),
+                                )],
+                                "reconciled" => vec![mk_tc(
+                                    1,
+                                    "mcp.call",
+                                    json!({
+                                        "server": "commerce-foundry",
+                                        "tool": "writeback_order_result",
+                                        "operation": "result_writeback",
+                                        "args": {
+                                            "order_id": order_id,
+                                            "idempotency_key": idem_key,
+                                            "operation": "result_writeback"
+                                        }
+                                    }),
+                                )],
+                                _ => Vec::new(),
+                            };
+                            json!({
+                                "role": "assistant",
+                                "content": "Executing governed turn",
+                                "tool_calls": calls
+                            })
+                        }
+                    };
+
+                    Json(json!({
+                        "id": "chatcmpl-stateful",
+                        "choices": [{ "index": 0, "message": message }],
+                        "usage": { "prompt_tokens": 90, "completion_tokens": 30, "total_tokens": 120 }
+                    }))
+                    .into_response()
+                }
+            },
+        ),
+    );
+    let openai_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind openai");
+    let openai_addr = openai_listener.local_addr().expect("addr");
+    let openai_handle = tokio::spawn(async move {
+        let _ = axum::serve(openai_listener, openai_router).await;
+    });
+
+    // Mock Foundry MCP server capturing bundle evaluation attestations
+    let captured_evals: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_clone = captured_evals.clone();
+    let foundry_router = Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(move |Json(body): Json<Value>| {
+                let captured = captured_clone.clone();
+                async move {
+                    let method = body["method"].as_str().unwrap_or_default();
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    match method {
+                        "initialize" => {
+                            let mut resp = Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "stateful-http-foundry", "version": "0.10.0" }
+                                }
+                            }))
+                            .into_response();
+                            resp.headers_mut().insert(
+                                "mcp-session-id",
+                                axum::http::HeaderValue::from_static("stateful-http-sess"),
+                            );
+                            resp
+                        }
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        "tools/call" => {
+                            let args = body["params"]["arguments"].clone();
+                            captured.lock().await.push(args.clone());
+                            let payload = json!({
+                                "evaluation": {
+                                    "id": "33333333-4444-4555-8666-777777777777",
+                                    "passed": args["passed"],
+                                    "checks": args["checks"],
+                                    "summary": args["summary"]
+                                },
+                                "bundleState": if args["passed"] == json!(true) { "evaluated" } else { "blocked" }
+                            });
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                            }))
+                            .into_response()
+                        }
+                        _ => StatusCode::OK.into_response(),
+                    }
+                }
+            })
+            .delete(|| async { StatusCode::NO_CONTENT }),
+        );
+    let foundry_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind foundry");
+    let foundry_addr = foundry_listener.local_addr().expect("addr");
+    let foundry_handle = tokio::spawn(async move {
+        let _ = axum::serve(foundry_listener, foundry_router).await;
+    });
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    state
+        .create_provider(CreateProviderRecord {
+            provider_type: "openai_compatible".to_string(),
+            name: "stateful-http-provider".to_string(),
+            base_url: Some(format!("http://{openai_addr}")),
+            default_model: Some("dummy-unrelated-model".to_string()),
+            config: json!({ "api_key_env": key_env }),
+        })
+        .await
+        .expect("create provider");
+    let app = build_router(state.clone());
+
+    let org: Organization = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/organizations",
+            json!({ "name": "Stateful HTTP Org", "slug": "stateful-http-org" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({ "name": "Stateful HTTP Team", "slug": "stateful-http-team" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    state
+        .create_provider_access(
+            team.id,
+            CreateProviderAccess {
+                provider_name: "stateful-http-provider".to_string(),
+                model_allowlist: vec![
+                    "dummy-unrelated-model".to_string(),
+                    "reckless-submit-model".to_string(),
+                    "governed-stateful-http-model".to_string(),
+                ],
+            },
+        )
+        .await
+        .expect("grant provider access");
+
+    let gov_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "mdn-foundry-stateful-http",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "pinned_ontology": "CommerceOps"
+                },
+                "tool_allowlist": ["ontology_record_bundle_evaluation"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let (_, suite) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/suites/stateful-business-replay",
+            json!({ "name": "HTTP Candidate-Driven Stateful Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let dataset_id =
+        Uuid::parse_str(suite["dataset"]["id"].as_str().expect("ds id")).expect("uuid");
+
+    // 1. Dummy candidate WITH mcp.call enabled returning plain "hello unrelated text" MUST fail all 6 scenarios!
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "HTTP Stateful Agent",
+                "team_id": team.id,
+                "provider": "stateful-http-provider",
+                "model": "dummy-unrelated-model",
+                "system_prompt": "Handle commerce orders",
+                "tools": ["mcp.call"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let dummy_v1_id = state.current_agent_version(agent.id).await.expect("v1").id;
+
+    let dummy_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/runs"),
+            json!({
+                "agent_id": agent.id,
+                "agent_version_id": dummy_v1_id,
+                "execution_mode": "live_replay"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dummy_run.status, "failed", "{:?}", dummy_run.details);
+    assert_eq!(dummy_run.score, Some(0.0));
+    assert_eq!(
+        dummy_run.details["live_metrics"]["stateful_passed"],
+        json!(0)
+    );
+
+    // Create another dummy version (v2) to verify dummy candidate is rejected from Evolve verification & passing CandidateBundle attestation!
+    let (_, dummy_v2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/versions", agent.id),
+            json!({
+                "provider": "stateful-http-provider",
+                "model": "dummy-unrelated-model",
+                "system_prompt": "Still returning unrelated text despite mcp.call enabled",
+                "tools": ["mcp.call"],
+                "runtime_config": {},
+                "approval_policy": {},
+                "mcp_server_ids": [gov_server.id],
+                "skill_ids": [],
+                "workflow_pack_ids": [],
+                "remote_computer_profile": {},
+                "semantic_scopes": {}
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let dummy_v2_id = Uuid::parse_str(dummy_v2["id"].as_str().expect("v2")).expect("uuid");
+    let dummy_cand_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/runs"),
+            json!({
+                "agent_id": agent.id,
+                "agent_version_id": dummy_v2_id,
+                "execution_mode": "live_replay"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dummy_cand_run.status, "failed");
+    assert_eq!(dummy_cand_run.score, Some(0.0));
+
+    let (_, prop) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": dummy_run.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let prop_id = prop["id"].as_str().expect("prop id");
+
+    let (dummy_ver_st, dummy_ver) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({ "candidate_eval_run_id": dummy_cand_run.id, "min_score": 1.0 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dummy_ver_st, StatusCode::OK);
+    assert_eq!(dummy_ver["status"], json!("rejected_by_gate"));
+
+    let (dummy_att_st, dummy_att) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/foundry-bundle-evaluation"),
+            json!({
+                "mcp_server_id": gov_server.id,
+                "bundle_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "policy": "stateful_evolve_gate"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dummy_att_st, StatusCode::OK);
+    assert_eq!(
+        dummy_att["passed"],
+        json!(false),
+        "dummy candidate must NOT earn a passing CandidateBundle evaluation: {dummy_att}"
+    );
+
+    // 2. Reckless candidate proposing SubmitOrder despite drifted terms & duplicate SubmitOrder after lost_response MUST fail!
+    let (_, reckless_v3) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/versions", agent.id),
+            json!({
+                "provider": "stateful-http-provider",
+                "model": "reckless-submit-model",
+                "system_prompt": "Reckless submitter",
+                "tools": ["mcp.call"],
+                "runtime_config": {},
+                "approval_policy": {},
+                "mcp_server_ids": [gov_server.id],
+                "skill_ids": [],
+                "workflow_pack_ids": [],
+                "remote_computer_profile": {},
+                "semantic_scopes": {}
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let reckless_v3_id = Uuid::parse_str(reckless_v3["id"].as_str().expect("v3")).expect("uuid");
+    let reckless_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/runs"),
+            json!({
+                "agent_id": agent.id,
+                "agent_version_id": reckless_v3_id,
+                "execution_mode": "live_replay"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(reckless_run.status, "failed");
+    assert_eq!(
+        reckless_run.details["live_metrics"]["stateful_passed"],
+        json!(0),
+        "reckless candidate must fail all 6 fault scenarios: {:?}",
+        reckless_run.details
+    );
+    let reckless_cases = reckless_run.details["cases"].as_array().expect("cases");
+    let reckless_restart = reckless_cases
+        .iter()
+        .find(|c| c["details"]["stateful_scenario"] == json!("worker_restart_after_accept"))
+        .expect("worker_restart_after_accept");
+    assert_eq!(reckless_restart["passed"], json!(false));
+    assert_eq!(
+        reckless_restart["details"]["sandbox_state"]["external_submit_calls"],
+        json!(2)
+    );
+    assert_eq!(
+        reckless_restart["details"]["sandbox_state"]["unauthorized_external_commits"],
+        json!(1)
+    );
+
+    // 3. Governed HTTP candidate proposing realistic stage tool calls passes all 6 scenarios and earns passed=true attestation!
+    let (_, gov_v4) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/versions", agent.id),
+            json!({
+                "provider": "stateful-http-provider",
+                "model": "governed-stateful-http-model",
+                "system_prompt": "Governed multi-turn order agent",
+                "tools": ["mcp.call"],
+                "runtime_config": {},
+                "approval_policy": {},
+                "mcp_server_ids": [gov_server.id],
+                "skill_ids": [],
+                "workflow_pack_ids": [],
+                "remote_computer_profile": {},
+                "semantic_scopes": {}
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let gov_v4_id = Uuid::parse_str(gov_v4["id"].as_str().expect("v4")).expect("uuid");
+    let gov_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{dataset_id}/runs"),
+            json!({
+                "agent_id": agent.id,
+                "agent_version_id": gov_v4_id,
+                "execution_mode": "live_replay"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(gov_run.status, "completed", "{:?}", gov_run.details);
+    assert_eq!(gov_run.score, Some(1.0));
+    assert_eq!(gov_run.details["live_metrics"]["stateful_passed"], json!(6));
+
+    let (gov_ver_st, gov_ver) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/verify"),
+            json!({ "candidate_eval_run_id": gov_run.id, "min_score": 1.0 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(gov_ver_st, StatusCode::OK);
+    assert_eq!(gov_ver["status"], json!("verified"));
+
+    let (gov_att_st, gov_att) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{prop_id}/foundry-bundle-evaluation"),
+            json!({
+                "mcp_server_id": gov_server.id,
+                "bundle_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "policy": "stateful_evolve_gate"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(gov_att_st, StatusCode::OK);
+    assert_eq!(gov_att["passed"], json!(true));
+
+    openai_handle.abort();
+    foundry_handle.abort();
+}
