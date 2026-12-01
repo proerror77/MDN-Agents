@@ -1,9 +1,16 @@
 use crate::api::{
     EvalComparisonMatrix, EvalDatasetInfo, EvalEvolvePolicyRevisionDraftResponse,
-    EvalEvolveProposalInfo, EvalEvolveReleaseRequestResponse, EvalRunInfo,
-    FoundryBundleEvaluationReceiptInfo, FoundryTraceCorrelationReceiptInfo, RuntimeAdapterInfo,
-    WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_post,
-    build_foundry_bundle_evaluation_body, build_foundry_trace_correlation_body,
+    EvalEvolveProposalInfo, EvalEvolveReleaseRequestResponse, EvalJudgeProfileInfo, EvalRunInfo,
+    FOUNDRY_DEPENDENCY_RESOURCE_KINDS, FOUNDRY_DEPENDENCY_TARGET_KINDS,
+    FdeChangeProposalReceiptInfo, FoundryBundleEvaluationReceiptInfo,
+    FoundryCrossRepoImpactReportInfo, FoundryImpactEvolvePlanInfo, FoundryImpactEvolveResultInfo,
+    FoundryOntologyDependencyInfo, FoundryTraceCorrelationReceiptInfo,
+    FoundryUnifiedBundleReceiptInfo, McpServerInfo, OrganizationInfo, RuntimeAdapterInfo, TeamInfo,
+    WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_delete, api_get, api_post,
+    build_eval_compare_body, build_fde_proposal_body, build_foundry_bundle_evaluation_body,
+    build_foundry_dependency_body, build_foundry_impact_analysis_body,
+    build_foundry_impact_evolve_body, build_foundry_impact_plan_body,
+    build_foundry_trace_correlation_body, build_foundry_unified_bundle_body,
     create_workflow_task_body,
 };
 use crate::components::{ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows};
@@ -1489,6 +1496,22 @@ fn FoundryBundleEvalControls(props: &FoundryBundleEvalControlsProps) -> Html {
                         item.passed,
                         short_id(&item.eval_suite_digest)
                     ) }</p>
+                    if !item.checks.is_empty() {
+                        <p class="row-action-note">{ item
+                            .checks
+                            .iter()
+                            .map(|check| {
+                                let state = if check.passed { "pass" } else { "FAIL" };
+                                match check.detail.as_deref() {
+                                    Some(detail) if !detail.is_empty() => {
+                                        format!("{}={state} ({detail})", check.name)
+                                    }
+                                    _ => format!("{}={state}", check.name),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ") }</p>
+                    }
                 }
             </div>
         </details>
@@ -1674,9 +1697,15 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         5_000,
         *polling_enabled,
     );
+    let eval_judge_profiles = crate::use_polling::<Vec<EvalJudgeProfileInfo>>(
+        "/api/eval/judge-profiles",
+        10_000,
+        *polling_enabled,
+    );
     let admin_denied = is_admin_auth_error(eval_datasets.error.as_deref())
         || is_admin_auth_error(eval_runs.error.as_deref())
-        || is_admin_auth_error(eval_evolve_proposals.error.as_deref());
+        || is_admin_auth_error(eval_evolve_proposals.error.as_deref())
+        || is_admin_auth_error(eval_judge_profiles.error.as_deref());
     {
         let polling_enabled = polling_enabled.clone();
         use_effect_with(
@@ -1685,8 +1714,9 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                 eval_datasets.updated_at_ms.to_bits(),
                 eval_runs.updated_at_ms.to_bits(),
                 eval_evolve_proposals.updated_at_ms.to_bits(),
+                eval_judge_profiles.updated_at_ms.to_bits(),
             ),
-            move |(denied, _, _, _)| {
+            move |(denied, _, _, _, _)| {
                 if *denied {
                     polling_enabled.set(false);
                 }
@@ -1699,6 +1729,13 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
     let agent_id = use_state(String::new);
     let adapter_a = use_state(String::new);
     let adapter_b = use_state(String::new);
+    let execution_mode = use_state(|| "trajectory_replay".to_string());
+    let min_score_input = use_state(|| "1.0".to_string());
+    let live_timeout_input = use_state(|| "30".to_string());
+    let max_live_cases_input = use_state(|| "10".to_string());
+    let max_live_tokens_input = use_state(|| "25000".to_string());
+    let use_judge = use_state(|| false);
+    let judge_profile = use_state(String::new);
     let comparing = use_state(|| false);
     let compare_pending = use_mut_ref(|| false);
     let compare_feedback = use_state(String::new);
@@ -1761,6 +1798,20 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         .map(|item| item.id.clone())
         .collect();
 
+    let active_judge_profiles: Vec<&EvalJudgeProfileInfo> = eval_judge_profiles
+        .data
+        .iter()
+        .filter(|profile| profile.status == "active")
+        .collect();
+    let effective_judge_profile = if active_judge_profiles
+        .iter()
+        .any(|profile| profile.name == *judge_profile)
+    {
+        (*judge_profile).clone()
+    } else {
+        String::new()
+    };
+
     let effective_dataset = resolve_selected_option(&dataset_id, &dataset_options);
     let effective_agent = resolve_selected_option(&agent_id, &agent_options);
     let effective_adapter_a =
@@ -1773,6 +1824,13 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         let effective_agent = effective_agent.clone();
         let effective_adapter_a = effective_adapter_a.clone();
         let effective_adapter_b = effective_adapter_b.clone();
+        let execution_mode = execution_mode.clone();
+        let min_score_input = min_score_input.clone();
+        let live_timeout_input = live_timeout_input.clone();
+        let max_live_cases_input = max_live_cases_input.clone();
+        let max_live_tokens_input = max_live_tokens_input.clone();
+        let use_judge = use_judge.clone();
+        let effective_judge_profile = effective_judge_profile.clone();
         let comparing = comparing.clone();
         let compare_pending = compare_pending.clone();
         let compare_feedback = compare_feedback.clone();
@@ -1787,31 +1845,42 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
             {
                 return;
             }
+            let body = match build_eval_compare_body(
+                &effective_agent,
+                &effective_adapter_a,
+                &effective_adapter_b,
+                &execution_mode,
+                &min_score_input,
+                &live_timeout_input,
+                &max_live_cases_input,
+                &max_live_tokens_input,
+                *use_judge,
+                &effective_judge_profile,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    compare_feedback.set(error);
+                    return;
+                }
+            };
             *compare_pending.borrow_mut() = true;
             comparing.set(true);
+            let mode_label = (*execution_mode).clone();
             compare_feedback.set(
-                lang.text(
-                    "Running multi-harness comparison…",
-                    "正在执行多 Harness 对比评测…",
-                )
+                if mode_label == "live_replay" {
+                    lang.text(
+                        "Running isolated live sandbox replay A/B comparison…",
+                        "正在执行隔离沙箱 Live Replay A/B 对比评测…",
+                    )
+                } else {
+                    lang.text(
+                        "Running multi-harness comparison…",
+                        "正在执行多 Harness 对比评测…",
+                    )
+                }
                 .to_string(),
             );
             let path = "/api/eval/datasets/{id}/compare".replace("{id}", &effective_dataset);
-            let body = json!({
-                "candidates": [
-                    {
-                        "agent_id": effective_agent,
-                        "runtime_adapter": effective_adapter_a,
-                        "label": format!("baseline:{effective_adapter_a}"),
-                    },
-                    {
-                        "agent_id": effective_agent,
-                        "runtime_adapter": effective_adapter_b,
-                        "label": format!("candidate:{effective_adapter_b}"),
-                    }
-                ],
-                "min_score": 1.0
-            });
             let comparing = comparing.clone();
             let compare_pending = compare_pending.clone();
             let compare_feedback = compare_feedback.clone();
@@ -1823,9 +1892,12 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                             .recommended_eval_run_id
                             .as_deref()
                             .map(short_id)
-                            .unwrap_or_else(|| "none (gate blocked)".to_string());
+                            .unwrap_or_else(|| {
+                                lang.text("none (gate blocked)", "无（门禁拦截）")
+                                    .to_string()
+                            });
                         compare_feedback.set(format!(
-                            "{} {} · ds:{} · recommended={rec}",
+                            "{} {} · mode={mode_label} · ds:{} · recommended={rec}",
                             lang.text("Comparison confirmed:", "API 已确认对比结果："),
                             matrix.entries.len(),
                             short_id(&matrix.dataset_id),
@@ -1896,19 +1968,41 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
         .iter()
         .map(|run| {
             let adapter = run.details["runtime_adapter"].as_str().unwrap_or("native");
+            let mode = run.details["execution_mode"]
+                .as_str()
+                .unwrap_or("trajectory_replay");
             let score = run.score.unwrap_or(0.0);
             let passed = run.details["passed_count"].as_i64().unwrap_or(0);
             let total = run.details["case_count"].as_i64().unwrap_or(0);
             let safety = run.details["safety_compliance_rate"]
                 .as_f64()
                 .unwrap_or(1.0);
+            let mut detail = format!(
+                "mode={mode} · score={score:.2} ({passed}/{total}) · safety={safety:.2} · ds:{}",
+                short_id(&run.dataset_id)
+            );
+            if let Some(latency) = run.details["live_metrics"]["avg_latency_ms"]
+                .as_f64()
+                .or_else(|| run.details["avg_latency_ms"].as_f64())
+            {
+                detail.push_str(&format!(" · latency={latency:.0}ms"));
+            }
+            if let Some(tokens) = run.details["live_metrics"]["total_tokens"]
+                .as_i64()
+                .or_else(|| run.details["total_tokens"].as_i64())
+            {
+                detail.push_str(&format!(" · tokens={tokens}"));
+            }
+            if let Some(judge_rate) = run.details["live_metrics"]["judge_pass_rate"]
+                .as_f64()
+                .or_else(|| run.details["judge_pass_rate"].as_f64())
+            {
+                detail.push_str(&format!(" · judge={judge_rate:.2}"));
+            }
             (
                 run.status.clone(),
                 format!("{adapter} · {}", short_id(&run.id)),
-                format!(
-                    "score={score:.2} ({passed}/{total}) · safety={safety:.2} · ds:{}",
-                    short_id(&run.dataset_id)
-                ),
+                detail,
             )
         })
         .collect();
@@ -1933,9 +2027,14 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                     } else {
                         "failed"
                     };
+                    let mode = if entry.execution_mode.is_empty() {
+                        "trajectory_replay"
+                    } else {
+                        entry.execution_mode.as_str()
+                    };
                     let title = format!("{} · {}", entry.label, short_id(&entry.eval_run_id));
-                    let detail = format!(
-                        "score={:.2} (delta {:+.2}) · {}/{} · safety={:.2} · cap={:.2}",
+                    let mut detail = format!(
+                        "mode={mode} · score={:.2} (delta {:+.2}) · {}/{} · safety={:.2} · cap={:.2}",
                         entry.score,
                         entry.score_delta_vs_baseline,
                         entry.passed_count,
@@ -1943,6 +2042,21 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                         entry.safety_compliance_rate,
                         entry.capability_compliance_rate,
                     );
+                    if let Some(latency) = entry.avg_latency_ms {
+                        detail.push_str(&format!(" · latency={latency:.0}ms"));
+                    }
+                    if let Some(tokens) = entry.total_tokens {
+                        detail.push_str(&format!(" · tokens={tokens}"));
+                    }
+                    if let Some(judge_rate) = entry.judge_pass_rate {
+                        detail.push_str(&format!(" · judge={judge_rate:.2}"));
+                    }
+                    if !entry.gate_failure_reasons.is_empty() {
+                        detail.push_str(&format!(
+                            " · blocked=[{}]",
+                            entry.gate_failure_reasons.join("; ")
+                        ));
+                    }
                     (status.to_string(), title, detail)
                 })
                 .collect()
@@ -2064,6 +2178,144 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                                 }) }
                             }
                         </select>
+                        <label for="eval-compare-mode">{ lang.text("Execution mode", "执行模式") }</label>
+                        <select
+                            id="eval-compare-mode"
+                            value={(*execution_mode).clone()}
+                            onchange={Callback::from({
+                                let execution_mode = execution_mode.clone();
+                                let comparison = comparison.clone();
+                                let compare_feedback = compare_feedback.clone();
+                                move |event: Event| {
+                                    execution_mode.set(event.target_unchecked_into::<HtmlSelectElement>().value());
+                                    comparison.set(None);
+                                    compare_feedback.set(String::new());
+                                }
+                            })}
+                            disabled={*comparing}
+                        >
+                            <option value="trajectory_replay" selected={*execution_mode == "trajectory_replay"}>
+                                { lang.text("trajectory_replay (deterministic offline)", "trajectory_replay（离线确定性轨迹回放）") }
+                            </option>
+                            <option value="live_replay" selected={*execution_mode == "live_replay"}>
+                                { lang.text("live_replay (isolated sandbox A/B)", "live_replay（隔离沙箱实时 A/B 重跑）") }
+                            </option>
+                        </select>
+                        <label for="eval-compare-min-score">{ lang.text("Min score (0.0–1.0)", "最低门禁分（0.0–1.0）") }</label>
+                        <input
+                            id="eval-compare-min-score"
+                            value={(*min_score_input).clone()}
+                            placeholder="1.0"
+                            oninput={{
+                                let min_score_input = min_score_input.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        min_score_input.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*comparing}
+                        />
+                        if *execution_mode == "live_replay" {
+                            <p class="row-action-note">
+                                { lang.text(
+                                    "Isolated single-turn provider replay with dry-run policy, SQL, and sandbox path inspection (zero tool side effects).",
+                                    "单轮隔离 Provider 重跑 + 策略/SQL/沙箱路径干跑检查（零工具副作用）。",
+                                ) }
+                            </p>
+                            <div class="row-actions">
+                                <input
+                                    aria-label={lang.text("Timeout seconds", "超时秒数")}
+                                    value={(*live_timeout_input).clone()}
+                                    placeholder={lang.text("Timeout (s, 1-60)", "超时秒数（1-60）")}
+                                    oninput={{
+                                        let live_timeout_input = live_timeout_input.clone();
+                                        Callback::from(move |e: InputEvent| {
+                                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                                live_timeout_input.set(el.value());
+                                            }
+                                        })
+                                    }}
+                                    disabled={*comparing}
+                                />
+                                <input
+                                    aria-label={lang.text("Max live cases", "最大实时用例数")}
+                                    value={(*max_live_cases_input).clone()}
+                                    placeholder={lang.text("Max cases (1-50)", "最大用例数（1-50）")}
+                                    oninput={{
+                                        let max_live_cases_input = max_live_cases_input.clone();
+                                        Callback::from(move |e: InputEvent| {
+                                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                                max_live_cases_input.set(el.value());
+                                            }
+                                        })
+                                    }}
+                                    disabled={*comparing}
+                                />
+                                <input
+                                    aria-label={lang.text("Max total tokens", "最大 Token 预算")}
+                                    value={(*max_live_tokens_input).clone()}
+                                    placeholder={lang.text("Max total tokens (1-1,000,000)", "总 Token 上限（1-1,000,000）")}
+                                    oninput={{
+                                        let max_live_tokens_input = max_live_tokens_input.clone();
+                                        Callback::from(move |e: InputEvent| {
+                                            if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                                max_live_tokens_input.set(el.value());
+                                            }
+                                        })
+                                    }}
+                                    disabled={*comparing}
+                                />
+                            </div>
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*use_judge}
+                                    onchange={{
+                                        let use_judge = use_judge.clone();
+                                        Callback::from(move |e: Event| {
+                                            use_judge.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                        })
+                                    }}
+                                    disabled={*comparing}
+                                />
+                                { lang.text("Enable HTTP EvalJudge grading", "启用 HTTP EvalJudge 评分") }
+                            </label>
+                            if let Some(error) = eval_judge_profiles.error.as_ref() {
+                                <p role="alert">{ error }</p>
+                            }
+                            if *use_judge {
+                                <label for="eval-compare-judge-profile">{ lang.text("Judge profile", "Judge 配置") }</label>
+                                <select
+                                    id="eval-compare-judge-profile"
+                                    value={effective_judge_profile.clone()}
+                                    onchange={{
+                                        let judge_profile = judge_profile.clone();
+                                        Callback::from(move |event: Event| {
+                                            judge_profile.set(event.target_unchecked_into::<HtmlSelectElement>().value());
+                                        })
+                                    }}
+                                    disabled={*comparing}
+                                >
+                                    <option value="" selected={effective_judge_profile.is_empty()}>
+                                        { lang.text("Default server judge profile", "服务端默认 Judge 配置") }
+                                    </option>
+                                    { for active_judge_profiles.iter().map(|profile| html! {
+                                        <option
+                                            key={profile.id.clone()}
+                                            value={profile.name.clone()}
+                                            selected={effective_judge_profile == profile.name}
+                                        >
+                                            { format!(
+                                                "{} ({})",
+                                                profile.name,
+                                                profile.default_model.as_deref().unwrap_or("default")
+                                            ) }
+                                        </option>
+                                    }) }
+                                </select>
+                            }
+                        }
                         <div>
                             <button type="submit" disabled={!can_compare}>
                                 { if *comparing {
@@ -2517,6 +2769,1561 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                     <p class="empty">{ lang.text("No Evolve proposals yet.", "暂无 Evolve 改进提案。") }</p>
                 }
             </Panel>
+
+            <FoundryImpactFdePanel
+                workflows={props.data.workflow_definitions.data.clone()}
+                agents={props.data.agents.data.clone()}
+                datasets={eval_datasets.data.clone()}
+                lang={lang}
+            />
+        </div>
+    }
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct FoundryImpactFdePanelProps {
+    workflows: Vec<WorkflowDefinition>,
+    agents: Vec<crate::api::Agent>,
+    datasets: Vec<EvalDatasetInfo>,
+    lang: UiLang,
+}
+
+#[component]
+fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
+    let lang = props.lang;
+    let polling_enabled = use_state(|| true);
+    let dependencies_poll = crate::use_polling::<Vec<FoundryOntologyDependencyInfo>>(
+        "/api/foundry/dependencies",
+        10_000,
+        *polling_enabled,
+    );
+    let orgs_poll =
+        crate::use_polling::<Vec<OrganizationInfo>>("/api/organizations", 30_000, *polling_enabled);
+    let admin_denied = is_admin_auth_error(dependencies_poll.error.as_deref())
+        || is_admin_auth_error(orgs_poll.error.as_deref());
+    let foundry_servers = use_state(Vec::<McpServerInfo>::new);
+    let server_discovery_error = use_state(|| None::<String>);
+    let server_refresh_nonce = use_state(|| 0u64);
+    let server_fetch_gen = use_mut_ref(|| 0u64);
+    // Authoritative override with timestamp guard so stale background polls never revert fresh writes.
+    let deps_override = use_state(|| None::<(f64, Vec<FoundryOntologyDependencyInfo>)>);
+    {
+        let polling_enabled = polling_enabled.clone();
+        let foundry_servers = foundry_servers.clone();
+        let server_discovery_error = server_discovery_error.clone();
+        let deps_override = deps_override.clone();
+        use_effect_with(
+            (
+                admin_denied,
+                dependencies_poll.updated_at_ms.to_bits(),
+                orgs_poll.updated_at_ms.to_bits(),
+            ),
+            move |(denied, _, _)| {
+                if *denied {
+                    polling_enabled.set(false);
+                    foundry_servers.set(Vec::new());
+                    server_discovery_error.set(None);
+                    deps_override.set(None);
+                }
+                || ()
+            },
+        );
+    }
+
+    {
+        let foundry_servers = foundry_servers.clone();
+        let server_discovery_error = server_discovery_error.clone();
+        let server_fetch_gen = server_fetch_gen.clone();
+        let org_ids: Vec<String> = orgs_poll.data.iter().map(|org| org.id.clone()).collect();
+        let enabled = *polling_enabled && !admin_denied;
+        let nonce = *server_refresh_nonce;
+        use_effect_with((org_ids, enabled, nonce), move |(org_ids, enabled, _)| {
+            let fetch_gen = {
+                let mut g = server_fetch_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+                *g
+            };
+            if !*enabled || org_ids.is_empty() {
+                foundry_servers.set(Vec::new());
+                server_discovery_error.set(None);
+            } else {
+                let org_ids = org_ids.clone();
+                let foundry_servers = foundry_servers.clone();
+                let server_discovery_error = server_discovery_error.clone();
+                let server_fetch_gen = server_fetch_gen.clone();
+                spawn_local(async move {
+                    let mut discovered = Vec::new();
+                    let mut first_error = None::<String>;
+                    for org_id in org_ids {
+                        if *server_fetch_gen.borrow() != fetch_gen {
+                            return;
+                        }
+                        let teams_path = "/api/organizations/{id}/teams".replace("{id}", &org_id);
+                        match api_get::<Vec<TeamInfo>>(&teams_path).await {
+                            Ok(teams) => {
+                                for team in teams {
+                                    if *server_fetch_gen.borrow() != fetch_gen {
+                                        return;
+                                    }
+                                    let mcp_path =
+                                        "/api/teams/{id}/mcp-servers".replace("{id}", &team.id);
+                                    match api_get::<Vec<McpServerInfo>>(&mcp_path).await {
+                                        Ok(servers) => {
+                                            for srv in servers {
+                                                if srv.status == "active"
+                                                    && srv
+                                                        .transport
+                                                        .trim()
+                                                        .eq_ignore_ascii_case("streamable_http")
+                                                {
+                                                    discovered.push(srv);
+                                                }
+                                            }
+                                        }
+                                        Err(error) if first_error.is_none() => {
+                                            first_error = Some(error);
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                            Err(error) if first_error.is_none() => {
+                                first_error = Some(error);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if *server_fetch_gen.borrow() != fetch_gen {
+                        return;
+                    }
+                    discovered.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+                    foundry_servers.set(discovered);
+                    server_discovery_error.set(first_error);
+                });
+            }
+            let server_fetch_gen = server_fetch_gen.clone();
+            move || {
+                let mut g = server_fetch_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+            }
+        });
+    }
+
+    let effective_dependencies: Vec<FoundryOntologyDependencyInfo> = match deps_override.as_ref() {
+        Some((override_ts, items)) if *override_ts >= dependencies_poll.last_started_at_ms => {
+            items.clone()
+        }
+        _ => dependencies_poll.data.clone(),
+    };
+
+    // Shared MCP server selection (dropdown or manual override).
+    let selected_server_id = use_state(String::new);
+    let custom_server_id = use_state(String::new);
+
+    // Section A: Persistent Ontology Dependency state.
+    let dep_ontology_name = use_state(String::new);
+    let dep_target_kind = use_state(|| "workflow_definition".to_string());
+    let dep_target_id = use_state(String::new);
+    let dep_resource_kind = use_state(|| "property".to_string());
+    let dep_resource_ref = use_state(String::new);
+    let dep_policy_name = use_state(|| "agent_eval_gate".to_string());
+    let dep_required_for_gate = use_state(|| true);
+    let dep_busy = use_state(|| false);
+    let dep_pending = use_mut_ref(|| false);
+    let dep_feedback = use_state(String::new);
+
+    // Section B: Cross-repo Impact Analysis & Impact-Driven Evolve state.
+    let impact_ontology_name = use_state(String::new);
+    let changed_properties = use_state(String::new);
+    let changed_interfaces = use_state(String::new);
+    let changed_functions = use_state(String::new);
+    let changed_actions = use_state(String::new);
+    let ontology_release = use_state(String::new);
+    let impact_bundle_digest = use_state(String::new);
+    let impact_policy = use_state(|| "agent_eval_gate".to_string());
+    let impact_min_score = use_state(|| "0.8".to_string());
+    let impact_default_agent = use_state(String::new);
+    let impact_trigger_evals = use_state(|| false);
+    let impact_record_bundle_eval = use_state(|| false);
+    let impact_require_matched = use_state(|| true);
+    let impact_busy = use_state(|| false);
+    let impact_pending = use_mut_ref(|| false);
+    let impact_feedback = use_state(String::new);
+    let impact_report = use_state(|| None::<FoundryCrossRepoImpactReportInfo>);
+    let impact_plan = use_state(|| None::<FoundryImpactEvolvePlanInfo>);
+    let impact_evolve_result = use_state(|| None::<FoundryImpactEvolveResultInfo>);
+
+    // Section C: Unified CandidateBundle & Proposal-Only AI FDE state.
+    let bundle_name = use_state(String::new);
+    let bundle_base_digest = use_state(String::new);
+    let bundle_agent_ids = use_state(String::new);
+    let bundle_policy_rev_ids = use_state(String::new);
+    let bundle_busy = use_state(|| false);
+    let bundle_pending = use_mut_ref(|| false);
+    let bundle_feedback = use_state(String::new);
+    let bundle_receipt = use_state(|| None::<FoundryUnifiedBundleReceiptInfo>);
+
+    let fde_title = use_state(String::new);
+    let fde_goal = use_state(String::new);
+    let fde_create_bundle = use_state(|| false);
+    let fde_run_evolve = use_state(|| true);
+    let fde_record_d2_gate = use_state(|| false);
+    let fde_busy = use_state(|| false);
+    let fde_pending = use_mut_ref(|| false);
+    let fde_feedback = use_state(String::new);
+    let fde_receipt = use_state(|| None::<FdeChangeProposalReceiptInfo>);
+
+    if admin_denied {
+        let retry = {
+            let polling_enabled = polling_enabled.clone();
+            Callback::from(move |_| polling_enabled.set(true))
+        };
+        return html! {
+            <Panel title={lang.text("MDN Foundry Impact, Unified Bundle & AI FDE (Admin Required)", "MDN Foundry 影响面、统一 Bundle 与 AI FDE（需要管理员权限）")}>
+                <p role="status">
+                    { lang.text(
+                        "Admin permission is required to manage Foundry ontology dependencies, cross-repo impact analysis, unified CandidateBundles, and AI FDE proposals.",
+                        "管理 Foundry 本体依赖、跨仓影响面分析、统一 CandidateBundle 与 AI FDE 提案需要管理员（Admin）权限。",
+                    ) }
+                </p>
+                <button class="secondary" onclick={retry}>{ lang.text("Retry", "重试") }</button>
+            </Panel>
+        };
+    }
+
+    let server_options: Vec<String> = foundry_servers.iter().map(|s| s.id.clone()).collect();
+    let effective_server_id = if !custom_server_id.trim().is_empty() {
+        custom_server_id.trim().to_string()
+    } else {
+        resolve_selected_option(&selected_server_id, &server_options)
+    };
+
+    let target_options: Vec<(String, String)> = if *dep_target_kind == "eval_dataset" {
+        props
+            .datasets
+            .iter()
+            .map(|ds| {
+                (
+                    ds.id.clone(),
+                    format!("{} ({})", label_or(&ds.name, &ds.id), short_id(&ds.id)),
+                )
+            })
+            .collect()
+    } else {
+        props
+            .workflows
+            .iter()
+            .map(|wf| {
+                (
+                    wf.id.clone(),
+                    format!("{} ({})", label_or(&wf.name, &wf.id), short_id(&wf.id)),
+                )
+            })
+            .collect()
+    };
+    let target_ids: Vec<String> = target_options.iter().map(|(id, _)| id.clone()).collect();
+    let effective_target_id = resolve_selected_option(&dep_target_id, &target_ids);
+
+    let on_add_dependency = {
+        let effective_server_id = effective_server_id.clone();
+        let dep_ontology_name = dep_ontology_name.clone();
+        let dep_target_kind = dep_target_kind.clone();
+        let effective_target_id = effective_target_id.clone();
+        let dep_resource_kind = dep_resource_kind.clone();
+        let dep_resource_ref = dep_resource_ref.clone();
+        let dep_required_for_gate = dep_required_for_gate.clone();
+        let dep_policy_name = dep_policy_name.clone();
+        let dep_busy = dep_busy.clone();
+        let dep_pending = dep_pending.clone();
+        let dep_feedback = dep_feedback.clone();
+        let deps_override = deps_override.clone();
+        let effective_dependencies_for_add = effective_dependencies.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            if *dep_pending.borrow() {
+                return;
+            }
+            let body = match build_foundry_dependency_body(
+                &effective_server_id,
+                &dep_ontology_name,
+                &dep_target_kind,
+                &effective_target_id,
+                &dep_resource_kind,
+                &dep_resource_ref,
+                *dep_required_for_gate,
+                &dep_policy_name,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    dep_feedback.set(error);
+                    return;
+                }
+            };
+            *dep_pending.borrow_mut() = true;
+            dep_busy.set(true);
+            dep_feedback.set(
+                lang.text(
+                    "Registering persistent Foundry ontology dependency…",
+                    "正在登记持久化 Foundry 本体依赖关系…",
+                )
+                .to_string(),
+            );
+            let dep_busy = dep_busy.clone();
+            let dep_pending = dep_pending.clone();
+            let dep_feedback = dep_feedback.clone();
+            let deps_override = deps_override.clone();
+            let dep_resource_ref = dep_resource_ref.clone();
+            let current_deps = effective_dependencies_for_add.clone();
+            spawn_local(async move {
+                match api_post::<FoundryOntologyDependencyInfo, _>(
+                    "/api/foundry/dependencies",
+                    &body,
+                )
+                .await
+                {
+                    Ok(created) => {
+                        let ts = js_sys::Date::now();
+                        match api_get::<Vec<FoundryOntologyDependencyInfo>>(
+                            "/api/foundry/dependencies",
+                        )
+                        .await
+                        {
+                            Ok(refreshed) => deps_override.set(Some((ts, refreshed))),
+                            Err(_) => {
+                                let mut fallback = current_deps;
+                                fallback.retain(|item| item.id != created.id);
+                                fallback.insert(0, created.clone());
+                                deps_override.set(Some((ts, fallback)));
+                            }
+                        }
+                        dep_resource_ref.set(String::new());
+                        dep_feedback.set(format!(
+                            "{} {} ({}:{} -> {}:{})",
+                            lang.text("Dependency registered:", "已登记本体依赖："),
+                            short_id(&created.id),
+                            created.resource_kind,
+                            created.resource_ref,
+                            created.target_kind,
+                            short_id(&created.target_id),
+                        ));
+                    }
+                    Err(error) => dep_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Dependency registration failed:", "本体依赖登记失败：")
+                    )),
+                }
+                *dep_pending.borrow_mut() = false;
+                dep_busy.set(false);
+            });
+        })
+    };
+
+    let on_analyze_impact = {
+        let effective_server_id = effective_server_id.clone();
+        let impact_ontology_name = impact_ontology_name.clone();
+        let changed_properties = changed_properties.clone();
+        let changed_interfaces = changed_interfaces.clone();
+        let changed_functions = changed_functions.clone();
+        let changed_actions = changed_actions.clone();
+        let ontology_release = ontology_release.clone();
+        let impact_bundle_digest = impact_bundle_digest.clone();
+        let impact_min_score = impact_min_score.clone();
+        let impact_trigger_evals = impact_trigger_evals.clone();
+        let impact_require_matched = impact_require_matched.clone();
+        let impact_default_agent = impact_default_agent.clone();
+        let impact_busy = impact_busy.clone();
+        let impact_pending = impact_pending.clone();
+        let impact_feedback = impact_feedback.clone();
+        let impact_report = impact_report.clone();
+        Callback::from(move |_| {
+            if *impact_pending.borrow() {
+                return;
+            }
+            let body = match build_foundry_impact_analysis_body(
+                &effective_server_id,
+                &impact_ontology_name,
+                &changed_properties,
+                &changed_interfaces,
+                &changed_functions,
+                &changed_actions,
+                &ontology_release,
+                &impact_bundle_digest,
+                &impact_min_score,
+                *impact_trigger_evals,
+                *impact_require_matched,
+                &impact_default_agent,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    impact_feedback.set(error);
+                    return;
+                }
+            };
+            *impact_pending.borrow_mut() = true;
+            impact_busy.set(true);
+            impact_feedback.set(
+                lang.text(
+                    "Running cross-repo MDN Foundry impact analysis…",
+                    "正在执行跨仓 MDN Foundry 影响面分析…",
+                )
+                .to_string(),
+            );
+            let impact_busy = impact_busy.clone();
+            let impact_pending = impact_pending.clone();
+            let impact_feedback = impact_feedback.clone();
+            let impact_report = impact_report.clone();
+            spawn_local(async move {
+                match api_post::<FoundryCrossRepoImpactReportInfo, _>(
+                    "/api/foundry/impact-analysis",
+                    &body,
+                )
+                .await
+                {
+                    Ok(report) => {
+                        impact_feedback.set(format!(
+                            "{} workflows={} · required_datasets={} · all_passed={} · digest={}",
+                            lang.text("Impact analysis confirmed:", "影响面分析已完成："),
+                            report.gate_summary.impacted_workflow_count,
+                            report.gate_summary.required_dataset_count,
+                            report.gate_summary.all_required_evals_passed,
+                            short_id(&report.impact_digest),
+                        ));
+                        impact_report.set(Some(report));
+                    }
+                    Err(error) => impact_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Impact analysis failed:", "影响面分析失败：")
+                    )),
+                }
+                *impact_pending.borrow_mut() = false;
+                impact_busy.set(false);
+            });
+        })
+    };
+
+    let on_plan_impact_evolve = {
+        let effective_server_id = effective_server_id.clone();
+        let changed_properties = changed_properties.clone();
+        let changed_interfaces = changed_interfaces.clone();
+        let changed_functions = changed_functions.clone();
+        let changed_actions = changed_actions.clone();
+        let ontology_release = ontology_release.clone();
+        let impact_busy = impact_busy.clone();
+        let impact_pending = impact_pending.clone();
+        let impact_feedback = impact_feedback.clone();
+        let impact_plan = impact_plan.clone();
+        Callback::from(move |_| {
+            if *impact_pending.borrow() {
+                return;
+            }
+            let body = match build_foundry_impact_plan_body(
+                &effective_server_id,
+                &changed_properties,
+                &changed_interfaces,
+                &changed_functions,
+                &changed_actions,
+                &ontology_release,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    impact_feedback.set(error);
+                    return;
+                }
+            };
+            *impact_pending.borrow_mut() = true;
+            impact_busy.set(true);
+            impact_feedback.set(
+                lang.text(
+                    "Computing impact-driven Evolve target plan…",
+                    "正在计算影响面驱动的 Evolve 目标计划…",
+                )
+                .to_string(),
+            );
+            let impact_busy = impact_busy.clone();
+            let impact_pending = impact_pending.clone();
+            let impact_feedback = impact_feedback.clone();
+            let impact_plan = impact_plan.clone();
+            spawn_local(async move {
+                match api_post::<FoundryImpactEvolvePlanInfo, _>(
+                    "/api/eval/foundry-impact-plan",
+                    &body,
+                )
+                .await
+                {
+                    Ok(plan) => {
+                        impact_feedback.set(format!(
+                            "{} affected_rids={} · matched_targets={} · digest={}",
+                            lang.text("Impact Evolve plan confirmed:", "Evolve 影响计划已确认："),
+                            plan.affected_rids.len(),
+                            plan.matched_targets.len(),
+                            short_id(&plan.impact_digest),
+                        ));
+                        impact_plan.set(Some(plan));
+                    }
+                    Err(error) => impact_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Impact Evolve plan failed:", "影响面计划生成失败：")
+                    )),
+                }
+                *impact_pending.borrow_mut() = false;
+                impact_busy.set(false);
+            });
+        })
+    };
+
+    let on_run_impact_evolve = {
+        let effective_server_id = effective_server_id.clone();
+        let changed_properties = changed_properties.clone();
+        let changed_interfaces = changed_interfaces.clone();
+        let changed_functions = changed_functions.clone();
+        let changed_actions = changed_actions.clone();
+        let ontology_release = ontology_release.clone();
+        let impact_min_score = impact_min_score.clone();
+        let impact_bundle_digest = impact_bundle_digest.clone();
+        let impact_policy = impact_policy.clone();
+        let impact_record_bundle_eval = impact_record_bundle_eval.clone();
+        let impact_require_matched = impact_require_matched.clone();
+        let impact_busy = impact_busy.clone();
+        let impact_pending = impact_pending.clone();
+        let impact_feedback = impact_feedback.clone();
+        let impact_evolve_result = impact_evolve_result.clone();
+        Callback::from(move |_| {
+            if *impact_pending.borrow() {
+                return;
+            }
+            let body = match build_foundry_impact_evolve_body(
+                &effective_server_id,
+                &changed_properties,
+                &changed_interfaces,
+                &changed_functions,
+                &changed_actions,
+                &ontology_release,
+                &impact_min_score,
+                &impact_bundle_digest,
+                &impact_policy,
+                *impact_record_bundle_eval,
+                *impact_require_matched,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    impact_feedback.set(error);
+                    return;
+                }
+            };
+            *impact_pending.borrow_mut() = true;
+            impact_busy.set(true);
+            impact_feedback.set(
+                lang.text(
+                    "Running impact-driven Evolve evaluations…",
+                    "正在执行影响面驱动的 Evolve 评测闭环…",
+                )
+                .to_string(),
+            );
+            let impact_busy = impact_busy.clone();
+            let impact_pending = impact_pending.clone();
+            let impact_feedback = impact_feedback.clone();
+            let impact_evolve_result = impact_evolve_result.clone();
+            spawn_local(async move {
+                match api_post::<FoundryImpactEvolveResultInfo, _>(
+                    "/api/eval/foundry-impact-evolve",
+                    &body,
+                )
+                .await
+                {
+                    Ok(result) => {
+                        impact_feedback.set(format!(
+                            "{} overall_passed={} · runs={} · bundle_recorded={} · suite_digest={}",
+                            lang.text("Impact Evolve confirmed:", "影响面 Evolve 已确认："),
+                            result.overall_passed,
+                            result.executions.len(),
+                            result.bundle_evaluation_recorded,
+                            short_id(&result.eval_suite_digest),
+                        ));
+                        impact_evolve_result.set(Some(result));
+                    }
+                    Err(error) => impact_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("Impact Evolve failed:", "影响面 Evolve 执行失败：")
+                    )),
+                }
+                *impact_pending.borrow_mut() = false;
+                impact_busy.set(false);
+            });
+        })
+    };
+
+    let on_stage_unified_bundle = {
+        let effective_server_id = effective_server_id.clone();
+        let bundle_name = bundle_name.clone();
+        let ontology_release = ontology_release.clone();
+        let bundle_base_digest = bundle_base_digest.clone();
+        let bundle_agent_ids = bundle_agent_ids.clone();
+        let bundle_policy_rev_ids = bundle_policy_rev_ids.clone();
+        let bundle_busy = bundle_busy.clone();
+        let bundle_pending = bundle_pending.clone();
+        let bundle_feedback = bundle_feedback.clone();
+        let bundle_receipt = bundle_receipt.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            if *bundle_pending.borrow() {
+                return;
+            }
+            let body = match build_foundry_unified_bundle_body(
+                &effective_server_id,
+                &bundle_name,
+                &ontology_release,
+                &bundle_base_digest,
+                &bundle_agent_ids,
+                &bundle_policy_rev_ids,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    bundle_feedback.set(error);
+                    return;
+                }
+            };
+            *bundle_pending.borrow_mut() = true;
+            bundle_busy.set(true);
+            bundle_feedback.set(
+                lang.text(
+                    "Staging unified CandidateBundle in MDN Foundry…",
+                    "正在向 MDN Foundry 暂存统一 CandidateBundle…",
+                )
+                .to_string(),
+            );
+            let bundle_busy = bundle_busy.clone();
+            let bundle_pending = bundle_pending.clone();
+            let bundle_feedback = bundle_feedback.clone();
+            let bundle_receipt = bundle_receipt.clone();
+            spawn_local(async move {
+                match api_post::<FoundryUnifiedBundleReceiptInfo, _>(
+                    "/api/eval/foundry-unified-bundle",
+                    &body,
+                )
+                .await
+                {
+                    Ok(confirmed) => {
+                        bundle_feedback.set(format!(
+                            "{} {} · digest={} · staged_agents={}",
+                            lang.text(
+                                "Unified CandidateBundle staged:",
+                                "统一 CandidateBundle 已暂存："
+                            ),
+                            confirmed.bundle_rid,
+                            confirmed.bundle_digest,
+                            confirmed.staged_agent_versions.len(),
+                        ));
+                        bundle_receipt.set(Some(confirmed));
+                    }
+                    Err(error) => bundle_feedback.set(format!(
+                        "{} {error}",
+                        lang.text(
+                            "Unified CandidateBundle failed:",
+                            "统一 CandidateBundle 暂存失败："
+                        )
+                    )),
+                }
+                *bundle_pending.borrow_mut() = false;
+                bundle_busy.set(false);
+            });
+        })
+    };
+
+    let on_create_fde_proposal = {
+        let effective_server_id = effective_server_id.clone();
+        let fde_title = fde_title.clone();
+        let fde_goal = fde_goal.clone();
+        let changed_properties = changed_properties.clone();
+        let changed_interfaces = changed_interfaces.clone();
+        let changed_functions = changed_functions.clone();
+        let changed_actions = changed_actions.clone();
+        let ontology_release = ontology_release.clone();
+        let bundle_name = bundle_name.clone();
+        let bundle_base_digest = bundle_base_digest.clone();
+        let impact_policy = impact_policy.clone();
+        let impact_min_score = impact_min_score.clone();
+        let fde_create_bundle = fde_create_bundle.clone();
+        let fde_run_evolve = fde_run_evolve.clone();
+        let fde_record_d2_gate = fde_record_d2_gate.clone();
+        let fde_busy = fde_busy.clone();
+        let fde_pending = fde_pending.clone();
+        let fde_feedback = fde_feedback.clone();
+        let fde_receipt = fde_receipt.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            if *fde_pending.borrow() {
+                return;
+            }
+            let effective_fde_policy = if *fde_record_d2_gate {
+                if !*fde_create_bundle || !*fde_run_evolve {
+                    fde_feedback.set(
+                        lang.text(
+                            "Recording a Foundry D2 gate attestation requires both 'Stage CandidateBundle draft' and 'Run impact Evolve checks'.",
+                            "写入 Foundry D2 门禁认证需同时勾选「同步暂存 CandidateBundle 草案」和「执行影响面 Evolve 检查」。",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                if impact_policy.trim().is_empty() {
+                    fde_feedback.set(
+                        lang.text(
+                            "Set a policy name in the Impact panel before enabling Foundry D2 gate attestation.",
+                            "启用 Foundry D2 门禁认证前，请先在影响面面板填写策略名（policy）。",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                impact_policy.trim()
+            } else {
+                ""
+            };
+            let body = match build_fde_proposal_body(
+                &effective_server_id,
+                &fde_title,
+                &fde_goal,
+                &changed_properties,
+                &changed_interfaces,
+                &changed_functions,
+                &changed_actions,
+                &ontology_release,
+                &bundle_name,
+                &bundle_base_digest,
+                effective_fde_policy,
+                &impact_min_score,
+                *fde_create_bundle,
+                *fde_run_evolve,
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    fde_feedback.set(error);
+                    return;
+                }
+            };
+            *fde_pending.borrow_mut() = true;
+            fde_busy.set(true);
+            fde_feedback.set(
+                lang.text(
+                    "Synthesizing proposal-only AI FDE change dossier…",
+                    "正在生成仅提案模式的 AI FDE 变更方案…",
+                )
+                .to_string(),
+            );
+            let fde_busy = fde_busy.clone();
+            let fde_pending = fde_pending.clone();
+            let fde_feedback = fde_feedback.clone();
+            let fde_receipt = fde_receipt.clone();
+            spawn_local(async move {
+                match api_post::<FdeChangeProposalReceiptInfo, _>("/api/fde/proposals", &body).await
+                {
+                    Ok(confirmed) => {
+                        fde_feedback.set(format!(
+                            "{} {} · status={} · approval_required={} · blockers={}",
+                            lang.text("AI FDE proposal synthesized:", "AI FDE 提案已生成："),
+                            short_id(&confirmed.proposal_id),
+                            confirmed.status,
+                            confirmed.approval_required,
+                            confirmed.blocking_reasons.len(),
+                        ));
+                        fde_receipt.set(Some(confirmed));
+                    }
+                    Err(error) => fde_feedback.set(format!(
+                        "{} {error}",
+                        lang.text("AI FDE proposal failed:", "AI FDE 提案生成失败：")
+                    )),
+                }
+                *fde_pending.borrow_mut() = false;
+                fde_busy.set(false);
+            });
+        })
+    };
+
+    html! {
+        <div class="page-stack">
+            <Panel title={lang.text("MDN Foundry Control Plane (Dependencies, Impact Evolve, Unified Bundle & AI FDE)", "MDN Foundry 联动控制面（依赖绑定、影响面 Evolve、统一 Bundle 与 AI FDE）")}>
+                <p class="row-action-note">
+                    { lang.text(
+                        "Select an active governed Streamable HTTP MDN Foundry MCP server shared across dependency bindings, cross-repo impact analysis, unified CandidateBundle staging, and proposal-only AI FDE.",
+                        "选择受治理且处于 active 状态的 Streamable HTTP MDN Foundry MCP 服务器，用于下方的依赖绑定、跨仓影响面分析、统一 CandidateBundle 暂存与仅提案模式 AI FDE。",
+                    ) }
+                </p>
+                if let Some(error) = orgs_poll.error.as_ref() {
+                    <p role="alert">{ error }</p>
+                }
+                if let Some(error) = server_discovery_error.as_ref() {
+                    <p role="alert">{ error }</p>
+                }
+                <div class="row-actions">
+                    <select
+                        aria-label={lang.text("Foundry MCP server", "Foundry MCP 服务器")}
+                        value={resolve_selected_option(&selected_server_id, &server_options)}
+                        onchange={{
+                            let selected_server_id = selected_server_id.clone();
+                            let custom_server_id = custom_server_id.clone();
+                            Callback::from(move |e: Event| {
+                                selected_server_id.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                                custom_server_id.set(String::new());
+                            })
+                        }}
+                    >
+                        if foundry_servers.is_empty() {
+                            <option value="">{ lang.text("No active streamable_http MCP servers discovered", "未发现 active 的 streamable_http MCP 服务器") }</option>
+                        } else {
+                            { for foundry_servers.iter().map(|srv| html! {
+                                <option
+                                    key={srv.id.clone()}
+                                    value={srv.id.clone()}
+                                    selected={srv.id == resolve_selected_option(&selected_server_id, &server_options)}
+                                >
+                                    { format!(
+                                        "{} · {} ({})",
+                                        label_or(&srv.name, &srv.id),
+                                        srv.config["pinned_ontology"]
+                                            .as_str()
+                                            .unwrap_or(lang.text("unpinned", "未固定本体")),
+                                        short_id(&srv.id)
+                                    ) }
+                                </option>
+                            }) }
+                        }
+                    </select>
+                    <input
+                        value={(*custom_server_id).clone()}
+                        placeholder={lang.text("Or override MCP server UUID", "或手动指定 MCP 服务器 UUID")}
+                        oninput={{
+                            let custom_server_id = custom_server_id.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    custom_server_id.set(el.value());
+                                }
+                            })
+                        }}
+                    />
+                    <button
+                        type="button"
+                        class="secondary"
+                        onclick={{
+                            let server_refresh_nonce = server_refresh_nonce.clone();
+                            Callback::from(move |_| {
+                                server_refresh_nonce.set((*server_refresh_nonce).wrapping_add(1));
+                            })
+                        }}
+                    >
+                        { lang.text("Refresh servers", "刷新服务器列表") }
+                    </button>
+                </div>
+            </Panel>
+
+            <div class="page-grid">
+                <Panel title={lang.text("Persistent Ontology Dependencies", "持久化本体依赖绑定")}>
+                    if let Some(error) = dependencies_poll.error.as_ref() {
+                        <p role="alert">{ error }</p>
+                    }
+                    <form class="form-stack" onsubmit={on_add_dependency}>
+                        <div class="row-actions">
+                            <select
+                                aria-label={lang.text("Target kind", "目标类型")}
+                                value={(*dep_target_kind).clone()}
+                                onchange={{
+                                    let dep_target_kind = dep_target_kind.clone();
+                                    let dep_target_id = dep_target_id.clone();
+                                    Callback::from(move |e: Event| {
+                                        dep_target_kind.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                                        dep_target_id.set(String::new());
+                                    })
+                                }}
+                                disabled={*dep_busy}
+                            >
+                                { for FOUNDRY_DEPENDENCY_TARGET_KINDS.iter().map(|kind| html! {
+                                    <option key={*kind} value={*kind} selected={*dep_target_kind == *kind}>{ *kind }</option>
+                                }) }
+                            </select>
+                            <select
+                                aria-label={lang.text("Target resource", "绑定目标")}
+                                value={effective_target_id.clone()}
+                                onchange={{
+                                    let dep_target_id = dep_target_id.clone();
+                                    Callback::from(move |e: Event| {
+                                        dep_target_id.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                                    })
+                                }}
+                                disabled={*dep_busy || target_options.is_empty()}
+                            >
+                                if target_options.is_empty() {
+                                    <option value="">{ lang.text("No matching targets", "暂无可选目标") }</option>
+                                } else {
+                                    { for target_options.iter().map(|(id, label)| html! {
+                                        <option key={id.clone()} value={id.clone()} selected={id == &effective_target_id}>{ label }</option>
+                                    }) }
+                                }
+                            </select>
+                        </div>
+                        <div class="row-actions">
+                            <select
+                                aria-label={lang.text("Ontology resource kind", "本体资源类型")}
+                                value={(*dep_resource_kind).clone()}
+                                onchange={{
+                                    let dep_resource_kind = dep_resource_kind.clone();
+                                    Callback::from(move |e: Event| {
+                                        dep_resource_kind.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                                    })
+                                }}
+                                disabled={*dep_busy}
+                            >
+                                { for FOUNDRY_DEPENDENCY_RESOURCE_KINDS.iter().map(|kind| html! {
+                                    <option key={*kind} value={*kind} selected={*dep_resource_kind == *kind}>{ *kind }</option>
+                                }) }
+                            </select>
+                            <input
+                                value={(*dep_resource_ref).clone()}
+                                placeholder={lang.text("Resource ref (e.g. Opportunity.stage)", "本体资源标识（如 Opportunity.stage）")}
+                                oninput={{
+                                    let dep_resource_ref = dep_resource_ref.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            dep_resource_ref.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*dep_busy}
+                            />
+                        </div>
+                        <div class="row-actions">
+                            <input
+                                value={(*dep_ontology_name).clone()}
+                                placeholder={lang.text("Ontology name (optional if pinned)", "本体名称（已固定时可留空）")}
+                                oninput={{
+                                    let dep_ontology_name = dep_ontology_name.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            dep_ontology_name.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*dep_busy}
+                            />
+                            <input
+                                value={(*dep_policy_name).clone()}
+                                placeholder="agent_eval_gate"
+                                oninput={{
+                                    let dep_policy_name = dep_policy_name.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            dep_policy_name.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*dep_busy}
+                            />
+                        </div>
+                        <label class="checkbox-inline">
+                            <input
+                                type="checkbox"
+                                checked={*dep_required_for_gate}
+                                onchange={{
+                                    let dep_required_for_gate = dep_required_for_gate.clone();
+                                    Callback::from(move |e: Event| {
+                                        dep_required_for_gate.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                    })
+                                }}
+                                disabled={*dep_busy}
+                            />
+                            { lang.text("Required for D2 release gate", "作为 D2 发布门禁必检依赖") }
+                        </label>
+                        <div>
+                            <button type="submit" disabled={*dep_busy || effective_server_id.is_empty() || effective_target_id.is_empty()}>
+                                { lang.text("Bind Dependency", "绑定本体依赖") }
+                            </button>
+                        </div>
+                        if !dep_feedback.is_empty() {
+                            <p role="status" aria-live="polite">{ &*dep_feedback }</p>
+                        }
+                    </form>
+                    <div class="rows">
+                        { for effective_dependencies.iter().take(15).map(|dep| {
+                            let dep_id = dep.id.clone();
+                            let on_delete = {
+                                let dep_busy = dep_busy.clone();
+                                let dep_pending = dep_pending.clone();
+                                let dep_feedback = dep_feedback.clone();
+                                let deps_override = deps_override.clone();
+                                let current_deps = effective_dependencies.clone();
+                                Callback::from(move |_| {
+                                    if *dep_pending.borrow() {
+                                        return;
+                                    }
+                                    *dep_pending.borrow_mut() = true;
+                                    dep_busy.set(true);
+                                    let path = "/api/foundry/dependencies/{id}"
+                                        .replace("{id}", &dep_id);
+                                    let dep_busy = dep_busy.clone();
+                                    let dep_pending = dep_pending.clone();
+                                    let dep_feedback = dep_feedback.clone();
+                                    let deps_override = deps_override.clone();
+                                    let current_deps = current_deps.clone();
+                                    spawn_local(async move {
+                                        match api_delete::<FoundryOntologyDependencyInfo>(&path).await {
+                                            Ok(deleted) => {
+                                                let ts = js_sys::Date::now();
+                                                match api_get::<Vec<FoundryOntologyDependencyInfo>>(
+                                                    "/api/foundry/dependencies",
+                                                )
+                                                .await
+                                                {
+                                                    Ok(refreshed) => {
+                                                        deps_override.set(Some((ts, refreshed)));
+                                                    }
+                                                    Err(_) => {
+                                                        let mut fallback = current_deps;
+                                                        fallback.retain(|item| item.id != deleted.id);
+                                                        deps_override.set(Some((ts, fallback)));
+                                                    }
+                                                }
+                                                dep_feedback.set(format!(
+                                                    "{} {}",
+                                                    lang.text("Dependency removed:", "已删除本体依赖："),
+                                                    short_id(&deleted.id),
+                                                ));
+                                            }
+                                            Err(error) => dep_feedback.set(format!(
+                                                "{} {error}",
+                                                lang.text("Dependency removal failed:", "删除本体依赖失败：")
+                                            )),
+                                        }
+                                        *dep_pending.borrow_mut() = false;
+                                        dep_busy.set(false);
+                                    });
+                                })
+                            };
+                            html! {
+                                <article class="row" key={dep.id.clone()}>
+                                    <div>
+                                        <strong>{ format!("{}:{} -> {}", dep.resource_kind, dep.resource_ref, dep.target_kind) }</strong>
+                                        <span>{ format!(
+                                            "ontology={} · target:{} · gate={}{}",
+                                            dep.ontology_name,
+                                            short_id(&dep.target_id),
+                                            if dep.required_for_gate { "required" } else { "advisory" },
+                                            dep.policy_name.as_deref().map(|p| format!(" · policy={p}")).unwrap_or_default()
+                                        ) }</span>
+                                    </div>
+                                    <button class="action-danger" disabled={*dep_busy} onclick={on_delete}>
+                                        { lang.text("Delete", "删除") }
+                                    </button>
+                                </article>
+                            }
+                        }) }
+                    </div>
+                    if effective_dependencies.is_empty() {
+                        <p class="empty">{ lang.text("No Foundry ontology dependencies registered.", "尚未登记 Foundry 本体依赖。") }</p>
+                    }
+                </Panel>
+
+                <Panel title={lang.text("Cross-Repo Impact Analysis & Impact-Driven Evolve", "跨仓影响面分析与影响驱动 Evolve")}>
+                    <div class="form-stack">
+                        <input
+                            value={(*changed_properties).clone()}
+                            placeholder={lang.text("Changed properties (CSV: Opportunity.stage, Opportunity.amount)", "变更属性（逗号分隔：Opportunity.stage, Opportunity.amount）")}
+                            oninput={{
+                                let changed_properties = changed_properties.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        changed_properties.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*impact_busy}
+                        />
+                        <div class="row-actions">
+                            <input
+                                value={(*changed_interfaces).clone()}
+                                placeholder={lang.text("Changed interfaces (CSV)", "变更接口（逗号分隔）")}
+                                oninput={{
+                                    let changed_interfaces = changed_interfaces.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            changed_interfaces.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                            <input
+                                value={(*changed_functions).clone()}
+                                placeholder={lang.text("Changed functions (CSV)", "变更函数（逗号分隔）")}
+                                oninput={{
+                                    let changed_functions = changed_functions.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            changed_functions.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                            <input
+                                value={(*changed_actions).clone()}
+                                placeholder={lang.text("Changed actions (CSV)", "变更动作（逗号分隔）")}
+                                oninput={{
+                                    let changed_actions = changed_actions.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            changed_actions.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                        </div>
+                        <div class="row-actions">
+                            <input
+                                value={(*impact_ontology_name).clone()}
+                                placeholder={lang.text("Ontology name (required for unpinned server)", "本体名称（未固定本体的服务器必填）")}
+                                oninput={{
+                                    let impact_ontology_name = impact_ontology_name.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            impact_ontology_name.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                            <input
+                                value={(*ontology_release).clone()}
+                                placeholder={lang.text("Ontology release (e.g. 0.3.0)", "本体发布版本（如 0.3.0）")}
+                                oninput={{
+                                    let ontology_release = ontology_release.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            ontology_release.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                        </div>
+                        <div class="row-actions">
+                            <input
+                                value={(*impact_min_score).clone()}
+                                placeholder="0.8"
+                                oninput={{
+                                    let impact_min_score = impact_min_score.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            impact_min_score.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                            <input
+                                value={(*impact_policy).clone()}
+                                placeholder="agent_eval_gate"
+                                oninput={{
+                                    let impact_policy = impact_policy.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                            impact_policy.set(el.value());
+                                        }
+                                    })
+                                }}
+                                disabled={*impact_busy}
+                            />
+                        </div>
+                        <input
+                            value={(*impact_bundle_digest).clone()}
+                            placeholder={lang.text("Optional 64-hex bundle_digest (required if recording bundle evaluation)", "可选 64 位 bundle_digest（写入 Foundry 门禁认证时必填）")}
+                            oninput={{
+                                let impact_bundle_digest = impact_bundle_digest.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        impact_bundle_digest.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*impact_busy}
+                        />
+                        <select
+                            aria-label={lang.text("Default agent for impact evals", "影响面评测默认智能体")}
+                            value={(*impact_default_agent).clone()}
+                            onchange={{
+                                let impact_default_agent = impact_default_agent.clone();
+                                Callback::from(move |e: Event| {
+                                    impact_default_agent.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                                })
+                            }}
+                            disabled={*impact_busy}
+                        >
+                            <option value="" selected={impact_default_agent.is_empty()}>
+                                { lang.text("Default agent (optional)", "默认智能体（可选）") }
+                            </option>
+                            { for props.agents.iter().map(|agent| html! {
+                                <option key={agent.id.clone()} value={agent.id.clone()} selected={*impact_default_agent == agent.id}>
+                                    { label_or(&agent.name, &agent.id) }
+                                </option>
+                            }) }
+                        </select>
+                        <div class="row-actions">
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*impact_trigger_evals}
+                                    onchange={{
+                                        let impact_trigger_evals = impact_trigger_evals.clone();
+                                        Callback::from(move |e: Event| {
+                                            impact_trigger_evals.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                        })
+                                    }}
+                                    disabled={*impact_busy}
+                                />
+                                { lang.text("Trigger linked evals", "触发关联评测") }
+                            </label>
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*impact_record_bundle_eval}
+                                    onchange={{
+                                        let impact_record_bundle_eval = impact_record_bundle_eval.clone();
+                                        Callback::from(move |e: Event| {
+                                            impact_record_bundle_eval.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                        })
+                                    }}
+                                    disabled={*impact_busy}
+                                />
+                                { lang.text("Record Foundry D2 evaluation", "回写 Foundry D2 评估") }
+                            </label>
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*impact_require_matched}
+                                    onchange={{
+                                        let impact_require_matched = impact_require_matched.clone();
+                                        Callback::from(move |e: Event| {
+                                            impact_require_matched.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                        })
+                                    }}
+                                    disabled={*impact_busy}
+                                />
+                                { lang.text("Fail closed if 0 targets match", "无命中目标时 fail-closed") }
+                            </label>
+                        </div>
+                        <div class="row-actions">
+                            <button class="secondary" disabled={*impact_busy || effective_server_id.is_empty()} onclick={on_analyze_impact}>
+                                { lang.text("Analyze Impact", "跨仓影响分析") }
+                            </button>
+                            <button class="secondary" disabled={*impact_busy || effective_server_id.is_empty()} onclick={on_plan_impact_evolve}>
+                                { lang.text("Preview Evolve Plan", "预览 Evolve 计划") }
+                            </button>
+                            <button disabled={*impact_busy || effective_server_id.is_empty()} onclick={on_run_impact_evolve}>
+                                { lang.text("Run Impact Evolve", "执行影响面 Evolve") }
+                            </button>
+                        </div>
+                        if !impact_feedback.is_empty() {
+                            <p role="status" aria-live="polite">{ &*impact_feedback }</p>
+                        }
+                        if let Some(report) = impact_report.as_ref() {
+                            <p class="row-action-note">{ format!(
+                                "{} ({}) · affected_rids={} · workflows={} · required_datasets={} · advisory_datasets={} · all_passed={}",
+                                lang.text("Impact Report", "影响面报告"),
+                                report.ontology_name,
+                                report.foundry_impact.affected_rids.len(),
+                                report.gate_summary.impacted_workflow_count,
+                                report.gate_summary.required_dataset_count,
+                                report.gate_summary.advisory_dataset_count,
+                                report.gate_summary.all_required_evals_passed
+                            ) }</p>
+                            <Rows
+                                empty={lang.text("No impacted workflows.", "无受影响工作流。")}
+                                rows={report.impacted_workflows.iter().map(|wf| (
+                                    wf.release_state.clone(),
+                                    format!("{} ({})", wf.name, wf.workflow_rid),
+                                    format!("matched=[{}]", wf.matched_resources.join(", "))
+                                )).collect::<Vec<_>>()}
+                            />
+                            if !report.required_eval_datasets.is_empty() {
+                                <Rows
+                                    empty={lang.text("No linked eval datasets.", "无关联评测数据集。")}
+                                    rows={report.required_eval_datasets.iter().map(|ds| (
+                                        if ds.required_for_gate { "required".to_string() } else { "advisory".to_string() },
+                                        format!("{} ({})", ds.name, ds.dataset_rid),
+                                        format!(
+                                            "latest={} ({}) · reasons=[{}]",
+                                            ds.latest_eval_status.as_deref().unwrap_or("-"),
+                                            ds.latest_eval_score.map(|s| format!("{s:.2}")).unwrap_or_else(|| "-".to_string()),
+                                            ds.match_reasons.join(", ")
+                                        )
+                                    )).collect::<Vec<_>>()}
+                                />
+                            }
+                            if !report.triggered_eval_runs.is_empty() {
+                                <Rows
+                                    empty={lang.text("No triggered eval runs.", "无触发评测运行。")}
+                                    rows={report.triggered_eval_runs.iter().map(|run| (
+                                        if run.passed { "verified".to_string() } else { run.status.clone() },
+                                        format!(
+                                            "{} · run:{}",
+                                            run.dataset_name,
+                                            run.eval_run_id.as_deref().map(short_id).unwrap_or_else(|| "-".to_string())
+                                        ),
+                                        format!(
+                                            "score={} · passed={}{}",
+                                            run.score.map(|s| format!("{s:.2}")).unwrap_or_else(|| "-".to_string()),
+                                            run.passed,
+                                            run.reason.as_deref().map(|r| format!(" · reason={r}")).unwrap_or_default()
+                                        )
+                                    )).collect::<Vec<_>>()}
+                                />
+                            }
+                        }
+                        if let Some(plan) = impact_plan.as_ref() {
+                            <p class="row-action-note">{ format!(
+                                "{} · server={} · affected_rids={} · matched_targets={}",
+                                lang.text("Evolve Plan", "Evolve 计划"),
+                                plan.mcp_server_rid,
+                                plan.affected_rids.len(),
+                                plan.matched_targets.len()
+                            ) }</p>
+                            <Rows
+                                empty={lang.text("No matched eval targets.", "无命中评测目标。")}
+                                rows={plan.matched_targets.iter().map(|t| (
+                                    "planned".to_string(),
+                                    format!("{} -> {}", t.agent_name, t.dataset_name),
+                                    format!("rids=[{}]", t.matched_rids.join(", "))
+                                )).collect::<Vec<_>>()}
+                            />
+                        }
+                        if let Some(res) = impact_evolve_result.as_ref() {
+                            <p class="row-action-note">{ format!(
+                                "{} · overall_passed={} · min_score={:.2} · suite_digest={} · bundle_recorded={}",
+                                lang.text("Evolve Result", "Evolve 结果"),
+                                res.overall_passed,
+                                res.min_score,
+                                short_id(&res.eval_suite_digest),
+                                res.bundle_evaluation_recorded
+                            ) }</p>
+                            <Rows
+                                empty={lang.text("No executions recorded.", "无评测执行结果。")}
+                                rows={res.executions.iter().map(|ex| (
+                                    if ex.passed { "verified".to_string() } else { "failed".to_string() },
+                                    format!("run:{} ({})", short_id(&ex.candidate_eval_run_id), ex.status),
+                                    format!(
+                                        "score={:.2} · ds:{} · checks={}",
+                                        ex.score.unwrap_or(0.0),
+                                        short_id(&ex.dataset_id),
+                                        ex.checks.iter().map(|c| format!("{}={}", c.name, if c.passed { "ok" } else { "FAIL" })).collect::<Vec<_>>().join(",")
+                                    )
+                                )).collect::<Vec<_>>()}
+                            />
+                        }
+                    </div>
+                </Panel>
+            </div>
+
+            <div class="page-grid">
+                <Panel title={lang.text("Stage Unified CandidateBundle", "暂存统一 CandidateBundle")}>
+                    <form class="form-stack" onsubmit={on_stage_unified_bundle}>
+                        <input
+                            value={(*bundle_name).clone()}
+                            placeholder={lang.text("Bundle name (e.g. crm-q4-candidate)", "Bundle 名称（如 crm-q4-candidate）")}
+                            oninput={{
+                                let bundle_name = bundle_name.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        bundle_name.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*bundle_busy}
+                        />
+                        <input
+                            value={(*bundle_base_digest).clone()}
+                            placeholder={lang.text("Optional 64-hex base_bundle_digest", "可选 64 位基线 base_bundle_digest")}
+                            oninput={{
+                                let bundle_base_digest = bundle_base_digest.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        bundle_base_digest.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*bundle_busy}
+                        />
+                        <input
+                            value={(*bundle_agent_ids).clone()}
+                            placeholder={lang.text("Agent IDs CSV (provide Agent IDs and/or Policy Revision IDs)", "关联 Agent ID（逗号分隔；与策略修订 ID 至少填一项）")}
+                            oninput={{
+                                let bundle_agent_ids = bundle_agent_ids.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        bundle_agent_ids.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*bundle_busy}
+                        />
+                        <input
+                            value={(*bundle_policy_rev_ids).clone()}
+                            placeholder={lang.text("Policy revision IDs CSV (provide Agent IDs and/or Policy Revision IDs)", "关联策略修订 ID（逗号分隔；与 Agent ID 至少填一项）")}
+                            oninput={{
+                                let bundle_policy_rev_ids = bundle_policy_rev_ids.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        bundle_policy_rev_ids.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*bundle_busy}
+                        />
+                        <p class="row-action-note">
+                            { format!(
+                                "{} {} · {}",
+                                lang.text("Uses ontology_release from Impact panel:", "使用影响面面板中的 ontology_release："),
+                                if ontology_release.trim().is_empty() { "-" } else { ontology_release.trim() },
+                                lang.text("Requires at least one Agent ID or Policy Revision ID.", "至少需要提供一个 Agent ID 或策略修订 ID。")
+                            ) }
+                        </p>
+                        <div>
+                            <button type="submit" disabled={*bundle_busy || effective_server_id.is_empty()}>
+                                { lang.text("Stage CandidateBundle", "暂存统一 CandidateBundle") }
+                            </button>
+                        </div>
+                        if !bundle_feedback.is_empty() {
+                            <p role="status" aria-live="polite">{ &*bundle_feedback }</p>
+                        }
+                        if let Some(receipt) = bundle_receipt.as_ref() {
+                            <p class="row-action-note">{ format!(
+                                "bundle_rid={} · digest={} · agent_cfg={} · staged_agents={} · external_artifacts={}",
+                                receipt.bundle_rid,
+                                receipt.bundle_digest,
+                                short_id(&receipt.agent_config_digest),
+                                receipt.staged_agent_versions.len(),
+                                receipt.external_artifacts.len()
+                            ) }</p>
+                        }
+                    </form>
+                </Panel>
+
+                <Panel title={lang.text("Proposal-Only AI FDE", "AI FDE 变更提案（仅提案模式）")}>
+                    <p class="row-action-note">
+                        { lang.text(
+                            "Proposal-only boundary: AI FDE always returns approval_required=true drafts and never auto-activates policies or deploys bundles. Inherits change signals, ontology_release, and min_score from Impact panel (plus bundle name/base digest when staging a CandidateBundle).",
+                            "仅提案安全边界：AI FDE 始终输出 approval_required=true 草案，绝不自动激活策略或自动部署发布。将复用影响面面板中的变更信号、ontology_release 与 min_score（若暂存 CandidateBundle 也会复用名称与基线摘要）。",
+                        ) }
+                    </p>
+                    <form class="form-stack" onsubmit={on_create_fde_proposal}>
+                        <input
+                            value={(*fde_title).clone()}
+                            placeholder={lang.text("Proposal title", "变更提案标题")}
+                            oninput={{
+                                let fde_title = fde_title.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        fde_title.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*fde_busy}
+                        />
+                        <textarea
+                            rows="3"
+                            value={(*fde_goal).clone()}
+                            placeholder={lang.text("Describe the ontology/agent change goal to analyze and package…", "描述需要分析与打包的 Ontology / Agent 变更目标…")}
+                            oninput={{
+                                let fde_goal = fde_goal.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlTextAreaElement>() {
+                                        fde_goal.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={*fde_busy}
+                        />
+                        <div class="row-actions">
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*fde_run_evolve}
+                                    onchange={{
+                                        let fde_run_evolve = fde_run_evolve.clone();
+                                        let fde_record_d2_gate = fde_record_d2_gate.clone();
+                                        Callback::from(move |e: Event| {
+                                            let checked = e.target_unchecked_into::<HtmlInputElement>().checked();
+                                            fde_run_evolve.set(checked);
+                                            if !checked {
+                                                fde_record_d2_gate.set(false);
+                                            }
+                                        })
+                                    }}
+                                    disabled={*fde_busy}
+                                />
+                                { lang.text("Run impact Evolve checks", "执行影响面 Evolve 检查") }
+                            </label>
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*fde_create_bundle}
+                                    onchange={{
+                                        let fde_create_bundle = fde_create_bundle.clone();
+                                        let fde_record_d2_gate = fde_record_d2_gate.clone();
+                                        Callback::from(move |e: Event| {
+                                            let checked = e.target_unchecked_into::<HtmlInputElement>().checked();
+                                            fde_create_bundle.set(checked);
+                                            if !checked {
+                                                fde_record_d2_gate.set(false);
+                                            }
+                                        })
+                                    }}
+                                    disabled={*fde_busy}
+                                />
+                                { lang.text("Stage CandidateBundle draft", "同步暂存 CandidateBundle 草案") }
+                            </label>
+                            <label class="checkbox-inline">
+                                <input
+                                    type="checkbox"
+                                    checked={*fde_record_d2_gate}
+                                    onchange={{
+                                        let fde_record_d2_gate = fde_record_d2_gate.clone();
+                                        Callback::from(move |e: Event| {
+                                            fde_record_d2_gate.set(e.target_unchecked_into::<HtmlInputElement>().checked());
+                                        })
+                                    }}
+                                    disabled={*fde_busy || !*fde_create_bundle || !*fde_run_evolve}
+                                />
+                                { lang.text("Also record Foundry D2 gate attestation (uses Impact policy)", "同时写入 Foundry D2 门禁认证（使用影响面策略名）") }
+                            </label>
+                        </div>
+                        <div>
+                            <button type="submit" disabled={*fde_busy || effective_server_id.is_empty()}>
+                                { lang.text("Synthesize FDE Proposal", "生成 AI FDE 提案") }
+                            </button>
+                        </div>
+                        if !fde_feedback.is_empty() {
+                            <p role="status" aria-live="polite">{ &*fde_feedback }</p>
+                        }
+                        if let Some(receipt) = fde_receipt.as_ref() {
+                            <KeyMetrics values={vec![
+                                (lang.text("Status", "状态").to_string(), receipt.status.clone()),
+                                (lang.text("Approval Required", "需人工审批").to_string(), receipt.approval_required.to_string()),
+                                (lang.text("Matched Targets", "命中目标").to_string(), receipt.impact_plan.matched_targets.len().to_string()),
+                                (lang.text("Blocking Reasons", "阻塞项").to_string(), receipt.blocking_reasons.len().to_string()),
+                            ]} />
+                            if !receipt.blocking_reasons.is_empty() {
+                                <p role="alert">{ receipt.blocking_reasons.join(" · ") }</p>
+                            }
+                            if let Some(bundle) = receipt.unified_bundle.as_ref() {
+                                <p class="row-action-note">{ format!(
+                                    "{} {} ({})",
+                                    lang.text("Staged bundle:", "已暂存 Bundle："),
+                                    bundle.bundle_rid,
+                                    bundle.bundle_digest
+                                ) }</p>
+                            }
+                        }
+                    </form>
+                </Panel>
+            </div>
         </div>
     }
 }
