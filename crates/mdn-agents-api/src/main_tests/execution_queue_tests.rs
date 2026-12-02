@@ -212,9 +212,26 @@ async fn cancellation_acknowledgement_requires_a_pending_request() {
 async fn managed_worker_and_indexed_loop_discovery_wake_under_150ms_and_skip_historical_rows() {
     use crate::worker_scheduler::WorkerBackend;
 
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    state.seed_demo_agent().await.expect("seed demo agent");
-    let agents = state.list_agents().await.expect("list agents");
+    let app_for_setup = build_router(state.clone());
+    let created_agent: Agent = request_json(
+        app_for_setup,
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "PG Notify Perf Agent",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Verify PgListener wakeup"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let agents = [created_agent];
 
     // Seed 5 completed/failed historical session_loop_jobs + 2 queued jobs
     for i in 0..5 {
@@ -285,6 +302,54 @@ async fn managed_worker_and_indexed_loop_discovery_wake_under_150ms_and_skip_his
         .await
         .expect("list_active_session_loop_jobs(10)");
     assert_eq!(all_active.len(), 2);
+
+    // Verify list_active_session_loop_jobs_scoped applies environment filter BEFORE LIMIT (zero pool starvation)
+    let env_b_rec: Environment = request_json(
+        build_router(state.clone()),
+        json_request_with_headers(
+            "POST",
+            "/api/environments",
+            json!({
+                "name": "pool-b-env",
+                "kind": "local",
+                "config": {}
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let env_b = env_b_rec.id;
+    let scoped_session_b = state
+        .create_session(CreateSession {
+            agent_id: agents[0].id,
+            environment_id: Some(env_b),
+            title: "Pool B Session".to_string(),
+            message: None,
+        })
+        .await
+        .expect("create pool B session");
+    let job_b = state
+        .enqueue_session_loop_job(scoped_session_b.id, None, "pool-b")
+        .await
+        .expect("enqueue pool B job");
+    let mut visible_all = HashSet::new();
+    for s in state.list_sessions().await.expect("list sessions") {
+        visible_all.insert(s.id);
+    }
+    let pool_b_jobs = state
+        .list_active_session_loop_jobs_scoped(
+            &crate::store_session_loop_jobs::WorkerSessionLoopJobScope {
+                visible_session_ids: visible_all,
+                environment_filter: crate::store_session_loop_jobs::WorkerEnvironmentFilter::Pool(
+                    vec![env_b],
+                ),
+            },
+            1,
+        )
+        .await
+        .expect("scoped pool B query");
+    assert_eq!(pool_b_jobs.len(), 1);
+    assert_eq!(pool_b_jobs[0].id, job_b.id);
 
     // Verify ManagedWorker::wait_for_work wakes in <150ms without sleeping full 2,000ms interval!
     let mut headers = axum::http::HeaderMap::new();
@@ -394,8 +459,23 @@ async fn postgres_work_notify_hub_wakes_worker_and_notify_wait_under_150ms_with_
     state.tenant_id = tenant_id;
     state.tenant_runtime_mode = TenantRuntimeMode::SingleRuntimeTenant;
 
-    state.seed_demo_agent().await.expect("seed demo agent");
-    let agents = state.list_agents().await.expect("list agents");
+    let app_for_setup = build_router(state.clone());
+    let created_agent: Agent = request_json(
+        app_for_setup,
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "PG Notify Perf Agent",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Verify PgListener wakeup"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let agents = [created_agent];
 
     // 1. Verify indexed list_active_session_loop_jobs skips completed/failed rows and honors LIMIT in Postgres
     for i in 0..4 {

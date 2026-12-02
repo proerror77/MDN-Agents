@@ -23,6 +23,36 @@ use crate::{AppError, AppState, SessionLoopJob, SessionLoopJobStatus};
 
 pub(crate) const POSTGRES_WORK_AVAILABLE_CHANNEL: &str = "mf_work_available";
 pub(crate) const DEFAULT_ACTIVE_SESSION_LOOP_JOBS_LIMIT: usize = 256;
+
+#[derive(Debug, Clone)]
+pub(crate) enum WorkerEnvironmentFilter {
+    Any,
+    UnscopedOnly,
+    Exact(Uuid),
+    Pool(Vec<Uuid>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkerSessionLoopJobScope {
+    pub(crate) visible_session_ids: HashSet<Uuid>,
+    pub(crate) environment_filter: WorkerEnvironmentFilter,
+}
+
+impl WorkerSessionLoopJobScope {
+    fn matches(&self, job: &SessionLoopJob) -> bool {
+        if !self.visible_session_ids.contains(&job.session_id) {
+            return false;
+        }
+        match &self.environment_filter {
+            WorkerEnvironmentFilter::Any => true,
+            WorkerEnvironmentFilter::UnscopedOnly => job.environment_id.is_none(),
+            WorkerEnvironmentFilter::Exact(env_id) => job.environment_id == Some(*env_id),
+            WorkerEnvironmentFilter::Pool(pool_ids) => job
+                .environment_id
+                .is_some_and(|env_id| pool_ids.contains(&env_id)),
+        }
+    }
+}
 const WORK_NOTIFY_BROADCAST_CAPACITY: usize = 1024;
 
 #[derive(Clone, Debug)]
@@ -554,6 +584,115 @@ impl AppState {
     /// Targeted worker discovery query returning only active (`running` + `queued`)
     /// jobs via `idx_session_loop_jobs_tenant_status` with `LIMIT`, avoiding full-table
     /// historical scans of `completed` and `failed` rows.
+    pub(crate) async fn list_active_session_loop_jobs_scoped(
+        &self,
+        scope: &WorkerSessionLoopJobScope,
+        limit: usize,
+    ) -> Result<Vec<SessionLoopJob>, AppError> {
+        let capped_limit = limit.clamp(1, 2_048);
+        if scope.visible_session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let WorkerEnvironmentFilter::Pool(pool_ids) = &scope.environment_filter
+            && pool_ids.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let mut running: Vec<_> = store
+                    .session_loop_jobs
+                    .values()
+                    .filter(|job| job.status == SessionLoopJobStatus::Running && scope.matches(job))
+                    .cloned()
+                    .collect();
+                running.sort_by_key(|job| job.enqueued_at);
+                running.truncate(capped_limit);
+
+                let mut queued: Vec<_> = store
+                    .session_loop_jobs
+                    .values()
+                    .filter(|job| job.status == SessionLoopJobStatus::Queued && scope.matches(job))
+                    .cloned()
+                    .collect();
+                queued.sort_by_key(|job| job.enqueued_at);
+                queued.truncate(capped_limit);
+
+                running.extend(queued);
+                running.sort_by_key(|job| job.enqueued_at);
+                Ok(running)
+            }
+            StoreBackend::Postgres(pool) => {
+                let visible_vec: Vec<Uuid> = scope.visible_session_ids.iter().copied().collect();
+                let (env_mode, exact_env, pool_envs): (i16, Option<Uuid>, Vec<Uuid>) =
+                    match &scope.environment_filter {
+                        WorkerEnvironmentFilter::Any => (0, None, Vec::new()),
+                        WorkerEnvironmentFilter::UnscopedOnly => (1, None, Vec::new()),
+                        WorkerEnvironmentFilter::Exact(env_id) => (2, Some(*env_id), Vec::new()),
+                        WorkerEnvironmentFilter::Pool(ids) => (3, None, ids.clone()),
+                    };
+                let rows = sqlx::query(
+                    "SELECT id, session_id, environment_id, status, trigger_event_id,
+                            pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                            enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                            attempt_count, max_attempts, last_error
+                     FROM (
+                         (
+                             SELECT id, session_id, environment_id, status, trigger_event_id,
+                                    pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                                    enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                                    attempt_count, max_attempts, last_error
+                             FROM session_loop_jobs
+                             WHERE tenant_id = $1
+                               AND status = 'running'
+                               AND session_id = ANY($3)
+                               AND (
+                                   $4 = 0
+                                   OR ($4 = 1 AND environment_id IS NULL)
+                                   OR ($4 = 2 AND environment_id = $5)
+                                   OR ($4 = 3 AND environment_id = ANY($6))
+                               )
+                             ORDER BY enqueued_at ASC
+                             LIMIT $2
+                         )
+                         UNION ALL
+                         (
+                             SELECT id, session_id, environment_id, status, trigger_event_id,
+                                    pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                                    enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                                    attempt_count, max_attempts, last_error
+                             FROM session_loop_jobs
+                             WHERE tenant_id = $1
+                               AND status = 'queued'
+                               AND session_id = ANY($3)
+                               AND (
+                                   $4 = 0
+                                   OR ($4 = 1 AND environment_id IS NULL)
+                                   OR ($4 = 2 AND environment_id = $5)
+                                   OR ($4 = 3 AND environment_id = ANY($6))
+                               )
+                             ORDER BY enqueued_at ASC
+                             LIMIT $2
+                         )
+                     ) AS active_jobs
+                     ORDER BY enqueued_at ASC",
+                )
+                .bind(self.current_tenant_id())
+                .bind(capped_limit as i64)
+                .bind(&visible_vec)
+                .bind(env_mode)
+                .bind(exact_env)
+                .bind(&pool_envs)
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(session_loop_job_from_row).collect()
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn list_active_session_loop_jobs(
         &self,
         limit: usize,

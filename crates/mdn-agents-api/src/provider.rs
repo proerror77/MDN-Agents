@@ -646,6 +646,9 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
             "model": self.model,
             "messages": messages,
             "stream": true,
+            "stream_options": {
+                "include_usage": true
+            },
         });
         if tools.as_array().is_some_and(|values| !values.is_empty()) {
             body["tools"] = tools;
@@ -655,7 +658,7 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         }
         let mut response = self
             .client
-            .post(endpoint)
+            .post(&endpoint)
             .header(
                 reqwest::header::ACCEPT,
                 "text/event-stream, application/json",
@@ -664,8 +667,8 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
             .json(&body)
             .send()
             .await?;
-        let status = response.status();
-        let content_type = response
+        let mut status = response.status();
+        let mut content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
@@ -700,6 +703,62 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
             }
             bytes.extend_from_slice(&chunk);
         }
+
+        // If an OpenAI-compatible shim rejects `stream_options` with HTTP 400, retry once without `stream_options`.
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && String::from_utf8_lossy(&bytes)
+                .to_ascii_lowercase()
+                .contains("stream_options")
+        {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            response = self
+                .client
+                .post(&endpoint)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/event-stream, application/json",
+                )
+                .bearer_auth(&self.api_key)
+                .json(&body)
+                .send()
+                .await?;
+            status = response.status();
+            content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if status.is_success() && content_type.starts_with("text/event-stream") {
+                let mut accumulator = SseChatCompletionAccumulator::default();
+                let mut total_bytes = 0usize;
+                while let Some(chunk) = response.chunk().await? {
+                    total_bytes = total_bytes.saturating_add(chunk.len());
+                    if total_bytes > MAX_PROVIDER_RESPONSE_BYTES {
+                        return Err(AppError::bad_request(
+                            "provider response body exceeded 4 MiB limit",
+                        ));
+                    }
+                    accumulator.push_bytes(&chunk)?;
+                    if accumulator.is_done() {
+                        break;
+                    }
+                }
+                return accumulator.finish();
+            }
+            bytes.clear();
+            while let Some(chunk) = response.chunk().await? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES {
+                    return Err(AppError::bad_request(
+                        "provider response body exceeded 4 MiB limit",
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+
         parse_openai_compatible_http_response(status, &bytes)
     }
 }
@@ -718,6 +777,7 @@ struct SseChatCompletionAccumulator {
     tool_calls: BTreeMap<u64, StreamedToolCallBuilder>,
     usage: Option<ProviderTokenUsage>,
     saw_choice: bool,
+    saw_finish_reason: bool,
     done: bool,
 }
 
@@ -731,12 +791,12 @@ impl SseChatCompletionAccumulator {
             return Ok(());
         }
         self.line_buf.extend_from_slice(bytes);
-        while let Some(newline_idx) = self.line_buf.iter().position(|&b| b == b'\n') {
+        while let Some(newline_idx) = self.line_buf.iter().position(|&b| b == 0x0A) {
             let mut raw_line: Vec<u8> = self.line_buf.drain(..=newline_idx).collect();
-            if raw_line.last() == Some(&b'\n') {
+            if raw_line.last() == Some(&0x0A) {
                 raw_line.pop();
             }
-            if raw_line.last() == Some(&b'\n') {
+            if raw_line.last() == Some(&0x0D) {
                 raw_line.pop();
             }
             self.process_line(&raw_line)?;
@@ -792,6 +852,9 @@ impl SseChatCompletionAccumulator {
             && let Some(choice) = choices.first()
         {
             self.saw_choice = true;
+            if choice.get("finish_reason").is_some_and(|v| !v.is_null()) {
+                self.saw_finish_reason = true;
+            }
             if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     self.content.push_str(text);
@@ -824,6 +887,7 @@ impl SseChatCompletionAccumulator {
                     }
                 }
             } else if let Some(message) = choice.get("message").and_then(Value::as_object) {
+                self.saw_finish_reason = true;
                 if let Some(text) = message.get("content").and_then(Value::as_str) {
                     self.content.push_str(text);
                 }
@@ -863,7 +927,10 @@ impl SseChatCompletionAccumulator {
     fn finish(mut self) -> Result<ProviderResponse, AppError> {
         if !self.done && !self.line_buf.is_empty() {
             let mut trailing = std::mem::take(&mut self.line_buf);
-            if trailing.last() == Some(&b'\n') {
+            if trailing.last() == Some(&0x0A) {
+                trailing.pop();
+            }
+            if trailing.last() == Some(&0x0D) {
                 trailing.pop();
             }
             self.process_line(&trailing)?;
@@ -874,6 +941,11 @@ impl SseChatCompletionAccumulator {
         if !self.saw_choice {
             return Err(AppError::bad_request(
                 "provider SSE stream missing completion choices",
+            ));
+        }
+        if !self.done && !self.saw_finish_reason {
+            return Err(AppError::bad_request(
+                "provider SSE stream ended prematurely before completion",
             ));
         }
         let mut parsed_tool_calls = Vec::with_capacity(self.tool_calls.len());
@@ -1555,21 +1627,26 @@ mod tests {
                         Some(&json!(true)),
                         "OpenAiCompatibleProviderClient must request stream: true"
                     );
+                    assert_eq!(
+                        body.get("stream_options"),
+                        Some(&json!({"include_usage": true})),
+                        "OpenAiCompatibleProviderClient must request stream_options.include_usage"
+                    );
                     let turn = counter.fetch_add(1, Ordering::SeqCst);
                     if turn == 0 {
-                        // Turn 0: Split SSE stream across arbitrary chunk boundaries (including multi-part tool_calls + usage)
+                        // Turn 0: Split CRLF (\r\n\r\n) SSE stream across arbitrary chunk boundaries
                         let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = vec![
                             Ok(bytes::Bytes::from_static(
-                                b": keep-alive comment\n\ndata: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Step 1: inspect\\n\"}}]}\n\n",
+                                b": keep-alive comment\r\n\r\ndata: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Step 1: inspect\\n\"}}]}\r\n\r\n",
                             )),
                             Ok(bytes::Bytes::from_static(
-                                b"data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Step 2: finish\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"complete_\",\"arguments\":\"{\\\"status\\\":\"}}]}}]}\n",
+                                b"data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Step 2: finish\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"complete_\",\"arguments\":\"{\\\"status\\\":\"}}]}}]}\r\n",
                             )),
                             Ok(bytes::Bytes::from_static(
-                                b"\ndata: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"task\",\"arguments\":\"\\\"completed\\\",\\\"summary\\\":\\\"streamed ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                                b"\r\ndata: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"task\",\"arguments\":\"\\\"completed\\\",\\\"summary\\\":\\\"streamed ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
                             )),
                             Ok(bytes::Bytes::from_static(
-                                b"data: {\"id\":\"cmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":18,\"total_tokens\":60}}\n\ndata: [DONE]\n\n",
+                                b"data: {\"id\":\"cmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":18,\"total_tokens\":60}}\r\n\r\ndata: [DONE]\r\n\r\n",
                             )),
                         ];
                         Response::builder()
@@ -1648,6 +1725,13 @@ mod tests {
         assert_eq!(json_resp.tool_calls.len(), 1);
         assert_eq!(json_resp.tool_calls[0].args["summary"], "json fallback ok");
         assert_eq!(json_resp.usage.expect("json usage").total_tokens, 15);
+
+        // 3. Verify truncated SSE stream without finish_reason or [DONE] fails closed
+        let truncated_err = super::parse_openai_compatible_sse_response(
+            b"data: {\"id\":\"cmpl-trunc\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial text\"}}]}\r\n\r\n",
+        )
+        .expect_err("truncated SSE stream must fail closed");
+        assert!(truncated_err.message.contains("ended prematurely"));
 
         server_handle.abort();
     }

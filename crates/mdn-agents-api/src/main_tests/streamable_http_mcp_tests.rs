@@ -2172,6 +2172,18 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
                             return (StatusCode::BAD_REQUEST, "MCP session expired")
                                 .into_response();
                         }
+                        if forced == 200 {
+                            let _ = call_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "upstream readback failed (404)"
+                                }
+                            }))
+                            .into_response();
+                        }
                         let sent_sid = headers
                             .get("mcp-session-id")
                             .and_then(|v| v.to_str().ok())
@@ -2261,6 +2273,64 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
     .expect("auto-reopen after 400 session expiry");
     assert_eq!(recovered_400.result["session_id"], json!("warm-sess-3"));
     assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // HTTP-200 JSON-RPC application error mentioning "(404" must NEVER reopen or retry!
+    let calls_before_rpc_err = tool_call_count.load(std::sync::atomic::Ordering::SeqCst);
+    expire_next_with_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    let rpc_err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect_err("HTTP-200 JSON-RPC error must fail without retry");
+    assert!(rpc_err.message.contains("-32000"));
+    assert_eq!(
+        tool_call_count.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_rpc_err + 1,
+        "HTTP-200 JSON-RPC error must execute tools/call only once (zero retry)"
+    );
+    assert_eq!(
+        init_count.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "HTTP-200 JSON-RPC error must not reopen warm MCP session"
+    );
+
+    // Concurrent prepare + abort teardown on one caller must not break an active sibling caller sharing the warm session!
+    let prep_a = crate::mcp_gateway::prepare_streamable_http_mcp_call(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("prepare A");
+    let prep_b = crate::mcp_gateway::prepare_streamable_http_mcp_call(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("prepare B");
+    crate::mcp_gateway::teardown_prepared_streamable_http_mcp_call(
+        prep_a,
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await;
+    let sibling_resp = crate::mcp_gateway::execute_prepared_streamable_http_mcp_call(
+        prep_b,
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("in-flight sibling prepared call must succeed after peer pre-commit teardown");
+    assert_eq!(sibling_resp.result["session_id"], json!("warm-sess-3"));
 
     // Different bearer token must isolate onto its own warm session!
     let other_auth_resp = crate::mcp_gateway::call_streamable_http_mcp_tool(
