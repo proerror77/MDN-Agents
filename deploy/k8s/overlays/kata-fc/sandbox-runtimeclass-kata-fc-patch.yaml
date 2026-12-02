@@ -1,0 +1,23 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: mdn-agents-agent-runtime
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        mdn-agents.io/sandbox-isolation: kata-fc
+    spec:
+      runtimeClassName: kata-fc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mdn-agents-agent-remote-computer-warm-pool
+spec:
+  template:
+    metadata:
+      labels:
+        mdn-agents.io/sandbox-isolation: kata-fc
+    spec:
+      runtimeClassName: kata-fc

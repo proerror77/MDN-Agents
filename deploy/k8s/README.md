@@ -86,3 +86,8 @@ Production notes:
 - MDN Agents remains authoritative for WorkflowRun, TaskGrant, policy, approval, context, events, artifacts, and audit. The API creates a `SandboxClaim`, Agent Sandbox allocates the Sandbox/Pod/PVC, and the API resolves `agents.x-k8s.io/pod-name` before using Kubernetes `pods/exec`. KEDA only scales queue workers.
 - Replace the scheduler example shared token before production exposure. If `MDN_AGENTS_SCHEDULER_TOKEN` is set in the API runtime, `/api/scheduler/run-due` requires the CronJob to send the matching `x-mdn-agents-scheduler-token` header in addition to Admin authorization.
 - The bundled OTel Collector exports to the collector `debug` exporter so local clusters have a real OTLP target without external credentials. Its NetworkPolicy allows ingress from API and worker Pods to OTLP HTTP and health ports only. Replace or extend its exporter pipeline before claiming production collector rollout; keep `MDN_AGENTS_OTEL_COLLECTOR_HEALTH_ENDPOINT` pointed at the collector health extension rather than the OTLP HTTP receiver.
+
+## Sandbox Isolation Profiles (`gvisor` and `kata-fc`)
+
+- `agent-sandbox-runtime.yaml` and `remote-computer-warm-pool.yaml` default to `runtimeClassName: gvisor`, `readOnlyRootFilesystem: true` with bounded `emptyDir` scratch mounts (`/tmp`), and a 3-replica `SandboxWarmPool` / warm-pool baseline backed by `autoscaling/v2` `HorizontalPodAutoscaler` (`minReplicas: 3`, `maxReplicas: 12`).
+- Clusters with `/dev/kvm` and Kata Firecracker (`RuntimeClass/kata-fc`) can render or apply `deploy/k8s/overlays/kata-fc` (`kubectl kustomize deploy/k8s/overlays/kata-fc`) to run each sandbox inside an isolated Firecracker microVM.

@@ -1,21 +1,15 @@
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{ExitCode, Stdio};
-use std::time::Duration;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-#[path = "../process_control.rs"]
-mod process_control;
-#[path = "../sandbox_runtime_protocol.rs"]
-mod sandbox_runtime_protocol;
-
-use process_control::{configure_process_group, terminate_process_group};
-use sandbox_runtime_protocol::{
+use mdn_agents_types::sandbox_protocol::{
     MAX_SANDBOX_RUNTIME_ENVELOPE_BYTES, SANDBOX_RUNTIME_SUBCOMMAND, SandboxRuntimeOperation,
     SandboxRuntimeRequest, parse_sandbox_runtime_request,
 };
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use uuid::Uuid;
 
 const DEFAULT_SOURCE_DIR: &str = "/opt/mdn-agents-source";
@@ -28,6 +22,7 @@ const MAX_CODEX_FINAL_MESSAGE_BYTES: usize =
     MAX_LAUNCHER_OUTPUT_BYTES - MAX_CODEX_JSONL_OUTPUT_BYTES - CODEX_FINAL_FRAMING_BYTES;
 const PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[derive(Debug)]
 struct ProcessOutput {
     code: i32,
     stdout: Vec<u8>,
@@ -36,9 +31,32 @@ struct ProcessOutput {
     stderr_truncated: bool,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+#[cfg(unix)]
+fn configure_process_group(process: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    process.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_process: &mut Command) {}
+
+#[cfg(unix)]
+fn terminate_process_group(process_group_id: u32) {
+    let Ok(process_group_id) = i32::try_from(process_group_id) else {
+        return;
+    };
+    // SAFETY: a negative PID targets only the child-created process group.
+    unsafe {
+        libc::kill(-process_group_id, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(_process_group_id: u32) {}
+
+fn main() -> ExitCode {
+    match run() {
         Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
         Err(error) => {
             eprintln!("mdn-agents sandbox runtime failed: {error}");
@@ -47,7 +65,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<i32, String> {
+fn run() -> Result<i32, String> {
     let args = std::env::args().collect::<Vec<_>>();
     if args.len() != 2 || args[1] != SANDBOX_RUNTIME_SUBCOMMAND {
         return Err(format!("usage: {} {SANDBOX_RUNTIME_SUBCOMMAND}", args[0]));
@@ -57,7 +75,7 @@ async fn run() -> Result<i32, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_SOURCE_DIR));
     ensure_session_workspace(&source_dir, Path::new(&request.workspace_path))?;
-    execute_request(&request).await
+    execute_request(&request)
 }
 
 fn read_request_from_stdin() -> Result<SandboxRuntimeRequest, String> {
@@ -74,7 +92,7 @@ fn read_request_from_stdin() -> Result<SandboxRuntimeRequest, String> {
     parse_sandbox_runtime_request(&input)
 }
 
-async fn execute_request(request: &SandboxRuntimeRequest) -> Result<i32, String> {
+fn execute_request(request: &SandboxRuntimeRequest) -> Result<i32, String> {
     let workspace = Path::new(&request.workspace_path);
     match &request.operation {
         SandboxRuntimeOperation::FileWrite { path, content } => {
@@ -85,8 +103,7 @@ async fn execute_request(request: &SandboxRuntimeRequest) -> Result<i32, String>
         SandboxRuntimeOperation::Shell { command } => {
             let mut process = Command::new("sh");
             process.arg("-lc").arg(command);
-            let output =
-                run_process(process, request, workspace, MAX_LAUNCHER_OUTPUT_BYTES).await?;
+            let output = run_process(process, request, workspace, MAX_LAUNCHER_OUTPUT_BYTES)?;
             emit_process_output(&output)?;
             Ok(output.code)
         }
@@ -114,8 +131,7 @@ async fn execute_request(request: &SandboxRuntimeRequest) -> Result<i32, String>
                 .arg("--cd")
                 .arg(workspace)
                 .arg(task);
-            let output =
-                run_process(process, request, workspace, MAX_CODEX_JSONL_OUTPUT_BYTES).await?;
+            let output = run_process(process, request, workspace, MAX_CODEX_JSONL_OUTPUT_BYTES)?;
             emit_process_output(&output)?;
             println!("\n{CODEX_FINAL_BEGIN}");
             let (final_message, truncated) =
@@ -143,15 +159,14 @@ async fn execute_request(request: &SandboxRuntimeRequest) -> Result<i32, String>
             process
                 .env("MDN_AGENTS_AGENT_CLI_PROFILE", profile)
                 .env("MDN_AGENTS_AGENT_TASK", task);
-            let output =
-                run_process(process, request, workspace, MAX_LAUNCHER_OUTPUT_BYTES).await?;
+            let output = run_process(process, request, workspace, MAX_LAUNCHER_OUTPUT_BYTES)?;
             emit_process_output(&output)?;
             Ok(output.code)
         }
     }
 }
 
-async fn run_process(
+fn run_process(
     mut process: Command,
     request: &SandboxRuntimeRequest,
     workspace: &Path,
@@ -162,7 +177,6 @@ async fn run_process(
     let cargo_target = ensure_session_directory(workspace, "target")?;
     process
         .current_dir(workspace)
-        .kill_on_drop(true)
         .env("HOME", &home)
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_TARGET_DIR", cargo_target)
@@ -177,9 +191,7 @@ async fn run_process(
     let mut child = process
         .spawn()
         .map_err(|error| format!("failed to execute sandbox runtime process: {error}"))?;
-    let process_group_id = child
-        .id()
-        .ok_or_else(|| "sandbox runtime process id is unavailable".to_string())?;
+    let process_group_id = child.id();
     let stdout = child
         .stdout
         .take()
@@ -188,44 +200,63 @@ async fn run_process(
         .stderr
         .take()
         .ok_or_else(|| "sandbox runtime process stderr is unavailable".to_string())?;
-    let mut stdout_task = tokio::spawn(read_bounded_output(stdout, stdout_limit));
-    let mut stderr_task = tokio::spawn(read_bounded_output(stderr, MAX_LAUNCHER_OUTPUT_BYTES));
-    let status = match tokio::time::timeout(
-        Duration::from_secs(request.timeout_seconds),
-        child.wait(),
-    )
-    .await
-    {
-        Ok(status) => status
-            .map_err(|error| format!("failed to wait for sandbox runtime process: {error}"))?,
-        Err(_) => {
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = stdout_tx.send(read_bounded_output(stdout, stdout_limit));
+    });
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = stderr_tx.send(read_bounded_output(stderr, MAX_LAUNCHER_OUTPUT_BYTES));
+    });
+
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let _ = wait_tx.send(child.wait());
+    });
+
+    let status = match wait_rx.recv_timeout(Duration::from_secs(request.timeout_seconds)) {
+        Ok(result) => {
+            let _ = waiter.join();
+            result
+                .map_err(|error| format!("failed to wait for sandbox runtime process: {error}"))?
+        }
+        Err(RecvTimeoutError::Timeout) => {
             terminate_process_group(process_group_id);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
+            let _ = waiter.join();
             return Err("sandbox runtime process timed out".to_string());
         }
-    };
-    terminate_process_group(process_group_id);
-    let captures = tokio::time::timeout(PROCESS_OUTPUT_DRAIN_TIMEOUT, async {
-        let stdout = (&mut stdout_task)
-            .await
-            .map_err(|error| format!("failed to join stdout capture: {error}"))??;
-        let stderr = (&mut stderr_task)
-            .await
-            .map_err(|error| format!("failed to join stderr capture: {error}"))??;
-        Ok::<_, String>((stdout, stderr))
-    })
-    .await;
-    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = match captures {
-        Ok(captures) => captures?,
-        Err(_) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err("sandbox runtime process output drain timed out".to_string());
+        Err(RecvTimeoutError::Disconnected) => {
+            terminate_process_group(process_group_id);
+            let _ = waiter.join();
+            return Err("sandbox runtime process waiter disconnected unexpectedly".to_string());
         }
     };
+
+    terminate_process_group(process_group_id);
+
+    let drain_deadline = Instant::now() + PROCESS_OUTPUT_DRAIN_TIMEOUT;
+    let (stdout, stdout_truncated) =
+        match stdout_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result?,
+            Err(RecvTimeoutError::Timeout) => {
+                return Err("sandbox runtime process output drain timed out".to_string());
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("failed to join stdout capture: channel disconnected".to_string());
+            }
+        };
+    let (stderr, stderr_truncated) =
+        match stderr_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result?,
+            Err(RecvTimeoutError::Timeout) => {
+                return Err("sandbox runtime process output drain timed out".to_string());
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("failed to join stderr capture: channel disconnected".to_string());
+            }
+        };
+
     Ok(ProcessOutput {
         code: status.code().unwrap_or(1),
         stdout,
@@ -347,9 +378,9 @@ fn link_shared_cargo_cache(
     Err("shared Cargo cache links require a Unix runtime".to_string())
 }
 
-async fn read_bounded_output<R>(mut reader: R, max_bytes: usize) -> Result<(Vec<u8>, bool), String>
+fn read_bounded_output<R>(mut reader: R, max_bytes: usize) -> Result<(Vec<u8>, bool), String>
 where
-    R: AsyncRead + Unpin,
+    R: Read,
 {
     let mut output = Vec::new();
     let mut buffer = [0_u8; 8192];
@@ -357,7 +388,6 @@ where
     loop {
         let read = reader
             .read(&mut buffer)
-            .await
             .map_err(|error| format!("failed to read sandbox runtime process output: {error}"))?;
         if read == 0 {
             break;
@@ -622,12 +652,16 @@ fn write_workspace_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn temp_dir(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("mdn-agents-sandbox-{label}-{}", Uuid::new_v4()))
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "mdn-agents-sandbox-runtime-{name}-{}",
+            Uuid::new_v4()
+        ))
     }
 
     #[test]
-    fn sandbox_runtime_workspace_seed_is_atomic_and_reused() {
+    fn sandbox_runtime_seeds_once_and_preserves_later_edits() {
         let root = temp_dir("seed");
         let source = root.join("source");
         let workspace = root.join("sessions/session");
@@ -719,8 +753,8 @@ mod tests {
         fs::remove_dir_all(root).expect("remove test directory");
     }
 
-    #[tokio::test]
-    async fn sandbox_runtime_process_output_is_bounded() {
+    #[test]
+    fn sandbox_runtime_process_output_is_bounded() {
         let root = temp_dir("output");
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).expect("workspace");
@@ -741,7 +775,6 @@ mod tests {
         ));
 
         let output = run_process(process, &request, &workspace, MAX_LAUNCHER_OUTPUT_BYTES)
-            .await
             .expect("bounded process output");
         assert_eq!(output.stdout.len(), MAX_LAUNCHER_OUTPUT_BYTES);
         assert!(output.stdout_truncated);
@@ -789,8 +822,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn sandbox_runtime_reaps_descendants_that_hold_output_pipes() {
+    #[test]
+    fn sandbox_runtime_reaps_descendants_that_hold_output_pipes() {
         let root = temp_dir("descendant");
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).expect("workspace");
@@ -806,12 +839,37 @@ mod tests {
         let mut process = Command::new("sh");
         process.arg("-c").arg("sleep 30 & printf ready");
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let output = run_process(process, &request, &workspace, MAX_LAUNCHER_OUTPUT_BYTES)
-            .await
             .expect("background descendant is reaped");
         assert_eq!(output.stdout, b"ready");
         assert!(started.elapsed() < Duration::from_secs(3));
+        fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_runtime_enforces_timeout_and_reaps_process_group() {
+        let root = temp_dir("timeout");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let mut request = SandboxRuntimeRequest::new(
+            Uuid::new_v4(),
+            1,
+            std::collections::BTreeMap::new(),
+            SandboxRuntimeOperation::Shell {
+                command: "unused".to_string(),
+            },
+        );
+        request.workspace_path = workspace.to_string_lossy().to_string();
+        let mut process = Command::new("sh");
+        process.arg("-c").arg("sleep 30");
+
+        let started = Instant::now();
+        let error = run_process(process, &request, &workspace, MAX_LAUNCHER_OUTPUT_BYTES)
+            .expect_err("process should time out");
+        assert!(error.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(4));
         fs::remove_dir_all(root).expect("remove test directory");
     }
 }

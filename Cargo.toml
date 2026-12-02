@@ -1,5 +1,15 @@
 [workspace]
-members = ["crates/mdn-agents-api", "crates/mdn-agents-desktop"]
+members = [
+    "crates/mdn-agents-types",
+    "crates/mdn-agents-sandbox-runtime",
+    "crates/mdn-agents-api",
+    "crates/mdn-agents-desktop",
+]
+default-members = [
+    "crates/mdn-agents-types",
+    "crates/mdn-agents-sandbox-runtime",
+    "crates/mdn-agents-api",
+]
 resolver = "3"
 
 [workspace.package]

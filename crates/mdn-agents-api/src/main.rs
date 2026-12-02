@@ -26,7 +26,7 @@ use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
 #[cfg(test)]
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::RwLock;
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
 use tracing::info;
 use uuid::Uuid;
 use worker_daemon::ProcessRole;
@@ -734,17 +734,138 @@ fn build_router(state: AppState) -> Router {
         .merge(handlers::remote_computers::router())
         .merge(handlers::runtime_bridge::router())
         .merge(handlers::audit_logs::router())
-        .fallback_service(ServeDir::new("web"))
+        .fallback_service(static_web_service())
         .route_layer(middleware::from_fn_with_state(
             tenant_context_state,
             tenant_context_middleware,
         ))
+        .layer(http_compression_layer())
         .layer(api_cors_layer())
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
+fn static_web_service() -> ServeDir {
+    ServeDir::new(project_file_path("web").unwrap_or_else(|| PathBuf::from("web")))
+        .precompressed_br()
+        .precompressed_gzip()
+}
+
+fn http_compression_layer() -> CompressionLayer {
+    CompressionLayer::new()
+}
+
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod web_compression_tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    fn built_wasm_filename() -> String {
+        let web_dir = project_file_path("web").expect("web directory");
+        std::fs::read_dir(web_dir)
+            .expect("read web directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .find(|name| name.ends_with(".wasm"))
+            .expect("built .wasm asset in web/")
+    }
+
+    #[tokio::test]
+    async fn static_wasm_serves_brotli_and_gzip_under_550kb_and_leaves_sse_uncompressed() {
+        let wasm_file = built_wasm_filename();
+        let app = Router::new()
+            .route(
+                "/api/events/sse-probe",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: ok\n\n",
+                    )
+                }),
+            )
+            .fallback_service(static_web_service())
+            .layer(http_compression_layer())
+            .layer(middleware::from_fn(security_headers_middleware));
+
+        let br_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/{wasm_file}"))
+                    .header(header::ACCEPT_ENCODING, "br, gzip")
+                    .body(Body::empty())
+                    .expect("br request"),
+            )
+            .await
+            .expect("br response");
+        assert_eq!(br_res.status(), StatusCode::OK);
+        assert_eq!(
+            br_res
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        let br_bytes = to_bytes(br_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("br body");
+        assert!(
+            br_bytes.len() < 512 * 1024,
+            "expected Brotli WASM wire size < 500 KiB, got {} bytes",
+            br_bytes.len()
+        );
+
+        let gz_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/{wasm_file}"))
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .expect("gzip request"),
+            )
+            .await
+            .expect("gzip response");
+        assert_eq!(gz_res.status(), StatusCode::OK);
+        assert_eq!(
+            gz_res
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_bytes = to_bytes(gz_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("gzip body");
+        assert!(
+            gz_bytes.len() < 600 * 1024,
+            "expected Gzip WASM wire size < 600 KiB, got {} bytes",
+            gz_bytes.len()
+        );
+
+        let sse_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events/sse-probe")
+                    .header(header::ACCEPT_ENCODING, "br, gzip")
+                    .body(Body::empty())
+                    .expect("sse request"),
+            )
+            .await
+            .expect("sse response");
+        assert_eq!(sse_res.status(), StatusCode::OK);
+        assert!(
+            sse_res.headers().get(header::CONTENT_ENCODING).is_none(),
+            "SSE text/event-stream must not be compressed/buffered"
+        );
+    }
+}

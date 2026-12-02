@@ -1,0 +1,49 @@
+apiVersion: apollo.mdn.io/v1alpha1
+kind: AgentRolloutDescriptor
+metadata:
+  name: mdn-agents
+  labels:
+    app.kubernetes.io/name: mdn-agents
+    apollo.mdn.io/product-kind: agent
+spec:
+  products:
+    agent:
+      solution: mdn-agents
+      kind: agent
+      defaultMigrationMode: online
+      ociImageEnv: MDN_OCI_IMAGE
+      defaultRepository: ghcr.io/proerror77/mdn-agents/mdn-agents-api
+      kubernetes:
+        kustomizeOverlay: deploy/k8s
+        kataMicroVmOverlay: deploy/k8s/overlays/kata-fc
+        namespace: agent-os
+        deployments:
+          - name: mdn-agents-api
+            container: api
+          - name: mdn-agents-worker
+            container: worker
+          - name: mdn-agents-worker-isolated
+            container: worker
+        sandboxWarmPool:
+          name: mdn-agents-agent-runtime
+          runtimeClassName: gvisor
+          minReplicas: 3
+          maxReplicas: 12
+        probes:
+          livenessPath: /healthz
+          readinessPath: /readyz
+          port: 8787
+      vm:
+        systemdUnits:
+          - mdn-agents-api.service
+          - mdn-agents-worker.service
+        shellRunner: bubblewrap
+        installRoot: /opt/mdn-agents
+    agentPack:
+      solution: mdn-agents-packs
+      kind: agent-pack
+      defaultMigrationMode: online
+      hotReload:
+        extractSubdir: packs
+        targetDir: /var/lib/mdn-agents/packs
+        verifyEndpoint: /api/workflow-packs/marketplace

@@ -28,7 +28,10 @@ spec:
         app: mdn-agents-agent-remote-computer
         mdn-agents.io/runtime-substrate: agent-sandbox
         mdn-agents.io/runtime-image: dedicated
+        mdn-agents.io/sandbox-isolation: gvisor
     spec:
+      # Default user-space kernel sandbox isolation; apply deploy/k8s/overlays/kata-fc for Firecracker microVMs.
+      runtimeClassName: gvisor
       serviceAccountName: mdn-agents-remote-computer
       automountServiceAccountToken: false
       securityContext:
@@ -104,8 +107,30 @@ metadata:
     app.kubernetes.io/name: mdn-agents
     mdn-agents.io/runtime-substrate: agent-sandbox
 spec:
-  replicas: 1
+  replicas: 3
   sandboxTemplateRef:
     name: mdn-agents-agent-runtime
   updateStrategy:
     type: Recreate
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mdn-agents-agent-runtime-warm-pool
+  labels:
+    app.kubernetes.io/name: mdn-agents
+    mdn-agents.io/runtime-substrate: agent-sandbox
+spec:
+  scaleTargetRef:
+    apiVersion: extensions.agents.x-k8s.io/v1beta1
+    kind: SandboxWarmPool
+    name: mdn-agents-agent-runtime
+  minReplicas: 3
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

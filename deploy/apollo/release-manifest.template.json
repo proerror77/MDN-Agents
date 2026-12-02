@@ -1,0 +1,78 @@
+{
+  "schemaVersion": "mdn-apollo-agent-catalog-v1",
+  "sourceRepository": "https://github.com/proerror77/MDN-Agents",
+  "releases": [
+    {
+      "solution": "mdn-agents",
+      "solutionVersion": "${SOLUTION_VERSION}",
+      "kind": "agent",
+      "archiveDigest": "${AGENT_ARCHIVE_SHA256}",
+      "channel": "${CHANNEL}",
+      "foundryVersion": null,
+      "dependencies": {},
+      "compatibility": {
+        "foundry": ">=0.1.0"
+      },
+      "migration": {
+        "mode": "online"
+      },
+      "ociImage": "${OCI_IMAGE_DIGEST}",
+      "signatureEnvelope": {
+        "format": "mdn-apollo-release-signature-v1",
+        "solution": "mdn-agents",
+        "solutionVersion": "${SOLUTION_VERSION}",
+        "kind": "agent",
+        "archiveDigest": "${AGENT_ARCHIVE_SHA256}",
+        "channel": "${CHANNEL}",
+        "foundryVersion": null,
+        "dependencies": {},
+        "compatibility": {
+          "foundry": ">=0.1.0"
+        },
+        "migration": {
+          "mode": "online"
+        },
+        "ociImage": "${OCI_IMAGE_DIGEST}",
+        "signedAt": "${SIGNED_AT}",
+        "signature": null
+      }
+    },
+    {
+      "solution": "mdn-agents-packs",
+      "solutionVersion": "${SOLUTION_VERSION}",
+      "kind": "agent-pack",
+      "archiveDigest": "${PACKS_ARCHIVE_SHA256}",
+      "channel": "${CHANNEL}",
+      "foundryVersion": null,
+      "dependencies": {
+        "mdn-agents": "^${SOLUTION_VERSION}"
+      },
+      "compatibility": {
+        "agents": ">=${AGENTS_COMPAT_FLOOR}"
+      },
+      "migration": {
+        "mode": "online"
+      },
+      "signatureEnvelope": {
+        "format": "mdn-apollo-release-signature-v1",
+        "solution": "mdn-agents-packs",
+        "solutionVersion": "${SOLUTION_VERSION}",
+        "kind": "agent-pack",
+        "archiveDigest": "${PACKS_ARCHIVE_SHA256}",
+        "channel": "${CHANNEL}",
+        "foundryVersion": null,
+        "dependencies": {
+          "mdn-agents": "^${SOLUTION_VERSION}"
+        },
+        "compatibility": {
+          "agents": ">=${AGENTS_COMPAT_FLOOR}"
+        },
+        "migration": {
+          "mode": "online"
+        },
+        "signedAt": "${SIGNED_AT}",
+        "signature": null
+      }
+    }
+  ]
+}

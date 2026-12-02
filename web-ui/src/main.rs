@@ -15,9 +15,258 @@ use views::{
     AgentsView, DeployView, OverviewView, PacksView, SemanticView, SettingsView, WizardView,
     WorkflowsView,
 };
+use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
+use web_sys::{Event, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
+
+const POLL_LIVE_FAST_MS: u32 = 4_000;
+const POLL_VIEW_DETAIL_MS: u32 = 8_000;
+const POLL_LIVE_RAIL_MS: u32 = 12_000;
+const POLL_CATALOG_READINESS_MS: u32 = 15_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PollSlot {
+    interval_ms: u32,
+    enabled: bool,
+}
+
+impl PollSlot {
+    const fn active(interval_ms: u32, enabled: bool) -> Self {
+        Self {
+            interval_ms,
+            enabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConsolePollingSchedule {
+    agents: PollSlot,
+    environments: PollSlot,
+    sessions: PollSlot,
+    approvals: PollSlot,
+    execution_jobs: PollSlot,
+    session_loop_jobs: PollSlot,
+    tool_calls: PollSlot,
+    workflow_runs: PollSlot,
+    workflow_definitions: PollSlot,
+    runtime_adapters: PollSlot,
+    task_board: PollSlot,
+    work_items: PollSlot,
+    manager_plans: PollSlot,
+    agent_handoffs: PollSlot,
+    agent_handoff_assignments: PollSlot,
+    workflow_pack_installations: PollSlot,
+    stage2_readiness: PollSlot,
+    enterprise_product_readiness: PollSlot,
+    native_connector_production_readiness: PollSlot,
+    provider_runtime: PollSlot,
+    observability: PollSlot,
+    capability_discovery: PollSlot,
+    usage: PollSlot,
+    usage_finance_operations: PollSlot,
+    memory_governance: PollSlot,
+    memory_writebacks: PollSlot,
+    memory_writeback_candidates: PollSlot,
+    scheduler_summary: PollSlot,
+    deployment_version: PollSlot,
+    remote_computer_production_path: PollSlot,
+    workflow_pack_marketplace: PollSlot,
+    semantic_objects: PollSlot,
+    semantic_links: PollSlot,
+    semantic_search: PollSlot,
+    semantic_graph: PollSlot,
+    semantic_workbench: PollSlot,
+    semantic_reflection_queue: PollSlot,
+    semantic_retrieval_backends: PollSlot,
+}
+
+impl ConsolePollingSchedule {
+    #[cfg(test)]
+    fn enabled_count(&self) -> usize {
+        [
+            self.agents.enabled,
+            self.environments.enabled,
+            self.sessions.enabled,
+            self.approvals.enabled,
+            self.execution_jobs.enabled,
+            self.session_loop_jobs.enabled,
+            self.tool_calls.enabled,
+            self.workflow_runs.enabled,
+            self.workflow_definitions.enabled,
+            self.runtime_adapters.enabled,
+            self.task_board.enabled,
+            self.work_items.enabled,
+            self.manager_plans.enabled,
+            self.agent_handoffs.enabled,
+            self.agent_handoff_assignments.enabled,
+            self.workflow_pack_installations.enabled,
+            self.stage2_readiness.enabled,
+            self.enterprise_product_readiness.enabled,
+            self.native_connector_production_readiness.enabled,
+            self.provider_runtime.enabled,
+            self.observability.enabled,
+            self.capability_discovery.enabled,
+            self.usage.enabled,
+            self.usage_finance_operations.enabled,
+            self.memory_governance.enabled,
+            self.memory_writebacks.enabled,
+            self.memory_writeback_candidates.enabled,
+            self.scheduler_summary.enabled,
+            self.deployment_version.enabled,
+            self.remote_computer_production_path.enabled,
+            self.workflow_pack_marketplace.enabled,
+            self.semantic_objects.enabled,
+            self.semantic_links.enabled,
+            self.semantic_search.enabled,
+            self.semantic_graph.enabled,
+            self.semantic_workbench.enabled,
+            self.semantic_reflection_queue.enabled,
+            self.semantic_retrieval_backends.enabled,
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+    }
+}
+
+fn polling_schedule_for_view(current_view: View, document_visible: bool) -> ConsolePollingSchedule {
+    let gate = |active: bool| document_visible && active;
+    let is_live_run_view = matches!(
+        current_view,
+        View::Overview | View::Agents | View::Board | View::Workflows
+    );
+    let rail_interval_ms = if is_live_run_view {
+        POLL_LIVE_FAST_MS
+    } else {
+        POLL_LIVE_RAIL_MS
+    };
+    let on_agent_setup_or_runs = matches!(
+        current_view,
+        View::Wizard | View::Agents | View::Board | View::Workflows
+    );
+    let on_agent_activity = matches!(current_view, View::Overview | View::Agents);
+    let on_runs_detail = matches!(current_view, View::Board | View::Workflows);
+    let on_orchestration = matches!(current_view, View::Agents | View::Board | View::Workflows);
+    let on_capabilities = matches!(current_view, View::Overview | View::Wizard | View::Packs);
+    let on_capability_detail = matches!(current_view, View::Packs);
+    let on_readiness_surface = matches!(current_view, View::Overview | View::Wizard | View::Deploy);
+    let on_semantic_summary =
+        matches!(current_view, View::Overview | View::Wizard | View::Semantic);
+    let on_semantic_detail = matches!(current_view, View::Semantic);
+    let on_system_ops = matches!(current_view, View::Deploy);
+
+    ConsolePollingSchedule {
+        agents: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_agent_setup_or_runs)),
+        environments: PollSlot::active(POLL_CATALOG_READINESS_MS, gate(on_agent_setup_or_runs)),
+        sessions: PollSlot::active(rail_interval_ms, gate(true)),
+        approvals: PollSlot::active(rail_interval_ms, gate(true)),
+        execution_jobs: PollSlot::active(rail_interval_ms, gate(true)),
+        session_loop_jobs: PollSlot::active(POLL_LIVE_FAST_MS, gate(on_agent_activity)),
+        tool_calls: PollSlot::active(POLL_LIVE_FAST_MS, gate(on_agent_activity)),
+        workflow_runs: PollSlot::active(POLL_LIVE_FAST_MS, gate(is_live_run_view)),
+        workflow_definitions: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_runs_detail)),
+        runtime_adapters: PollSlot::active(POLL_CATALOG_READINESS_MS, gate(on_runs_detail)),
+        task_board: PollSlot::active(POLL_LIVE_FAST_MS, gate(on_runs_detail)),
+        work_items: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_runs_detail)),
+        manager_plans: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_orchestration)),
+        agent_handoffs: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_orchestration)),
+        agent_handoff_assignments: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_orchestration)),
+        workflow_pack_installations: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(on_capabilities),
+        ),
+        stage2_readiness: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(matches!(current_view, View::Workflows | View::Deploy)),
+        ),
+        enterprise_product_readiness: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(on_readiness_surface),
+        ),
+        native_connector_production_readiness: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(on_readiness_surface),
+        ),
+        provider_runtime: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(on_agent_setup_or_runs || on_system_ops),
+        ),
+        observability: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_system_ops)),
+        capability_discovery: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_capability_detail)),
+        usage: PollSlot::active(POLL_CATALOG_READINESS_MS, gate(on_system_ops)),
+        usage_finance_operations: PollSlot::active(POLL_CATALOG_READINESS_MS, gate(on_system_ops)),
+        memory_governance: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_detail)),
+        memory_writebacks: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_detail)),
+        memory_writeback_candidates: PollSlot::active(
+            POLL_VIEW_DETAIL_MS,
+            gate(on_semantic_detail),
+        ),
+        scheduler_summary: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_runs_detail)),
+        deployment_version: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(matches!(current_view, View::Agents | View::Deploy)),
+        ),
+        remote_computer_production_path: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(on_system_ops),
+        ),
+        workflow_pack_marketplace: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(on_capabilities),
+        ),
+        semantic_objects: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_summary)),
+        semantic_links: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_detail)),
+        semantic_search: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_detail)),
+        semantic_graph: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_summary)),
+        semantic_workbench: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_detail)),
+        semantic_reflection_queue: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_semantic_summary)),
+        semantic_retrieval_backends: PollSlot::active(
+            POLL_CATALOG_READINESS_MS,
+            gate(on_semantic_detail),
+        ),
+    }
+}
+
+fn current_document_visible() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .map(|document| !document.hidden())
+        .unwrap_or(true)
+}
+
+#[hook]
+fn use_document_visible() -> bool {
+    let visible = use_state(current_document_visible);
+    {
+        let visible = visible.clone();
+        use_effect_with((), move |_| {
+            let document = web_sys::window().and_then(|window| window.document());
+            let listener = document.as_ref().map(|doc| {
+                let visible = visible.clone();
+                let doc_clone = doc.clone();
+                let callback = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+                    visible.set(!doc_clone.hidden());
+                });
+                let _ = doc.add_event_listener_with_callback(
+                    "visibilitychange",
+                    callback.as_ref().unchecked_ref(),
+                );
+                (doc.clone(), callback)
+            });
+            move || {
+                if let Some((doc, callback)) = listener {
+                    let _ = doc.remove_event_listener_with_callback(
+                        "visibilitychange",
+                        callback.as_ref().unchecked_ref(),
+                    );
+                }
+            }
+        });
+    }
+    *visible
+}
 
 const APPROVAL_APPROVE_ROUTE: &str = "/api/approvals/{approval_id}/approve";
 const APPROVAL_REJECT_ROUTE: &str = "/api/approvals/{approval_id}/reject";
@@ -37,168 +286,199 @@ fn App() -> Html {
     let rendered_context = use_state(|| None::<RenderedExecutionContext>);
     let critical_notifications_muted = use_state(initial_critical_notifications_muted);
     let current_view = *active_view;
-    let poll_agent_detail = matches!(current_view, View::Wizard | View::Agents);
-    let poll_agent_activity = matches!(current_view, View::Overview | View::Agents);
-    let poll_runs_tasks = matches!(
-        current_view,
-        View::Overview | View::Agents | View::Board | View::Workflows
-    );
-    let poll_runs_detail = matches!(current_view, View::Board | View::Workflows);
-    let poll_capabilities = matches!(current_view, View::Overview | View::Packs);
-    let poll_capability_detail = matches!(current_view, View::Packs);
-    let poll_semantic_summary = matches!(current_view, View::Overview | View::Semantic);
-    let poll_semantic_detail = matches!(current_view, View::Semantic);
-    let poll_system_ops_detail = matches!(current_view, View::Deploy);
+    let document_visible = use_document_visible();
+    let schedule = polling_schedule_for_view(current_view, document_visible);
 
     let data = ConsoleData {
-        agents: use_polling::<Vec<Agent>>("/api/agents", 5_000, true),
+        agents: use_polling::<Vec<Agent>>(
+            "/api/agents",
+            schedule.agents.interval_ms,
+            schedule.agents.enabled,
+        ),
         environments: use_polling::<Vec<Environment>>(
             "/api/environments",
-            6_000,
-            poll_agent_detail || poll_runs_detail,
+            schedule.environments.interval_ms,
+            schedule.environments.enabled,
         ),
-        sessions: use_polling::<Vec<Session>>("/api/sessions", 1_800, true),
-        approvals: use_polling::<Vec<Approval>>("/api/approvals", 1_800, true),
-        execution_jobs: use_polling::<Vec<WorkerJob>>("/api/execution-jobs", 1_500, true),
-        session_loop_jobs: use_polling::<Vec<WorkerJob>>("/api/session-loop-jobs", 1_500, true),
-        tool_calls: use_polling::<Vec<ToolCall>>("/api/tool-calls", 1_800, poll_agent_activity),
+        sessions: use_polling::<Vec<Session>>(
+            "/api/sessions",
+            schedule.sessions.interval_ms,
+            schedule.sessions.enabled,
+        ),
+        approvals: use_polling::<Vec<Approval>>(
+            "/api/approvals",
+            schedule.approvals.interval_ms,
+            schedule.approvals.enabled,
+        ),
+        execution_jobs: use_polling::<Vec<WorkerJob>>(
+            "/api/execution-jobs",
+            schedule.execution_jobs.interval_ms,
+            schedule.execution_jobs.enabled,
+        ),
+        session_loop_jobs: use_polling::<Vec<WorkerJob>>(
+            "/api/session-loop-jobs",
+            schedule.session_loop_jobs.interval_ms,
+            schedule.session_loop_jobs.enabled,
+        ),
+        tool_calls: use_polling::<Vec<ToolCall>>(
+            "/api/tool-calls",
+            schedule.tool_calls.interval_ms,
+            schedule.tool_calls.enabled,
+        ),
         workflow_runs: use_polling::<Vec<WorkflowRun>>(
             "/api/workflow-runs",
-            1_600,
-            poll_runs_tasks,
+            schedule.workflow_runs.interval_ms,
+            schedule.workflow_runs.enabled,
         ),
         workflow_definitions: use_polling::<Vec<WorkflowDefinition>>(
             "/api/workflow-definitions",
-            3_000,
-            poll_runs_detail,
+            schedule.workflow_definitions.interval_ms,
+            schedule.workflow_definitions.enabled,
         ),
         runtime_adapters: use_polling::<Vec<RuntimeAdapterInfo>>(
             "/api/runtime-adapters",
-            5_000,
-            matches!(
-                current_view,
-                View::Agents | View::Board | View::Workflows | View::Deploy
-            ),
+            schedule.runtime_adapters.interval_ms,
+            schedule.runtime_adapters.enabled,
         ),
-        task_board: use_polling::<TaskBoardSnapshot>("/api/task-board", 1_500, poll_runs_tasks),
-        work_items: use_polling::<Vec<WorkItem>>("/api/work-items", 3_000, poll_runs_detail),
+        task_board: use_polling::<TaskBoardSnapshot>(
+            "/api/task-board",
+            schedule.task_board.interval_ms,
+            schedule.task_board.enabled,
+        ),
+        work_items: use_polling::<Vec<WorkItem>>(
+            "/api/work-items",
+            schedule.work_items.interval_ms,
+            schedule.work_items.enabled,
+        ),
         manager_plans: use_polling::<Vec<Value>>(
             "/api/manager-plans",
-            3_000,
-            matches!(current_view, View::Agents | View::Workflows | View::Board),
+            schedule.manager_plans.interval_ms,
+            schedule.manager_plans.enabled,
         ),
         agent_handoffs: use_polling::<Vec<Value>>(
             "/api/agent-handoffs",
-            3_000,
-            matches!(current_view, View::Agents | View::Workflows | View::Board),
+            schedule.agent_handoffs.interval_ms,
+            schedule.agent_handoffs.enabled,
         ),
         agent_handoff_assignments: use_polling::<Vec<Value>>(
             "/api/agent-handoff-assignments",
-            3_000,
-            matches!(current_view, View::Agents | View::Workflows | View::Board),
+            schedule.agent_handoff_assignments.interval_ms,
+            schedule.agent_handoff_assignments.enabled,
         ),
         workflow_pack_installations: use_polling::<Vec<WorkflowPackInstallation>>(
             "/api/workflow-packs/installations",
-            4_000,
-            poll_capabilities,
+            schedule.workflow_pack_installations.interval_ms,
+            schedule.workflow_pack_installations.enabled,
         ),
         stage2_readiness: use_polling::<Stage2Readiness>(
             "/api/stage2/readiness",
-            4_000,
-            matches!(current_view, View::Workflows | View::Deploy),
+            schedule.stage2_readiness.interval_ms,
+            schedule.stage2_readiness.enabled,
         ),
         enterprise_product_readiness: use_polling::<EnterpriseProductReadiness>(
             "/api/enterprise-product/readiness",
-            4_000,
-            true,
+            schedule.enterprise_product_readiness.interval_ms,
+            schedule.enterprise_product_readiness.enabled,
         ),
         native_connector_production_readiness: use_polling::<Value>(
             "/api/native-connectors/production-readiness",
-            5_000,
-            true,
+            schedule.native_connector_production_readiness.interval_ms,
+            schedule.native_connector_production_readiness.enabled,
         ),
         provider_runtime: use_polling::<Value>(
             "/api/providers/runtime",
-            5_000,
-            poll_system_ops_detail || poll_agent_detail,
+            schedule.provider_runtime.interval_ms,
+            schedule.provider_runtime.enabled,
         ),
         observability: use_polling::<ObservabilitySummary>(
             "/api/observability",
-            3_000,
-            poll_system_ops_detail,
+            schedule.observability.interval_ms,
+            schedule.observability.enabled,
         ),
         capability_discovery: use_polling::<CapabilityDiscovery>(
             "/api/capability-discovery",
-            4_000,
-            poll_capability_detail,
+            schedule.capability_discovery.interval_ms,
+            schedule.capability_discovery.enabled,
         ),
-        usage: use_polling::<Value>("/api/usage", 5_000, poll_system_ops_detail),
+        usage: use_polling::<Value>(
+            "/api/usage",
+            schedule.usage.interval_ms,
+            schedule.usage.enabled,
+        ),
         usage_finance_operations: use_polling::<Value>(
             "/api/usage/finance-operations/summary",
-            5_000,
-            poll_system_ops_detail,
+            schedule.usage_finance_operations.interval_ms,
+            schedule.usage_finance_operations.enabled,
         ),
         memory_governance: use_polling::<Value>(
             "/api/memory-governance/summary",
-            5_000,
-            poll_semantic_detail,
+            schedule.memory_governance.interval_ms,
+            schedule.memory_governance.enabled,
         ),
         memory_writebacks: use_polling::<Value>(
             "/api/memory-governance/writebacks?limit=50&status=pending",
-            5_000,
-            poll_semantic_detail,
+            schedule.memory_writebacks.interval_ms,
+            schedule.memory_writebacks.enabled,
         ),
         memory_writeback_candidates: use_polling::<Value>(
             "/api/memory-writeback-candidates",
-            5_000,
-            poll_semantic_detail,
+            schedule.memory_writeback_candidates.interval_ms,
+            schedule.memory_writeback_candidates.enabled,
         ),
-        scheduler_summary: use_polling::<Value>("/api/scheduler/summary", 4_000, poll_runs_detail),
+        scheduler_summary: use_polling::<Value>(
+            "/api/scheduler/summary",
+            schedule.scheduler_summary.interval_ms,
+            schedule.scheduler_summary.enabled,
+        ),
         deployment_version: use_polling::<DeploymentVersion>(
             "/api/deployment/version",
-            4_000,
-            matches!(current_view, View::Agents | View::Deploy),
+            schedule.deployment_version.interval_ms,
+            schedule.deployment_version.enabled,
         ),
         remote_computer_production_path: use_polling::<Value>(
             "/api/remote-computers/production-path",
-            5_000,
-            poll_system_ops_detail,
+            schedule.remote_computer_production_path.interval_ms,
+            schedule.remote_computer_production_path.enabled,
         ),
         workflow_pack_marketplace: use_polling::<WorkflowPackMarketplace>(
             "/api/workflow-packs/marketplace",
-            6_000,
-            poll_capabilities,
+            schedule.workflow_pack_marketplace.interval_ms,
+            schedule.workflow_pack_marketplace.enabled,
         ),
         semantic_objects: use_polling::<Vec<SemanticObject>>(
             "/api/semantic-objects",
-            5_000,
-            poll_semantic_summary,
+            schedule.semantic_objects.interval_ms,
+            schedule.semantic_objects.enabled,
         ),
         semantic_links: use_polling::<Vec<Value>>(
             "/api/semantic-links",
-            5_000,
-            poll_semantic_detail,
+            schedule.semantic_links.interval_ms,
+            schedule.semantic_links.enabled,
         ),
-        semantic_search: use_polling::<Value>("/api/semantic-search", 5_000, poll_semantic_detail),
+        semantic_search: use_polling::<Value>(
+            "/api/semantic-search",
+            schedule.semantic_search.interval_ms,
+            schedule.semantic_search.enabled,
+        ),
         semantic_graph: use_polling::<SemanticGraphSnapshot>(
             "/api/semantic-graph",
-            5_000,
-            poll_semantic_summary,
+            schedule.semantic_graph.interval_ms,
+            schedule.semantic_graph.enabled,
         ),
         semantic_workbench: use_polling_dynamic::<Value>(
             semantic_workbench_path_from_storage(),
-            5_000,
-            poll_semantic_detail,
+            schedule.semantic_workbench.interval_ms,
+            schedule.semantic_workbench.enabled,
         ),
         semantic_reflection_queue: use_polling::<SemanticReflectionQueue>(
             "/api/semantic-reflection/queue",
-            5_000,
-            poll_semantic_summary,
+            schedule.semantic_reflection_queue.interval_ms,
+            schedule.semantic_reflection_queue.enabled,
         ),
         semantic_retrieval_backends: use_polling::<Value>(
             "/api/semantic-retrieval/backends",
-            6_000,
-            poll_semantic_detail,
+            schedule.semantic_retrieval_backends.interval_ms,
+            schedule.semantic_retrieval_backends.enabled,
         ),
     };
 
@@ -782,6 +1062,7 @@ struct PollControl {
     in_flight: bool,
     generation: u64,
     last_path: Option<String>,
+    was_enabled: bool,
 }
 
 #[hook]
@@ -802,34 +1083,43 @@ where
     {
         let state = state.clone();
         let control = control.clone();
-        use_effect_with((path, enabled), move |(path, enabled)| {
-            {
-                let mut ctrl = control.borrow_mut();
-                if ctrl.last_path.as_deref() != Some(path.as_str()) {
-                    ctrl.last_path = Some(path.clone());
+        use_effect_with(
+            (path, interval_ms, enabled),
+            move |(path, interval_ms, enabled)| {
+                let should_fetch_immediately = {
+                    let mut ctrl = control.borrow_mut();
+                    let path_changed = ctrl.last_path.as_deref() != Some(path.as_str());
+                    if path_changed {
+                        ctrl.last_path = Some(path.clone());
+                        ctrl.generation = ctrl.generation.wrapping_add(1);
+                        ctrl.in_flight = false;
+                        state.dispatch(PollAction::Reset);
+                    }
+                    let became_enabled = *enabled && !ctrl.was_enabled;
+                    ctrl.was_enabled = *enabled;
+                    *enabled && (path_changed || became_enabled || !state.loaded)
+                };
+                let interval = if *enabled {
+                    if should_fetch_immediately {
+                        fetch_into_reducer(path.clone(), state.clone(), control.clone());
+                    }
+                    let path = path.clone();
+                    let state = state.clone();
+                    let control = control.clone();
+                    Some(Interval::new(*interval_ms, move || {
+                        fetch_into_reducer(path.clone(), state.clone(), control.clone())
+                    }))
+                } else {
+                    None
+                };
+                move || {
+                    drop(interval);
+                    let mut ctrl = control.borrow_mut();
                     ctrl.generation = ctrl.generation.wrapping_add(1);
                     ctrl.in_flight = false;
-                    state.dispatch(PollAction::Reset);
                 }
-            }
-            let interval = if *enabled {
-                fetch_into_reducer(path.clone(), state.clone(), control.clone());
-                let path = path.clone();
-                let state = state.clone();
-                let control = control.clone();
-                Some(Interval::new(interval_ms, move || {
-                    fetch_into_reducer(path.clone(), state.clone(), control.clone())
-                }))
-            } else {
-                None
-            };
-            move || {
-                drop(interval);
-                let mut ctrl = control.borrow_mut();
-                ctrl.generation = ctrl.generation.wrapping_add(1);
-                ctrl.in_flight = false;
-            }
-        });
+            },
+        );
     }
     (*state).clone()
 }
@@ -1597,5 +1887,54 @@ mod poll_reducer_tests {
         let reset = errored.reduce(PollAction::Reset);
         assert!(!reset.loaded);
         assert_eq!(reset.last_started_at_ms, 0.0);
+    }
+
+    #[test]
+    fn polling_schedule_pauses_all_timers_when_document_hidden() {
+        for view in View::ALL {
+            let hidden_schedule = polling_schedule_for_view(view, false);
+            assert_eq!(
+                hidden_schedule.enabled_count(),
+                0,
+                "all background polling must stop when document.hidden on {view:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn polling_schedule_gates_endpoints_strictly_by_active_view() {
+        let settings = polling_schedule_for_view(View::Settings, true);
+        assert_eq!(settings.enabled_count(), 3);
+        assert!(settings.sessions.enabled);
+        assert!(settings.approvals.enabled);
+        assert!(settings.execution_jobs.enabled);
+        assert_eq!(settings.sessions.interval_ms, POLL_LIVE_RAIL_MS);
+        assert!(!settings.enterprise_product_readiness.enabled);
+        assert!(!settings.native_connector_production_readiness.enabled);
+        assert!(!settings.agents.enabled);
+
+        let packs = polling_schedule_for_view(View::Packs, true);
+        assert!(packs.capability_discovery.enabled);
+        assert!(packs.workflow_pack_installations.enabled);
+        assert!(packs.workflow_pack_marketplace.enabled);
+        assert!(!packs.semantic_objects.enabled);
+        assert!(!packs.observability.enabled);
+        assert!(!packs.enterprise_product_readiness.enabled);
+
+        let semantic = polling_schedule_for_view(View::Semantic, true);
+        assert!(semantic.semantic_objects.enabled);
+        assert!(semantic.semantic_workbench.enabled);
+        assert!(semantic.memory_governance.enabled);
+        assert!(!semantic.workflow_pack_marketplace.enabled);
+        assert!(!semantic.observability.enabled);
+        assert!(!semantic.task_board.enabled);
+
+        let deploy = polling_schedule_for_view(View::Deploy, true);
+        assert!(deploy.enterprise_product_readiness.enabled);
+        assert!(deploy.native_connector_production_readiness.enabled);
+        assert!(deploy.observability.enabled);
+        assert!(deploy.remote_computer_production_path.enabled);
+        assert!(!deploy.semantic_objects.enabled);
+        assert!(!deploy.task_board.enabled);
     }
 }
