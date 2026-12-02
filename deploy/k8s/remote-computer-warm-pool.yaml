@@ -120,22 +120,3 @@ spec:
         - name: artifact-discovery
           configMap:
             name: mdn-agents-remote-computer-artifact-discovery
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: mdn-agents-agent-remote-computer-warm-pool
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: mdn-agents-agent-remote-computer-warm-pool
-  minReplicas: 3
-  maxReplicas: 12
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70

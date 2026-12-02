@@ -4,5 +4,6 @@ namespace: agent-os
 resources:
   - ../../agent-sandbox-runtime.yaml
   - ../../remote-computer-warm-pool.yaml
+  - kata-fc-runtimeclass.yaml
 patches:
   - path: sandbox-runtimeclass-kata-fc-patch.yaml

@@ -17,6 +17,7 @@ COPY crates/mdn-agents-desktop/Cargo.toml ./crates/mdn-agents-desktop/Cargo.toml
 RUN mkdir -p crates/mdn-agents-api/src/bin crates/mdn-agents-desktop/src \
     && printf 'fn main() {}\n' > crates/mdn-agents-api/src/main.rs \
     && printf 'fn main() {}\n' > crates/mdn-agents-api/src/bin/mdn-agents-worker.rs \
+    && printf '' > crates/mdn-agents-desktop/src/lib.rs \
     && printf 'fn main() {}\n' > crates/mdn-agents-desktop/src/main.rs \
     && cargo build --locked --release -p mdn-agents-sandbox-runtime --bin mdn-agents-sandbox-runtime
 COPY .mdn-agents-tracked-context /tmp/mdn-agents-source-tree

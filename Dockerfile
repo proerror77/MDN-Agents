@@ -47,9 +47,19 @@ COPY --from=builder /app/target/release/mdn-agents-worker /usr/local/bin/mdn-age
 COPY AGENTS.md README.md Dockerfile.agent-sandbox ./
 COPY config ./config
 COPY db ./db
+COPY docs/agent-remote-computer-plan.md ./docs/agent-remote-computer-plan.md
+COPY docs/architecture.md ./docs/architecture.md
+COPY docs/drafts/context-os-memory-architecture.md ./docs/drafts/context-os-memory-architecture.md
+COPY docs/ecommerce-platform-closed-loop.md ./docs/ecommerce-platform-closed-loop.md
 COPY docs/enterprise-product-completion-contract.md ./docs/enterprise-product-completion-contract.md
 COPY docs/mdn-agents-roadmap-v2.md ./docs/mdn-agents-roadmap-v2.md
+COPY docs/runbooks/agent-sandbox-runtime-drill.md ./docs/runbooks/agent-sandbox-runtime-drill.md
+COPY docs/runtime-truth-audit.md ./docs/runtime-truth-audit.md
 COPY docs/stage2-completion-audit.md ./docs/stage2-completion-audit.md
+COPY docs/three-repo-integration-architecture.md ./docs/three-repo-integration-architecture.md
+COPY docs/whiskey-adoption-completion-audit.md ./docs/whiskey-adoption-completion-audit.md
+COPY docs/whiskey-adoption-status.md ./docs/whiskey-adoption-status.md
+COPY docs/workflow-pack-manifest-contract.md ./docs/workflow-pack-manifest-contract.md
 COPY schemas ./schemas
 COPY packs ./packs
 COPY web ./web

@@ -47,8 +47,12 @@ set -euo pipefail
 mode="${MODE:-dry_run}"
 modules_file="/etc/modules-load.d/mdn-agents-remote-computer.conf"
 sysctl_file="/etc/sysctl.d/99-mdn-agents-remote-computer.conf"
+containerd_tmpl="/var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl"
 modules_line="br_netfilter"
-sysctl_lines=$'net.bridge.bridge-nf-call-iptables = 1\nnet.ipv4.ip_forward = 1'
+sysctl_lines=$'net.bridge.bridge-nf-call-iptables = 1
+net.ipv4.ip_forward = 1'
+gvisor_stanza=$'[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+  runtime_type = "io.containerd.runsc.v1"'
 
 current_bridge_value="missing"
 if [[ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]]; then
@@ -67,6 +71,14 @@ sysctl_file_present="false"
 if [[ -s "$sysctl_file" ]] && grep -q '^net\.bridge\.bridge-nf-call-iptables = 1$' "$sysctl_file" 2>/dev/null; then
   sysctl_file_present="true"
 fi
+runsc_installed="false"
+if command -v runsc >/dev/null 2>&1 && command -v containerd-shim-runsc-v1 >/dev/null 2>&1; then
+  runsc_installed="true"
+fi
+k3s_containerd_gvisor_configured="false"
+if [[ -s "$containerd_tmpl" ]] && grep -Fq 'io.containerd.runsc.v1' "$containerd_tmpl" 2>/dev/null; then
+  k3s_containerd_gvisor_configured="true"
+fi
 
 actions_json='[]'
 result_status="planned"
@@ -80,15 +92,18 @@ if [[ "$mode" == "apply" ]]; then
     actions_json="$(jq -nc --argjson prev "$actions_json" '$prev + ["modprobe br_netfilter"]')"
   fi
   if [[ "$modules_file_present" != "true" ]]; then
-    printf '%s\n' "$modules_line" >"$modules_file"
+    printf '%s
+' "$modules_line" >"$modules_file"
     changed=true
     modules_file_present="true"
     actions_json="$(jq -nc --argjson prev "$actions_json" --arg path "$modules_file" '$prev + ["write " + $path]')"
   fi
-  desired_sysctl="$(printf '%s\n' "$sysctl_lines")"
+  desired_sysctl="$(printf '%s
+' "$sysctl_lines")"
   current_sysctl_file="$(cat "$sysctl_file" 2>/dev/null || printf '')"
   if [[ "$current_sysctl_file" != "$desired_sysctl" ]]; then
-    printf '%s\n' "$desired_sysctl" >"$sysctl_file"
+    printf '%s
+' "$desired_sysctl" >"$sysctl_file"
     changed=true
     sysctl_file_present="true"
     actions_json="$(jq -nc --argjson prev "$actions_json" --arg path "$sysctl_file" '$prev + ["write " + $path]')"
@@ -97,6 +112,47 @@ if [[ "$mode" == "apply" ]]; then
   current_bridge_value="$(sysctl -n net.bridge.bridge-nf-call-iptables 2>/dev/null || printf 'unknown')"
   current_ip_forward="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || printf 'unknown')"
   actions_json="$(jq -nc --argjson prev "$actions_json" '$prev + ["sysctl --system"]')"
+
+  if [[ "$runsc_installed" != "true" ]]; then
+    arch="$(uname -m)"
+    case "$arch" in
+      x86_64|aarch64) ;;
+      *) echo "unsupported architecture for gVisor runsc: $arch" >&2; exit 1 ;;
+    esac
+    gvisor_tmp="$(mktemp -d)"
+    trap 'rm -rf "$gvisor_tmp"' EXIT
+    base_url="https://storage.googleapis.com/gvisor/releases/release/latest/${arch}"
+    for bin in runsc containerd-shim-runsc-v1; do
+      curl -fsSL "${base_url}/${bin}" -o "${gvisor_tmp}/${bin}"
+      curl -fsSL "${base_url}/${bin}.sha512" -o "${gvisor_tmp}/${bin}.sha512"
+      (cd "$gvisor_tmp" && sha512sum -c "${bin}.sha512" >/dev/null)
+      install -m 0755 "${gvisor_tmp}/${bin}" "/usr/local/bin/${bin}"
+    done
+    changed=true
+    runsc_installed="true"
+    actions_json="$(jq -nc --argjson prev "$actions_json" '$prev + ["install verified gVisor runsc + containerd-shim-runsc-v1"]')"
+  fi
+
+  if [[ "$k3s_containerd_gvisor_configured" != "true" ]]; then
+    mkdir -p "$(dirname "$containerd_tmpl")"
+    if [[ ! -s "$containerd_tmpl" ]]; then
+      printf '{{ template "base" . }}
+
+%s
+' "$gvisor_stanza" >"$containerd_tmpl"
+    else
+      printf '
+%s
+' "$gvisor_stanza" >>"$containerd_tmpl"
+    fi
+    changed=true
+    k3s_containerd_gvisor_configured="true"
+    actions_json="$(jq -nc --argjson prev "$actions_json" --arg path "$containerd_tmpl" '$prev + ["configure runsc in " + $path]')"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet k3s 2>/dev/null; then
+      systemctl restart k3s
+      actions_json="$(jq -nc --argjson prev "$actions_json" '$prev + ["systemctl restart k3s"]')"
+    fi
+  fi
   result_status="applied"
 else
   if [[ "$module_loaded" != "true" ]]; then
@@ -108,6 +164,12 @@ else
   if [[ "$sysctl_file_present" != "true" || "$current_bridge_value" != "1" || "$current_ip_forward" != "1" ]]; then
     actions_json="$(jq -nc --argjson prev "$actions_json" --arg path "$sysctl_file" '$prev + ["would write " + $path, "would run sysctl --system"]')"
   fi
+  if [[ "$runsc_installed" != "true" ]]; then
+    actions_json="$(jq -nc --argjson prev "$actions_json" '$prev + ["would install verified gVisor runsc + containerd-shim-runsc-v1"]')"
+  fi
+  if [[ "$k3s_containerd_gvisor_configured" != "true" ]]; then
+    actions_json="$(jq -nc --argjson prev "$actions_json" --arg path "$containerd_tmpl" '$prev + ["would configure runsc handler in " + $path]')"
+  fi
 fi
 
 jq -n \
@@ -117,11 +179,14 @@ jq -n \
   --arg hostname "$(hostname)" \
   --arg modules_file "$modules_file" \
   --arg sysctl_file "$sysctl_file" \
+  --arg containerd_tmpl "$containerd_tmpl" \
   --argjson module_loaded "$module_loaded" \
   --argjson modules_file_present "$modules_file_present" \
   --argjson sysctl_file_present "$sysctl_file_present" \
   --arg bridge_value "$current_bridge_value" \
   --arg ip_forward "$current_ip_forward" \
+  --argjson runsc_installed "$runsc_installed" \
+  --argjson k3s_containerd_gvisor_configured "$k3s_containerd_gvisor_configured" \
   --argjson changed "$changed" \
   --argjson actions "$actions_json" \
   '{
@@ -136,13 +201,17 @@ jq -n \
     sysctl_file_present: $sysctl_file_present,
     bridge_nf_call_iptables: $bridge_value,
     ip_forward: $ip_forward,
+    runsc_installed: $runsc_installed,
+    containerd_tmpl: $containerd_tmpl,
+    k3s_containerd_gvisor_configured: $k3s_containerd_gvisor_configured,
     changed: $changed,
     actions: $actions
   }'
 REMOTE
 )"
 
-printf '%s\n' "$remote_payload" >"$json_file"
+printf '%s
+' "$remote_payload" >"$json_file"
 
 jq -r '
   [
@@ -158,6 +227,8 @@ jq -r '
     "sysctl_file_present=" + (.sysctl_file_present | tostring),
     "bridge_nf_call_iptables=" + .bridge_nf_call_iptables,
     "ip_forward=" + .ip_forward,
+    "runsc_installed=" + (.runsc_installed | tostring),
+    "k3s_containerd_gvisor_configured=" + (.k3s_containerd_gvisor_configured | tostring),
     "changed=" + (.changed | tostring),
     "",
     "actions:",
@@ -166,4 +237,7 @@ jq -r '
 ' "$json_file" >"$text_file"
 
 cat "$text_file"
-printf '\njson=%s\ntext=%s\n' "$json_file" "$text_file"
+printf '
+json=%s
+text=%s
+' "$json_file" "$text_file"

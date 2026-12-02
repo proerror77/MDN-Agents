@@ -151,6 +151,17 @@ jobs:
           cd web-ui
           trunk build --release --dist ../web
           cd ..
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const zlib = require("node:zlib");
+            for (const f of fs.readdirSync("web").filter((n) => n.endsWith(".wasm"))) {
+              const p = path.join("web", f);
+              const raw = fs.readFileSync(p);
+              fs.writeFileSync(p + ".br", zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }));
+              fs.writeFileSync(p + ".gz", zlib.gzipSync(raw, { level: 9 }));
+            }
+          '
           scripts/verify-static-ui-assets.sh
           node scripts/verify-static-ui-csp-hash.mjs
       - name: Build image

@@ -26,6 +26,7 @@ import {
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import process from "node:process";
+import { gzipSync } from "node:zlib";
 
 export const RELEASE_SIGNATURE_FORMAT = "mdn-apollo-release-signature-v1";
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -171,17 +172,94 @@ function collectPackCatalog(packsRoot) {
   return entries;
 }
 
+function writeOctalField(buf, offset, length, value) {
+  const str = value.toString(8).padStart(length - 1, "0");
+  buf.write(str, offset, length - 1, "ascii");
+  buf[offset + length - 1] = 0;
+}
+
+function buildUstarHeader({ name, mode, size, typeflag }) {
+  const header = Buffer.alloc(512, 0);
+  let prefix = "";
+  let shortName = name;
+  if (Buffer.byteLength(name, "utf8") > 100) {
+    const slashIdx = name.lastIndexOf("/", 154);
+    if (slashIdx > 0 && Buffer.byteLength(name.slice(slashIdx + 1), "utf8") <= 100) {
+      prefix = name.slice(0, slashIdx);
+      shortName = name.slice(slashIdx + 1);
+    } else {
+      throw new Error(`Archive entry path exceeds USTAR 255-byte limit: ${name}`);
+    }
+  }
+  header.write(shortName, 0, Math.min(100, Buffer.byteLength(shortName, "utf8")), "utf8");
+  writeOctalField(header, 100, 8, mode);
+  writeOctalField(header, 108, 8, 0); // uid = 0
+  writeOctalField(header, 116, 8, 0); // gid = 0
+  writeOctalField(header, 124, 12, size);
+  writeOctalField(header, 136, 12, 0); // mtime = 0 (1970-01-01T00:00:00Z)
+  header.fill(0x20, 148, 156); // checksum placeholder spaces
+  header.write(typeflag, 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  if (prefix) {
+    header.write(prefix, 345, Math.min(155, Buffer.byteLength(prefix, "utf8")), "utf8");
+  }
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) sum += header[i];
+  const chk = sum.toString(8).padStart(6, "0");
+  header.write(chk, 148, 6, "ascii");
+  header[154] = 0;
+  header[155] = 0x20;
+  return header;
+}
+
+function walkStageSorted(rootDir, relPrefix = "") {
+  const items = [];
+  for (const entry of readdirSync(rootDir).sort()) {
+    const absPath = join(rootDir, entry);
+    const relPath = relPrefix ? `${relPrefix}/${entry}` : entry;
+    const st = statSync(absPath);
+    if (st.isDirectory()) {
+      items.push({ relPath: `${relPath}/`, absPath, isDir: true, mode: 0o755 });
+      items.push(...walkStageSorted(absPath, relPath));
+    } else if (st.isFile()) {
+      const isExec = (st.mode & 0o111) !== 0;
+      items.push({ relPath, absPath, isDir: false, mode: isExec ? 0o755 : 0o644 });
+    }
+  }
+  return items;
+}
+
 function createDeterministicTarGz(stageDir, outputTarGz) {
-  const entries = readdirSync(stageDir).sort();
-  // Use portable POSIX tar flags (works with both GNU tar on Linux CI and bsdtar on macOS).
-  execFileSync("tar", ["-czf", outputTarGz, "-C", stageDir, ...entries], {
-    stdio: "pipe",
-    env: {
-      ...process.env,
-      COPYFILE_DISABLE: "1",
-      GZIP: "-n",
-    },
-  });
+  const blocks = [];
+  for (const item of walkStageSorted(stageDir)) {
+    if (item.isDir) {
+      blocks.push(
+        buildUstarHeader({ name: item.relPath, mode: item.mode, size: 0, typeflag: "5" }),
+      );
+    } else {
+      const content = readFileSync(item.absPath);
+      blocks.push(
+        buildUstarHeader({
+          name: item.relPath,
+          mode: item.mode,
+          size: content.length,
+          typeflag: "0",
+        }),
+      );
+      blocks.push(content);
+      const rem = content.length % 512;
+      if (rem !== 0) {
+        blocks.push(Buffer.alloc(512 - rem, 0));
+      }
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0)); // Two 512-byte EOF blocks
+  const gz = Buffer.from(gzipSync(Buffer.concat(blocks), { level: 9 }));
+  // Normalize gzip header mtime (bytes 4..8 = 0) and OS byte (byte 9 = 0x03 Unix) for cross-OS determinism.
+  gz.fill(0, 4, 8);
+  gz[9] = 0x03;
+  writeFileSync(outputTarGz, gz);
 }
 
 function parseArgs(argv) {

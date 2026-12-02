@@ -49,6 +49,15 @@ bool_cmd() {
 
 k3s_installed="$(bool_cmd k3s)"
 kubectl_installed="$(bool_cmd kubectl)"
+runsc_installed="false"
+if command -v runsc >/dev/null 2>&1 && command -v containerd-shim-runsc-v1 >/dev/null 2>&1; then
+  runsc_installed="true"
+fi
+containerd_tmpl="/var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl"
+k3s_containerd_gvisor_configured="false"
+if [[ -s "$containerd_tmpl" ]] && grep -Fq 'io.containerd.runsc.v1' "$containerd_tmpl" 2>/dev/null; then
+  k3s_containerd_gvisor_configured="true"
+fi
 kubeconfig_path="/etc/rancher/k3s/k3s.yaml"
 kubeconfig_present="false"
 if [[ -s "$kubeconfig_path" ]]; then
@@ -61,6 +70,7 @@ fi
 reserved_ports_json="$(ss -ltn 2>/dev/null | awk '/:(6443|10250|8472|2379|2380)\b/ {print $4}' | jq -R -s 'split("\n") | map(select(length > 0)) | unique')"
 node_json='[]'
 kube_system_pods_json='[]'
+gvisor_runtime_class_present="false"
 errors_json='[]'
 
 if [[ "$k3s_installed" == "true" ]]; then
@@ -72,6 +82,9 @@ if [[ "$k3s_installed" == "true" ]]; then
     errors_json="$(jq -nc --argjson prev "$errors_json" '$prev + ["k3s kubectl get pods -n kube-system failed"]')"
     kube_system_pods_json='{}'
   fi
+  if k3s kubectl get runtimeclass gvisor -o jsonpath='{.handler}' 2>/dev/null | grep -qx 'runsc'; then
+    gvisor_runtime_class_present="true"
+  fi
 fi
 
 jq -n \
@@ -80,6 +93,9 @@ jq -n \
   --arg kernel "$(uname -r)" \
   --argjson k3s_installed "$k3s_installed" \
   --argjson kubectl_installed "$kubectl_installed" \
+  --argjson runsc_installed "$runsc_installed" \
+  --argjson k3s_containerd_gvisor_configured "$k3s_containerd_gvisor_configured" \
+  --argjson gvisor_runtime_class_present "$gvisor_runtime_class_present" \
   --argjson kubeconfig_present "$kubeconfig_present" \
   --arg kubeconfig_path "$kubeconfig_path" \
   --argjson service_active "$service_active" \
@@ -93,6 +109,9 @@ jq -n \
     kernel: $kernel,
     k3s_installed: $k3s_installed,
     kubectl_installed: $kubectl_installed,
+    runsc_installed: $runsc_installed,
+    k3s_containerd_gvisor_configured: $k3s_containerd_gvisor_configured,
+    gvisor_runtime_class_present: $gvisor_runtime_class_present,
     kubeconfig_present: $kubeconfig_present,
     kubeconfig_path: $kubeconfig_path,
     service_active: $service_active,
@@ -104,7 +123,8 @@ jq -n \
 REMOTE
 )"
 
-printf '%s\n' "$remote_payload" >"$json_file"
+printf '%s
+' "$remote_payload" >"$json_file"
 
 jq '
   .node_count = (
@@ -135,6 +155,7 @@ jq '
     elif .service_active != true then "service_inactive"
     elif .node_count == 0 then "no_nodes"
     elif .ready_node_count < .node_count then "nodes_not_ready"
+    elif .runsc_installed != true or .k3s_containerd_gvisor_configured != true then "gvisor_runtime_missing"
     else "ready"
     end
   )
@@ -144,6 +165,8 @@ jq '
     + (if .service_active != true and .k3s_installed == true then ["start and enable the k3s systemd service"] else [] end)
     + (if .node_count == 0 and .k3s_installed == true then ["check kube-apiserver reachability and kubeconfig permissions"] else [] end)
     + (if .ready_node_count < .node_count and .node_count > 0 then ["wait for the single node to report Ready before Remote Computer validation"] else [] end)
+    + (if .runsc_installed != true or .k3s_containerd_gvisor_configured != true then ["run scripts/whiskey-remote-computer-k3s-prepare.sh --apply to install runsc and register the gVisor containerd handler"] else [] end)
+    + (if .k3s_installed == true and .service_active == true and .gvisor_runtime_class_present != true then ["apply deploy/k8s so RuntimeClass/gvisor (handler: runsc) is registered in the cluster"] else [] end)
     + (if (.reserved_ports | length) == 0 and .k3s_installed != true then ["reserve 6443/10250/8472/2379/2380 for a future pilot once install is approved"] else [] end)
   )
 ' "$json_file" >"$json_file.tmp"
@@ -157,6 +180,9 @@ jq -r '
     "status=" + .status,
     "k3s_installed=" + (.k3s_installed | tostring),
     "kubectl_installed=" + (.kubectl_installed | tostring),
+    "runsc_installed=" + (.runsc_installed | tostring),
+    "k3s_containerd_gvisor_configured=" + (.k3s_containerd_gvisor_configured | tostring),
+    "gvisor_runtime_class_present=" + (.gvisor_runtime_class_present | tostring),
     "kubeconfig_present=" + (.kubeconfig_present | tostring),
     "service_active=" + (.service_active | tostring),
     "node_count=" + (.node_count | tostring),
@@ -174,4 +200,7 @@ jq -r '
 ' "$json_file" >"$text_file"
 
 cat "$text_file"
-printf '\njson=%s\ntext=%s\n' "$json_file" "$text_file"
+printf '
+json=%s
+text=%s
+' "$json_file" "$text_file"
