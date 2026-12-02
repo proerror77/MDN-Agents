@@ -20,7 +20,7 @@ dry_run_manifests=(
 )
 runner_source="crates/mdn-agents-api/src/remote_computer_runner.rs"
 runtime_protocol_source="crates/mdn-agents-api/src/sandbox_runtime_protocol.rs"
-runtime_launcher_source="crates/mdn-agents-api/src/bin/mdn-agents-sandbox-runtime.rs"
+runtime_launcher_source="crates/mdn-agents-sandbox-runtime/src/main.rs"
 runtime_dockerfile="Dockerfile.agent-sandbox"
 runtime_build_script="scripts/build-agent-sandbox-runtime-image.sh"
 runtime_publish_workflow=".github/workflows/deploy.yml"

@@ -9,12 +9,21 @@ RUN cargo install --locked sccache --version 0.16.0
 FROM ${RUST_IMAGE} AS launcher-builder
 ARG MDN_AGENTS_SOURCE_TREE
 WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/mdn-agents-types ./crates/mdn-agents-types
+COPY crates/mdn-agents-sandbox-runtime ./crates/mdn-agents-sandbox-runtime
+COPY crates/mdn-agents-api/Cargo.toml ./crates/mdn-agents-api/Cargo.toml
+COPY crates/mdn-agents-desktop/Cargo.toml ./crates/mdn-agents-desktop/Cargo.toml
+RUN mkdir -p crates/mdn-agents-api/src/bin crates/mdn-agents-desktop/src \
+    && printf 'fn main() {}\n' > crates/mdn-agents-api/src/main.rs \
+    && printf 'fn main() {}\n' > crates/mdn-agents-api/src/bin/mdn-agents-worker.rs \
+    && printf '' > crates/mdn-agents-desktop/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/mdn-agents-desktop/src/main.rs \
+    && cargo build --locked --release -p mdn-agents-sandbox-runtime --bin mdn-agents-sandbox-runtime
 COPY .mdn-agents-tracked-context /tmp/mdn-agents-source-tree
-COPY . .
 RUN test -n "${MDN_AGENTS_SOURCE_TREE}" \
     && test "$(cat /tmp/mdn-agents-source-tree)" = "${MDN_AGENTS_SOURCE_TREE}" \
-    && rm /tmp/mdn-agents-source-tree /src/.mdn-agents-tracked-context \
-    && cargo build --locked --release -p mdn-agents-api --bin mdn-agents-sandbox-runtime
+    && rm /tmp/mdn-agents-source-tree
 
 FROM ${NODE_IMAGE} AS node-runtime
 FROM ${UV_IMAGE} AS uv-runtime

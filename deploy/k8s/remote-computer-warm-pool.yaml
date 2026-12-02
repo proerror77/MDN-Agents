@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: mdn-agents-agent-remote-computer-warm-pool
 spec:
-  replicas: 1
+  replicas: 3
   selector:
     matchLabels:
       app: mdn-agents-agent-remote-computer
@@ -13,7 +13,10 @@ spec:
       labels:
         app: mdn-agents-agent-remote-computer
         pool: warm
+        mdn-agents.io/sandbox-isolation: gvisor
     spec:
+      # Default user-space kernel sandbox isolation; apply deploy/k8s/overlays/kata-fc for Firecracker microVMs.
+      runtimeClassName: gvisor
       serviceAccountName: mdn-agents-remote-computer
       automountServiceAccountToken: false
       securityContext:
@@ -34,7 +37,7 @@ spec:
               value: "/workspace"
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
@@ -49,6 +52,8 @@ spec:
               readOnly: true
             - name: workspace
               mountPath: /workspace
+            - name: runtime-tmp
+              mountPath: /tmp
           resources:
             requests:
               cpu: 100m
@@ -87,6 +92,8 @@ spec:
             - name: artifact-discovery
               mountPath: /opt/mdn-agents
               readOnly: true
+            - name: sidecar-tmp
+              mountPath: /tmp
           resources:
             requests:
               cpu: 25m
@@ -102,7 +109,14 @@ spec:
           configMap:
             name: mdn-agents-remote-computer-state-contract
         - name: workspace
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: runtime-tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: sidecar-tmp
+          emptyDir:
+            sizeLimit: 128Mi
         - name: artifact-discovery
           configMap:
             name: mdn-agents-remote-computer-artifact-discovery

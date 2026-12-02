@@ -31,10 +31,20 @@ trap cleanup EXIT
 git checkout-index --all --force --prefix="$context_dir/"
 printf '%s\n' "$source_tree" >"$context_dir/.mdn-agents-tracked-context"
 
-docker build \
-  --progress=plain \
-  --build-arg "MDN_AGENTS_SOURCE_TREE=$source_tree" \
-  --file "$context_dir/Dockerfile.agent-sandbox" \
-  --tag "$IMAGE" \
-  "$@" \
-  "$context_dir"
+if docker buildx version >/dev/null 2>&1; then
+  docker buildx build \
+    --progress=plain \
+    --build-arg "MDN_AGENTS_SOURCE_TREE=$source_tree" \
+    --file "$context_dir/Dockerfile.agent-sandbox" \
+    --tag "$IMAGE" \
+    "$@" \
+    "$context_dir"
+else
+  docker build \
+    --progress=plain \
+    --build-arg "MDN_AGENTS_SOURCE_TREE=$source_tree" \
+    --file "$context_dir/Dockerfile.agent-sandbox" \
+    --tag "$IMAGE" \
+    "$@" \
+    "$context_dir"
+fi

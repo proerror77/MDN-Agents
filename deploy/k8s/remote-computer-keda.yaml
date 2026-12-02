@@ -7,8 +7,8 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: mdn-agents-agent-remote-computer-warm-pool
-  minReplicaCount: 1
-  maxReplicaCount: 10
+  minReplicaCount: 3
+  maxReplicaCount: 12
   pollingInterval: 30
   cooldownPeriod: 300
   triggers:
