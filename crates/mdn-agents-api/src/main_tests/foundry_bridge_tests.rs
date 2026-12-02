@@ -1019,8 +1019,8 @@ async fn foundry_bridge_trace_correlation_evolve_bundle_gate_and_context_packet_
         assert_eq!(args["_organization"], json!("acme-corp"));
     }
     assert!(
-        !foundry_state.teardown_sessions.lock().await.is_empty(),
-        "expected MCP session DELETE teardown"
+        foundry_state.teardown_sessions.lock().await.is_empty(),
+        "warm MCP session pool retains healthy session instead of tearing down per tools/call"
     );
     let session_events = state
         .list_events(wf_run.primary_session_id)
@@ -6193,6 +6193,263 @@ async fn approved_non_mcp_tool_rechecks_dependency_gate_and_task_grant_pins_cont
             .unwrap_or_default()
             .contains("source_revision_drift"),
         "expected P1 source_revision_drift to block execution: {pinned_err}"
+    );
+
+    foundry_handle.abort();
+    vault_handle.abort();
+}
+
+#[tokio::test]
+async fn concurrent_foundry_pre_action_gate_reuses_warm_mcp_session_across_objects() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let bearer = "foundry-concurrent-gate-jwt".to_string();
+    let (vault_addr, vault_handle) =
+        spawn_mock_bridge_vault("vault-conc-token".to_string(), bearer.clone()).await;
+
+    let init_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let init_c = init_counter.clone();
+    let active_c = active_in_flight.clone();
+    let peak_c = peak_in_flight.clone();
+    let expected_bearer = bearer.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind concurrent foundry mock");
+    let foundry_addr = listener.local_addr().expect("foundry addr");
+    let foundry_router = Router::new().route(
+        "/mcp",
+        post(move |headers: AxumHeaderMap, Json(body): Json<Value>| {
+            let init_c = init_c.clone();
+            let active_c = active_c.clone();
+            let peak_c = peak_c.clone();
+            let expected_bearer = expected_bearer.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth != format!("Bearer {expected_bearer}") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let method = body
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => {
+                        init_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut resp = Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": { "listChanged": false } },
+                                "serverInfo": { "name": "foundry-conc-mock", "version": "1.0" }
+                            }
+                        }))
+                        .into_response();
+                        resp.headers_mut().insert(
+                            "mcp-session-id",
+                            axum::http::HeaderValue::from_static("conc-gate-sess-1"),
+                        );
+                        resp
+                    }
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        let cur =
+                            active_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        peak_c.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        active_c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+
+                        let wanted_id = body
+                            .pointer("/params/arguments/query/where/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("opp-0")
+                            .to_string();
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": json!({
+                                        "release": "rel-conc-1",
+                                        "items": [{
+                                            "ref": { "type": "Opportunity", "id": wanted_id },
+                                            "revision": 7,
+                                            "properties": { "name": wanted_id, "stage": "Negotiation" }
+                                        }]
+                                    }).to_string()
+                                }],
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let foundry_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, foundry_router).await;
+    });
+
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_addr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &format!("http://{vault_addr}"));
+    let _g_mount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_token = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-conc-token");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_bridge_test_team(app.clone(), None, "Conc Gate Team", "conc-gate").await;
+    let (sec_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/vault/secrets",
+            json!({
+                "name": "conc-gate-jwt",
+                "path": "mcp/conc-gate",
+                "key": "bearer_token",
+                "scope_type": "team",
+                "scope_id": team.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sec_status, StatusCode::OK);
+
+    let query_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "mdn-foundry-conc",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "auth_secret_ref": "vault:mcp/conc-gate#bearer_token",
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "mcp_source",
+                "source_uri": "mcp://mdn-foundry/OperationForge/Opportunity",
+                "display_name": "Concurrent Foundry Source",
+                "owner_type": "team",
+                "owner_id": team.id,
+                "metadata": {
+                    "mcp_server_id": query_server.id,
+                    "default_semantic_scopes": { "domain_scope": "crm" }
+                },
+                "provenance": {
+                    "mcp_server_id": query_server.id.to_string(),
+                    "pinned_ontology": "OperationForge"
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let now_rfc3339 = Utc::now().to_rfc3339();
+    let valid_until_rfc3339 = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+    let mut dep_ids = Vec::new();
+    for idx in 0..6 {
+        let fid = format!("opp-conc-{idx}");
+        let obj: SemanticObject = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/semantic-objects",
+                json!({
+                    "source_id": source.id,
+                    "object_type": "business_object",
+                    "object_key": format!("OperationForge:Opportunity:{fid}"),
+                    "title": format!("Concurrent Deal {idx}"),
+                    "summary": "Projected deal",
+                    "semantic_scopes": { "domain_scope": "crm" },
+                    "trust_level": "source_attested",
+                    "freshness": "current",
+                    "content": { "foundry_ref": { "type": "Opportunity", "id": fid } },
+                    "provenance": {
+                        "projection": "mdn_foundry_streamable_http",
+                        "mcp_server_id": query_server.id.to_string(),
+                        "pinned_ontology": "OperationForge",
+                        "foundry_object_type": "Opportunity",
+                        "foundry_object_id": fid,
+                        "source_revision": "7",
+                        "release_id": "rel-conc-1",
+                        "observed_at": now_rfc3339,
+                        "valid_until": valid_until_rfc3339
+                    }
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        dep_ids.push(obj.id);
+    }
+
+    let started = tokio::time::Instant::now();
+    let report = crate::foundry_bridge::evaluate_foundry_pre_action_gate(
+        &state,
+        None,
+        None,
+        None,
+        Some(&query_server),
+        Some("apply_ontology_action"),
+        None,
+        &dep_ids,
+        None,
+        None,
+        Some(true),
+        None,
+    )
+    .await
+    .expect("evaluate concurrent foundry pre-action gate");
+    let elapsed = started.elapsed();
+
+    assert!(report.passed, "gate must pass: {:?}", report.blockers);
+    assert_eq!(
+        report.live_verified_object_count, 6,
+        "all 6 objects must be live-verified"
+    );
+    assert_eq!(
+        init_counter.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "all 6 concurrent live Foundry checks must share 1 warm StreamableHttpMcpSession initialize"
+    );
+    assert!(
+        peak_in_flight.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "evaluate_foundry_pre_action_gate must issue live checks concurrently"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(340),
+        "6 x 60ms checks ran concurrently in {elapsed:?} (expected <340ms vs >360ms serial)"
     );
 
     foundry_handle.abort();

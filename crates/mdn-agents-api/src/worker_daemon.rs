@@ -182,12 +182,12 @@ pub(crate) async fn run_worker_daemon(state: AppState) -> Result<()> {
         bail!("MDN_AGENTS_PROCESS_ROLE=worker requires Postgres-backed state");
     }
     let headers = config.worker_headers(state.configured_tenant_id())?;
-    let worker = ManagedWorker {
+    let worker = ManagedWorker::new(
         state,
         headers,
-        worker_id: config.worker_id.clone(),
-        lease_seconds: config.lease_seconds,
-    };
+        config.worker_id.clone(),
+        config.lease_seconds,
+    );
     let processed = run_worker(
         &worker,
         config.concurrency,
@@ -200,16 +200,53 @@ pub(crate) async fn run_worker_daemon(state: AppState) -> Result<()> {
     Ok(())
 }
 
-struct ManagedWorker {
+pub(crate) struct ManagedWorker {
     state: AppState,
     headers: HeaderMap,
     worker_id: String,
     lease_seconds: i64,
+    work_subscription:
+        tokio::sync::Mutex<Option<crate::store_session_loop_jobs::WorkNotificationSubscription>>,
+}
+
+impl ManagedWorker {
+    pub(crate) fn new(
+        state: AppState,
+        headers: HeaderMap,
+        worker_id: String,
+        lease_seconds: i64,
+    ) -> Self {
+        Self {
+            state,
+            headers,
+            worker_id,
+            lease_seconds,
+            work_subscription: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn prepare_work_subscription_before_discovery(&self) {
+        let mut guard = self.work_subscription.lock().await;
+        if let Some(sub) = guard.as_mut() {
+            sub.drain_pending();
+            return;
+        }
+        let tenant_id = self.state.configured_tenant_id();
+        if let Ok(sub) = crate::store_session_loop_jobs::subscribe_work_notifications_for_tenant(
+            &self.state,
+            tenant_id,
+        )
+        .await
+        {
+            *guard = Some(sub);
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl WorkerBackend for ManagedWorker {
     async fn discover(&self) -> Result<VecDeque<Work>> {
+        self.prepare_work_subscription_before_discovery().await;
         let (loops, executions, board) = tokio::try_join!(
             execution_jobs::worker_list_session_loop_jobs(&self.state, &self.headers),
             execution_jobs::worker_list_execution_jobs(&self.state, &self.headers),
@@ -350,6 +387,27 @@ impl WorkerBackend for ManagedWorker {
             }
             Err(error) if worker_claim_rejected(&error) => Ok(false),
             Err(error) => bail!("{}: {}", work.key(), error.message),
+        }
+    }
+
+    async fn wait_for_work(&self, interval: Duration) {
+        let mut guard = self.work_subscription.lock().await;
+        if guard.is_none() {
+            let tenant_id = self.state.configured_tenant_id();
+            if let Ok(sub) =
+                crate::store_session_loop_jobs::subscribe_work_notifications_for_tenant(
+                    &self.state,
+                    tenant_id,
+                )
+                .await
+            {
+                *guard = Some(sub);
+            }
+        }
+        if let Some(sub) = guard.as_mut() {
+            let _ = sub.wait_or_timeout(interval).await;
+        } else {
+            tokio::time::sleep(interval).await;
         }
     }
 }

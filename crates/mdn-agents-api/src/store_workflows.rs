@@ -20,6 +20,21 @@ const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_definition_id, pack_installatio
 
 const WORKFLOW_STEP_RUN_COLUMNS: &str = "id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at";
 
+fn workflow_step_status_is_work_ready(status: &str) -> bool {
+    matches!(status, "queued" | "ready")
+}
+
+async fn notify_if_workflow_step_ready(state: &AppState, step: &WorkflowStepRun) {
+    if workflow_step_status_is_work_ready(&step.status) {
+        crate::store_session_loop_jobs::notify_state_work_available(
+            state,
+            "workflow_step",
+            step.id,
+        )
+        .await;
+    }
+}
+
 async fn insert_workflow_step_run<'e, E>(
     executor: E,
     tenant_id: Uuid,
@@ -1295,6 +1310,8 @@ impl AppState {
                     stored_run.delegation_status = Some("resumable".to_string());
                     stored_run.updated_at = now;
                 }
+                drop(store);
+                notify_if_workflow_step_ready(self, &rearmed).await;
                 Ok(Some(rearmed))
             }
             StoreBackend::Postgres(pool) => {
@@ -1336,6 +1353,7 @@ impl AppState {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                notify_if_workflow_step_ready(self, &rearmed).await;
                 Ok(Some(rearmed))
             }
         }
@@ -1356,6 +1374,8 @@ impl AppState {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
                 store.workflow_step_runs.insert(step.id, step.clone());
+                drop(store);
+                notify_if_workflow_step_ready(self, &step).await;
                 Ok(step)
             }
             StoreBackend::Postgres(pool) => {
@@ -1377,6 +1397,7 @@ impl AppState {
                 }
                 let step = insert_workflow_step_run(&mut *tx, tenant_id, step).await?;
                 tx.commit().await?;
+                notify_if_workflow_step_ready(self, &step).await;
                 Ok(step)
             }
         }
@@ -1403,6 +1424,8 @@ impl AppState {
                     return Ok(None);
                 }
                 store.workflow_step_runs.insert(step.id, step.clone());
+                drop(store);
+                notify_if_workflow_step_ready(self, &step).await;
                 Ok(Some(step))
             }
             StoreBackend::Postgres(pool) => {
@@ -1445,6 +1468,7 @@ impl AppState {
                 }
                 let step = insert_workflow_step_run(&mut *tx, tenant_id, step).await?;
                 tx.commit().await?;
+                notify_if_workflow_step_ready(self, &step).await;
                 Ok(Some(step))
             }
         }
@@ -1673,6 +1697,7 @@ impl AppState {
                     .await?;
                 let step = workflow_step_run_from_row(step_row)?;
                 tx.commit().await?;
+                notify_if_workflow_step_ready(self, &step).await;
                 Ok((step, grant))
             }
         }
@@ -1754,6 +1779,7 @@ impl AppState {
             }
         }?;
         self.finalize_workflow_step_task_grant(&updated).await?;
+        notify_if_workflow_step_ready(self, &updated).await;
         Ok(updated)
     }
 
@@ -2128,7 +2154,10 @@ impl AppState {
                 }
                 step.status = "queued".to_string();
                 step.updated_at = checked_at;
-                Ok(Some(step.clone()))
+                let activated = step.clone();
+                drop(store);
+                notify_if_workflow_step_ready(self, &activated).await;
+                Ok(Some(activated))
             }
             StoreBackend::Postgres(pool) => {
                 let sql = format!(
@@ -2147,7 +2176,11 @@ impl AppState {
                     .bind(checked_at)
                     .fetch_optional(pool)
                     .await?;
-                row.map(workflow_step_run_from_row).transpose()
+                let activated = row.map(workflow_step_run_from_row).transpose()?;
+                if let Some(ref step) = activated {
+                    notify_if_workflow_step_ready(self, step).await;
+                }
+                Ok(activated)
             }
         }
     }

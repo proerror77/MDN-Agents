@@ -2107,3 +2107,243 @@ async fn postgres_streamable_http_mcp_persists_config_and_enforces_tenant_isolat
 
     foundry_handle.abort();
 }
+
+#[tokio::test]
+async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_404_expiry() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allowed_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let init_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tool_call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_session_id = Arc::new(tokio::sync::Mutex::new("warm-sess-1".to_string()));
+    let expire_next_with_status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+
+    let init_c = init_count.clone();
+    let call_c = tool_call_count.clone();
+    let sid_state = active_session_id.clone();
+    let expire_mode = expire_next_with_status.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind warm mcp mock");
+    let addr = listener.local_addr().expect("local addr");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |headers: AxumHeaderMap, Json(body): Json<Value>| {
+            let init_c = init_c.clone();
+            let call_c = call_c.clone();
+            let sid_state = sid_state.clone();
+            let expire_mode = expire_mode.clone();
+            async move {
+                let method = body
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => {
+                        let n = init_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let new_sid = format!("warm-sess-{n}");
+                        *sid_state.lock().await = new_sid.clone();
+                        let mut resp = Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": { "listChanged": false } },
+                                "serverInfo": { "name": "warm-pool-mock", "version": "1.0.0" }
+                            }
+                        }))
+                        .into_response();
+                        resp.headers_mut().insert(
+                            axum::http::HeaderName::from_static("mcp-session-id"),
+                            axum::http::HeaderValue::from_str(&new_sid).expect("sid header"),
+                        );
+                        resp
+                    }
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        let forced = expire_mode.swap(0, std::sync::atomic::Ordering::SeqCst);
+                        if forced == 404 {
+                            return (StatusCode::NOT_FOUND, "Session not found").into_response();
+                        }
+                        if forced == 400 {
+                            return (StatusCode::BAD_REQUEST, "MCP session expired")
+                                .into_response();
+                        }
+                        if forced == 200 {
+                            let _ = call_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "upstream readback failed (404)"
+                                }
+                            }))
+                            .into_response();
+                        }
+                        let sent_sid = headers
+                            .get("mcp-session-id")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let expected_sid = sid_state.lock().await.clone();
+                        if sent_sid != expected_sid {
+                            return (StatusCode::NOT_FOUND, "Unknown session").into_response();
+                        }
+                        let call_num = call_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": json!({
+                                        "call_num": call_num,
+                                        "session_id": sent_sid
+                                    }).to_string()
+                                }],
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
+        "endpoint": format!("http://{addr}/mcp"),
+        "pinned_ontology": "OperationForge"
+    }))
+    .expect("valid server cfg");
+    let trace = crate::mcp_gateway::StreamableHttpMcpTraceContext::default();
+
+    // 3 consecutive tools/call invocations must share a single MCP initialize handshake!
+    for expected_call in 1..=3 {
+        let resp = crate::mcp_gateway::call_streamable_http_mcp_tool(
+            cfg.clone(),
+            "query_ontology",
+            &json!({ "query": { "type": "Opportunity" } }),
+            Some("warm-pool-bearer-1"),
+            &trace,
+        )
+        .await
+        .expect("pooled mcp call");
+        assert_eq!(resp.result["call_num"], json!(expected_call));
+        assert_eq!(resp.result["session_id"], json!("warm-sess-1"));
+    }
+    assert_eq!(
+        init_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "warm StreamableHttpMcpSession pool must reuse initialize across repeated tools/call invocations"
+    );
+
+    // Simulate server-side 404 session expiration -> pool must auto-evict, re-initialize once, and succeed!
+    expire_next_with_status.store(404, std::sync::atomic::Ordering::SeqCst);
+    let recovered_404 = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("auto-reopen after 404 session expiry");
+    assert_eq!(recovered_404.result["session_id"], json!("warm-sess-2"));
+    assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Simulate server-side 400 session-expired -> pool must auto-evict, re-initialize once, and succeed!
+    expire_next_with_status.store(400, std::sync::atomic::Ordering::SeqCst);
+    let recovered_400 = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("auto-reopen after 400 session expiry");
+    assert_eq!(recovered_400.result["session_id"], json!("warm-sess-3"));
+    assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // HTTP-200 JSON-RPC application error mentioning "(404" must NEVER reopen or retry!
+    let calls_before_rpc_err = tool_call_count.load(std::sync::atomic::Ordering::SeqCst);
+    expire_next_with_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    let rpc_err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect_err("HTTP-200 JSON-RPC error must fail without retry");
+    assert!(rpc_err.message.contains("-32000"));
+    assert_eq!(
+        tool_call_count.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_rpc_err + 1,
+        "HTTP-200 JSON-RPC error must execute tools/call only once (zero retry)"
+    );
+    assert_eq!(
+        init_count.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "HTTP-200 JSON-RPC error must not reopen warm MCP session"
+    );
+
+    // Concurrent prepare + abort teardown on one caller must not break an active sibling caller sharing the warm session!
+    let prep_a = crate::mcp_gateway::prepare_streamable_http_mcp_call(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("prepare A");
+    let prep_b = crate::mcp_gateway::prepare_streamable_http_mcp_call(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("prepare B");
+    crate::mcp_gateway::teardown_prepared_streamable_http_mcp_call(
+        prep_a,
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await;
+    let sibling_resp = crate::mcp_gateway::execute_prepared_streamable_http_mcp_call(
+        prep_b,
+        Some("warm-pool-bearer-1"),
+        &trace,
+    )
+    .await
+    .expect("in-flight sibling prepared call must succeed after peer pre-commit teardown");
+    assert_eq!(sibling_resp.result["session_id"], json!("warm-sess-3"));
+
+    // Different bearer token must isolate onto its own warm session!
+    let other_auth_resp = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg,
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        Some("warm-pool-bearer-2"),
+        &trace,
+    )
+    .await
+    .expect("isolated bearer mcp call");
+    assert_eq!(other_auth_resp.result["session_id"], json!("warm-sess-4"));
+    assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+    server_handle.abort();
+}

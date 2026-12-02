@@ -214,6 +214,67 @@ impl SecretProvider for ReservedSecretProvider {
     }
 }
 
+const VAULT_SECRET_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const VAULT_SECRET_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VaultSecretCacheKey {
+    vault_addr: String,
+    mount: String,
+    namespace: Option<String>,
+    token_fingerprint: [u8; 32],
+    path: String,
+    key: String,
+}
+
+impl VaultSecretCacheKey {
+    fn new(config: &SecretProviderConfig, secret_ref: &SecretRef) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        if let Some(token) = config.token.as_deref() {
+            hasher.update(token.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut token_fingerprint = [0u8; 32];
+        token_fingerprint.copy_from_slice(&digest);
+        Self {
+            vault_addr: config.normalized_vault_addr(),
+            mount: config.normalized_mount(),
+            namespace: config.namespace.clone(),
+            token_fingerprint,
+            path: secret_ref.path.trim_matches('/').to_string(),
+            key: secret_ref.key.clone(),
+        }
+    }
+}
+
+struct CachedVaultSecretEntry {
+    value: String,
+    cached_at: std::time::Instant,
+}
+
+fn vault_secret_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<VaultSecretCacheKey, CachedVaultSecretEntry>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<VaultSecretCacheKey, CachedVaultSecretEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn shared_vault_http_client() -> Result<reqwest::Client, AppError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let _ = CLIENT.set(built.clone());
+    Ok(built)
+}
+
 #[allow(dead_code)]
 pub(crate) struct VaultSecretProvider {
     client: reqwest::Client,
@@ -223,7 +284,7 @@ pub(crate) struct VaultSecretProvider {
 impl VaultSecretProvider {
     pub(crate) fn new() -> Result<Self, AppError> {
         Ok(Self {
-            client: reqwest::Client::builder().build()?,
+            client: shared_vault_http_client()?,
         })
     }
 
@@ -303,10 +364,22 @@ impl SecretProvider for VaultSecretProvider {
         config: &SecretProviderConfig,
         secret_ref: &SecretRef,
     ) -> Result<SecretValue, AppError> {
+        let headers = Self::headers(config)?;
+        let cache_key = VaultSecretCacheKey::new(config, secret_ref);
+        if let Some(cached_val) = {
+            let mut cache = vault_secret_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, entry| entry.cached_at.elapsed() < VAULT_SECRET_CACHE_TTL);
+            cache.get(&cache_key).map(|entry| entry.value.clone())
+        } {
+            return Ok(SecretValue { value: cached_val });
+        }
+
         let response = self
             .client
             .get(Self::kv_read_url(config, secret_ref))
-            .headers(Self::headers(config)?)
+            .headers(headers)
             .send()
             .await?;
         let status = response.status();
@@ -316,7 +389,28 @@ impl SecretProvider for VaultSecretProvider {
                 "vault secret read failed with status {status}"
             )));
         }
-        Self::parse_kv_v2_secret(value, secret_ref)
+        let parsed = Self::parse_kv_v2_secret(value, secret_ref)?;
+        {
+            let mut cache = vault_secret_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= VAULT_SECRET_CACHE_MAX_ENTRIES
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+            cache.insert(
+                cache_key,
+                CachedVaultSecretEntry {
+                    value: parsed.value.clone(),
+                    cached_at: std::time::Instant::now(),
+                },
+            );
+        }
+        Ok(parsed)
     }
 
     async fn write_secret(
@@ -325,10 +419,11 @@ impl SecretProvider for VaultSecretProvider {
         secret_ref: &SecretRef,
         value: &SecretValue,
     ) -> Result<(), AppError> {
+        let headers = Self::headers(config)?;
         let response = self
             .client
             .post(Self::kv_write_url(config, secret_ref))
-            .headers(Self::headers(config)?)
+            .headers(headers)
             .json(&serde_json::json!({
                 "data": {
                     (secret_ref.key.clone()): value.expose_for_provider_use()
@@ -338,6 +433,19 @@ impl SecretProvider for VaultSecretProvider {
             .await?;
         let status = response.status();
         if status.is_success() {
+            let mut cache = vault_secret_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let target_addr = config.normalized_vault_addr();
+            let target_mount = config.normalized_mount();
+            let target_path = secret_ref.path.trim_matches('/');
+            cache.retain(|k, _| {
+                !(k.vault_addr == target_addr
+                    && k.mount == target_mount
+                    && k.namespace == config.namespace
+                    && k.path == target_path
+                    && k.key == secret_ref.key)
+            });
             return Ok(());
         }
         Err(AppError::bad_request(format!(

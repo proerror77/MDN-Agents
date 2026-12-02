@@ -31,7 +31,7 @@ use crate::remote_computer_runner::{
     RemoteComputerRunnerConfig, RemoteComputerRunnerDryRunRequest, poll_agent_sandbox_binding,
     poll_kubernetes_pod_running_in_namespace, remote_computer_runner_for_config,
 };
-use crate::shell_runner::{run_shell_command, shell_runner};
+use crate::shell_runner::{SAFE_CHILD_ENV_ALLOWLIST, run_shell_command, shell_runner};
 use crate::{
     AppError, AppState, Approval, Artifact, CreateRemoteComputer,
     CreateRemoteComputerJobAssignment, CreateRemoteComputerLease, Environment,
@@ -166,19 +166,24 @@ async fn enqueue_approved_job(
     };
     let tool_call = state.get_tool_call(tool_call_id).await?;
     let environment_id = state.get_session(approval.session_id).await?.environment_id;
-    Ok(Some(
-        state
-            .execution_queue
-            .enqueue(ExecutionJobRequest {
-                session_id: approval.session_id,
-                environment_id,
-                approval_id: approval.id,
-                tool_call_id,
-                tool_name: tool_call.tool_name,
-                max_attempts: None,
-            })
-            .await?,
-    ))
+    let enqueued = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: approval.session_id,
+            environment_id,
+            approval_id: approval.id,
+            tool_call_id,
+            tool_name: tool_call.tool_name,
+            max_attempts: None,
+        })
+        .await?;
+    crate::store_session_loop_jobs::notify_state_work_available(
+        state,
+        "execution_job",
+        enqueued.id,
+    )
+    .await;
+    Ok(Some(enqueued))
 }
 
 pub(crate) async fn run_execution_job(
@@ -5116,18 +5121,45 @@ impl ProcessGroupGuard {
     }
 }
 
+pub(crate) fn is_forbidden_platform_secret_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "MDN_AGENTS_WORKER_TOKEN"
+            | "MDN_AGENTS_DEV_ADMIN_TOKEN"
+            | "DATABASE_URL"
+            | "MDN_AGENTS_MASTER_KEY"
+            | "MDN_AGENTS_SECRET_KEY"
+            | "MDN_AGENTS_VAULT_MASTER_KEY"
+            | "MDN_AGENTS_VAULT_TOKEN"
+            | "MDN_AGENTS_SCHEDULER_TOKEN"
+            | "MDN_AGENTS_SMTP_PASSWORD"
+            | "MDN_AGENTS_APPROVAL_WEBHOOK_SECRET"
+    ) || (upper.starts_with("MDN_AGENTS_") && upper.ends_with("_CONTROLLER_TOKEN"))
+}
+
 pub(crate) fn strip_platform_secrets_from_command(command: &mut Command) {
-    for forbidden_env in [
-        "MDN_AGENTS_WORKER_TOKEN",
-        "MDN_AGENTS_DEV_ADMIN_TOKEN",
-        "DATABASE_URL",
-        "MDN_AGENTS_MASTER_KEY",
-        "MDN_AGENTS_SECRET_KEY",
-        "MDN_AGENTS_VAULT_MASTER_KEY",
-        "MDN_AGENTS_SMTP_PASSWORD",
-        "MDN_AGENTS_APPROVAL_WEBHOOK_SECRET",
-    ] {
-        command.env_remove(forbidden_env);
+    let preserved_explicit_envs: Vec<(std::ffi::OsString, std::ffi::OsString)> = command
+        .as_std()
+        .get_envs()
+        .filter_map(|(key, value)| {
+            let value = value?;
+            if is_forbidden_platform_secret_env_key(&key.to_string_lossy()) {
+                None
+            } else {
+                Some((key.to_os_string(), value.to_os_string()))
+            }
+        })
+        .collect();
+
+    command.env_clear();
+    for &allowed_key in SAFE_CHILD_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(allowed_key) {
+            command.env(allowed_key, value);
+        }
+    }
+    for (key, value) in preserved_explicit_envs {
+        command.env(key, value);
     }
 }
 
@@ -5242,9 +5274,6 @@ async fn run_agent_cli_inner(
         command.arg(arg);
     }
     command.arg(&request.task);
-    if options.strip_platform_secrets {
-        strip_platform_secrets_from_command(&mut command);
-    }
     command.env("MDN_AGENTS_AGENT_CLI_PROFILE", &profile);
     command.env("MDN_AGENTS_AGENT_TASK", &request.task);
     for (key, value) in &config.env {
@@ -5252,6 +5281,9 @@ async fn run_agent_cli_inner(
     }
     for (key, value) in &options.extra_env {
         command.env(key, value);
+    }
+    if options.strip_platform_secrets {
+        strip_platform_secrets_from_command(&mut command);
     }
 
     let timeout_seconds = request
@@ -6861,23 +6893,22 @@ async fn run_codex_cli(
         .await?;
 
     commit.begin().await?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(180),
-        Command::new("codex")
-            .kill_on_drop(true)
-            .arg("exec")
-            .arg("--sandbox")
-            .arg(&request.sandbox_mode)
-            .arg("--json")
-            .arg("--output-last-message")
-            .arg(&last_message)
-            .arg("--cd")
-            .arg(&workspace)
-            .arg(&request.task)
-            .output(),
-    )
-    .await
-    .map_err(|_| AppError::bad_request("codex exec timed out"))??;
+    let mut codex_command = Command::new("codex");
+    strip_platform_secrets_from_command(&mut codex_command);
+    codex_command
+        .kill_on_drop(true)
+        .arg("exec")
+        .arg("--sandbox")
+        .arg(&request.sandbox_mode)
+        .arg("--json")
+        .arg("--output-last-message")
+        .arg(&last_message)
+        .arg("--cd")
+        .arg(&workspace)
+        .arg(&request.task);
+    let output = tokio::time::timeout(Duration::from_secs(180), codex_command.output())
+        .await
+        .map_err(|_| AppError::bad_request("codex exec timed out"))??;
 
     let stdout_full = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr_full = String::from_utf8_lossy(&output.stderr).to_string();

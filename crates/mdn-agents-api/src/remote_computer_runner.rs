@@ -1488,33 +1488,70 @@ where
         .or_else(|| in_cluster.then(|| PathBuf::from(IN_CLUSTER_SERVICE_ACCOUNT_CA)))
 }
 
-async fn kubernetes_http_client(
-    access: &KubernetesClientAccess,
-    timeout: Duration,
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    if let Some(ca_cert_path) = &access.ca_cert_path {
-        let ca = tokio::fs::read(ca_cert_path)
-            .await
-            .map_err(|err| format!("failed to read Kubernetes service-account CA: {err}"))?;
-        let certificate = reqwest::Certificate::from_pem(&ca)
-            .map_err(|err| format!("failed to parse Kubernetes service-account CA: {err}"))?;
-        builder = builder.add_root_certificate(certificate);
-    }
-    builder
-        .build()
-        .map_err(|err| format!("failed to build Kubernetes HTTP client: {err}"))
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct K8sCaStamp {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
 }
 
-async fn kubernetes_exec_tls_connector(
-    access: &KubernetesClientAccess,
-) -> Result<Option<Connector>, String> {
-    let Some(ca_cert_path) = &access.ca_cert_path else {
-        return Ok(None);
+struct CachedK8sCaBundle {
+    stamp: K8sCaStamp,
+    reqwest_cert: reqwest::Certificate,
+    rustls_config: Arc<rustls::ClientConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct K8sHttpClientKey {
+    ca_stamp: Option<K8sCaStamp>,
+    timeout_ms: u64,
+}
+
+const MAX_CACHED_K8S_CA_BUNDLES: usize = 16;
+const MAX_CACHED_K8S_HTTP_CLIENTS: usize = 32;
+
+fn k8s_ca_bundle_cache() -> &'static std::sync::Mutex<Vec<CachedK8sCaBundle>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedK8sCaBundle>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn k8s_http_client_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<K8sHttpClientKey, reqwest::Client>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<K8sHttpClientKey, reqwest::Client>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn load_cached_kubernetes_ca_bundle(
+    ca_cert_path: &Path,
+) -> Result<(K8sCaStamp, reqwest::Certificate, Arc<rustls::ClientConfig>), String> {
+    let meta = tokio::fs::metadata(ca_cert_path)
+        .await
+        .map_err(|err| format!("failed to read Kubernetes service-account CA: {err}"))?;
+    let stamp = K8sCaStamp {
+        path: ca_cert_path.to_path_buf(),
+        modified: meta.modified().ok(),
+        len: meta.len(),
     };
+    if let Some((cert, rustls_cfg)) = {
+        let cache = k8s_ca_bundle_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .find(|entry| entry.stamp == stamp)
+            .map(|entry| (entry.reqwest_cert.clone(), entry.rustls_config.clone()))
+    } {
+        return Ok((stamp, cert, rustls_cfg));
+    }
+
     let ca = tokio::fs::read(ca_cert_path)
         .await
         .map_err(|err| format!("failed to read Kubernetes service-account CA: {err}"))?;
+    let reqwest_cert = reqwest::Certificate::from_pem(&ca)
+        .map_err(|err| format!("failed to parse Kubernetes service-account CA: {err}"))?;
     let certs = rustls_pki_types::CertificateDer::pem_slice_iter(&ca)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("failed to parse Kubernetes service-account CA: {err}"))?;
@@ -1525,11 +1562,86 @@ async fn kubernetes_exec_tls_connector(
             "Kubernetes service-account CA did not contain a usable certificate".to_string(),
         );
     }
-    Ok(Some(Connector::Rustls(Arc::new(
+    let rustls_config = Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
             .with_no_client_auth(),
-    ))))
+    );
+
+    {
+        let mut cache = k8s_ca_bundle_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|entry| entry.stamp.path != stamp.path);
+        if cache.len() >= MAX_CACHED_K8S_CA_BUNDLES {
+            cache.remove(0);
+        }
+        cache.push(CachedK8sCaBundle {
+            stamp: stamp.clone(),
+            reqwest_cert: reqwest_cert.clone(),
+            rustls_config: rustls_config.clone(),
+        });
+    }
+
+    Ok((stamp, reqwest_cert, rustls_config))
+}
+
+async fn kubernetes_http_client(
+    access: &KubernetesClientAccess,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let ca_bundle = match &access.ca_cert_path {
+        Some(ca_cert_path) => {
+            let (stamp, cert, _) = load_cached_kubernetes_ca_bundle(ca_cert_path).await?;
+            Some((stamp, cert))
+        }
+        None => None,
+    };
+    let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+    let key = K8sHttpClientKey {
+        ca_stamp: ca_bundle.as_ref().map(|(s, _)| s.clone()),
+        timeout_ms,
+    };
+    if let Some(existing) = {
+        let cache = k8s_http_client_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).cloned()
+    } {
+        return Ok(existing);
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .timeout(timeout);
+    if let Some((_, certificate)) = ca_bundle {
+        builder = builder.add_root_certificate(certificate);
+    }
+    let client = builder
+        .build()
+        .map_err(|err| format!("failed to build Kubernetes HTTP client: {err}"))?;
+    {
+        let mut cache = k8s_http_client_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_K8S_HTTP_CLIENTS
+            && let Some(any_key) = cache.keys().next().cloned()
+        {
+            cache.remove(&any_key);
+        }
+        cache.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
+async fn kubernetes_exec_tls_connector(
+    access: &KubernetesClientAccess,
+) -> Result<Option<Connector>, String> {
+    let Some(ca_cert_path) = &access.ca_cert_path else {
+        return Ok(None);
+    };
+    let (_, _, rustls_config) = load_cached_kubernetes_ca_bundle(ca_cert_path).await?;
+    Ok(Some(Connector::Rustls(rustls_config)))
 }
 
 fn kubernetes_exec_status_failure(status: &Value) -> Option<String> {
@@ -3913,5 +4025,53 @@ mod tests {
 
         server.abort();
         let _ = tokio::fs::remove_file(token_path).await;
+    }
+
+    #[tokio::test]
+    async fn kubernetes_tls_and_http_client_cache_reuses_ca_until_file_changes() {
+        const TEST_CA_ONE: &str = "-----BEGIN CERTIFICATE-----\nMIIBaTCCAQ6gAwIBAgIUIYKUKptL+0wcxwqOtlANhUHo7a8wCgYIKoZIzj0EAwIw\nGjEYMBYGA1UEAwwPazhzLXRlc3QtY2Etb25lMB4XDTI2MTIwMjA0MzcwOFoXDTM2\nMTEyOTA0MzcwOFowGjEYMBYGA1UEAwwPazhzLXRlc3QtY2Etb25lMFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAEQpME3G3R6neEl01oxnf9+x8vTbeHTT3fwY+1ig/l\n4yNg9gHMYpCyeha1z/jV/MdtsSELXW7iT9xOYb3mGtFVwqMyMDAwHQYDVR0OBBYE\nFA0r1B0UQTvdH7FZDqc3XfpcPZ0PMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0E\nAwIDSQAwRgIhAJdlUfA+FI7Td6QJfTPY4S8HHOUSujFLo3FKK0lLHv1PAiEAplor\nd8ay+uihr6EeDaQ/geGroD3Rp2yngDk2b03mq0U=\n-----END CERTIFICATE-----";
+        const TEST_CA_TWO: &str = "-----BEGIN CERTIFICATE-----\nMIIBaDCCAQ6gAwIBAgIUSALMEiVSAyMeblhCy6JQKOM5P3AwCgYIKoZIzj0EAwIw\nGjEYMBYGA1UEAwwPazhzLXRlc3QtY2EtdHdvMB4XDTI2MTIwMjA0MzcwOFoXDTM2\nMTEyOTA0MzcwOFowGjEYMBYGA1UEAwwPazhzLXRlc3QtY2EtdHdvMFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAERcJ/rVe/lh04GP4M/fwrZm+nSlcgZq1KZlohvYOz\nwnEpt6f1K0XCHII55KFhmWGQZoDAYJnyKigTM8uUur0g66MyMDAwHQYDVR0OBBYE\nFL08tJVGoZDkV4EFU+uzlGJdF58sMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0E\nAwIDSAAwRQIhAJ+bvxAkQtJhfWnW6FPqm0M+4XGyYJ4PG9Z8tyte26cEAiAWS6KE\nM/xq4eF2TwCWEHC8+aI4iqiQMOdwzg2vKfMLeA==\n-----END CERTIFICATE-----\n";
+
+        let ca_path = std::env::temp_dir().join(format!("mdn-k8s-ca-cache-{}.crt", Uuid::new_v4()));
+        tokio::fs::write(&ca_path, TEST_CA_ONE)
+            .await
+            .expect("write initial CA");
+
+        let (_, _, cfg_a) = load_cached_kubernetes_ca_bundle(&ca_path)
+            .await
+            .expect("load first CA bundle");
+        let (_, _, cfg_b) = load_cached_kubernetes_ca_bundle(&ca_path)
+            .await
+            .expect("load cached CA bundle");
+        assert!(
+            Arc::ptr_eq(&cfg_a, &cfg_b),
+            "unchanged ca.crt must reuse cached Arc<rustls::ClientConfig>"
+        );
+
+        let access = KubernetesClientAccess {
+            api_url: "https://127.0.0.1:6443".to_string(),
+            bearer_token_path: ca_path.clone(),
+            ca_cert_path: Some(ca_path.clone()),
+        };
+        let _client_1 = kubernetes_http_client(&access, Duration::from_secs(10))
+            .await
+            .expect("build cached k8s http client 1");
+        let _client_2 = kubernetes_http_client(&access, Duration::from_secs(10))
+            .await
+            .expect("build cached k8s http client 2");
+
+        // Rewrite ca.crt with different size/content -> cache must reload automatically
+        tokio::fs::write(&ca_path, format!("{TEST_CA_ONE}\n{TEST_CA_TWO}"))
+            .await
+            .expect("write rotated CA");
+        let (_, _, cfg_c) = load_cached_kubernetes_ca_bundle(&ca_path)
+            .await
+            .expect("reload rotated CA bundle");
+        assert!(
+            !Arc::ptr_eq(&cfg_a, &cfg_c),
+            "modified ca.crt must reload a fresh Arc<rustls::ClientConfig>"
+        );
+
+        let _ = tokio::fs::remove_file(ca_path).await;
     }
 }
