@@ -1,10 +1,379 @@
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
 use anyhow::Result;
 use chrono::Utc;
+use sqlx::{
+    PgPool,
+    postgres::{PgListener, PgPoolOptions},
+};
+use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
+use crate::store_events::POSTGRES_SESSION_EVENT_CHANNEL;
 use crate::store_rows::session_loop_job_from_row;
 use crate::{AppError, AppState, SessionLoopJob, SessionLoopJobStatus};
+
+pub(crate) const POSTGRES_WORK_AVAILABLE_CHANNEL: &str = "mf_work_available";
+pub(crate) const DEFAULT_ACTIVE_SESSION_LOOP_JOBS_LIMIT: usize = 256;
+const WORK_NOTIFY_BROADCAST_CAPACITY: usize = 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PostgresWorkNotification {
+    pub(crate) tenant_id: Option<Uuid>,
+    pub(crate) tenant_simple: Option<String>,
+}
+
+impl PostgresWorkNotification {
+    pub(crate) fn matches_tenant(&self, tenant_id: Uuid) -> bool {
+        if let Some(id) = self.tenant_id {
+            return id == tenant_id;
+        }
+        if let Some(ref simple) = self.tenant_simple {
+            return *simple == tenant_id.simple().to_string();
+        }
+        // Unscoped notification on mf_work_available wakes all workers.
+        true
+    }
+}
+
+pub(crate) struct PostgresWorkNotifyHub {
+    notifications: broadcast::Sender<PostgresWorkNotification>,
+    listen_tx: mpsc::UnboundedSender<(String, oneshot::Sender<()>)>,
+    subscribed_channels: Mutex<HashSet<String>>,
+    alive: Arc<AtomicBool>,
+    connect_fingerprint: String,
+}
+
+struct WorkHubAliveGuard(Arc<AtomicBool>);
+
+impl Drop for WorkHubAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn pool_connect_fingerprint(pool: &PgPool) -> String {
+    let opts = pool.connect_options();
+    format!(
+        "{}:{}:{}",
+        opts.get_host(),
+        opts.get_port(),
+        opts.get_database().unwrap_or_default()
+    )
+}
+
+fn parse_work_notification(channel: &str, payload: &str) -> PostgresWorkNotification {
+    if let Some(rest) = channel.strip_prefix("mf_queue_") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return PostgresWorkNotification {
+                tenant_id: Uuid::parse_str(trimmed).ok(),
+                tenant_simple: Some(trimmed.to_string()),
+            };
+        }
+    }
+    let candidate = payload
+        .split(':')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tenant_id = candidate.and_then(|raw| Uuid::parse_str(raw).ok());
+    PostgresWorkNotification {
+        tenant_id,
+        tenant_simple: None,
+    }
+}
+
+async fn spawn_postgres_work_notify_hub(
+    pool: &PgPool,
+) -> Result<Arc<PostgresWorkNotifyHub>, AppError> {
+    let fingerprint = pool_connect_fingerprint(pool);
+    let listener_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let mut listener = PgListener::connect_with(&listener_pool).await?;
+    listener.listen(POSTGRES_WORK_AVAILABLE_CHANNEL).await?;
+    listener.listen(POSTGRES_SESSION_EVENT_CHANNEL).await?;
+
+    let mut initial_channels = HashSet::new();
+    initial_channels.insert(POSTGRES_WORK_AVAILABLE_CHANNEL.to_string());
+    initial_channels.insert(POSTGRES_SESSION_EVENT_CHANNEL.to_string());
+
+    let (notifications, _) = broadcast::channel(WORK_NOTIFY_BROADCAST_CAPACITY);
+    let (listen_tx, listen_rx) = mpsc::unbounded_channel();
+    let alive = Arc::new(AtomicBool::new(true));
+
+    tokio::spawn(run_postgres_work_notify_hub(
+        listener,
+        notifications.clone(),
+        listen_rx,
+        WorkHubAliveGuard(alive.clone()),
+    ));
+
+    Ok(Arc::new(PostgresWorkNotifyHub {
+        notifications,
+        listen_tx,
+        subscribed_channels: Mutex::new(initial_channels),
+        alive,
+        connect_fingerprint: fingerprint,
+    }))
+}
+
+async fn run_postgres_work_notify_hub(
+    mut listener: PgListener,
+    notifications: broadcast::Sender<PostgresWorkNotification>,
+    mut listen_rx: mpsc::UnboundedReceiver<(String, oneshot::Sender<()>)>,
+    _alive_guard: WorkHubAliveGuard,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            maybe_cmd = listen_rx.recv() => {
+                let Some((channel, ack)) = maybe_cmd else {
+                    break;
+                };
+                if let Err(error) = listener.listen(&channel).await {
+                    tracing::warn!(%error, %channel, "PostgresWorkNotifyHub failed to listen on channel");
+                }
+                let _ = ack.send(());
+            }
+            recv_res = listener.recv() => {
+                match recv_res {
+                    Ok(notification) => {
+                        let parsed = parse_work_notification(
+                            notification.channel(),
+                            notification.payload(),
+                        );
+                        let _ = notifications.send(parsed);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "PostgresWorkNotifyHub listener recv error; waking subscribers");
+                        let _ = notifications.send(PostgresWorkNotification {
+                            tenant_id: None,
+                            tenant_simple: None,
+                        });
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn postgres_work_notify_hub(
+    pool: &PgPool,
+) -> Result<Arc<PostgresWorkNotifyHub>, AppError> {
+    static PRIMARY_HUB: OnceCell<Arc<PostgresWorkNotifyHub>> = OnceCell::const_new();
+    static FALLBACK_HUB: OnceLock<tokio::sync::Mutex<Option<Arc<PostgresWorkNotifyHub>>>> =
+        OnceLock::new();
+
+    let desired_fp = pool_connect_fingerprint(pool);
+    let primary = PRIMARY_HUB
+        .get_or_try_init(|| spawn_postgres_work_notify_hub(pool))
+        .await?;
+    if primary.alive.load(Ordering::Acquire) && primary.connect_fingerprint == desired_fp {
+        return Ok(primary.clone());
+    }
+
+    let fallback_mutex = FALLBACK_HUB.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = fallback_mutex.lock().await;
+    if let Some(existing) = guard.as_ref()
+        && existing.alive.load(Ordering::Acquire)
+        && existing.connect_fingerprint == desired_fp
+    {
+        return Ok(existing.clone());
+    }
+    let fresh = spawn_postgres_work_notify_hub(pool).await?;
+    *guard = Some(fresh.clone());
+    Ok(fresh)
+}
+
+impl PostgresWorkNotifyHub {
+    pub(crate) async fn ensure_channel(&self, channel: &str) {
+        let trimmed = channel.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let guard = self
+                .subscribed_channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.contains(trimmed) {
+                return;
+            }
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.listen_tx.send((trimmed.to_string(), ack_tx)).is_ok()
+            && tokio::time::timeout(Duration::from_millis(500), ack_rx)
+                .await
+                .is_ok()
+        {
+            let mut guard = self
+                .subscribed_channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(trimmed.to_string());
+        }
+    }
+}
+
+fn memory_work_broadcaster() -> &'static broadcast::Sender<Uuid> {
+    static TX: OnceLock<broadcast::Sender<Uuid>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, _) = broadcast::channel(WORK_NOTIFY_BROADCAST_CAPACITY);
+        tx
+    })
+}
+
+pub(crate) fn notify_memory_work_available(tenant_id: Uuid) {
+    let _ = memory_work_broadcaster().send(tenant_id);
+}
+
+pub(crate) async fn notify_postgres_work_available(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    kind: &str,
+    resource_id: Uuid,
+) {
+    let payload = format!("{tenant_id}:{kind}:{resource_id}");
+    let tenant_channel = format!("mf_queue_{}", tenant_id.simple());
+    let resource_str = resource_id.to_string();
+    let _ = sqlx::query("SELECT pg_notify($1, $2), pg_notify($3, $4)")
+        .bind(POSTGRES_WORK_AVAILABLE_CHANNEL)
+        .bind(&payload)
+        .bind(&tenant_channel)
+        .bind(&resource_str)
+        .execute(pool)
+        .await;
+}
+
+pub(crate) async fn notify_state_work_available(state: &AppState, kind: &str, resource_id: Uuid) {
+    let tenant_id = state.current_tenant_id();
+    match &state.store {
+        StoreBackend::Memory(_) => notify_memory_work_available(tenant_id),
+        StoreBackend::Postgres(pool) => {
+            notify_postgres_work_available(pool, tenant_id, kind, resource_id).await;
+        }
+    }
+}
+
+pub(crate) enum WorkNotificationSubscription {
+    Memory {
+        tenant_id: Uuid,
+        receiver: broadcast::Receiver<Uuid>,
+    },
+    Postgres {
+        _hub: Arc<PostgresWorkNotifyHub>,
+        tenant_id: Uuid,
+        receiver: broadcast::Receiver<PostgresWorkNotification>,
+    },
+}
+
+impl WorkNotificationSubscription {
+    pub(crate) fn drain_pending(&mut self) {
+        match self {
+            Self::Memory { receiver, .. } => {
+                while matches!(
+                    receiver.try_recv(),
+                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_))
+                ) {}
+            }
+            Self::Postgres { receiver, .. } => {
+                while matches!(
+                    receiver.try_recv(),
+                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_))
+                ) {}
+            }
+        }
+    }
+
+    pub(crate) async fn wait_or_timeout(&mut self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline - now;
+            match self {
+                Self::Memory {
+                    tenant_id,
+                    receiver,
+                } => match tokio::time::timeout(remaining, receiver.recv()).await {
+                    Ok(Ok(notified_tenant)) if notified_tenant == *tenant_id => return true,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => return true,
+                    Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return false,
+                },
+                Self::Postgres {
+                    tenant_id,
+                    receiver,
+                    ..
+                } => match tokio::time::timeout(remaining, receiver.recv()).await {
+                    Ok(Ok(notif)) if notif.matches_tenant(*tenant_id) => return true,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => return true,
+                    Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return false,
+                },
+            }
+        }
+    }
+}
+
+pub(crate) async fn subscribe_work_notifications_for_tenant(
+    state: &AppState,
+    tenant_id: Uuid,
+) -> Result<WorkNotificationSubscription, AppError> {
+    match &state.store {
+        StoreBackend::Memory(_) => Ok(WorkNotificationSubscription::Memory {
+            tenant_id,
+            receiver: memory_work_broadcaster().subscribe(),
+        }),
+        StoreBackend::Postgres(pool) => {
+            let hub = postgres_work_notify_hub(pool).await?;
+            let receiver = hub.notifications.subscribe();
+            let tenant_channel = format!("mf_queue_{}", tenant_id.simple());
+            hub.ensure_channel(&tenant_channel).await;
+            Ok(WorkNotificationSubscription::Postgres {
+                _hub: hub,
+                tenant_id,
+                receiver,
+            })
+        }
+    }
+}
+
+pub(crate) async fn wait_for_postgres_work_notification(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    extra_channel: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    let Ok(hub) = postgres_work_notify_hub(pool).await else {
+        tokio::time::sleep(timeout).await;
+        return false;
+    };
+    let receiver = hub.notifications.subscribe();
+    if let Some(ch) = extra_channel {
+        hub.ensure_channel(ch).await;
+    }
+    let mut sub = WorkNotificationSubscription::Postgres {
+        _hub: hub,
+        tenant_id,
+        receiver,
+    };
+    sub.wait_or_timeout(timeout).await
+}
 
 impl AppState {
     pub(crate) async fn enqueue_session_loop_job(
@@ -88,12 +457,18 @@ impl AppState {
                     existing.pending_event_seq_end =
                         max_optional_i64(existing.pending_event_seq_end, pending_event_seq_end);
                     existing.reason = reason.to_string();
-                    return Ok(existing.clone());
+                    let updated = existing.clone();
+                    drop(store);
+                    notify_memory_work_available(self.current_tenant_id());
+                    return Ok(updated);
                 }
                 store.session_loop_jobs.insert(job.id, job.clone());
+                drop(store);
+                notify_memory_work_available(self.current_tenant_id());
                 Ok(job)
             }
             StoreBackend::Postgres(pool) => {
+                let tenant_id = self.current_tenant_id();
                 let row = sqlx::query(
                     "INSERT INTO session_loop_jobs
                         (id, tenant_id, session_id, environment_id, status, trigger_event_id,
@@ -124,7 +499,7 @@ impl AppState {
                                attempt_count, max_attempts, last_error",
                 )
                 .bind(job.id)
-                .bind(self.current_tenant_id())
+                .bind(tenant_id)
                 .bind(job.session_id)
                 .bind(job.environment_id)
                 .bind(job.status.as_str())
@@ -138,7 +513,9 @@ impl AppState {
                 .bind(job.max_attempts)
                 .fetch_one(pool)
                 .await?;
-                session_loop_job_from_row(row)
+                let enqueued = session_loop_job_from_row(row)?;
+                notify_postgres_work_available(pool, tenant_id, "session_loop", enqueued.id).await;
+                Ok(enqueued)
             }
         }
     }
@@ -167,6 +544,185 @@ impl AppState {
                      ORDER BY enqueued_at ASC",
                 )
                 .bind(self.current_tenant_id())
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(session_loop_job_from_row).collect()
+            }
+        }
+    }
+
+    /// Targeted worker discovery query returning only active (`running` + `queued`)
+    /// jobs via `idx_session_loop_jobs_tenant_status` with `LIMIT`, avoiding full-table
+    /// historical scans of `completed` and `failed` rows.
+    pub(crate) async fn list_active_session_loop_jobs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SessionLoopJob>, AppError> {
+        let capped_limit = limit.clamp(1, 2_048);
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let mut running: Vec<_> = store
+                    .session_loop_jobs
+                    .values()
+                    .filter(|job| job.status == SessionLoopJobStatus::Running)
+                    .cloned()
+                    .collect();
+                running.sort_by_key(|job| job.enqueued_at);
+                running.truncate(capped_limit);
+
+                let mut queued: Vec<_> = store
+                    .session_loop_jobs
+                    .values()
+                    .filter(|job| job.status == SessionLoopJobStatus::Queued)
+                    .cloned()
+                    .collect();
+                queued.sort_by_key(|job| job.enqueued_at);
+                queued.truncate(capped_limit);
+
+                running.extend(queued);
+                running.sort_by_key(|job| job.enqueued_at);
+                Ok(running)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, environment_id, status, trigger_event_id,
+                            pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                            enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                            attempt_count, max_attempts, last_error
+                     FROM (
+                         (
+                             SELECT id, session_id, environment_id, status, trigger_event_id,
+                                    pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                                    enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                                    attempt_count, max_attempts, last_error
+                             FROM session_loop_jobs
+                             WHERE tenant_id = $1 AND status = 'running'
+                             ORDER BY enqueued_at ASC
+                             LIMIT $2
+                         )
+                         UNION ALL
+                         (
+                             SELECT id, session_id, environment_id, status, trigger_event_id,
+                                    pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                                    enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                                    attempt_count, max_attempts, last_error
+                             FROM session_loop_jobs
+                             WHERE tenant_id = $1 AND status = 'queued'
+                             ORDER BY enqueued_at ASC
+                             LIMIT $2
+                         )
+                     ) AS active_jobs
+                     ORDER BY enqueued_at ASC",
+                )
+                .bind(self.current_tenant_id())
+                .bind(capped_limit as i64)
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(session_loop_job_from_row).collect()
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn list_claimable_session_loop_jobs(
+        &self,
+        now: chrono::DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<SessionLoopJob>, AppError> {
+        let capped_limit = limit.clamp(1, 2_048);
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut jobs: Vec<_> = inner
+                    .read()
+                    .await
+                    .session_loop_jobs
+                    .values()
+                    .filter(|job| {
+                        job.status == SessionLoopJobStatus::Queued
+                            || (job.status == SessionLoopJobStatus::Running
+                                && job.lease_expires_at.is_none_or(|exp| exp <= now))
+                    })
+                    .cloned()
+                    .collect();
+                jobs.sort_by_key(|job| job.enqueued_at);
+                jobs.truncate(capped_limit);
+                Ok(jobs)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, environment_id, status, trigger_event_id,
+                            pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                            enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                            attempt_count, max_attempts, last_error
+                     FROM (
+                         (
+                             SELECT id, session_id, environment_id, status, trigger_event_id,
+                                    pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                                    enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                                    attempt_count, max_attempts, last_error
+                             FROM session_loop_jobs
+                             WHERE tenant_id = $1
+                               AND status = 'running'
+                               AND (lease_expires_at IS NULL OR lease_expires_at <= $2)
+                             ORDER BY enqueued_at ASC
+                             LIMIT $3
+                         )
+                         UNION ALL
+                         (
+                             SELECT id, session_id, environment_id, status, trigger_event_id,
+                                    pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                                    enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                                    attempt_count, max_attempts, last_error
+                             FROM session_loop_jobs
+                             WHERE tenant_id = $1
+                               AND status = 'queued'
+                             ORDER BY enqueued_at ASC
+                             LIMIT $3
+                         )
+                     ) AS claimable_jobs
+                     ORDER BY enqueued_at ASC
+                     LIMIT $3",
+                )
+                .bind(self.current_tenant_id())
+                .bind(now)
+                .bind(capped_limit as i64)
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(session_loop_job_from_row).collect()
+            }
+        }
+    }
+
+    pub(crate) async fn list_session_loop_jobs_for_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<SessionLoopJob>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut jobs: Vec<_> = inner
+                    .read()
+                    .await
+                    .session_loop_jobs
+                    .values()
+                    .filter(|job| job.session_id == session_id)
+                    .cloned()
+                    .collect();
+                jobs.sort_by_key(|job| job.enqueued_at);
+                Ok(jobs)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, environment_id, status, trigger_event_id,
+                            pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                            enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                            attempt_count, max_attempts, last_error
+                     FROM session_loop_jobs
+                     WHERE tenant_id = $1 AND session_id = $2
+                     ORDER BY enqueued_at ASC",
+                )
+                .bind(self.current_tenant_id())
+                .bind(session_id)
                 .fetch_all(pool)
                 .await?;
                 rows.into_iter().map(session_loop_job_from_row).collect()
@@ -709,10 +1265,9 @@ impl AppState {
             return Ok(true);
         }
         let mut ranges = self
-            .list_session_loop_jobs()
+            .list_session_loop_jobs_for_session(session_id)
             .await?
             .into_iter()
-            .filter(|job| job.session_id == session_id)
             .filter_map(|job| {
                 let range_start = job.pending_event_seq_start?;
                 let range_end = match job.status {

@@ -151,7 +151,9 @@ pub(crate) async fn worker_list_session_loop_jobs(
         worker_pool_environment_ids(state, worker_pool.as_deref()).await?;
     let visible_session_ids = visible_session_ids_for_principal(state, &principal).await?;
     Ok(state
-        .list_session_loop_jobs()
+        .list_active_session_loop_jobs(
+            crate::store_session_loop_jobs::DEFAULT_ACTIVE_SESSION_LOOP_JOBS_LIMIT,
+        )
         .await?
         .into_iter()
         .filter(|job| visible_session_ids.contains(&job.session_id))
@@ -488,22 +490,17 @@ async fn queue_notify_wait(
         return axum::http::StatusCode::NO_CONTENT.into_response();
     };
 
-    let mut listener = match sqlx::postgres::PgListener::connect_with(pool).await {
-        Ok(l) => l,
-        Err(_) => {
-            tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
-            return axum::http::StatusCode::NO_CONTENT.into_response();
-        }
-    };
-
-    if listener.listen(&channel).await.is_err() {
-        return axum::http::StatusCode::NO_CONTENT.into_response();
-    }
-
-    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
-    tokio::select! {
-        _ = listener.recv() => axum::http::StatusCode::OK.into_response(),
-        _ = deadline => axum::http::StatusCode::NO_CONTENT.into_response(),
+    let notified = crate::store_session_loop_jobs::wait_for_postgres_work_notification(
+        pool,
+        state.current_tenant_id(),
+        Some(&channel),
+        Duration::from_millis(timeout_ms),
+    )
+    .await;
+    if notified {
+        axum::http::StatusCode::OK.into_response()
+    } else {
+        axum::http::StatusCode::NO_CONTENT.into_response()
     }
 }
 

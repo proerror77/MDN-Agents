@@ -2779,3 +2779,184 @@ async fn postgres_delegated_wakeup_guard_rearms_after_approval_without_native_lo
         "SQL trigger must mark workflow run delegation_status='outcome_unknown'"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_cli_and_shell_exec_env_clear_blocks_platform_secrets_and_preserves_explicit_env() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _openai = EnvVarGuard::set("OPENAI_API_KEY", "sk-must-never-leak-openai");
+    let _anthropic = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-must-never-leak");
+    let _vault = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "hvs.must-never-leak-vault");
+    let _sched = EnvVarGuard::set("MDN_AGENTS_SCHEDULER_TOKEN", "sched-must-never-leak");
+    let _db = EnvVarGuard::set("DATABASE_URL", "postgres://must-never-leak-db");
+    let _ctrl = EnvVarGuard::set(
+        "MDN_AGENTS_KUBERNETES_CONTROLLER_TOKEN",
+        "ctrl-must-never-leak",
+    );
+    let _unlisted = EnvVarGuard::set("CUSTOM_UNLISTED_HOST_SECRET", "unlisted-host-secret");
+
+    let dir = test_workspace_root().join(format!("env-clear-e2e-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+
+    // (a) Verify local host shell.exec runs with env_clear() + safe allowlist
+    let shell_out = crate::shell_runner::run_shell_command(
+        "host",
+        &dir,
+        "env",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("run host shell")
+    .expect("host shell output");
+    assert!(shell_out.status.success());
+    let shell_env_text = String::from_utf8_lossy(&shell_out.stdout);
+    for leaked_val in [
+        "sk-must-never-leak-openai",
+        "sk-ant-must-never-leak",
+        "hvs.must-never-leak-vault",
+        "sched-must-never-leak",
+        "postgres://must-never-leak-db",
+        "ctrl-must-never-leak",
+        "unlisted-host-secret",
+    ] {
+        assert!(
+            !shell_env_text.contains(leaked_val),
+            "shell.exec leaked secret value '{leaked_val}' in env output:\n{shell_env_text}"
+        );
+    }
+    assert!(
+        shell_env_text.lines().any(|l| l.starts_with("PATH=")),
+        "shell.exec must preserve PATH in safe allowlist"
+    );
+
+    // (b) Verify agent_cli.exec runs with env_clear() + safe allowlist + explicit config.env & extra_env
+    let shim_path = dir.join("env-audit-cli.sh");
+    let dump_file = dir.join("cli-env-dump.txt");
+    fs::write(
+        &shim_path,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nenv > '{}'\nprintf '{{\"type\":\"result\",\"status\":\"ok\"}}\\n'\n",
+            dump_file.display()
+        ),
+    )
+    .expect("write shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
+    }
+
+    // Direct unit check that strip_platform_secrets_from_command preserves explicit config.env while blocking smuggled platform secrets
+    let mut unit_cmd = tokio::process::Command::new("env");
+    unit_cmd.env("EXPLICIT_ADAPTER_CONFIG_VAR", "allowed-config-value");
+    unit_cmd.env("MDN_AGENTS_VAULT_TOKEN", "attempted-config-smuggle-vault");
+    crate::execution::strip_platform_secrets_from_command(&mut unit_cmd);
+    let unit_envs: std::collections::HashMap<String, String> = unit_cmd
+        .as_std()
+        .get_envs()
+        .filter_map(|(k, v)| {
+            v.map(|val| {
+                (
+                    k.to_string_lossy().to_string(),
+                    val.to_string_lossy().to_string(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(
+        unit_envs
+            .get("EXPLICIT_ADAPTER_CONFIG_VAR")
+            .map(String::as_str),
+        Some("allowed-config-value")
+    );
+    assert!(!unit_envs.contains_key("MDN_AGENTS_VAULT_TOKEN"));
+    assert!(!unit_envs.contains_key("OPENAI_API_KEY"));
+
+    let _allow_req = EnvVarGuard::set("MDN_AGENTS_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+    let _allowed_profiles =
+        EnvVarGuard::set("MDN_AGENTS_AGENT_CLI_ALLOWED_PROFILES", "claude_code");
+    let _cli_cmd = EnvVarGuard::set(
+        "MDN_AGENTS_AGENT_CLI_CLAUDE_CODE_COMMAND",
+        shim_path.to_str().expect("utf8 shim path"),
+    );
+    let _cli_args = EnvVarGuard::remove("MDN_AGENTS_AGENT_CLI_CLAUDE_CODE_ARGS");
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let agents = state.list_agents().await.expect("list agents");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agents[0].id,
+            environment_id: None,
+            title: "Env Isolation Test".to_string(),
+            message: None,
+        })
+        .await
+        .expect("create session");
+
+    let opts = crate::execution::AgentCliExecutionOptions {
+        extra_env: vec![
+            (
+                "EXPLICIT_ADAPTER_CONFIG_VAR".to_string(),
+                "allowed-config-value".to_string(),
+            ),
+            (
+                "EXPLICIT_EXTRA_BRIDGE_VAR".to_string(),
+                "allowed-extra-value".to_string(),
+            ),
+            (
+                "MDN_AGENTS_VAULT_TOKEN".to_string(),
+                "attempted-config-smuggle-vault".to_string(),
+            ),
+        ],
+        ..Default::default()
+    };
+    let outcome = crate::execution::run_agent_cli_streaming(
+        &state,
+        session.id,
+        AgentCliRequest {
+            profile: "claude_code".to_string(),
+            task: "verify-env".to_string(),
+            args: vec![],
+            timeout_seconds: Some(10),
+        },
+        opts,
+    )
+    .await
+    .expect("run agent_cli_streaming");
+    assert!(matches!(
+        outcome,
+        crate::execution::AgentCliStreamingOutcome::Completed { .. }
+    ));
+
+    let cli_env_text = fs::read_to_string(&dump_file).expect("read cli env dump");
+    for leaked_val in [
+        "sk-must-never-leak-openai",
+        "sk-ant-must-never-leak",
+        "hvs.must-never-leak-vault",
+        "attempted-config-smuggle-vault",
+        "sched-must-never-leak",
+        "postgres://must-never-leak-db",
+        "ctrl-must-never-leak",
+        "unlisted-host-secret",
+    ] {
+        assert!(
+            !cli_env_text.contains(leaked_val),
+            "agent_cli.exec leaked secret value '{leaked_val}':\n{cli_env_text}"
+        );
+    }
+    assert!(
+        cli_env_text.contains("EXPLICIT_ADAPTER_CONFIG_VAR=allowed-config-value"),
+        "agent_cli.exec must preserve explicit config.env"
+    );
+    assert!(
+        cli_env_text.contains("EXPLICIT_EXTRA_BRIDGE_VAR=allowed-extra-value"),
+        "agent_cli.exec must preserve explicit extra_env"
+    );
+    assert!(
+        cli_env_text.lines().any(|l| l.starts_with("PATH=")),
+        "agent_cli.exec must preserve PATH from safe allowlist"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

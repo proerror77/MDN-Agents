@@ -1,4 +1,8 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::OnceLock,
+    time::Duration,
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -475,15 +479,26 @@ fn looks_like_codex_app_server_delegation_request(message: &str) -> bool {
         || message.contains("打开")
 }
 
+fn shared_openai_provider_http_client() -> Result<reqwest::Client, AppError> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let _ = CLIENT.set(built.clone());
+    Ok(built)
+}
+
 impl OpenAiCompatibleProviderClient {
     pub(crate) fn from_parts(
         base_url: impl Into<String>,
         api_key: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self, AppError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?;
+        let client = shared_openai_provider_http_client()?;
         Self::from_parts_with_client(base_url, api_key, model, client)
     }
 
@@ -630,6 +645,7 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         let mut body = json!({
             "model": self.model,
             "messages": messages,
+            "stream": true,
         });
         if tools.as_array().is_some_and(|values| !values.is_empty()) {
             body["tools"] = tools;
@@ -640,12 +656,41 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         let mut response = self
             .client
             .post(endpoint)
+            .header(
+                reqwest::header::ACCEPT,
+                "text/event-stream, application/json",
+            )
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
             .await?;
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         const MAX_PROVIDER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+        if status.is_success() && content_type.starts_with("text/event-stream") {
+            let mut accumulator = SseChatCompletionAccumulator::default();
+            let mut total_bytes = 0usize;
+            while let Some(chunk) = response.chunk().await? {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > MAX_PROVIDER_RESPONSE_BYTES {
+                    return Err(AppError::bad_request(
+                        "provider response body exceeded 4 MiB limit",
+                    ));
+                }
+                accumulator.push_bytes(&chunk)?;
+                if accumulator.is_done() {
+                    break;
+                }
+            }
+            return accumulator.finish();
+        }
+
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if bytes.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES {
@@ -659,6 +704,218 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
     }
 }
 
+#[derive(Default)]
+struct StreamedToolCallBuilder {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct SseChatCompletionAccumulator {
+    line_buf: Vec<u8>,
+    event_data_lines: Vec<String>,
+    content: String,
+    tool_calls: BTreeMap<u64, StreamedToolCallBuilder>,
+    usage: Option<ProviderTokenUsage>,
+    saw_choice: bool,
+    done: bool,
+}
+
+impl SseChatCompletionAccumulator {
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), AppError> {
+        if self.done {
+            return Ok(());
+        }
+        self.line_buf.extend_from_slice(bytes);
+        while let Some(newline_idx) = self.line_buf.iter().position(|&b| b == b'\n') {
+            let mut raw_line: Vec<u8> = self.line_buf.drain(..=newline_idx).collect();
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
+            }
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
+            }
+            self.process_line(&raw_line)?;
+            if self.done {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_line(&mut self, raw_line: &[u8]) -> Result<(), AppError> {
+        let line = std::str::from_utf8(raw_line)
+            .map_err(|_| AppError::bad_request("provider SSE stream contained invalid UTF-8"))?;
+        if line.is_empty() {
+            return self.dispatch_event();
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            self.event_data_lines.push(data.to_string());
+        }
+        Ok(())
+    }
+
+    fn dispatch_event(&mut self) -> Result<(), AppError> {
+        if self.event_data_lines.is_empty() {
+            return Ok(());
+        }
+        let payload = self.event_data_lines.join("\n");
+        self.event_data_lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|_| AppError::bad_request("provider SSE chunk must be valid JSON"))?;
+        if value.get("error").is_some() {
+            return Err(AppError::bad_request(format!(
+                "provider stream failed: {}",
+                redact_provider_error(&value)
+            )));
+        }
+        if let Some(usage) = parse_provider_token_usage(value.get("usage")) {
+            self.usage = Some(usage);
+        }
+        if let Some(choices) = value.get("choices").and_then(Value::as_array)
+            && let Some(choice) = choices.first()
+        {
+            self.saw_choice = true;
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                    self.content.push_str(text);
+                }
+                if let Some(calls_val) = delta.get("tool_calls")
+                    && !calls_val.is_null()
+                {
+                    let calls = calls_val.as_array().ok_or_else(|| {
+                        AppError::bad_request("provider SSE delta.tool_calls must be an array")
+                    })?;
+                    for (pos, call) in calls.iter().enumerate() {
+                        let index = call
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(pos as u64);
+                        let builder = self.tool_calls.entry(index).or_default();
+                        if let Some(func_val) = call.get("function") {
+                            let func = func_val.as_object().ok_or_else(|| {
+                                AppError::bad_request(
+                                    "provider response tool call function is required",
+                                )
+                            })?;
+                            if let Some(name_part) = func.get("name").and_then(Value::as_str) {
+                                builder.name.push_str(name_part);
+                            }
+                            if let Some(args_part) = func.get("arguments").and_then(Value::as_str) {
+                                builder.arguments.push_str(args_part);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(message) = choice.get("message").and_then(Value::as_object) {
+                if let Some(text) = message.get("content").and_then(Value::as_str) {
+                    self.content.push_str(text);
+                }
+                if let Some(calls_val) = message.get("tool_calls")
+                    && !calls_val.is_null()
+                {
+                    let calls = calls_val.as_array().ok_or_else(|| {
+                        AppError::bad_request("provider response tool_calls must be an array")
+                    })?;
+                    for (pos, call) in calls.iter().enumerate() {
+                        let index = call
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(pos as u64);
+                        let builder = self.tool_calls.entry(index).or_default();
+                        let func =
+                            call.get("function")
+                                .and_then(Value::as_object)
+                                .ok_or_else(|| {
+                                    AppError::bad_request(
+                                        "provider response tool call function is required",
+                                    )
+                                })?;
+                        if let Some(name_part) = func.get("name").and_then(Value::as_str) {
+                            builder.name.push_str(name_part);
+                        }
+                        if let Some(args_part) = func.get("arguments").and_then(Value::as_str) {
+                            builder.arguments.push_str(args_part);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<ProviderResponse, AppError> {
+        if !self.done && !self.line_buf.is_empty() {
+            let mut trailing = std::mem::take(&mut self.line_buf);
+            if trailing.last() == Some(&b'\n') {
+                trailing.pop();
+            }
+            self.process_line(&trailing)?;
+        }
+        if !self.done && !self.event_data_lines.is_empty() {
+            self.dispatch_event()?;
+        }
+        if !self.saw_choice {
+            return Err(AppError::bad_request(
+                "provider SSE stream missing completion choices",
+            ));
+        }
+        let mut parsed_tool_calls = Vec::with_capacity(self.tool_calls.len());
+        for (_, builder) in self.tool_calls {
+            let synthetic = json!({
+                "function": {
+                    "name": builder.name,
+                    "arguments": builder.arguments,
+                }
+            });
+            parsed_tool_calls.push(parse_provider_tool_call(&synthetic)?);
+        }
+        let plan = provider_plan_from_content(&self.content).unwrap_or_else(|| {
+            vec![format!(
+                "Provider returned {} runtime tool call(s)",
+                parsed_tool_calls.len()
+            )]
+        });
+        let final_message =
+            (!self.content.trim().is_empty()).then(|| self.content.trim().to_string());
+        Ok(ProviderResponse {
+            plan,
+            tool_calls: parsed_tool_calls,
+            final_message,
+            usage: self.usage,
+        })
+    }
+}
+
+pub(crate) fn parse_openai_compatible_sse_response(
+    body: &[u8],
+) -> Result<ProviderResponse, AppError> {
+    let mut accumulator = SseChatCompletionAccumulator::default();
+    accumulator.push_bytes(body)?;
+    accumulator.finish()
+}
+
+fn looks_like_sse_stream(body: &[u8]) -> bool {
+    let trimmed = body.trim_ascii_start();
+    trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:") || trimmed.starts_with(b":")
+}
+
 fn parse_openai_compatible_http_response(
     status: reqwest::StatusCode,
     body: &[u8],
@@ -669,6 +926,9 @@ fn parse_openai_compatible_http_response(
             "provider request failed with status {status}: {}",
             redact_provider_error(&value)
         )));
+    }
+    if looks_like_sse_stream(body) {
+        return parse_openai_compatible_sse_response(body);
     }
     parse_openai_compatible_provider_response(&serde_json::from_slice(body)?)
 }
@@ -1262,5 +1522,133 @@ mod tests {
                 .expect("direct key");
 
         assert_eq!(api_key, "direct-key");
+    }
+
+    #[tokio::test]
+    async fn openai_provider_streams_sse_chunks_with_tool_calls_usage_and_json_fallback() {
+        use axum::{
+            Json, Router,
+            body::Body,
+            http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+            response::Response,
+            routing::post,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let call_counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_srv = call_counter.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock sse provider");
+        let addr = listener.local_addr().expect("local addr");
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                let counter = counter_for_srv.clone();
+                async move {
+                    assert_eq!(
+                        body.get("stream"),
+                        Some(&json!(true)),
+                        "OpenAiCompatibleProviderClient must request stream: true"
+                    );
+                    let turn = counter.fetch_add(1, Ordering::SeqCst);
+                    if turn == 0 {
+                        // Turn 0: Split SSE stream across arbitrary chunk boundaries (including multi-part tool_calls + usage)
+                        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = vec![
+                            Ok(bytes::Bytes::from_static(
+                                b": keep-alive comment\n\ndata: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Step 1: inspect\\n\"}}]}\n\n",
+                            )),
+                            Ok(bytes::Bytes::from_static(
+                                b"data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Step 2: finish\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"complete_\",\"arguments\":\"{\\\"status\\\":\"}}]}}]}\n",
+                            )),
+                            Ok(bytes::Bytes::from_static(
+                                b"\ndata: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"task\",\"arguments\":\"\\\"completed\\\",\\\"summary\\\":\\\"streamed ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            )),
+                            Ok(bytes::Bytes::from_static(
+                                b"data: {\"id\":\"cmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":18,\"total_tokens\":60}}\n\ndata: [DONE]\n\n",
+                            )),
+                        ];
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                            .expect("sse response")
+                    } else {
+                        // Turn 1: Non-SSE application/json fallback compatibility
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "choices": [{
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": "Fallback JSON plan",
+                                            "tool_calls": [{
+                                                "id": "call_json",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "complete_task",
+                                                    "arguments": "{\"status\":\"completed\",\"summary\":\"json fallback ok\"}"
+                                                }
+                                            }]
+                                        }
+                                    }],
+                                    "usage": {
+                                        "prompt_tokens": 10,
+                                        "completion_tokens": 5,
+                                        "total_tokens": 15
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .expect("json response")
+                    }
+                }
+            }),
+        );
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = OpenAiCompatibleProviderClient::from_parts(
+            format!("http://{addr}"),
+            "test-sse-key",
+            "gpt-5.5-mini",
+        )
+        .expect("provider client");
+
+        let mut ctx = mock_harness_context();
+        ctx.provider_tool_names = vec!["complete_task".to_string()];
+
+        // 1. Verify SSE streaming response
+        let sse_resp = client.complete(ctx.clone()).await.expect("sse completion");
+        assert_eq!(
+            sse_resp.plan,
+            vec!["Step 1: inspect".to_string(), "Step 2: finish".to_string()]
+        );
+        assert_eq!(sse_resp.tool_calls.len(), 1);
+        assert_eq!(sse_resp.tool_calls[0].tool_name, "complete_task");
+        assert_eq!(sse_resp.tool_calls[0].args["status"], "completed");
+        assert_eq!(sse_resp.tool_calls[0].args["summary"], "streamed ok");
+        let usage = sse_resp.usage.expect("sse usage");
+        assert_eq!(usage.prompt_tokens, 42);
+        assert_eq!(usage.completion_tokens, 18);
+        assert_eq!(usage.total_tokens, 60);
+
+        // 2. Verify graceful fallback when upstream returns application/json
+        let json_resp = client
+            .complete(ctx)
+            .await
+            .expect("json fallback completion");
+        assert_eq!(json_resp.tool_calls.len(), 1);
+        assert_eq!(json_resp.tool_calls[0].args["summary"], "json fallback ok");
+        assert_eq!(json_resp.usage.expect("json usage").total_tokens, 15);
+
+        server_handle.abort();
     }
 }

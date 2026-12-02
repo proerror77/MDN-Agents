@@ -1,7 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant as StdInstant},
 };
 
 use async_trait::async_trait;
@@ -12,6 +16,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::AppError;
@@ -26,6 +31,13 @@ const STREAMABLE_HTTP_MAX_INSPECTED_TOOLS: usize = 512;
 const STREAMABLE_HTTP_MAX_DISCOVERED_TOOLS: usize = 256;
 const STREAMABLE_HTTP_MAX_CURSOR_BYTES: usize = 4 * 1024;
 const STREAMABLE_HTTP_TEARDOWN_TIMEOUT_MS: u64 = 1500;
+const STREAMABLE_HTTP_DNS_PIN_TTL: Duration = Duration::from_secs(30);
+const STREAMABLE_HTTP_CLIENT_IDLE_TTL: Duration = Duration::from_secs(180);
+const STREAMABLE_HTTP_MAX_CACHED_DNS_ENTRIES: usize = 128;
+const STREAMABLE_HTTP_MAX_POOLED_CLIENTS: usize = 128;
+const STREAMABLE_HTTP_WARM_SESSION_IDLE_TTL: Duration = Duration::from_secs(60);
+const STREAMABLE_HTTP_WARM_SESSION_MAX_AGE: Duration = Duration::from_secs(300);
+const STREAMABLE_HTTP_MAX_WARM_SESSIONS: usize = 64;
 
 const ALLOWED_STREAMABLE_HTTP_CONFIG_KEYS: &[&str] = &[
     "endpoint",
@@ -155,13 +167,110 @@ pub(crate) struct StreamableHttpMcpTraceContext {
     pub(crate) tool_call_id: Option<Uuid>,
 }
 
-pub(crate) struct PreparedStreamableHttpMcpCall {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StreamableHttpSessionPoolKey {
+    endpoint: String,
+    has_bearer: bool,
+    bearer_fingerprint: [u8; 32],
+    pinned_addrs: Vec<SocketAddr>,
+    timeout_seconds: u64,
+}
+
+impl StreamableHttpSessionPoolKey {
+    fn new(
+        endpoint: &Url,
+        bearer_token: Option<&str>,
+        pinned_addrs: Vec<SocketAddr>,
+        timeout_seconds: u64,
+    ) -> Self {
+        let normalized_token = bearer_token.map(str::trim).filter(|t| !t.is_empty());
+        let mut hasher = Sha256::new();
+        if let Some(token) = normalized_token {
+            hasher.update(token.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut bearer_fingerprint = [0u8; 32];
+        bearer_fingerprint.copy_from_slice(&digest);
+        Self {
+            endpoint: endpoint.to_string(),
+            has_bearer: normalized_token.is_some(),
+            bearer_fingerprint,
+            pinned_addrs,
+            timeout_seconds,
+        }
+    }
+}
+
+struct WarmStreamableHttpMcpSession {
+    generation: u64,
     endpoint: Url,
-    pub(crate) tool: String,
-    pub(crate) effective_args: Value,
     client: reqwest::Client,
     mcp_session_id: Option<String>,
     protocol_version: String,
+    created_at: StdInstant,
+    last_used_ms: AtomicU64,
+    next_request_id: AtomicU64,
+}
+
+impl WarmStreamableHttpMcpSession {
+    fn new(
+        generation: u64,
+        endpoint: Url,
+        client: reqwest::Client,
+        mcp_session_id: Option<String>,
+        protocol_version: String,
+    ) -> Self {
+        Self {
+            generation,
+            endpoint,
+            client,
+            mcp_session_id,
+            protocol_version,
+            created_at: StdInstant::now(),
+            last_used_ms: AtomicU64::new(0),
+            next_request_id: AtomicU64::new(2),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed_ms = self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_used_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    fn is_fresh(&self) -> bool {
+        let age = self.created_at.elapsed();
+        if age >= STREAMABLE_HTTP_WARM_SESSION_MAX_AGE {
+            return false;
+        }
+        let last_used = Duration::from_millis(self.last_used_ms.load(Ordering::Relaxed));
+        age.saturating_sub(last_used) < STREAMABLE_HTTP_WARM_SESSION_IDLE_TTL
+    }
+}
+
+type WarmSessionSlot = Arc<tokio::sync::Mutex<Option<Arc<WarmStreamableHttpMcpSession>>>>;
+
+struct StreamableHttpSessionPoolState {
+    next_generation: u64,
+    slots: HashMap<StreamableHttpSessionPoolKey, (WarmSessionSlot, StdInstant)>,
+}
+
+fn streamable_http_session_pool() -> &'static Mutex<StreamableHttpSessionPoolState> {
+    static POOL: OnceLock<Mutex<StreamableHttpSessionPoolState>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Mutex::new(StreamableHttpSessionPoolState {
+            next_generation: 1,
+            slots: HashMap::new(),
+        })
+    })
+}
+
+pub(crate) struct PreparedStreamableHttpMcpCall {
+    cfg: StreamableHttpMcpServerConfig,
+    pool_key: StreamableHttpSessionPoolKey,
+    session: Arc<WarmStreamableHttpMcpSession>,
+    was_reused: bool,
+    pub(crate) tool: String,
+    pub(crate) effective_args: Value,
     deadline: tokio::time::Instant,
 }
 
@@ -609,12 +718,42 @@ where
     Ok(url)
 }
 
-pub(crate) async fn build_pinned_http_client_for_allowlist_env(
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PinnedClientCacheKey {
+    scheme: String,
+    host: String,
+    port: u16,
+    pinned_addrs: Vec<SocketAddr>,
+    timeout_seconds: u64,
+}
+
+struct CachedDnsResolution {
+    addrs: Vec<SocketAddr>,
+    resolved_at: StdInstant,
+}
+
+struct CachedPinnedClient {
+    client: reqwest::Client,
+    last_used: StdInstant,
+}
+
+fn pinned_dns_cache() -> &'static Mutex<HashMap<(String, u16), CachedDnsResolution>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, u16), CachedDnsResolution>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pinned_http_client_pool() -> &'static Mutex<HashMap<PinnedClientCacheKey, CachedPinnedClient>> {
+    static POOL: OnceLock<Mutex<HashMap<PinnedClientCacheKey, CachedPinnedClient>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn build_pinned_http_client_with_addrs_for_allowlist_env(
     raw_url: &str,
     field: &str,
     allowlist_env: &str,
     timeout_seconds: u64,
-) -> Result<(Url, reqwest::Client), AppError> {
+) -> Result<(Url, reqwest::Client, Vec<SocketAddr>), AppError> {
     let url = validate_http_url_with_allowlist_env_lookup(raw_url, field, allowlist_env, &|key| {
         std::env::var(key).ok()
     })?;
@@ -622,10 +761,6 @@ pub(crate) async fn build_pinned_http_client_for_allowlist_env(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| AppError::bad_request(format!("{field} missing port")))?;
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(RedirectPolicy::none())
-        .timeout(Duration::from_secs(timeout_seconds));
 
     let Some(host_str) = url.host_str() else {
         return Err(AppError::bad_request(format!(
@@ -633,46 +768,165 @@ pub(crate) async fn build_pinned_http_client_for_allowlist_env(
         )));
     };
     let unbracketed_host = host_str.trim_matches(['[', ']']);
-    if unbracketed_host.parse::<IpAddr>().is_err() {
-        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_str, port))
-            .await
-            .map_err(|_| {
-                AppError::bad_request(format!("failed to resolve {field} host"))
-                    .with_known_execution_outcome()
-            })?
-            .collect();
-        if resolved.is_empty() {
-            return Err(
-                AppError::bad_request(format!("{field} host resolved to no addresses"))
-                    .with_known_execution_outcome(),
-            );
-        }
-        if resolved
-            .iter()
-            .any(|addr| is_always_blocked_streamable_http_ip(addr.ip()))
-        {
-            return Err(
-                AppError::forbidden(format!("{field} resolved to a blocked IP address"))
-                    .with_known_execution_outcome(),
-            );
-        }
-        if !allowlist_configured
-            && resolved
+    let host_lower = unbracketed_host.to_ascii_lowercase();
+
+    let (pinned_addrs, needs_dns_override) = match unbracketed_host.parse::<IpAddr>() {
+        Ok(ip) => (vec![SocketAddr::new(ip, port)], false),
+        Err(_) => {
+            let cached_addrs = {
+                let mut cache = pinned_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+                cache.retain(|_, entry| entry.resolved_at.elapsed() < STREAMABLE_HTTP_DNS_PIN_TTL);
+                cache
+                    .get(&(host_lower.clone(), port))
+                    .map(|entry| entry.addrs.clone())
+            };
+            let resolved = match cached_addrs {
+                Some(addrs) => addrs,
+                None => {
+                    let mut looked_up: Vec<SocketAddr> = tokio::net::lookup_host((host_str, port))
+                        .await
+                        .map_err(|_| {
+                            AppError::bad_request(format!("failed to resolve {field} host"))
+                                .with_known_execution_outcome()
+                        })?
+                        .collect();
+                    looked_up.sort_unstable();
+                    looked_up.dedup();
+                    if looked_up.is_empty() {
+                        return Err(AppError::bad_request(format!(
+                            "{field} host resolved to no addresses"
+                        ))
+                        .with_known_execution_outcome());
+                    }
+                    if looked_up
+                        .iter()
+                        .any(|addr| is_always_blocked_streamable_http_ip(addr.ip()))
+                    {
+                        return Err(AppError::forbidden(format!(
+                            "{field} resolved to a blocked IP address"
+                        ))
+                        .with_known_execution_outcome());
+                    }
+                    {
+                        let mut cache =
+                            pinned_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.len() >= STREAMABLE_HTTP_MAX_CACHED_DNS_ENTRIES
+                            && let Some(oldest_key) = cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.resolved_at)
+                                .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest_key);
+                        }
+                        cache.insert(
+                            (host_lower.clone(), port),
+                            CachedDnsResolution {
+                                addrs: looked_up.clone(),
+                                resolved_at: StdInstant::now(),
+                            },
+                        );
+                    }
+                    looked_up
+                }
+            };
+
+            if resolved
                 .iter()
-                .any(|addr| requires_explicit_allowlist_ip(addr.ip()))
-        {
-            return Err(AppError::forbidden(format!(
-                "{field} resolved to loopback/ULA address without explicit {allowlist_env} allowlist entry"
-            ))
-            .with_known_execution_outcome());
+                .any(|addr| is_always_blocked_streamable_http_ip(addr.ip()))
+            {
+                return Err(AppError::forbidden(format!(
+                    "{field} resolved to a blocked IP address"
+                ))
+                .with_known_execution_outcome());
+            }
+            if !allowlist_configured
+                && resolved
+                    .iter()
+                    .any(|addr| requires_explicit_allowlist_ip(addr.ip()))
+            {
+                return Err(AppError::forbidden(format!(
+                    "{field} resolved to loopback/ULA address without explicit {allowlist_env} allowlist entry"
+                ))
+                .with_known_execution_outcome());
+            }
+            (resolved, true)
         }
-        builder = builder.resolve_to_addrs(host_str, &resolved);
+    };
+
+    let client_key = PinnedClientCacheKey {
+        scheme: url.scheme().to_ascii_lowercase(),
+        host: host_lower,
+        port,
+        pinned_addrs: pinned_addrs.clone(),
+        timeout_seconds,
+    };
+
+    if let Some(existing) = {
+        let mut pool = pinned_http_client_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pool.retain(|_, entry| entry.last_used.elapsed() < STREAMABLE_HTTP_CLIENT_IDLE_TTL);
+        if let Some(entry) = pool.get_mut(&client_key) {
+            entry.last_used = StdInstant::now();
+            Some(entry.client.clone())
+        } else {
+            None
+        }
+    } {
+        return Ok((url, existing, pinned_addrs));
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(RedirectPolicy::none())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(timeout_seconds));
+    if needs_dns_override {
+        builder = builder.resolve_to_addrs(host_str, &pinned_addrs);
     }
 
     let client = builder.build().map_err(|error| {
         AppError::bad_request(format!("failed to construct HTTP client: {error}"))
             .with_known_execution_outcome()
     })?;
+
+    {
+        let mut pool = pinned_http_client_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pool.len() >= STREAMABLE_HTTP_MAX_POOLED_CLIENTS
+            && let Some(oldest_key) = pool
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            pool.remove(&oldest_key);
+        }
+        pool.insert(
+            client_key,
+            CachedPinnedClient {
+                client: client.clone(),
+                last_used: StdInstant::now(),
+            },
+        );
+    }
+
+    Ok((url, client, pinned_addrs))
+}
+
+pub(crate) async fn build_pinned_http_client_for_allowlist_env(
+    raw_url: &str,
+    field: &str,
+    allowlist_env: &str,
+    timeout_seconds: u64,
+) -> Result<(Url, reqwest::Client), AppError> {
+    let (url, client, _) = build_pinned_http_client_with_addrs_for_allowlist_env(
+        raw_url,
+        field,
+        allowlist_env,
+        timeout_seconds,
+    )
+    .await?;
     Ok((url, client))
 }
 
@@ -682,6 +936,20 @@ async fn build_pinned_streamable_http_client(
     timeout_seconds: u64,
 ) -> Result<(Url, reqwest::Client), AppError> {
     build_pinned_http_client_for_allowlist_env(
+        raw_url,
+        field,
+        "MDN_AGENTS_MCP_ALLOWED_HOSTS",
+        timeout_seconds,
+    )
+    .await
+}
+
+async fn build_pinned_streamable_http_client_with_addrs(
+    raw_url: &str,
+    field: &str,
+    timeout_seconds: u64,
+) -> Result<(Url, reqwest::Client, Vec<SocketAddr>), AppError> {
+    build_pinned_http_client_with_addrs_for_allowlist_env(
         raw_url,
         field,
         "MDN_AGENTS_MCP_ALLOWED_HOSTS",
@@ -1478,6 +1746,129 @@ pub(crate) async fn discover_streamable_http_mcp_tools(
     discovery_result
 }
 
+fn get_or_create_warm_session_slot(
+    pool_key: &StreamableHttpSessionPoolKey,
+) -> (WarmSessionSlot, u64) {
+    let mut pool = streamable_http_session_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    pool.slots.retain(|_, (slot, last_touched)| {
+        if last_touched.elapsed() < STREAMABLE_HTTP_WARM_SESSION_MAX_AGE {
+            return true;
+        }
+        slot.try_lock().map(|guard| guard.is_some()).unwrap_or(true)
+            && last_touched.elapsed() < STREAMABLE_HTTP_WARM_SESSION_MAX_AGE
+    });
+    if let Some((slot, last_touched)) = pool.slots.get_mut(pool_key) {
+        *last_touched = StdInstant::now();
+        return (slot.clone(), pool.next_generation);
+    }
+    if pool.slots.len() >= STREAMABLE_HTTP_MAX_WARM_SESSIONS
+        && let Some(oldest_key) = pool
+            .slots
+            .iter()
+            .min_by_key(|(_, (_, touched))| *touched)
+            .map(|(k, _)| k.clone())
+    {
+        pool.slots.remove(&oldest_key);
+    }
+    let slot = Arc::new(tokio::sync::Mutex::new(None));
+    pool.slots
+        .insert(pool_key.clone(), (slot.clone(), StdInstant::now()));
+    (slot, pool.next_generation)
+}
+
+fn next_warm_session_generation() -> u64 {
+    let mut pool = streamable_http_session_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let generation = pool.next_generation;
+    pool.next_generation = pool.next_generation.saturating_add(1);
+    generation
+}
+
+async fn acquire_warm_streamable_http_session(
+    pool_key: &StreamableHttpSessionPoolKey,
+    client: &reqwest::Client,
+    endpoint: &Url,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+    deadline: tokio::time::Instant,
+    evict_generation: Option<u64>,
+) -> Result<(Arc<WarmStreamableHttpMcpSession>, bool), AppError> {
+    let (slot, _) = get_or_create_warm_session_slot(pool_key);
+    let mut guard = slot.lock().await;
+    if let Some(evict_gen) = evict_generation
+        && guard
+            .as_ref()
+            .is_some_and(|existing| existing.generation == evict_gen)
+    {
+        *guard = None;
+    }
+    if let Some(existing) = guard.as_ref() {
+        if existing.is_fresh() {
+            existing.touch();
+            return Ok((existing.clone(), true));
+        }
+        *guard = None;
+    }
+    let (mcp_session_id, protocol_version) =
+        initialize_streamable_http_mcp_session(client, endpoint, bearer_token, trace, deadline)
+            .await?;
+    let generation = next_warm_session_generation();
+    let warm = Arc::new(WarmStreamableHttpMcpSession::new(
+        generation,
+        endpoint.clone(),
+        client.clone(),
+        mcp_session_id,
+        protocol_version,
+    ));
+    warm.touch();
+    *guard = Some(warm.clone());
+    Ok((warm, false))
+}
+
+async fn evict_warm_streamable_http_session(
+    pool_key: &StreamableHttpSessionPoolKey,
+    generation: u64,
+) {
+    let maybe_slot = {
+        let pool = streamable_http_session_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pool.slots.get(pool_key).map(|(slot, _)| slot.clone())
+    };
+    if let Some(slot) = maybe_slot {
+        let mut guard = slot.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|existing| existing.generation == generation)
+        {
+            *guard = None;
+        }
+    }
+}
+
+fn is_reopenable_mcp_session_expired_error(error: &AppError, has_session_id: bool) -> bool {
+    if !has_session_id || error.status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let msg = error.message.to_ascii_lowercase();
+    if msg.contains("(404") {
+        return true;
+    }
+    if msg.contains("(400") {
+        let after_prefix = msg
+            .split_once("):")
+            .map(|(_, detail)| detail.trim())
+            .unwrap_or("");
+        return after_prefix.is_empty()
+            || after_prefix.contains("session")
+            || after_prefix.contains("mcp-session-id");
+    }
+    false
+}
+
 pub(crate) async fn prepare_streamable_http_mcp_call(
     cfg: StreamableHttpMcpServerConfig,
     tool_name: &str,
@@ -1488,19 +1879,35 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
     let effective_args = apply_streamable_http_scope_pinning(&cfg, tool_name, args)?;
     let _ = build_streamable_http_headers(bearer_token, None, None, trace)?;
-    let (endpoint, client) =
-        build_pinned_streamable_http_client(&cfg.endpoint, "config.endpoint", cfg.timeout_seconds)
-            .await?;
-    let (mcp_session_id, protocol_version) =
-        initialize_streamable_http_mcp_session(&client, &endpoint, bearer_token, trace, deadline)
-            .await?;
+    let (endpoint, client, pinned_addrs) = build_pinned_streamable_http_client_with_addrs(
+        &cfg.endpoint,
+        "config.endpoint",
+        cfg.timeout_seconds,
+    )
+    .await?;
+    let pool_key = StreamableHttpSessionPoolKey::new(
+        &endpoint,
+        bearer_token,
+        pinned_addrs,
+        cfg.timeout_seconds,
+    );
+    let (session, was_reused) = acquire_warm_streamable_http_session(
+        &pool_key,
+        &client,
+        &endpoint,
+        bearer_token,
+        trace,
+        deadline,
+        None,
+    )
+    .await?;
     Ok(PreparedStreamableHttpMcpCall {
-        endpoint,
+        cfg,
+        pool_key,
+        session,
+        was_reused,
         tool: tool_name.to_string(),
         effective_args,
-        client,
-        mcp_session_id,
-        protocol_version,
         deadline,
     })
 }
@@ -1510,12 +1917,13 @@ pub(crate) async fn teardown_prepared_streamable_http_mcp_call(
     bearer_token: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
 ) {
+    evict_warm_streamable_http_session(&prepared.pool_key, prepared.session.generation).await;
     teardown_streamable_http_mcp_session(
-        &prepared.client,
-        &prepared.endpoint,
+        &prepared.session.client,
+        &prepared.session.endpoint,
         bearer_token,
-        prepared.mcp_session_id.as_deref(),
-        &prepared.protocol_version,
+        prepared.session.mcp_session_id.as_deref(),
+        &prepared.session.protocol_version,
         trace,
     )
     .await;
@@ -1635,39 +2043,103 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
     bearer_token: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<McpCallResponse, AppError> {
+    let request_id = prepared
+        .session
+        .next_request_id
+        .fetch_add(1, Ordering::Relaxed);
     let call_payload = json!({
         "jsonrpc": "2.0",
-        "id": 2,
+        "id": request_id,
         "method": "tools/call",
         "params": {
-            "name": prepared.tool,
-            "arguments": prepared.effective_args
+            "name": &prepared.tool,
+            "arguments": &prepared.effective_args
         }
     });
-    let call_result = post_streamable_http_jsonrpc(
-        &prepared.client,
-        &prepared.endpoint,
+    let first_attempt = post_streamable_http_jsonrpc(
+        &prepared.session.client,
+        &prepared.session.endpoint,
         bearer_token,
-        prepared.mcp_session_id.as_deref(),
-        Some(&prepared.protocol_version),
+        prepared.session.mcp_session_id.as_deref(),
+        Some(&prepared.session.protocol_version),
         trace,
         &call_payload,
-        Some(2),
+        Some(request_id),
         prepared.deadline,
     )
     .await;
 
-    teardown_streamable_http_mcp_session(
-        &prepared.client,
-        &prepared.endpoint,
-        bearer_token,
-        prepared.mcp_session_id.as_deref(),
-        &prepared.protocol_version,
-        trace,
-    )
-    .await;
+    let (result, _) = match first_attempt {
+        Ok(ok) => {
+            prepared.session.touch();
+            ok
+        }
+        Err(error)
+            if prepared.was_reused
+                && is_reopenable_mcp_session_expired_error(
+                    &error,
+                    prepared.session.mcp_session_id.is_some(),
+                ) =>
+        {
+            let (endpoint, client, pinned_addrs) = build_pinned_streamable_http_client_with_addrs(
+                &prepared.cfg.endpoint,
+                "config.endpoint",
+                prepared.cfg.timeout_seconds,
+            )
+            .await?;
+            let refreshed_key = StreamableHttpSessionPoolKey::new(
+                &endpoint,
+                bearer_token,
+                pinned_addrs,
+                prepared.cfg.timeout_seconds,
+            );
+            if refreshed_key != prepared.pool_key {
+                evict_warm_streamable_http_session(&prepared.pool_key, prepared.session.generation)
+                    .await;
+            }
+            let (reopened, _) = acquire_warm_streamable_http_session(
+                &refreshed_key,
+                &client,
+                &endpoint,
+                bearer_token,
+                trace,
+                prepared.deadline,
+                Some(prepared.session.generation),
+            )
+            .await?;
+            let retry_id = reopened.next_request_id.fetch_add(1, Ordering::Relaxed);
+            let retry_payload = json!({
+                "jsonrpc": "2.0",
+                "id": retry_id,
+                "method": "tools/call",
+                "params": {
+                    "name": &prepared.tool,
+                    "arguments": &prepared.effective_args
+                }
+            });
+            let retry_result = post_streamable_http_jsonrpc(
+                &reopened.client,
+                &reopened.endpoint,
+                bearer_token,
+                reopened.mcp_session_id.as_deref(),
+                Some(&reopened.protocol_version),
+                trace,
+                &retry_payload,
+                Some(retry_id),
+                prepared.deadline,
+            )
+            .await;
+            match retry_result {
+                Ok(ok) => {
+                    reopened.touch();
+                    ok
+                }
+                Err(retry_err) => return Err(retry_err),
+            }
+        }
+        Err(error) => return Err(error),
+    };
 
-    let (result, _) = call_result?;
     let result =
         result.ok_or_else(|| AppError::bad_request("MCP tools/call returned empty result"))?;
     let normalized = extract_mcp_tool_call_result(&prepared.tool, result, bearer_token)?;

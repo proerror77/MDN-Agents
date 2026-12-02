@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -2125,62 +2126,51 @@ async fn fetch_live_foundry_object_revision(
         session_id,
         tool_call_id: None,
     };
-    let mut mcp_session = StreamableHttpMcpSession::open(server_cfg, bearer_token, &trace).await?;
     let mut cursor: Option<String> = None;
-    let mut found: Option<(String, Option<String>)> = None;
-
-    let query_res: Result<(), AppError> = async {
-        for _ in 0..4 {
-            let mut query = Map::new();
-            query.insert("type".to_string(), json!(foundry_object_type));
-            query.insert("where".to_string(), json!({ "id": foundry_object_id }));
-            query.insert("limit".to_string(), json!(50));
-            if let Some(ref cur) = cursor {
-                query.insert("cursor".to_string(), json!(cur));
-            }
-            let response = mcp_session
-                .call_tool(
-                    FOUNDRY_TOOL_QUERY_ONTOLOGY,
-                    &json!({ "query": Value::Object(query) }),
-                    bearer_token,
-                    &trace,
-                )
-                .await?;
-            let Some(resp_obj) = response.result.as_object() else {
-                return Err(AppError::bad_gateway(
-                    "MDN Foundry query_ontology returned a non-object response",
-                ));
-            };
-            let page_release = extract_foundry_release_hint(resp_obj)?;
-            let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
-                return Err(AppError::bad_gateway(
-                    "MDN Foundry query_ontology response missing items array",
-                ));
-            };
-            for item in items {
-                let parsed = parse_foundry_object_data(item, server.id, &ontology_tag, None, None)?;
-                if parsed.ref_type == foundry_object_type && parsed.ref_id == foundry_object_id {
-                    found = Some((
-                        parsed.source_revision,
-                        parsed.item_release_id.or(page_release),
-                    ));
-                    return Ok(());
-                }
-            }
-            match resp_obj.get("cursor").and_then(Value::as_str) {
-                Some(next) if !next.trim().is_empty() => {
-                    cursor = Some(next.to_string());
-                }
-                _ => break,
+    for _ in 0..4 {
+        let mut query = Map::new();
+        query.insert("type".to_string(), json!(foundry_object_type));
+        query.insert("where".to_string(), json!({ "id": foundry_object_id }));
+        query.insert("limit".to_string(), json!(50));
+        if let Some(ref cur) = cursor {
+            query.insert("cursor".to_string(), json!(cur));
+        }
+        let response = call_streamable_http_mcp_tool(
+            server_cfg.clone(),
+            FOUNDRY_TOOL_QUERY_ONTOLOGY,
+            &json!({ "query": Value::Object(query) }),
+            bearer_token,
+            &trace,
+        )
+        .await?;
+        let Some(resp_obj) = response.result.as_object() else {
+            return Err(AppError::bad_gateway(
+                "MDN Foundry query_ontology returned a non-object response",
+            ));
+        };
+        let page_release = extract_foundry_release_hint(resp_obj)?;
+        let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
+            return Err(AppError::bad_gateway(
+                "MDN Foundry query_ontology response missing items array",
+            ));
+        };
+        for item in items {
+            let parsed = parse_foundry_object_data(item, server.id, &ontology_tag, None, None)?;
+            if parsed.ref_type == foundry_object_type && parsed.ref_id == foundry_object_id {
+                return Ok(Some((
+                    parsed.source_revision,
+                    parsed.item_release_id.or(page_release),
+                )));
             }
         }
-        Ok(())
+        match resp_obj.get("cursor").and_then(Value::as_str) {
+            Some(next) if !next.trim().is_empty() => {
+                cursor = Some(next.to_string());
+            }
+            _ => break,
+        }
     }
-    .await;
-
-    mcp_session.teardown(bearer_token, &trace).await;
-    query_res?;
-    Ok(found)
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2395,11 +2385,31 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
         }
     }
 
+    const PRE_ACTION_GATE_CONCURRENCY: usize = 8;
     let mut evaluated_objects = Vec::with_capacity(evaluated_ids.len());
     let mut live_verified_object_count = 0usize;
 
-    for obj_id in &evaluated_ids {
-        let obj = &visible_objects[obj_id];
+    let expected_specs_ref = &expected_specs;
+    let expected_release_id_ref = &expected_release_id;
+    let visible_objects_ref = &visible_objects;
+    let packet_objects_by_id_ref = &packet_objects_by_id;
+    let seed_ids_ref = &seed_ids;
+    let linked_via_ref = &linked_via;
+
+    let evaluated_ids_vec: Vec<Uuid> = evaluated_ids.iter().copied().collect();
+    let mut ordered_outcomes: Vec<Option<(Value, bool, bool)>> =
+        (0..evaluated_ids_vec.len()).map(|_| None).collect();
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_idx = 0usize;
+
+    while next_idx < evaluated_ids_vec.len() || !in_flight.is_empty() {
+        while next_idx < evaluated_ids_vec.len() && in_flight.len() < PRE_ACTION_GATE_CONCURRENCY {
+            let idx = next_idx;
+            let obj_id_val = evaluated_ids_vec[idx];
+            next_idx += 1;
+            in_flight.push(async move {
+                let obj_id = &obj_id_val;
+                let obj = &visible_objects_ref[obj_id];
         let mut reasons: Vec<&'static str> = Vec::new();
         let (effective_freshness, ttl_reason) =
             crate::effective_semantic_freshness(&obj.freshness, &obj.provenance, checked_at);
@@ -2417,9 +2427,9 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
 
         let stored_rev = provenance_source_revision(&obj.provenance);
         let stored_rel = provenance_release_id(&obj.provenance);
-        let pkt_snapshot = packet_objects_by_id.get(obj_id).copied();
+        let pkt_snapshot = packet_objects_by_id_ref.get(obj_id).copied();
         if context_packet.is_some()
-            && seed_ids.contains(obj_id)
+            && seed_ids_ref.contains(obj_id)
             && pkt_snapshot.is_none()
             && !reasons.contains(&"outside_context_packet")
         {
@@ -2428,7 +2438,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
         let pkt_rev = pkt_snapshot.and_then(|p| provenance_source_revision(&p.provenance));
         let pkt_rel = pkt_snapshot.and_then(|p| provenance_release_id(&p.provenance));
 
-        let matching_specs: Vec<&ExpectedSourceRevisionSpec> = expected_specs
+        let matching_specs: Vec<&ExpectedSourceRevisionSpec> = expected_specs_ref
             .iter()
             .filter(|s| semantic_object_matches_selector(obj, &s.selector))
             .collect();
@@ -2442,7 +2452,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
         let mut expected_rel_for_report: Option<String> = matching_specs
             .iter()
             .find_map(|s| s.expected_release_id.clone())
-            .or_else(|| expected_release_id.clone())
+            .or_else(|| expected_release_id_ref.clone())
             .or_else(|| pkt_rel.clone())
             .or_else(|| stored_rel.clone());
         let mut actual_rel_for_report: Option<String> = stored_rel.clone();
@@ -2489,7 +2499,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
             }
         }
 
-        if let Some(ref top_rel) = expected_release_id
+        if let Some(ref top_rel) = *expected_release_id_ref
             && stored_rel.as_deref() != Some(top_rel.as_str())
             && verify_live_foundry == Some(false)
         {
@@ -2682,7 +2692,6 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                 match fetch_live_foundry_object_revision(state, srv, ft, fid, session_id).await {
                     Ok(Some((live_rev, live_rel))) => {
                         live_checked = true;
-                        live_verified_object_count += 1;
                         actual_rev_for_report = Some(live_rev.clone());
                         if let Some(ref lr) = live_rel {
                             actual_rel_for_report = Some(lr.clone());
@@ -2696,7 +2705,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                         let explicit_expected_rel = matching_specs
                             .iter()
                             .find_map(|s| s.expected_release_id.clone())
-                            .or_else(|| expected_release_id.clone());
+                            .or_else(|| expected_release_id_ref.clone());
                         if let Some(ref exp_rel) = explicit_expected_rel {
                             let effective_rel = live_rel.as_ref().or(stored_rel.as_ref());
                             if effective_rel != Some(exp_rel) {
@@ -2722,7 +2731,6 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                     }
                     Ok(None) => {
                         live_checked = true;
-                        live_verified_object_count += 1;
                         actual_rev_for_report = None;
                         if !reasons.contains(&"source_revision_drift") {
                             reasons.push("source_revision_drift");
@@ -2753,12 +2761,13 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
             reasons.push("live_foundry_verification_unavailable");
         }
 
-        let linked_detail = linked_via.get(obj_id).map(|(from_id, rel)| {
+        let linked_detail = linked_via_ref.get(obj_id).map(|(from_id, rel)| {
             json!({
                 "from_object_id": from_id,
                 "relation_type": rel,
             })
         });
+        let is_blocker = !reasons.is_empty();
         let eval_entry = json!({
             "id": obj.id,
             "object_type": obj.object_type,
@@ -2774,10 +2783,22 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
             "actual_release_id": actual_rel_for_report,
             "live_foundry_verified": live_checked,
             "dependency_link": linked_detail,
-            "passed": reasons.is_empty(),
+            "passed": !is_blocker,
             "reasons": reasons,
         });
-        if !reasons.is_empty() {
+                (idx, eval_entry, is_blocker, live_checked)
+            });
+        }
+        if let Some((idx, eval_entry, is_blocker, live_checked)) = in_flight.next().await {
+            ordered_outcomes[idx] = Some((eval_entry, is_blocker, live_checked));
+        }
+    }
+
+    for (eval_entry, is_blocker, live_checked) in ordered_outcomes.into_iter().flatten() {
+        if live_checked {
+            live_verified_object_count += 1;
+        }
+        if is_blocker {
             blockers.push(eval_entry.clone());
         }
         evaluated_objects.push(eval_entry);

@@ -12,6 +12,59 @@ use crate::process_control::{configure_process_group, terminate_process_group};
 
 const DOCKER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) const SAFE_CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "RUST_LOG",
+];
+
+const SAFE_DOCKER_CLI_EXTRA_ENV: &[&str] = &[
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+];
+
+pub(crate) fn apply_safe_child_env_allowlist(command: &mut Command) {
+    command.env_clear();
+    for &key in SAFE_CHILD_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
+fn apply_safe_docker_cli_env(command: &mut Command) {
+    apply_safe_child_env_allowlist(command);
+    for &key in SAFE_DOCKER_CLI_EXTRA_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
+fn apply_safe_std_docker_cli_env(command: &mut std::process::Command) {
+    command.env_clear();
+    for &key in SAFE_CHILD_ENV_ALLOWLIST
+        .iter()
+        .chain(SAFE_DOCKER_CLI_EXTRA_ENV.iter())
+    {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
 pub(crate) fn shell_runner() -> String {
     std::env::var("MDN_AGENTS_SHELL_RUNNER")
         .unwrap_or_else(|_| "host".to_string())
@@ -40,6 +93,7 @@ fn shell_command_with_docker_name(
             let image = std::env::var("MDN_AGENTS_SHELL_DOCKER_IMAGE")
                 .unwrap_or_else(|_| "alpine:3.20".to_string());
             let mut process = Command::new("docker");
+            apply_safe_docker_cli_env(&mut process);
             process.kill_on_drop(true);
             process.args(docker_shell_args_with_name(
                 &workspace,
@@ -54,6 +108,7 @@ fn shell_command_with_docker_name(
         // Set MDN_AGENTS_SHELL_RUNNER=bubblewrap to enable.
         "bubblewrap" | "bwrap" => {
             let mut process = Command::new("bwrap");
+            apply_safe_child_env_allowlist(&mut process);
             process.kill_on_drop(true);
             process.args(bubblewrap_args(&workspace, command));
             Ok(process)
@@ -62,6 +117,7 @@ fn shell_command_with_docker_name(
         // Requires `nsjail` installed. Set MDN_AGENTS_SHELL_RUNNER=nsjail to enable.
         "nsjail" => {
             let mut process = Command::new("nsjail");
+            apply_safe_child_env_allowlist(&mut process);
             process.kill_on_drop(true);
             process.args(nsjail_args(&workspace, command));
             Ok(process)
@@ -70,6 +126,7 @@ fn shell_command_with_docker_name(
         // Fastest option — use only for trusted agent workloads on your own infra.
         _ => {
             let mut process = Command::new("sh");
+            apply_safe_child_env_allowlist(&mut process);
             process.kill_on_drop(true);
             process.arg("-c").arg(command).current_dir(&workspace);
             Ok(process)
@@ -150,7 +207,9 @@ impl Drop for ShellCleanup {
                 terminate_process_group(*process_group_id);
             }
             ShellCleanupKind::DockerContainer(name) => {
-                if let Ok(mut child) = std::process::Command::new("docker")
+                let mut cmd = std::process::Command::new("docker");
+                apply_safe_std_docker_cli_env(&mut cmd);
+                if let Ok(mut child) = cmd
                     .args(["rm", "-f", name])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -170,6 +229,7 @@ impl Drop for ShellCleanup {
 
 async fn force_remove_docker_container(name: &str) -> io::Result<()> {
     let mut process = Command::new("docker");
+    apply_safe_docker_cli_env(&mut process);
     process
         .kill_on_drop(true)
         .args(["rm", "-f", name])
@@ -323,6 +383,42 @@ mod tests {
         assert!(output.is_none(), "host shell should time out");
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!marker.exists(), "background shell descendant survived");
+        std::fs::remove_dir_all(workspace).expect("remove shell test workspace");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_and_bwrap_shell_commands_clear_platform_secrets_and_keep_safe_allowlist() {
+        let workspace = std::env::temp_dir().join(format!("mdn-agents-env-iso-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).expect("create shell test workspace");
+
+        for runner in ["host", "bwrap", "docker"] {
+            let cmd = shell_command(runner, &workspace, "env").expect("build shell command");
+            let std_cmd = cmd.as_std();
+            // env_clear() sets get_envs() to contain None/explicitly-allowed entries and wipes inherited host env
+            let explicit_keys: std::collections::HashSet<String> = std_cmd
+                .get_envs()
+                .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().to_string()))
+                .collect();
+            for forbidden in [
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "MDN_AGENTS_VAULT_TOKEN",
+                "MDN_AGENTS_SCHEDULER_TOKEN",
+                "DATABASE_URL",
+                "MDN_AGENTS_SANDBOX_CONTROLLER_TOKEN",
+            ] {
+                assert!(
+                    !explicit_keys.contains(forbidden),
+                    "runner {runner} must never pass {forbidden} into child environment"
+                );
+            }
+            assert!(
+                explicit_keys.contains("PATH"),
+                "runner {runner} must preserve PATH from safe allowlist"
+            );
+        }
+
         std::fs::remove_dir_all(workspace).expect("remove shell test workspace");
     }
 }
