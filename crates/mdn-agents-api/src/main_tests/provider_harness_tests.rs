@@ -565,16 +565,10 @@ async fn complete_task_is_explicit_validated_and_terminal() {
     );
 
     let (state, session) = harness_test_session().await;
-    let completed = apply_provider_completion(
-        &state,
-        session.id,
-        None,
-        "completed",
-        "objective satisfied",
-        None,
-    )
-    .await
-    .expect("complete session");
+    let completed =
+        apply_provider_completion(&state, session.id, None, "completed", "objective satisfied")
+            .await
+            .expect("complete session");
     assert!(matches!(completed.status, SessionStatus::Terminated));
     let events = state.list_events(session.id).await.expect("events");
     assert!(
@@ -648,26 +642,19 @@ async fn complete_task_defers_while_durable_actions_are_unresolved() {
         .await
         .expect("pending approval");
 
-    let deferred =
-        apply_provider_completion(&state, session.id, None, "completed", "too early", None)
-            .await
-            .expect("pending approval must defer completion without failing the session");
+    let deferred = apply_provider_completion(&state, session.id, None, "completed", "too early")
+        .await
+        .expect("pending approval must defer completion without failing the session");
     assert!(matches!(deferred.status, SessionStatus::RequiresAction));
 
     state
         .decide_approval(approval.id, "rejected")
         .await
         .expect("resolve approval only");
-    let deferred = apply_provider_completion(
-        &state,
-        session.id,
-        None,
-        "completed",
-        "still too early",
-        None,
-    )
-    .await
-    .expect("waiting tool call must independently defer completion");
+    let deferred =
+        apply_provider_completion(&state, session.id, None, "completed", "still too early")
+            .await
+            .expect("waiting tool call must independently defer completion");
     assert!(matches!(deferred.status, SessionStatus::RequiresAction));
     assert!(!matches!(
         state.get_session(session.id).await.expect("session").status,
@@ -730,7 +717,6 @@ async fn expired_approval_resolves_waiting_tool_before_completion() {
         None,
         "completed",
         "expired work resolved",
-        None,
     )
     .await
     .expect("resolved expiration must not wedge completion");
@@ -831,8 +817,7 @@ async fn completion_and_tool_invocation_start_are_session_atomic() {
             session.id,
             None,
             "completed",
-            "atomic completion",
-            None
+            "atomic completion"
         ),
         insertion_state.commit_tool_invocation_start(
             running_call,
@@ -1304,8 +1289,7 @@ async fn postgres_completion_and_tool_invocation_start_are_session_atomic() {
             session.id,
             None,
             "completed",
-            "atomic postgres completion",
-            None
+            "atomic postgres completion"
         ),
         insertion_state.commit_tool_invocation_start(
             running_call,
@@ -1331,7 +1315,6 @@ async fn postgres_completion_and_tool_invocation_start_are_session_atomic() {
             None,
             "completed",
             "completed after resolving race",
-            None,
         )
         .await
         .expect("complete after resolving inserted tool");
@@ -2036,7 +2019,6 @@ async fn workflow_step_completion_keeps_shared_session_open_until_last_step() {
             Some(grant.id),
             "completed",
             "step objective satisfied",
-            None,
         )
         .await
         .unwrap();
@@ -2334,7 +2316,7 @@ async fn assert_terminal_typed_recovery(
         step_id: step.id,
         schema,
     };
-    let session = apply_provider_completion(
+    let session = apply_provider_completion_with_step(
         &state,
         session.id,
         Some(grant.id),
@@ -2449,7 +2431,6 @@ async fn assert_workflow_completion_recovers_before_queue_ack(
         Some(grant.id),
         "completed",
         "first step done",
-        None,
     )
     .await
     .unwrap();
@@ -2799,7 +2780,6 @@ async fn cancellation_after_model_completion_does_not_advance_the_workflow() {
         Some(grant.id),
         "completed",
         "first step done",
-        None,
     )
     .await
     .unwrap();

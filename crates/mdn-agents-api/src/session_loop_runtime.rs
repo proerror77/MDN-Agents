@@ -507,7 +507,19 @@ pub(crate) fn provider_completion_request(
     }))
 }
 
+#[cfg(test)]
 pub(crate) async fn apply_provider_completion(
+    state: &AppState,
+    session_id: Uuid,
+    task_grant_id: Option<Uuid>,
+    status: &str,
+    summary: &str,
+) -> Result<Session, AppError> {
+    apply_provider_completion_with_step(state, session_id, task_grant_id, status, summary, None)
+        .await
+}
+
+pub(crate) async fn apply_provider_completion_with_step(
     state: &AppState,
     session_id: Uuid,
     task_grant_id: Option<Uuid>,
@@ -1500,7 +1512,7 @@ pub(crate) async fn run_session_loop(
     }
 
     if let Some(completion) = completion {
-        return apply_provider_completion(
+        return apply_provider_completion_with_step(
             state,
             id,
             session_task_grant_id,
