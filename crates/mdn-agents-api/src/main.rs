@@ -140,6 +140,7 @@ mod store_runtime_profiles;
 mod store_secret_records;
 mod store_seed;
 mod store_semantic_kernel;
+mod store_session_interactions;
 mod store_session_loop_jobs;
 mod store_session_threads;
 mod store_tool_calls;

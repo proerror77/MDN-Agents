@@ -32,6 +32,8 @@ pub(crate) struct MemoryStore {
     pub(crate) agent_versions: HashMap<Uuid, Vec<AgentVersion>>,
     pub(crate) sessions: HashMap<Uuid, Session>,
     pub(crate) events: HashMap<Uuid, Vec<SessionEvent>>,
+    pub(crate) interactions:
+        HashMap<Uuid, crate::store_session_interactions::MemoryInteractionIndex>,
     pub(crate) session_loop_jobs: HashMap<Uuid, SessionLoopJob>,
     pub(crate) session_threads: HashMap<Uuid, SessionThread>,
     pub(crate) approvals: HashMap<Uuid, Approval>,

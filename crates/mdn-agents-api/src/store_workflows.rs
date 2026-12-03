@@ -150,6 +150,29 @@ pub(crate) fn task_grant_tool_call_reservation_denial(
     task_grant_reservation_denial(grant, TaskGrantReservation::ToolCall, now)
 }
 
+pub(crate) fn memory_delegated_step_for_session(
+    store: &crate::store_backend::MemoryStore,
+    session_id: Uuid,
+) -> Option<(&WorkflowRun, &WorkflowStepRun)> {
+    store
+        .workflow_step_runs
+        .values()
+        .filter_map(|step| {
+            let run = store.workflow_runs.get(&step.workflow_run_id)?;
+            if run.execution_strategy != "delegated_runtime"
+                || matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
+                || step.session_id.unwrap_or(run.primary_session_id) != session_id
+            {
+                return None;
+            }
+            let owned = matches!(step.status.as_str(), "running" | "waiting_approval")
+                || (step.status == "queued"
+                    && run.delegation_status.as_deref() == Some("resumable"));
+            owned.then_some((run, step))
+        })
+        .max_by_key(|(_, step)| step.updated_at)
+}
+
 impl AppState {
     pub(crate) async fn persist_prepared_agents_and_workflow_definitions(
         &self,
@@ -1160,29 +1183,8 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let store = inner.read().await;
-                let mut matches: Vec<(WorkflowRun, WorkflowStepRun)> = store
-                    .workflow_step_runs
-                    .values()
-                    .filter_map(|step| {
-                        let run = store.workflow_runs.get(&step.workflow_run_id)?;
-                        if run.execution_strategy != "delegated_runtime"
-                            || matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
-                        {
-                            return None;
-                        }
-                        let effective_session_id =
-                            step.session_id.unwrap_or(run.primary_session_id);
-                        if effective_session_id != session_id {
-                            return None;
-                        }
-                        let owned = matches!(step.status.as_str(), "running" | "waiting_approval")
-                            || (step.status == "queued"
-                                && run.delegation_status.as_deref() == Some("resumable"));
-                        owned.then(|| (run.clone(), step.clone()))
-                    })
-                    .collect();
-                matches.sort_by_key(|(_, step)| std::cmp::Reverse(step.updated_at));
-                Ok(matches.into_iter().next())
+                Ok(memory_delegated_step_for_session(&store, session_id)
+                    .map(|(run, step)| (run.clone(), step.clone())))
             }
             StoreBackend::Postgres(pool) => {
                 let step_sql = "SELECT step.id, step.workflow_run_id, step.step_key, step.step_type, step.agent_id, step.agent_version_id, step.session_id, step.thread_id, step.handoff_id, step.task_grant_id, step.environment_id, step.status, step.input_payload, step.output_payload, step.artifact_ids, step.approval_ids, step.tool_call_ids, step.claimed_by_worker, step.claim_owner_version, step.lease_expires_at, step.context_packet_id, step.external_run_ref, step.runtime_event_cursor, step.resume_after_event_seq, step.active_attempt_id, step.started_at, step.completed_at, step.scheduled_at, step.created_at, step.updated_at

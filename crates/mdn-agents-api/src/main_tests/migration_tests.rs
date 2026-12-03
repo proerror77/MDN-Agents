@@ -88,6 +88,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0088_tenant_policy_runtime_state.sql"));
     assert!(names.contains(&"0089_foundry_ontology_dependencies.sql"));
     assert!(names.contains(&"0090_fde_proposals.sql"));
+    assert!(names.contains(&"0091_session_interaction_events.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1315,4 +1316,181 @@ fn tenant_rls_migration_covers_tracked_tables() {
             "RLS migration should mention tracked tenant table {table}"
         );
     }
+}
+
+async fn check_session_interaction_commit(state: &AppState) {
+    use crate::session_interaction::InteractionContract;
+    let contract = InteractionContract::from_config(&json!({"session_interaction":{
+        "states":["waiting","review","accepted"], "initial_state":"waiting",
+        "context_types":{"adjustment":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}},
+        "events":{"quote.adjust":{"from":["waiting"],"to":"review","context_type":"adjustment"},
+                  "quote.accept":{"from":["review"],"to":"accepted","context_type":"adjustment"}}
+    }})).unwrap().unwrap();
+    state.seed_demo_agent().await.unwrap();
+    let agent = state
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "Synthetic session interaction".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let sid = session.id;
+    let vid = session.agent_version_id.unwrap();
+    let request = Uuid::new_v4();
+    let input = json!({"reason":"synthetic change"});
+    let submit = || {
+        state.commit_interaction(
+            sid,
+            vid,
+            request,
+            0,
+            "test-operator",
+            "quote.adjust",
+            &input,
+            &contract,
+        )
+    };
+    let (first, retry) = tokio::join!(submit(), submit());
+    let first = first.unwrap();
+    assert_eq!(first.id, retry.unwrap().id);
+    assert_eq!(first.payload["state"], "review");
+    assert_eq!(first.payload["context_type"], "adjustment");
+    for conflict in [
+        state
+            .commit_interaction(
+                sid,
+                vid,
+                request,
+                0,
+                "different-operator",
+                "quote.adjust",
+                &input,
+                &contract,
+            )
+            .await,
+        state
+            .commit_interaction(
+                sid,
+                vid,
+                request,
+                0,
+                "test-operator",
+                "quote.adjust",
+                &json!({"reason":"different"}),
+                &contract,
+            )
+            .await,
+        state
+            .commit_interaction(
+                sid,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                1,
+                "test-operator",
+                "quote.accept",
+                &input,
+                &contract,
+            )
+            .await,
+    ] {
+        assert_eq!(conflict.unwrap_err().status, StatusCode::CONFLICT);
+    }
+    let finish = || {
+        state.commit_interaction(
+            sid,
+            vid,
+            Uuid::new_v4(),
+            1,
+            "test-operator",
+            "quote.accept",
+            &input,
+            &contract,
+        )
+    };
+    let (left, right) = tokio::join!(finish(), finish());
+    let (last, lost) = match (left, right) {
+        (Ok(last), Err(lost)) | (Err(lost), Ok(last)) => (last, lost),
+        _ => panic!("one interaction must win the revision"),
+    };
+    assert_eq!(lost.status, StatusCode::CONFLICT);
+    assert_eq!(last.payload["revision"], 2);
+    let events = state.interaction_events(sid, None, 10).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![first.id, last.id]
+    );
+    assert_eq!(
+        state
+            .interaction_events(sid, Some(first.seq), 1)
+            .await
+            .unwrap()[0]
+            .id,
+        first.id
+    );
+    assert_eq!(
+        state.interaction_events(sid, None, 1).await.unwrap()[0].id,
+        last.id
+    );
+    let jobs = state.list_session_loop_jobs_for_session(sid).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].pending_event_seq_start, Some(first.seq));
+    assert_eq!(jobs[0].pending_event_seq_end, Some(last.seq));
+    set_managed_session_status(
+        state,
+        sid,
+        SessionStatus::Terminated,
+        "synthetic terminal session",
+    )
+    .await
+    .unwrap();
+    assert_eq!(submit().await.unwrap().id, first.id);
+    assert_eq!(
+        state
+            .commit_interaction(
+                sid,
+                vid,
+                Uuid::new_v4(),
+                2,
+                "test-operator",
+                "quote.accept",
+                &input,
+                &contract
+            )
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn memory_serializes_session_interaction_revisions_and_retries() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_session_interaction_commit(&state).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_serializes_session_interaction_revisions_and_retries() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    seed_demo_tenant(&pool, state.tenant_id).await.unwrap();
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state.store = StoreBackend::Postgres(pool);
+    check_session_interaction_commit(&state).await;
 }

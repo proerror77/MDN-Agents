@@ -405,6 +405,86 @@ pub(crate) async fn wait_for_postgres_work_notification(
     sub.wait_or_timeout(timeout).await
 }
 
+pub(crate) fn memory_loop_high_watermark(
+    store: &crate::store_backend::MemoryStore,
+    session_id: Uuid,
+) -> Option<i64> {
+    store
+        .session_loop_jobs
+        .values()
+        .filter(|job| job.session_id == session_id)
+        .filter_map(|job| {
+            [
+                job.processed_event_seq,
+                job.pending_event_seq_end.filter(|_| {
+                    matches!(
+                        job.status,
+                        SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running
+                    )
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+        })
+        .max()
+}
+
+pub(crate) fn queued_loop_job(
+    session_id: Uuid,
+    environment_id: Option<Uuid>,
+    trigger_event_id: Option<Uuid>,
+    reason: &str,
+    pending_event_seq_start: Option<i64>,
+    pending_event_seq_end: Option<i64>,
+    cursor_high_watermark: Option<i64>,
+) -> SessionLoopJob {
+    SessionLoopJob {
+        id: Uuid::new_v4(),
+        session_id,
+        environment_id,
+        status: SessionLoopJobStatus::Queued,
+        trigger_event_id,
+        pending_event_seq_start,
+        pending_event_seq_end,
+        processed_event_seq: cursor_high_watermark,
+        reason: reason.to_string(),
+        enqueued_at: Utc::now(),
+        started_at: None,
+        completed_at: None,
+        worker_id: None,
+        lease_expires_at: None,
+        attempt_count: 0,
+        max_attempts: 3,
+        last_error: None,
+    }
+}
+
+pub(crate) fn enqueue_memory_loop_job(
+    store: &mut crate::store_backend::MemoryStore,
+    job: SessionLoopJob,
+) -> SessionLoopJob {
+    if let Some(existing) = store.session_loop_jobs.values_mut().find(|existing| {
+        existing.session_id == job.session_id && existing.status == SessionLoopJobStatus::Queued
+    }) {
+        existing.trigger_event_id = job.trigger_event_id;
+        if let Some(seq_start) = job.pending_event_seq_start
+            && existing
+                .pending_event_seq_start
+                .is_none_or(|existing_start| seq_start < existing_start)
+        {
+            existing.pending_event_seq_start = Some(seq_start);
+            existing.processed_event_seq = Some(seq_start.saturating_sub(1));
+        }
+        existing.pending_event_seq_end =
+            max_optional_i64(existing.pending_event_seq_end, job.pending_event_seq_end);
+        existing.reason = job.reason;
+        return existing.clone();
+    }
+    store.session_loop_jobs.insert(job.id, job.clone());
+    job
+}
+
 impl AppState {
     pub(crate) async fn enqueue_session_loop_job(
         &self,
@@ -448,54 +528,22 @@ impl AppState {
                 .unwrap_or_else(|| cursor_high_watermark.unwrap_or(0) + 1);
             (seq_start <= seq_end).then_some(seq_start)
         });
-        let now = Utc::now();
-        let job = SessionLoopJob {
-            id: Uuid::new_v4(),
+        let job = queued_loop_job(
             session_id,
-            environment_id: session.environment_id,
-            status: SessionLoopJobStatus::Queued,
+            session.environment_id,
             trigger_event_id,
+            reason,
             pending_event_seq_start,
             pending_event_seq_end,
-            processed_event_seq: cursor_high_watermark,
-            reason: reason.to_string(),
-            enqueued_at: now,
-            started_at: None,
-            completed_at: None,
-            worker_id: None,
-            lease_expires_at: None,
-            attempt_count: 0,
-            max_attempts: 3,
-            last_error: None,
-        };
+            cursor_high_watermark,
+        );
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                if let Some(existing) = store.session_loop_jobs.values_mut().find(|existing| {
-                    existing.session_id == session_id
-                        && existing.status == SessionLoopJobStatus::Queued
-                }) {
-                    existing.trigger_event_id = trigger_event_id;
-                    if let Some(seq_start) = pending_event_seq_start
-                        && existing
-                            .pending_event_seq_start
-                            .is_none_or(|existing_start| seq_start < existing_start)
-                    {
-                        existing.pending_event_seq_start = Some(seq_start);
-                        existing.processed_event_seq = Some(seq_start.saturating_sub(1));
-                    }
-                    existing.pending_event_seq_end =
-                        max_optional_i64(existing.pending_event_seq_end, pending_event_seq_end);
-                    existing.reason = reason.to_string();
-                    let updated = existing.clone();
-                    drop(store);
-                    notify_memory_work_available(self.current_tenant_id());
-                    return Ok(updated);
-                }
-                store.session_loop_jobs.insert(job.id, job.clone());
+                let updated = enqueue_memory_loop_job(&mut store, job);
                 drop(store);
                 notify_memory_work_available(self.current_tenant_id());
-                Ok(job)
+                Ok(updated)
             }
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
@@ -1340,27 +1388,10 @@ impl AppState {
         session_id: Uuid,
     ) -> Result<Option<i64>, AppError> {
         match &self.store {
-            StoreBackend::Memory(inner) => Ok(inner
-                .read()
-                .await
-                .session_loop_jobs
-                .values()
-                .filter(|job| job.session_id == session_id)
-                .filter_map(|job| {
-                    [
-                        job.processed_event_seq,
-                        job.pending_event_seq_end.filter(|_| {
-                            matches!(
-                                job.status,
-                                SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running
-                            )
-                        }),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .max()
-                })
-                .max()),
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                Ok(memory_loop_high_watermark(&store, session_id))
+            }
             StoreBackend::Postgres(pool) => {
                 let seq = sqlx::query_scalar::<_, Option<i64>>(
                     "SELECT MAX(GREATEST(
