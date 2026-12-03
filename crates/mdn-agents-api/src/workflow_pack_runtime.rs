@@ -720,15 +720,16 @@ pub(crate) fn workflow_pack_materialize_workflow_definitions(
             workflow_pack_workflow_runtime_capability_contract(&workflow_file)?;
         let event_ingestion_policy = workflow_pack_workflow_event_ingestion_policy(&workflow_file)?;
         let semantic_scopes = workflow_pack_workflow_semantic_scopes(&manifest, &workflow_file)?;
-        validate_workflow_execution_binding(
-            &execution_strategy,
-            runtime_adapter.as_deref(),
-            &runtime_capability_contract,
-        )?;
         let mut step_graph = workflow_definition_step_graph_for_execution(
             &execution_strategy,
             &workflow_pack_workflow_step_graph(&manifest, workflow, &workflow_file)?,
         );
+        validate_workflow_execution_binding(
+            &execution_strategy,
+            runtime_adapter.as_deref(),
+            &runtime_capability_contract,
+            &step_graph,
+        )?;
         if let Some(steps) = step_graph.get_mut("steps").and_then(Value::as_array_mut) {
             for step in steps {
                 if let Some(name) = step.get("output_schema").and_then(Value::as_str) {

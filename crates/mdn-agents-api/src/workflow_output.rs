@@ -173,6 +173,39 @@ mod tests {
     }
 
     #[test]
+    fn typed_outputs_require_an_executor_that_reports_business_results() {
+        let native =
+            json!({"key": "decision", "type": "agent", "output_schema": {"type": "boolean"}});
+        let typed = json!({"steps": [native]});
+        let binding = |strategy: &str, graph: &Value| {
+            crate::validate_workflow_execution_binding(
+                strategy,
+                Some("codex_cli"),
+                &json!({}),
+                graph,
+            )
+        };
+        assert!(binding("native_steps", &typed).is_ok());
+        assert!(
+            binding("delegated_runtime", &typed)
+                .unwrap_err()
+                .message
+                .contains("output_schema")
+        );
+        let delegated_step =
+            json!({"steps":[{"key":"decision","type":"delegated_runtime","output_schema":true}]});
+        assert!(binding("native_steps", &delegated_step).is_err());
+        let mut compensation = json!({"steps":[{"key":"restore","type":"rollback_adapter","on_failure_of":"job","output_schema":true}]});
+        assert!(binding("native_steps", &compensation).is_err());
+        compensation["steps"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_schema");
+        assert!(binding("native_steps", &compensation).is_ok());
+        assert!(binding("delegated_runtime", &json!({"steps":[{"type":"agent"}]})).is_ok());
+    }
+
+    #[test]
     fn missing_output_differs_from_a_declared_json_null() {
         let schema = json!({"type": "null"});
         assert!(validate_step_output(&schema, None).is_err());

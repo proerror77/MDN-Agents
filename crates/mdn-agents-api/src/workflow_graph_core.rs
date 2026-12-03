@@ -128,6 +128,7 @@ pub(crate) fn validate_workflow_execution_binding(
     execution_strategy: &str,
     runtime_adapter: Option<&str>,
     runtime_capability_contract: &Value,
+    step_graph: &Value,
 ) -> Result<(), AppError> {
     let contract = RuntimeCapabilityContract::from_value(runtime_capability_contract)?;
     if execution_strategy == "delegated_runtime" && runtime_adapter.is_none() {
@@ -138,6 +139,32 @@ pub(crate) fn validate_workflow_execution_binding(
     if let Some(adapter) = runtime_adapter {
         let descriptor = RuntimeAdapterRegistry::workflow_adapter_descriptor(adapter)?;
         contract.validate_against(descriptor.name, &descriptor.capabilities)?;
+    }
+    if let Some(steps) = step_graph.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            validate_step_output_executor(
+                step,
+                execution_strategy,
+                &workflow_graph_step_type(step),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_step_output_executor(
+    step: &Value,
+    execution_strategy: &str,
+    step_type: &str,
+) -> Result<(), AppError> {
+    if step.get("output_schema").is_some()
+        && (execution_strategy == "delegated_runtime"
+            || step_type == "delegated_runtime"
+            || workflow_graph_step_is_adapter_owned_compensation(step))
+    {
+        return Err(AppError::bad_request(
+            "step output_schema requires a managed Agent executor; delegated runtime and compensation adapters do not deliver typed results",
+        ));
     }
     Ok(())
 }
@@ -863,6 +890,7 @@ pub(crate) async fn create_workflow_run_from_definition(
         &execution_strategy,
         runtime_adapter.as_deref(),
         &definition.runtime_capability_contract,
+        &definition.step_graph,
     )?;
     let session_input = CreateSession {
         agent_id: definition.default_agent_id,
@@ -980,6 +1008,8 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
     input_context: Value,
     output_payload: Value,
 ) -> Result<WorkflowStepRun, AppError> {
+    let step_type = workflow_graph_step_type(graph_step);
+    validate_step_output_executor(graph_step, &run.execution_strategy, &step_type)?;
     let mut pinned_step;
     let graph_step = if graph_step
         .get("output_schema")
@@ -1002,7 +1032,6 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
         crate::workflow_output::validate_step_output(schema, output_payload.get("result"))?;
     }
     let step_key = workflow_graph_step_key(graph_step)?;
-    let step_type = workflow_graph_step_type(graph_step);
     let agent_id = workflow_graph_step_agent_id(definition, graph_step)?;
     let graph_agent_version_id = workflow_graph_step_agent_version_id(graph_step)?;
     let environment_id =

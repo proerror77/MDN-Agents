@@ -186,6 +186,13 @@ async fn run_workflow_step_run_inner(
     let session_id = authorize_workflow_step_session(state, headers, &current, &run).await?;
     enforce_worker_environment_binding(state, headers, session_id, current.environment_id).await?;
     enforce_worker_pool_binding(state, headers, session_id, current.environment_id).await?;
+    if let Some(graph_step) = current.input_payload.get("graph_step") {
+        crate::validate_step_output_executor(
+            graph_step,
+            &run.execution_strategy,
+            &current.step_type,
+        )?;
+    }
     if workflow_step_is_adapter_owned_compensation(&current) {
         return run_workflow_compensation_adapter_step(state, headers, current, run, input)
             .await
@@ -399,6 +406,7 @@ async fn create_workflow_definition(
         &execution_strategy,
         runtime_adapter.as_deref(),
         &input.runtime_capability_contract,
+        &input_graph,
     )?;
     let step_graph =
         workflow_definition_step_graph_for_execution(&execution_strategy, &input_graph);
@@ -573,6 +581,7 @@ async fn update_workflow_definition(
         &definition.execution_strategy,
         definition.runtime_adapter.as_deref(),
         &definition.runtime_capability_contract,
+        &definition.step_graph,
     )?;
     definition.step_graph = workflow_definition_step_graph_for_execution(
         &definition.execution_strategy,
@@ -1030,6 +1039,7 @@ async fn create_workflow_run(
         &execution_strategy,
         runtime_adapter.as_deref(),
         &definition.runtime_capability_contract,
+        &definition.step_graph,
     )?;
     let external_run_ref = input.external_run_ref.and_then(normalize_optional_text);
     let runtime_event_cursor = input.runtime_event_cursor.and_then(normalize_optional_text);
@@ -1443,6 +1453,7 @@ async fn create_workflow_step_run(
     }
     let mut input_payload = input.input_payload;
     if let Some(graph_step) = input_payload.get_mut("graph_step") {
+        crate::validate_step_output_executor(graph_step, &run.execution_strategy, &step_type)?;
         crate::workflow_output::pin_graph_step_schema(&state, run.pack_installation_id, graph_step)
             .await?;
         if let Some(schema) = graph_step.get("output_schema")
@@ -1529,6 +1540,13 @@ async fn update_workflow_step_run(
         || (previous_status != next_status && next_status == "completed"))
         && let Some(schema) = crate::workflow_output::step_output_schema(&state, &current).await?
     {
+        if next_status == "completed" {
+            crate::validate_step_output_executor(
+                &current.input_payload["graph_step"],
+                &run.execution_strategy,
+                &current.step_type,
+            )?;
+        }
         let output = input
             .output_payload
             .as_ref()
