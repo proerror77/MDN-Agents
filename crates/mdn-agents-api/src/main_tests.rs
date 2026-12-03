@@ -32578,6 +32578,16 @@ async fn check_approved_tmall_outcome_with_worker(
             let error = tool.error.expect("durable connector error");
             assert!(tool.result.is_none());
             if case == LostResponse {
+                let completion = apply_provider_completion(
+                    &state,
+                    job.session_id,
+                    tool.task_grant_id,
+                    "completed",
+                    "request dispatched",
+                )
+                .await
+                .expect("uncertain write defers completion");
+                assert!(matches!(completion.status, SessionStatus::RequiresAction));
                 assert_eq!(error["status"], "outcome_unknown");
                 assert!(
                     job_events

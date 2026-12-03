@@ -361,7 +361,12 @@ pub(crate) async fn build_provider_context_packet(
             .list_tool_calls(Some(session_id))
             .await?
             .iter()
-            .any(|call| matches!(call.status.as_str(), "running" | "waiting_approval"))
+            .any(|call| {
+                matches!(
+                    call.status.as_str(),
+                    "running" | "waiting_approval" | "outcome_unknown"
+                )
+            })
         {
             refresh_blockers.push("tool_call_unresolved");
         }
