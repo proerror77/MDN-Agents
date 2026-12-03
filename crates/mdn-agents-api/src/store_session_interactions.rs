@@ -165,6 +165,45 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn interaction_submission_open(
+        &self,
+        session_id: Uuid,
+    ) -> Result<bool, AppError> {
+        let tenant = self.current_tenant_id();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                Ok(tenant == self.configured_tenant_id() && store.sessions.get(&session_id).is_some_and(|session|
+                    !matches!(session.status, crate::SessionStatus::Terminated | crate::SessionStatus::Failed))
+                    && memory_interaction_owner(&store, session_id) != InteractionOwner::Busy)
+            }
+            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE tenant_id = $1 AND id = $2 AND status NOT IN ('terminated','failed'))
+                    AND session_interaction_owner($1,$2) <> 'busy'"
+            ).bind(tenant).bind(session_id).fetch_one(pool).await?),
+        }
+    }
+
+    pub(crate) async fn prior_interaction_dispatch(
+        &self,
+        session_id: Uuid,
+        step_id: Uuid,
+        through_seq: i64,
+    ) -> Result<Option<i64>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                Ok(store.events.get(&session_id).and_then(|events| events.iter().rev().find(|event|
+                    event.seq <= through_seq && event.actor_type == "worker" && event.actor_id == Some(step_id)
+                    && event.event_type == "workflow.delegated_runtime.dispatch_requested").map(|event| event.seq)))
+            }
+            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT MAX(seq) FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND actor_type = 'worker'
+                 AND actor_id = $3 AND event_type = 'workflow.delegated_runtime.dispatch_requested' AND seq <= $4"
+            ).bind(self.current_tenant_id()).bind(session_id).bind(step_id).bind(through_seq).fetch_one(pool).await?),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn commit_interaction(
         &self,
@@ -219,6 +258,10 @@ impl AppState {
                     if let Some(i) = index.and_then(|index| index.requests.get(&request_id)) {
                         return command.replay(&events[*i]);
                     }
+                    let owner = memory_interaction_owner(&store, session_id);
+                    if owner == InteractionOwner::Busy {
+                        return Err(delegated_input_closed());
+                    }
                     let latest = index
                         .and_then(|index| index.ordered.last())
                         .map(|i| &events[*i].payload);
@@ -229,7 +272,7 @@ impl AppState {
                         contract,
                     )?;
                     event.seq = offset as i64 + 1;
-                    let blocked = interaction_owned_by_delegated_run(&store, session_id)
+                    let blocked = owner == InteractionOwner::Delegated
                         || jobs.iter().any(|job| {
                             events.iter().any(|e| {
                                 e.event_type == "tool.result"
@@ -275,6 +318,16 @@ impl AppState {
                     tx.commit().await?;
                     return Ok(original);
                 }
+                // Workflow claims acquire this same tenant/session advisory lock before marking the step running.
+                let busy: bool =
+                    sqlx::query_scalar("SELECT session_interaction_owner($1,$2) = 'busy'")
+                        .bind(tenant)
+                        .bind(session_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if busy {
+                    return Err(delegated_input_closed());
+                }
                 let previous: Option<Value> = sqlx::query_scalar(
                     "SELECT payload FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND event_type = 'session.interaction.applied'
                      ORDER BY seq DESC LIMIT 1"
@@ -303,19 +356,64 @@ impl AppState {
     }
 }
 
-// A dedicated delegated run owns its primary and child sessions even between leases.
-fn interaction_owned_by_delegated_run(store: &MemoryStore, session_id: Uuid) -> bool {
-    store.workflow_runs.values().any(|run| {
+#[derive(PartialEq, Eq)]
+enum InteractionOwner {
+    Native,
+    Delegated,
+    Busy,
+}
+
+fn delegated_input_closed() -> AppError {
+    AppError::conflict("delegated session is not accepting new input; refresh before retrying")
+}
+
+fn memory_interaction_owner(store: &MemoryStore, session_id: Uuid) -> InteractionOwner {
+    let dedicated_primary = store.workflow_runs.values().any(|run| {
         run.execution_strategy == "delegated_runtime" && run.primary_session_id == session_id
-    }) || store.workflow_step_runs.values().any(|step| {
+    });
+    let mut owner = if dedicated_primary {
+        InteractionOwner::Busy
+    } else {
+        InteractionOwner::Native
+    };
+    for step in store.workflow_step_runs.values() {
         let Some(run) = store.workflow_runs.get(&step.workflow_run_id) else {
-            return false;
+            continue;
         };
-        step.session_id.unwrap_or(run.primary_session_id) == session_id
-            && (run.execution_strategy == "delegated_runtime"
-                || (step.step_type == "delegated_runtime"
-                    && !crate::workflow_step_status_terminal(&step.status)))
-    })
+        if step.session_id.unwrap_or(run.primary_session_id) != session_id
+            || (run.execution_strategy != "delegated_runtime"
+                && (step.step_type != "delegated_runtime"
+                    || crate::workflow_step_status_terminal(&step.status)))
+        {
+            continue;
+        }
+        if step.status == "running" {
+            return InteractionOwner::Busy;
+        }
+        if crate::workflow_run_status_allows_execution(&run.status)
+            && !matches!(
+                run.delegation_status.as_deref(),
+                Some(
+                    "cancel_requested"
+                        | "cancelled"
+                        | "canceled"
+                        | "completed"
+                        | "failed"
+                        | "outcome_unknown"
+                )
+            )
+            && matches!(
+                step.status.as_str(),
+                "queued" | "scheduled" | "waiting_approval"
+            )
+            && step.claimed_by_worker.is_none()
+        {
+            owner = InteractionOwner::Delegated;
+        } else if owner == InteractionOwner::Native {
+            owner = InteractionOwner::Busy;
+        }
+    }
+    owner
 }
 
 fn enqueue_interaction(store: &mut MemoryStore, environment: Option<Uuid>, event: &SessionEvent) {

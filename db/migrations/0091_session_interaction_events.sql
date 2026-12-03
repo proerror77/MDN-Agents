@@ -6,6 +6,29 @@ CREATE INDEX session_interaction_history
     ON session_events (tenant_id, session_id, seq)
     WHERE event_type = 'session.interaction.applied';
 
+-- A delegated adapter accepts inputs before its next claim or while waiting for approval.
+-- A running adapter can finish without another turn, so it cannot acknowledge new input.
+CREATE FUNCTION session_interaction_owner(target_tenant UUID, target_session UUID)
+RETURNS TEXT LANGUAGE sql STABLE AS $$
+    WITH owners AS (
+        SELECT r.status AS run_status, r.delegation_status, s.status AS step_status, s.claimed_by_worker
+        FROM workflow_runs r LEFT JOIN workflow_step_runs s
+          ON s.tenant_id = r.tenant_id AND s.workflow_run_id = r.id
+         AND COALESCE(s.session_id, r.primary_session_id) = target_session
+        WHERE r.tenant_id = target_tenant
+          AND ((r.execution_strategy = 'delegated_runtime' AND (r.primary_session_id = target_session OR s.id IS NOT NULL))
+               OR (s.step_type = 'delegated_runtime' AND s.status NOT IN ('completed','failed','canceled','skipped')))
+    )
+    SELECT CASE
+        WHEN COUNT(*) = 0 THEN 'native'
+        WHEN bool_or(step_status = 'running') THEN 'busy'
+        WHEN bool_or(run_status IN ('queued','running','requires_action')
+             AND COALESCE(delegation_status,'') NOT IN ('cancel_requested','cancelled','canceled','completed','failed','outcome_unknown')
+             AND step_status IN ('queued','scheduled','waiting_approval') AND claimed_by_worker IS NULL) THEN 'delegated'
+        ELSE 'busy'
+    END FROM owners;
+$$;
+
 CREATE OR REPLACE FUNCTION project_session_event_to_loop_job()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -23,19 +46,8 @@ DECLARE
     delegated_run_delegation_status TEXT;
 BEGIN
     -- A business interaction does not claim a delegated session or resolve an approval.
-    IF NEW.event_type = 'session.interaction.applied' AND (
-        EXISTS (
-            SELECT 1 FROM workflow_runs
-            WHERE tenant_id = NEW.tenant_id AND primary_session_id = NEW.session_id
-              AND execution_strategy = 'delegated_runtime'
-        ) OR EXISTS (
-            SELECT 1 FROM workflow_step_runs AS step
-            JOIN workflow_runs AS run ON run.tenant_id = step.tenant_id AND run.id = step.workflow_run_id
-            WHERE step.tenant_id = NEW.tenant_id AND COALESCE(step.session_id, run.primary_session_id) = NEW.session_id
-              AND (run.execution_strategy = 'delegated_runtime'
-                   OR (step.step_type = 'delegated_runtime' AND step.status NOT IN ('completed','failed','canceled','skipped')))
-        )
-    ) THEN
+    IF NEW.event_type = 'session.interaction.applied'
+        AND session_interaction_owner(NEW.tenant_id, NEW.session_id) <> 'native' THEN
         RETURN NEW;
     END IF;
 

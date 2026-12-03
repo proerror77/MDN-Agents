@@ -391,10 +391,7 @@ async fn get_session_interaction(
     let mut allowed = Vec::new();
     if let (Some(contract), Some(current)) = (&definition, &snapshot.state)
         && query.at_seq.is_none()
-        && !matches!(
-            session.status,
-            crate::SessionStatus::Terminated | crate::SessionStatus::Failed
-        )
+        && state.interaction_submission_open(id).await?
     {
         match authorize_request(
             &state,

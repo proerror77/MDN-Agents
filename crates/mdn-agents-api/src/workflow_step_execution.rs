@@ -1169,7 +1169,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     let message = async {
         let task = delegated_runtime_turn_message(state, &run, &claim_step).await?;
         let (version_id, context) =
-            delegated_interaction_context(state, session_id, interaction_cursor).await?;
+            delegated_interaction_context(state, session_id, claim_step.id, interaction_cursor)
+                .await?;
         Ok::<_, AppError>((task, context, version_id))
     }
     .await;
@@ -2089,6 +2090,7 @@ async fn resolve_or_spawn_bridge_base_url(
 async fn delegated_interaction_context(
     state: &AppState,
     session_id: Uuid,
+    step_id: Uuid,
     through_seq: Option<i64>,
 ) -> Result<(Option<Uuid>, Option<String>), AppError> {
     let session = state.get_session(session_id).await?;
@@ -2099,22 +2101,24 @@ async fn delegated_interaction_context(
     };
     // On resume the delta carries newer events. The snapshot includes context received
     // after the last prompt and before the adapter recorded its suspension cursor.
-    let events = match through_seq {
-        Some(cursor) => {
+    let last = through_seq.unwrap_or(i64::MAX);
+    let first = match through_seq {
+        Some(cutoff) => {
             state
-                .interaction_events(session_id, Some(cursor), 12)
+                .prior_interaction_dispatch(session_id, step_id, cutoff)
                 .await?
+                .unwrap_or(0)
+                + 1
         }
-        None => {
-            crate::session_interaction_view::worker_interaction_events(
-                state,
-                session_id,
-                Some(1),
-                Some(i64::MAX),
-            )
-            .await?
-        }
+        None => 1,
     };
+    let events = crate::session_interaction_view::worker_interaction_events(
+        state,
+        session_id,
+        Some(first),
+        Some(last),
+    )
+    .await?;
     if events.is_empty() {
         return Ok((version_id, None));
     }

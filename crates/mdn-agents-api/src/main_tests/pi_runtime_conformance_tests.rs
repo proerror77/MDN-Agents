@@ -23,6 +23,7 @@ fn write_conformance_harness_script(adapter_name: &str) -> ConformanceHarnessFil
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -67,6 +68,12 @@ def emit(obj):
     sys.stdout.flush()
 
 def run_turn_1_governed_actions():
+    folder = os.path.dirname(RESUME_CAPTURE)
+    open(os.path.join(folder,"initial-prompt-received"), "w").close()
+    deadline = time.monotonic() + 25
+    while not os.path.exists(os.path.join(folder,"continue-turn")):
+        assert time.monotonic() < deadline, "timed out waiting for in-flight submission check"
+        time.sleep(0.02)
     # A. Out-of-grant tool (shell.exec is on Agent, NOT in TaskGrant) MUST fail closed with 403.
     status, denied_shell = post_json(
         MCP_URL,
@@ -520,8 +527,8 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
 
     // Turn 1: Worker #1 runs step -> out-of-grant tool denied, subgrant non-escalation verified,
     // artifact created, file.write suspends step in waiting_approval and releases claim.
-    let first_run: Value = request_json(
-        app_before_restart,
+    let execution = request_json::<Value>(
+        app_before_restart.clone(),
         json_request_with_headers(
             "POST",
             &format!("/api/workflow-step-runs/{step_id}/run"),
@@ -532,8 +539,36 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
             }),
             &[("x-mdn-agents-roles", "operator")],
         ),
-    )
-    .await;
+    );
+    let concurrent_submission = async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !harness.dir.join("initial-prompt-received").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("delegated adapter received its initial prompt");
+        let (code, snapshot) = request_value(
+            app_before_restart.clone(),
+            Request::builder()
+                .uri(format!("/api/sessions/{session_id}/interaction"))
+                .header("x-mdn-agents-roles", "admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let (submitted, _) = request_value(app_before_restart.clone(), json_request_with_headers("POST",
+            &format!("/api/sessions/{session_id}/events"), json!({"events":[{
+                "type":"user.interaction", "payload":{"request_id":Uuid::new_v4(), "expected_revision":13,
+                "event_name":"quote.note","input":"in-flight-value"}
+            }]}), &[("x-mdn-agents-roles","admin")])).await;
+        fs::write(harness.dir.join("continue-turn"), "").unwrap();
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(snapshot["revision"], 13);
+        assert_eq!(snapshot["allowed_events"], json!([]));
+        assert_eq!(submitted, StatusCode::CONFLICT);
+    };
+    let (first_run, ()) = tokio::join!(execution, concurrent_submission);
     assert_eq!(
         first_run["step"]["status"],
         json!("waiting_approval"),
@@ -545,7 +580,7 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
         .as_str()
         .expect("Turn 1 must persist external_run_ref")
         .to_string();
-    let resume_after_seq = first_run["step"]["resume_after_event_seq"]
+    let original_cursor = first_run["step"]["resume_after_event_seq"]
         .as_i64()
         .expect("Turn 1 must persist resume_after_event_seq");
     assert!(
@@ -586,10 +621,25 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
         .filter(|j| j.session_id == session_id)
         .count();
 
+    // Exercise an older suspension whose persisted cursor includes inputs accepted after dispatch.
+    let mut resume_after_seq = original_cursor;
+    for revision in 13..26 {
+        let item = submit_delegated_review_note(
+            app_after_restart.clone(),
+            session_id,
+            revision,
+            &format!("before-saved-cursor-{revision}"),
+        )
+        .await;
+        resume_after_seq = item["seq"].as_i64().unwrap();
+    }
+    let mut suspended = state.get_workflow_step_run(step_uuid).await.unwrap();
+    suspended.resume_after_event_seq = Some(resume_after_seq);
+    state.update_workflow_step_run(suspended).await.unwrap();
     let accepted = submit_delegated_review_note(
         app_after_restart.clone(),
         session_id,
-        13,
+        26,
         "adjusted-quote-data",
     )
     .await;
@@ -727,6 +777,16 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
             .unwrap()
             .contains("adjusted-quote-data")
     );
+
+    for revision in 13..26 {
+        assert!(
+            captured["prompt"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("before-saved-cursor-{revision}")),
+            "resume must retain all in-flight inputs recorded through the previous suspension cursor"
+        );
+    }
 
     // Pi-specific RPC handshake & switch_session verification!
     if adapter_name == "pi" {
