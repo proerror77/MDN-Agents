@@ -48,15 +48,22 @@ impl InteractionSnapshot {
         for event in events {
             let applied: AppliedInteraction = serde_json::from_value(event.payload)
                 .map_err(|_| AppError::internal("invalid stored session interaction"))?;
-            if Some(applied.agent_version_id) != version_id || applied.revision <= snapshot.revision {
-                return Err(AppError::internal("inconsistent session interaction history"));
+            if Some(applied.agent_version_id) != version_id || applied.revision <= snapshot.revision
+            {
+                return Err(AppError::internal(
+                    "inconsistent session interaction history",
+                ));
             }
             snapshot.state = Some(applied.state);
             snapshot.revision = applied.revision;
             snapshot.items.push(InteractionItem {
-                seq: event.seq, revision: applied.revision,
-                context_type: applied.context_type, value: applied.input,
-                actor_subject: applied.actor_subject, event_name: applied.event_name, request_id: applied.request_id,
+                seq: event.seq,
+                revision: applied.revision,
+                context_type: applied.context_type,
+                value: applied.input,
+                actor_subject: applied.actor_subject,
+                event_name: applied.event_name,
+                request_id: applied.request_id,
             });
         }
         Ok(snapshot)
@@ -67,7 +74,9 @@ pub(crate) async fn pinned_contract(
     state: &AppState,
     session: &Session,
 ) -> Result<Option<InteractionContract>, AppError> {
-    let Some(id) = session.agent_version_id else { return Ok(None); };
+    let Some(id) = session.agent_version_id else {
+        return Ok(None);
+    };
     let version = state.agent_version_for_session(session.id).await?;
     if id != version.id || version.agent_id != session.agent_id {
         return Err(AppError::conflict("session Agent version changed"));

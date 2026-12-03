@@ -55,7 +55,9 @@ pub(crate) async fn authorize_request(
     resource_type: impl Into<String>,
     resource_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    authorized_resource_principal(state, headers, permission, resource_type, resource_id).await.map(|_| ())
+    authorized_resource_principal(state, headers, permission, resource_type, resource_id)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn authorized_resource_principal(
