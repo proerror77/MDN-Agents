@@ -32411,7 +32411,23 @@ async fn ecommerce_native_connector_lost_response_never_repeats_the_write() {
     check_approved_tmall_outcome(TmallConnectorCase::LostResponse).await;
 }
 
+#[tokio::test]
+async fn ecommerce_native_connector_inline_rejection_keeps_the_approval() {
+    check_approved_tmall_outcome_with_worker(
+        TmallConnectorCase::HttpForbidden,
+        Arc::new(InlineExecutionWorker),
+    )
+    .await;
+}
+
 async fn check_approved_tmall_outcome(case: TmallConnectorCase) {
+    check_approved_tmall_outcome_with_worker(case, Arc::new(QueueBackedExecutionWorker)).await;
+}
+
+async fn check_approved_tmall_outcome_with_worker(
+    case: TmallConnectorCase,
+    worker: Arc<dyn ExecutionWorker>,
+) {
     use TmallConnectorCase::*;
 
     let _lock = env_lock().lock().expect("env lock");
@@ -32438,10 +32454,25 @@ async fn check_approved_tmall_outcome(case: TmallConnectorCase) {
             .expect("mock tmall top adapter");
     });
 
-    let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
-    let job = queue_approved_tmall_refund(&state, addr, case == DryRun).await;
-    assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let execution = run_execution_job(&state, job.id, "ecommerce-live-adapter-worker").await;
+    let queued = worker.mode() == "queue";
+    let state = test_state_with_worker(worker);
+    let job = approve_tmall_refund(&state, addr, case == DryRun).await;
+    if queued {
+        assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let execution = run_execution_job(&state, job.id, "ecommerce-live-adapter-worker").await;
+        if matches!(case, Success | DryRun | LiveDisabled) {
+            execution.expect("worker handled the connector request");
+        }
+    }
+    let approval_audit = state.list_audit_logs(Some(job.session_id)).await.unwrap();
+    assert_eq!(
+        approval_audit
+            .iter()
+            .filter(|entry| entry.action == "approval.approved"
+                && entry.resource_id == Some(job.approval_id))
+            .count(),
+        1
+    );
     let settled = state
         .execution_queue
         .get(job.id)
@@ -32490,9 +32521,28 @@ async fn check_approved_tmall_outcome(case: TmallConnectorCase) {
         })
         .collect();
     assert_eq!(outcomes, [outcome_event], "{case:?}");
+    let outcome_seq = job_events
+        .iter()
+        .find(|event| event.event_type == outcome_event)
+        .unwrap()
+        .seq;
+    let context =
+        build_harness_context(&state, job.session_id, Some(outcome_seq), Some(outcome_seq))
+            .await
+            .unwrap();
+    let expected = tool
+        .result
+        .as_ref()
+        .or(tool.error.as_ref())
+        .expect("native outcome")["status"]
+        .clone();
+    assert_eq!(
+        serde_json::to_value(&context.recent_native_connector_outcomes).unwrap(),
+        json!([{"tool_call_id": tool.id, "status": expected}])
+    );
+
     match case {
         Success | DryRun | LiveDisabled => {
-            execution.expect("worker handled this connector request");
             let (status, adapter_status) = match case {
                 Success => ("provider_responded", "live_called"),
                 DryRun => ("dry_run_prepared", "dry_run_prepared"),
@@ -32574,7 +32624,7 @@ async fn check_approved_tmall_outcome(case: TmallConnectorCase) {
     server.abort();
 }
 
-async fn queue_approved_tmall_refund(
+async fn approve_tmall_refund(
     state: &AppState,
     addr: std::net::SocketAddr,
     dry_run: bool,
@@ -32772,7 +32822,8 @@ async fn queue_approved_tmall_refund(
         .expect("execution jobs")
         .into_iter()
         .find(|job| job.approval_id == approval_id)
-        .expect("queued ecommerce connector commit");
+        .expect("approved ecommerce connector job");
+    assert_eq!(approved.status, "approved");
     assert_eq!(approved.tool_call_id, Some(job.tool_call_id));
     job
 }

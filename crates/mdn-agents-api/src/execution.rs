@@ -121,8 +121,19 @@ impl ExecutionWorker for InlineExecutionWorker {
         let Some(job) = enqueue_approved_job(state, approval).await? else {
             return Ok(ExecutionWorkerOutcome::NoTool);
         };
-        let handled = run_execution_job(state, job.id, "inline").await?;
-        Ok(ExecutionWorkerOutcome::Job(handled.status))
+        match run_execution_job(state, job.id, "inline").await {
+            Ok(handled) => Ok(ExecutionWorkerOutcome::Job(handled.status)),
+            Err(error) if job.tool_name == "native.connector.call" => {
+                // The approval succeeded even when the provider rejected its execution.
+                let handled = state.execution_queue.get(job.id).await?;
+                if handled.status == crate::ExecutionJobStatus::Failed {
+                    Ok(ExecutionWorkerOutcome::Job(handled.status))
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

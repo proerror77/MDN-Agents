@@ -150,9 +150,9 @@ pub(crate) enum PreparedNativeConnector {
     },
     Http {
         client: reqwest::Client,
-        request: reqwest::Request,
+        request: Box<reqwest::Request>,
         adapter: Value,
-        top: bool,
+        adapter_kind: &'static str,
     },
 }
 
@@ -205,13 +205,13 @@ pub(crate) fn prepare_native_connector(args: &Value) -> Result<PreparedNativeCon
         adapter["live_enabled"] = json!(live_enabled);
         return Ok(PreparedNativeConnector::Local { status, adapter });
     }
-    let top = request.adapter == "alibaba_top";
+    let adapter_kind = request.adapter;
     let (client, request) = prepare_http_request(&request)?;
     Ok(PreparedNativeConnector::Http {
         client,
-        request,
+        request: Box::new(request),
         adapter,
-        top,
+        adapter_kind,
     })
 }
 
@@ -225,9 +225,9 @@ impl PreparedNativeConnector {
                 client,
                 request,
                 mut adapter,
-                top,
+                adapter_kind,
             } => {
-                let response = client.execute(request).await.map_err(|_| {
+                let response = client.execute(*request).await.map_err(|_| {
                     AppError::bad_gateway("native connector response was not received")
                 })?;
                 let status = response.status();
@@ -246,20 +246,10 @@ impl PreparedNativeConnector {
                 let body = response.text().await.map_err(|_| {
                     AppError::bad_gateway("native connector response was incomplete")
                 })?;
-                if top {
-                    let envelope: Value = serde_json::from_str(&body).map_err(|_| {
-                        AppError::bad_gateway("invalid TOP response; connector outcome is unknown")
-                    })?;
-                    if let Some(error) = envelope.get("error_response") {
-                        if definite_top_rejection(error) {
-                            return Ok(NativeConnectorOutcome::Rejected {
-                                http_status: status.as_u16(),
-                            });
-                        }
-                        return Err(AppError::bad_gateway(
-                            "TOP returned an error without a definite rejection",
-                        ));
-                    }
+                if provider_envelope_rejected(adapter_kind, &body)? {
+                    return Ok(NativeConnectorOutcome::Rejected {
+                        http_status: status.as_u16(),
+                    });
                 }
                 let mut chars = body.chars();
                 let preview = chars.by_ref().take(16_384).collect::<String>();
@@ -276,6 +266,31 @@ impl PreparedNativeConnector {
                 })
             }
         }
+    }
+}
+
+fn provider_envelope_rejected(adapter: &str, body: &str) -> Result<bool, AppError> {
+    if !matches!(adapter, "alibaba_top" | "tiktok_shop_open_api") {
+        return Ok(false);
+    }
+    let envelope: Value = serde_json::from_str(body)
+        .map_err(|_| AppError::bad_gateway("invalid connector response; outcome is unknown"))?;
+    if adapter == "alibaba_top" {
+        return match envelope.get("error_response") {
+            None => Ok(false),
+            Some(error) if definite_top_rejection(error) => Ok(true),
+            Some(_) => Err(AppError::bad_gateway(
+                "TOP returned an error without a definite rejection",
+            )),
+        };
+    }
+    // TikTok Shop reports invalid, expired and insufficient tokens in its JSON response.
+    match envelope["code"].as_i64() {
+        Some(0) => Ok(false),
+        Some(105001 | 105002 | 105005) => Ok(true),
+        _ => Err(AppError::bad_gateway(
+            "unclassified TikTok Shop response; outcome is unknown",
+        )),
     }
 }
 
@@ -1612,6 +1627,18 @@ mod tests {
         assert!(!definite_top_rejection(
             &json!({"msg": "unexpected response"})
         ));
+    }
+
+    #[test]
+    fn tiktok_connector_requires_a_recognized_response_code() {
+        let classify = |body| provider_envelope_rejected("tiktok_shop_open_api", body);
+        assert!(!classify(r#"{"code":0}"#).unwrap());
+        for code in [105001, 105002, 105005] {
+            let envelope = json!({"code": code, "message": "private-provider-detail"}).to_string();
+            assert!(provider_envelope_rejected("tiktok_shop_open_api", &envelope).unwrap());
+        }
+        assert!(classify(r#"{"code":999999}"#).is_err());
+        assert!(classify("{}").is_err());
     }
 
     #[test]
