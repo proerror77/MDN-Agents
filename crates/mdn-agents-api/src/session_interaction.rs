@@ -207,6 +207,23 @@ fn valid_event_name(name: &str) -> bool {
                 | "environment"
                 | "remote_computer"
                 | "scheduler"
+                | "agent_cli"
+                | "agent_inbox"
+                | "codex"
+                | "codex_app_server"
+                | "llm"
+                | "span"
+                | "memory_writeback"
+                | "semantic_context"
+                | "semantic_link"
+                | "semantic_links"
+                | "semantic_object"
+                | "semantic_objects"
+                | "semantic_synthesis"
+                | "delegated_runtime"
+                | "runtime_bridge"
+                | "workflow_run"
+                | "session_interaction"
         )
 }
 
