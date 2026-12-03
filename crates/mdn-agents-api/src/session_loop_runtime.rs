@@ -23,6 +23,70 @@ fn context_packet_refresh_is_deferred(events: &[SessionEvent]) -> bool {
         .is_some_and(|event| event.event_type == CONTEXT_PACKET_REFRESH_DEFERRED_EVENT)
 }
 
+/// Derive a bounded model-visible summary from the claimed job and stored tool call.
+/// The adapter response may contain arbitrary provider data.
+async fn native_connector_readbacks(
+    state: &AppState,
+    events: &[&SessionEvent],
+    jobs: &HashMap<Uuid, &execution_queue::ExecutionJob>,
+    task_grant_id: Option<Uuid>,
+) -> Result<Vec<provider::NativeConnectorReadback>, AppError> {
+    let mut seen = HashSet::new();
+    let mut outcomes = Vec::new();
+    for event in events.iter().rev() {
+        let job = match event.event_type.as_str() {
+            "tool.result" if event.actor_type == "tool" => event.payload["execution_job_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .and_then(|id| jobs.get(&id))
+                .filter(|job| {
+                    event.actor_id == Some(job.tool_call_id)
+                        && job.status == ExecutionJobStatus::Completed
+                }),
+            // build_harness_context checks these events against their durable jobs.
+            "execution.completed" | "execution.failed" | "execution.outcome_unknown" => {
+                event.actor_id.and_then(|id| jobs.get(&id))
+            }
+            _ => None,
+        };
+        let Some(job) = job else { continue };
+        if job.tool_name != "native.connector.call" || !seen.insert(job.tool_call_id) {
+            continue;
+        }
+        let call = state.get_tool_call(job.tool_call_id).await?;
+        if task_grant_id.is_some() && call.task_grant_id != task_grant_id {
+            continue;
+        }
+        let result = call.result.as_ref();
+        let status = call
+            .error
+            .as_ref()
+            .and_then(|error| error["status"].as_str())
+            .or_else(|| result.and_then(|result| result["status"].as_str()));
+        let status = if status == Some("native_connector_committed") {
+            result.and_then(|result| result["adapter_result"]["status"].as_str())
+        } else {
+            status
+        };
+        let status = match (&job.status, status) {
+            (ExecutionJobStatus::OutcomeUnknown, _) => "outcome_unknown",
+            (_, Some("dry_run_prepared")) => "dry_run_prepared",
+            (_, Some("live_disabled")) => "live_disabled",
+            (_, Some("provider_rejected")) => "provider_rejected",
+            (_, Some("provider_responded" | "live_called")) => "provider_responded",
+            _ => "outcome_unknown",
+        };
+        outcomes.push(provider::NativeConnectorReadback {
+            tool_call_id: call.id,
+            status,
+        });
+        if outcomes.len() == 10 {
+            break;
+        }
+    }
+    Ok(outcomes)
+}
+
 pub(crate) async fn build_harness_context(
     state: &AppState,
     session_id: Uuid,
@@ -60,6 +124,17 @@ pub(crate) async fn build_harness_context(
             .actor_id
             .and_then(|id| jobs_by_id.get(&id))
             .is_some_and(|job| execution_failure_event_matches_job(event, job)),
+        "execution.outcome_unknown" => event
+            .actor_id
+            .and_then(|id| jobs_by_id.get(&id))
+            .is_some_and(|job| {
+                event.actor_type == "worker"
+                    && event.session_id == job.session_id
+                    && job.status == ExecutionJobStatus::OutcomeUnknown
+                    && event.payload["execution_job_id"] == json!(job.id)
+                    && event.payload["tool_call_id"] == json!(job.tool_call_id)
+                    && event.payload["attempt_count"] == json!(job.attempt_count)
+            }),
         _ => true,
     };
     let in_window = |event: &&SessionEvent| {
@@ -215,6 +290,13 @@ pub(crate) async fn build_harness_context(
         execution_completed_count: execution_completed_events.len(),
         execution_failed_count: execution_failed_events.len(),
         custom_tool_result_count: recent_custom_tool_results.len(),
+        recent_native_connector_outcomes: native_connector_readbacks(
+            state,
+            &context_events,
+            &jobs_by_id,
+            task_grant_id,
+        )
+        .await?,
         recent_custom_tool_results,
         recent_execution_completed: execution_completed_events,
         recent_execution_failed: execution_failed_events,
@@ -279,7 +361,12 @@ pub(crate) async fn build_provider_context_packet(
             .list_tool_calls(Some(session_id))
             .await?
             .iter()
-            .any(|call| matches!(call.status.as_str(), "running" | "waiting_approval"))
+            .any(|call| {
+                matches!(
+                    call.status.as_str(),
+                    "running" | "waiting_approval" | "outcome_unknown"
+                )
+            })
         {
             refresh_blockers.push("tool_call_unresolved");
         }

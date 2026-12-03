@@ -32379,10 +32379,62 @@ async fn native_connector_commit_write_enforces_side_effect_scope_and_exact_bind
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TmallConnectorCase {
+    Success,
+    DryRun,
+    LiveDisabled,
+    HttpForbidden,
+    TopValidationError,
+    LostResponse,
+}
+
 #[tokio::test]
 async fn ecommerce_native_connector_live_adapter_executes_after_approval_commit() {
+    check_approved_tmall_outcome(TmallConnectorCase::Success).await;
+}
+
+#[tokio::test]
+async fn ecommerce_native_connector_preparation_never_dispatches() {
+    check_approved_tmall_outcome(TmallConnectorCase::DryRun).await;
+    check_approved_tmall_outcome(TmallConnectorCase::LiveDisabled).await;
+}
+
+#[tokio::test]
+async fn ecommerce_native_connector_explicit_rejection_fails_the_job() {
+    check_approved_tmall_outcome(TmallConnectorCase::HttpForbidden).await;
+    check_approved_tmall_outcome(TmallConnectorCase::TopValidationError).await;
+}
+
+#[tokio::test]
+async fn ecommerce_native_connector_lost_response_never_repeats_the_write() {
+    check_approved_tmall_outcome(TmallConnectorCase::LostResponse).await;
+}
+
+#[tokio::test]
+async fn ecommerce_native_connector_inline_rejection_keeps_the_approval() {
+    check_approved_tmall_outcome_with_worker(
+        TmallConnectorCase::HttpForbidden,
+        Arc::new(InlineExecutionWorker),
+    )
+    .await;
+}
+
+async fn check_approved_tmall_outcome(case: TmallConnectorCase) {
+    check_approved_tmall_outcome_with_worker(case, Arc::new(QueueBackedExecutionWorker)).await;
+}
+
+async fn check_approved_tmall_outcome_with_worker(
+    case: TmallConnectorCase,
+    worker: Arc<dyn ExecutionWorker>,
+) {
+    use TmallConnectorCase::*;
+
     let _lock = env_lock().lock().expect("env lock");
-    let _live_enabled = EnvVarGuard::set("MDN_AGENTS_NATIVE_CONNECTOR_LIVE_ENABLED", "1");
+    let _live_enabled = EnvVarGuard::set(
+        "MDN_AGENTS_NATIVE_CONNECTOR_LIVE_ENABLED",
+        if case == LiveDisabled { "0" } else { "1" },
+    );
     let _ecommerce_live_alias = EnvVarGuard::remove("MDN_AGENTS_ECOMMERCE_LIVE_ADAPTERS_ENABLED");
     let _app_key = EnvVarGuard::set("TMALL_TOP_APP_KEY", "tmall-app-key");
     let _app_secret = EnvVarGuard::set("TMALL_TOP_APP_SECRET", "tmall-app-secret");
@@ -32395,14 +32447,198 @@ async fn ecommerce_native_connector_live_adapter_executes_after_approval_commit(
     let addr = listener.local_addr().expect("mock tmall addr");
     let mock_top = Router::new()
         .route("/router/rest", post(mock_tmall_top_adapter))
-        .with_state(call_count.clone());
+        .with_state((call_count.clone(), case));
     let server = tokio::spawn(async move {
         axum::serve(listener, mock_top)
             .await
             .expect("mock tmall top adapter");
     });
 
-    let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    let queued = worker.mode() == "queue";
+    let state = test_state_with_worker(worker);
+    let job = approve_tmall_refund(&state, addr, case == DryRun).await;
+    if queued {
+        assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let execution = run_execution_job(&state, job.id, "ecommerce-live-adapter-worker").await;
+        if matches!(case, Success | DryRun | LiveDisabled) {
+            execution.expect("worker handled the connector request");
+        }
+    }
+    let approval_audit = state.list_audit_logs(Some(job.session_id)).await.unwrap();
+    assert_eq!(
+        approval_audit
+            .iter()
+            .filter(|entry| entry.action == "approval.approved"
+                && entry.resource_id == Some(job.approval_id))
+            .count(),
+        1
+    );
+    let settled = state
+        .execution_queue
+        .get(job.id)
+        .await
+        .expect("settled job");
+    let tool = state
+        .get_tool_call(job.tool_call_id)
+        .await
+        .expect("settled tool call");
+    let events = state
+        .list_events(job.session_id)
+        .await
+        .expect("session events");
+    let job_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.payload["execution_job_id"] == json!(job.id))
+        .collect();
+    let (job_status, outcome_event, expected_calls) = match case {
+        Success => (ExecutionJobStatus::Completed, "execution.completed", 1),
+        DryRun | LiveDisabled => (ExecutionJobStatus::Completed, "execution.completed", 0),
+        HttpForbidden | TopValidationError => (ExecutionJobStatus::Failed, "execution.failed", 1),
+        LostResponse => (
+            ExecutionJobStatus::OutcomeUnknown,
+            "execution.outcome_unknown",
+            1,
+        ),
+    };
+    assert_eq!(
+        settled.status, job_status,
+        "{case:?}: {:?}",
+        settled.last_error
+    );
+    assert_eq!(tool.status, job_status.as_str(), "{case:?}");
+    assert_eq!(settled.attempt_count, 1);
+    let outcomes: Vec<_> = job_events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .filter(|kind| {
+            matches!(
+                *kind,
+                "execution.completed"
+                    | "execution.failed"
+                    | "execution.outcome_unknown"
+                    | "execution.retry_queued"
+            )
+        })
+        .collect();
+    assert_eq!(outcomes, [outcome_event], "{case:?}");
+    let outcome_seq = job_events
+        .iter()
+        .find(|event| event.event_type == outcome_event)
+        .unwrap()
+        .seq;
+    let context =
+        build_harness_context(&state, job.session_id, Some(outcome_seq), Some(outcome_seq))
+            .await
+            .unwrap();
+    let expected = tool
+        .result
+        .as_ref()
+        .or(tool.error.as_ref())
+        .expect("native outcome")["status"]
+        .clone();
+    assert_eq!(
+        serde_json::to_value(&context.recent_native_connector_outcomes).unwrap(),
+        json!([{"tool_call_id": tool.id, "status": expected}])
+    );
+
+    match case {
+        Success | DryRun | LiveDisabled => {
+            let (status, adapter_status) = match case {
+                Success => ("provider_responded", "live_called"),
+                DryRun => ("dry_run_prepared", "dry_run_prepared"),
+                LiveDisabled => ("live_disabled", "live_disabled"),
+                _ => unreachable!(),
+            };
+            let result = tool.result.expect("connector result");
+            assert_eq!(result["status"], status);
+            assert_eq!(result["adapter_result"]["status"], adapter_status);
+            let event = job_events
+                .iter()
+                .find(|event| event.event_type == "tool.result")
+                .expect("durable tool result");
+            assert_eq!(event.actor_id, Some(tool.id));
+            assert_eq!(event.payload["content"], result);
+            if case == Success {
+                assert_eq!(result["adapter_result"]["response"]["http_status"], 200);
+                let preview: Value = serde_json::from_str(
+                    result["adapter_result"]["response"]["body_preview"]
+                        .as_str()
+                        .expect("body preview"),
+                )
+                .expect("json body preview");
+                assert_eq!(preview["ok"], true);
+                assert_eq!(preview["method"], "taobao.rp.refunds.agree");
+            } else {
+                assert!(result["adapter_result"].get("response").is_none());
+            }
+            assert!(!result.to_string().contains("tmall-session-token"));
+            assert!(!result.to_string().contains("tmall-app-secret"));
+        }
+        HttpForbidden | TopValidationError | LostResponse => {
+            let error = tool.error.expect("durable connector error");
+            assert!(tool.result.is_none());
+            if case == LostResponse {
+                let completion = apply_provider_completion(
+                    &state,
+                    job.session_id,
+                    tool.task_grant_id,
+                    "completed",
+                    "request dispatched",
+                )
+                .await
+                .expect("uncertain write defers completion");
+                assert!(matches!(completion.status, SessionStatus::RequiresAction));
+                assert_eq!(error["status"], "outcome_unknown");
+                assert!(
+                    job_events
+                        .iter()
+                        .any(|event| event.event_type == "execution.outcome_unknown"
+                            && event.payload["requires_reconciliation"] == true)
+                );
+            } else {
+                assert_eq!(error["status"], "provider_rejected");
+                assert_eq!(
+                    error["http_status"],
+                    if case == HttpForbidden { 403 } else { 200 }
+                );
+            }
+            assert!(!error.to_string().contains("private-provider-detail"));
+            assert!(
+                run_execution_job(&state, job.id, "replacement-worker")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                state
+                    .execution_queue
+                    .get(job.id)
+                    .await
+                    .expect("job after redelivery")
+                    .attempt_count,
+                1
+            );
+        }
+    }
+    assert_eq!(
+        call_count.load(std::sync::atomic::Ordering::SeqCst),
+        expected_calls,
+        "{case:?}"
+    );
+
+    let consumed_token = state
+        .approval_commit_token_for_approval(job.approval_id)
+        .await
+        .expect("commit token")
+        .expect("ecommerce approval should keep token record");
+    assert_eq!(consumed_token.status, "consumed");
+    server.abort();
+}
+
+async fn approve_tmall_refund(
+    state: &AppState,
+    addr: std::net::SocketAddr,
+    dry_run: bool,
+) -> execution_queue::ExecutionJob {
     let organization = state
         .create_organization(
             CreateOrganization {
@@ -32555,6 +32791,7 @@ async fn ecommerce_native_connector_live_adapter_executes_after_approval_commit(
                     "args": {
                         "connector_id": "tmall-top",
                         "operation": "refund-agree",
+                        "dry_run": dry_run,
                         "side_effect_class": "marketplace_refund_write",
                         "payload": {
                             "__adapter_base_url": format!("http://{addr}/router/rest"),
@@ -32595,52 +32832,18 @@ async fn ecommerce_native_connector_live_adapter_executes_after_approval_commit(
         .expect("execution jobs")
         .into_iter()
         .find(|job| job.approval_id == approval_id)
-        .expect("queued ecommerce connector commit");
-    let completed = run_execution_job(&state, job.id, "ecommerce-live-adapter-worker")
-        .await
-        .expect("ecommerce connector live adapter executes");
-    assert_eq!(completed.status, ExecutionJobStatus::Completed);
-    assert_eq!(
-        call_count.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "mock Tmall endpoint should receive exactly one live call"
-    );
-
-    let tool_call = state
-        .get_tool_call(approved.tool_call_id.expect("tool call id"))
-        .await
-        .expect("tool call");
-    assert_eq!(tool_call.status, "completed");
-    let result = tool_call.result.expect("tool result");
-    assert_eq!(result["adapter_result"]["status"], json!("live_called"));
-    assert_eq!(
-        result["adapter_result"]["response"]["http_status"],
-        json!(200)
-    );
-    let body_preview: Value = serde_json::from_str(
-        result["adapter_result"]["response"]["body_preview"]
-            .as_str()
-            .expect("body preview"),
-    )
-    .expect("json body preview");
-    assert_eq!(body_preview["ok"], json!(true));
-    assert_eq!(body_preview["method"], json!("taobao.rp.refunds.agree"));
-    assert!(!result.to_string().contains("tmall-session-token"));
-    assert!(!result.to_string().contains("tmall-app-secret"));
-
-    let consumed_token = state
-        .approval_commit_token_for_approval(approval_id)
-        .await
-        .expect("commit token")
-        .expect("ecommerce approval should keep token record");
-    assert_eq!(consumed_token.status, "consumed");
-    server.abort();
+        .expect("approved ecommerce connector job");
+    assert_eq!(approved.status, "approved");
+    assert_eq!(approved.tool_call_id, Some(job.tool_call_id));
+    job
 }
 
 async fn mock_tmall_top_adapter(
-    State(call_count): State<Arc<std::sync::atomic::AtomicUsize>>,
+    State((call_count, case)): State<(Arc<std::sync::atomic::AtomicUsize>, TmallConnectorCase)>,
     Query(params): Query<BTreeMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
+    use axum::response::IntoResponse;
+
     call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         params.get("method").map(String::as_str),
@@ -32651,7 +32854,25 @@ async fn mock_tmall_top_adapter(
         params.get("refund_id").map(String::as_str),
         Some("R-live-1")
     );
-    Json(json!({"ok": true, "method": params.get("method").cloned().unwrap_or_default()}))
+    match case {
+        TmallConnectorCase::HttpForbidden => {
+            (StatusCode::FORBIDDEN, "private-provider-detail").into_response()
+        }
+        TmallConnectorCase::TopValidationError => {
+            Json(json!({"error_response":{"code":40, "msg":"private-provider-detail"}}))
+                .into_response()
+        }
+        TmallConnectorCase::LostResponse => {
+            // The server has received the signed POST, then the response stream breaks.
+            let chunks = futures_util::stream::once(async {
+                Err::<axum::body::Bytes, _>(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                ))
+            });
+            Response::new(Body::from_stream(chunks))
+        }
+        _ => Json(json!({"ok": true, "method": params.get("method")})).into_response(),
+    }
 }
 
 fn test_workspace_root() -> PathBuf {

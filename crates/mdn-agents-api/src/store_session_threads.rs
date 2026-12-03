@@ -117,7 +117,7 @@ fn provider_completion_records(
 pub(crate) const SESSION_PENDING_ACTIONS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = $1 AND id = $2 AND status NOT IN ('terminated', 'failed')) AND (
        EXISTS (SELECT 1 FROM approvals WHERE tenant_id = $1 AND session_id = $2 AND status = 'pending')
-       OR EXISTS (SELECT 1 FROM tool_calls WHERE tenant_id = $1 AND session_id = $2 AND status IN ('running', 'waiting_approval'))
+       OR EXISTS (SELECT 1 FROM tool_calls WHERE tenant_id = $1 AND session_id = $2 AND status IN ('running', 'waiting_approval', 'outcome_unknown'))
        OR EXISTS (SELECT 1 FROM execution_jobs WHERE tenant_id = $1 AND session_id = $2
          AND (status NOT IN ('completed', 'failed', 'canceled') OR finalization_details->>'stage' IN ('completion_pending', 'failure_pending')))
      )";
@@ -132,7 +132,10 @@ pub(crate) fn memory_session_has_pending_actions(
         .any(|approval| approval.session_id == session_id && approval.status == "pending")
         || store.tool_calls.values().any(|call| {
             call.session_id == session_id
-                && matches!(call.status.as_str(), "running" | "waiting_approval")
+                && matches!(
+                    call.status.as_str(),
+                    "running" | "waiting_approval" | "outcome_unknown"
+                )
         })
 }
 
@@ -308,7 +311,10 @@ impl AppState {
                     approval.session_id == tool_call.session_id && approval.status == "pending"
                 }) || store.tool_calls.values().any(|call| {
                     call.session_id == tool_call.session_id
-                        && matches!(call.status.as_str(), "running" | "waiting_approval")
+                        && matches!(
+                            call.status.as_str(),
+                            "running" | "waiting_approval" | "outcome_unknown"
+                        )
                 }) {
                     return Err(AppError::conflict(
                         "complete_task cannot finish while durable actions are unresolved",
@@ -390,7 +396,7 @@ impl AppState {
                      ) OR EXISTS(
                          SELECT 1 FROM tool_calls
                          WHERE tenant_id = $1 AND session_id = $2
-                           AND status IN ('running', 'waiting_approval')
+                           AND status IN ('running', 'waiting_approval', 'outcome_unknown')
                      )",
                 )
                 .bind(tenant_id)

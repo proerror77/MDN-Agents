@@ -319,6 +319,7 @@ pub(crate) fn build_live_eval_harness_context(
         custom_tool_result_count: 0,
         execution_completed_count: 0,
         execution_failed_count: 0,
+        recent_native_connector_outcomes: Vec::new(),
         recent_custom_tool_results: Vec::new(),
         recent_execution_completed: Vec::new(),
         recent_execution_failed: Vec::new(),

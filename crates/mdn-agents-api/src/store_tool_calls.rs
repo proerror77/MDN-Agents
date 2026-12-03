@@ -766,6 +766,47 @@ impl AppState {
         Ok(tool_call)
     }
 
+    pub(crate) async fn project_claimed_tool_status(
+        &self,
+        job: &crate::execution_queue::ExecutionJob,
+        status: &str,
+        result: Option<Value>,
+        error: Option<Value>,
+    ) -> Result<(), AppError> {
+        let worker = job
+            .worker_id
+            .as_deref()
+            .ok_or_else(|| AppError::not_found("missing execution owner"))?;
+        match &self.store {
+            StoreBackend::Memory(_) => {
+                let _guard = self
+                    .execution_queue
+                    .lock_owned_claim(job.id, worker, job.claim_generation, job.status.clone())
+                    .await?;
+                self.update_tool_call_status(job.tool_call_id, status, result, error)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                let updated = sqlx::query(
+                    "WITH owned AS (
+                        SELECT tool_call_id FROM execution_jobs
+                        WHERE tenant_id = $1 AND id = $2 AND worker_id = $3 AND claim_generation = $4
+                          AND status = $5 AND lease_expires_at > now() FOR UPDATE
+                     )
+                     UPDATE tool_calls SET status = $6, result = $7, error = $8, completed_at = now()
+                     FROM owned WHERE tool_calls.tenant_id = $1 AND tool_calls.id = owned.tool_call_id",
+                ).bind(self.current_tenant_id()).bind(job.id).bind(worker).bind(job.claim_generation)
+                    .bind(job.status.as_str()).bind(status).bind(result).bind(error).execute(pool).await?;
+                if updated.rows_affected() != 1 {
+                    return Err(AppError::not_found(
+                        "execution job claim is no longer owned",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn update_tool_call_status(
         &self,
         id: Uuid,

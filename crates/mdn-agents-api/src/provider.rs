@@ -15,7 +15,13 @@ use crate::{
     secrets::{SecretProvider, SecretProviderConfig, SecretRef, secret_provider_from_env},
 };
 
-const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MDN Agents's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded semantic, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed context detail, use only the listed semantic tools and include the current context_packet_id in the tool arguments. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains.";
+const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MDN Agents's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded semantic, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed context detail, use only the listed semantic tools and include the current context_packet_id in the tool arguments. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains. Use recent_native_connector_outcomes when reporting external results. A dry run prepares a preview; live_disabled sends no request. A provider response alone does not confirm a business write. An unknown outcome requires reconciliation before resubmission.";
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct NativeConnectorReadback {
+    pub(crate) tool_call_id: Uuid,
+    pub(crate) status: &'static str,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HarnessContext {
@@ -39,6 +45,8 @@ pub(crate) struct HarnessContext {
     pub(crate) custom_tool_result_count: usize,
     pub(crate) execution_completed_count: usize,
     pub(crate) execution_failed_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recent_native_connector_outcomes: Vec<NativeConnectorReadback>,
     pub(crate) recent_custom_tool_results: Vec<Value>,
     pub(crate) recent_execution_completed: Vec<Value>,
     pub(crate) recent_execution_failed: Vec<Value>,
@@ -90,10 +98,19 @@ impl ProviderClient for MockProviderClient {
 
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
         if context.execution_failed_count > 0 {
+            let summary = if context
+                .recent_native_connector_outcomes
+                .iter()
+                .any(|outcome| outcome.status == "provider_rejected")
+            {
+                "The provider rejected the connector request."
+            } else {
+                "Worker execution failed. The durable failure is recorded in the session timeline."
+            };
             return Ok(mock_terminal_response(
                 "Report the terminal worker execution failure",
                 "blocked",
-                "Worker execution failed. The durable failure is recorded in the session timeline.",
+                summary,
                 104,
                 38,
             ));
@@ -105,6 +122,40 @@ impl ProviderClient for MockProviderClient {
                 "Approval rejected. The session timeline records the denied tool result and no blocked tool execution was run.",
                 96,
                 32,
+            ));
+        }
+        if !context.recent_native_connector_outcomes.is_empty() {
+            let outcome = context
+                .recent_native_connector_outcomes
+                .iter()
+                .find(|outcome| outcome.status != "dry_run_prepared");
+            let (status, summary) = match outcome.map(|outcome| outcome.status) {
+                None => (
+                    "completed",
+                    "The connector preview is ready. No external request was sent.",
+                ),
+                Some("live_disabled") => (
+                    "blocked",
+                    "Live connector execution is disabled. No external request was sent for this call.",
+                ),
+                Some("provider_rejected") => {
+                    ("blocked", "The provider rejected the connector request.")
+                }
+                Some("provider_responded") => (
+                    "blocked",
+                    "The provider responded. The business outcome requires verification.",
+                ),
+                Some(_) => (
+                    "blocked",
+                    "The connector outcome is unknown. Reconcile the original request before resubmission.",
+                ),
+            };
+            return Ok(mock_terminal_response(
+                "Report the connector outcome",
+                status,
+                summary,
+                104,
+                38,
             ));
         }
         if context.approved_tool_result_count > 0 {
@@ -1395,10 +1446,35 @@ mod tests {
             custom_tool_result_count: 0,
             execution_completed_count: 0,
             execution_failed_count: 0,
+            recent_native_connector_outcomes: Vec::new(),
             recent_custom_tool_results: Vec::new(),
             recent_execution_completed: Vec::new(),
             recent_execution_failed: Vec::new(),
             recent_goal_events: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_outcomes_take_precedence_over_worker_completion() {
+        for (outcome, expected, phrase) in [
+            ("dry_run_prepared", "completed", "preview"),
+            ("live_disabled", "blocked", "disabled"),
+            ("provider_responded", "blocked", "verification"),
+            ("outcome_unknown", "blocked", "Reconcile"),
+            ("provider_rejected", "blocked", "rejected"),
+        ] {
+            let mut context = mock_harness_context();
+            context.approved_tool_result_count = 1;
+            context.execution_completed_count = 1;
+            context.execution_failed_count = usize::from(outcome == "provider_rejected");
+            context.recent_native_connector_outcomes = vec![super::NativeConnectorReadback {
+                tool_call_id: Uuid::new_v4(),
+                status: outcome,
+            }];
+            let response = MockProviderClient.complete(context).await.unwrap();
+            let args = &response.tool_calls[0].args;
+            assert_eq!(args["status"], expected);
+            assert!(args["summary"].as_str().unwrap().contains(phrase));
         }
     }
 

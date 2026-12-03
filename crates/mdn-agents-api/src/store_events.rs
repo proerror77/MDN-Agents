@@ -152,6 +152,7 @@ const HARNESS_EVENT_TYPES: &[&str] = &[
     "tool.result",
     "execution.completed",
     "execution.failed",
+    "execution.outcome_unknown",
     "user.custom_tool_result",
     "session.goal.created",
     "session.goal.updated",
