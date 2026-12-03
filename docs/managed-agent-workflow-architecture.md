@@ -38,6 +38,18 @@ semantics should be `workflow.run.created`, `workflow.step.assigned`,
 `agent.handoff.requested`, `agent.thread.created`, `task_grant.issued`,
 `runtime.turn.completed`, and `task.result.received`.
 
+## Managed step output
+
+A managed workflow step can declare an object-valued JSON Schema. The provider
+returns its business data in the `output` argument of `complete_task`. The runtime
+validates this value before accepting a successful completion. Branch conditions
+such as `ready == true` read fields from that output. Worker metadata remains
+available for investigation.
+
+A blocked step can report a summary while it waits for more input. An untyped
+step can complete with its existing summary. The configurable completion rule
+follows [Palantir Agent Builder session completion](https://www.palantir.com/docs/foundry/agent-builder/core-concepts/#session-completion).
+
 ## Reference Pattern From `claude-for-legal`
 
 The useful pattern is not the legal content. The useful pattern is the split
