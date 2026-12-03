@@ -2099,9 +2099,22 @@ async fn delegated_interaction_context(
     };
     // On resume the delta carries newer events. The snapshot includes context received
     // after the last prompt and before the adapter recorded its suspension cursor.
-    let events = state
-        .interaction_events(session_id, through_seq, 12)
-        .await?;
+    let events = match through_seq {
+        Some(cursor) => {
+            state
+                .interaction_events(session_id, Some(cursor), 12)
+                .await?
+        }
+        None => {
+            crate::session_interaction_view::worker_interaction_events(
+                state,
+                session_id,
+                Some(1),
+                Some(i64::MAX),
+            )
+            .await?
+        }
+    };
     if events.is_empty() {
         return Ok((version_id, None));
     }

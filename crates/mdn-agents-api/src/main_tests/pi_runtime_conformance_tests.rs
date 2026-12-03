@@ -279,7 +279,7 @@ if ADAPTER == "pi":
             emit({{"type": "agent_start"}})
             emit({{"type": "turn_start"}})
             if not IS_RESUME:
-                assert "initial-quote-data" in cmd.get("message", ""), "Pi initial turn missing accepted interaction"
+                assert all(f"initial-quote-data-{{i:02d}}" in cmd.get("message", "") for i in range(13)), "Pi initial turn omitted an accepted interaction"
                 emit({{
                     "type": "tool_execution_start",
                     "toolCallId": "pi-tc-1",
@@ -317,7 +317,7 @@ if ADAPTER == "pi":
 else:
     # Existing claude_code stream-json harness
     if not IS_RESUME:
-        assert "initial-quote-data" in os.environ.get("MDN_AGENTS_AGENT_TASK", ""), "CLI initial turn missing accepted interaction"
+        assert all(f"initial-quote-data-{{i:02d}}" in os.environ.get("MDN_AGENTS_AGENT_TASK", "") for i in range(13)), "CLI initial turn omitted an accepted interaction"
         emit({{"type": "system", "subtype": "init", "session_id": "claude-conformance-sess-1"}})
         run_turn_1_governed_actions()
         emit({{"type": "assistant", "message": "Claude suspended awaiting approval."}})
@@ -499,13 +499,15 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
         .await
         .unwrap()
         .len();
-    submit_delegated_review_note(
-        app_before_restart.clone(),
-        session_id,
-        0,
-        "initial-quote-data",
-    )
-    .await;
+    for revision in 0..13 {
+        submit_delegated_review_note(
+            app_before_restart.clone(),
+            session_id,
+            revision,
+            &format!("initial-quote-data-{revision:02}"),
+        )
+        .await;
+    }
     assert_eq!(
         state
             .list_session_loop_jobs_for_session(session_id)
@@ -587,7 +589,7 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
     let accepted = submit_delegated_review_note(
         app_after_restart.clone(),
         session_id,
-        1,
+        13,
         "adjusted-quote-data",
     )
     .await;
@@ -717,7 +719,7 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
         captured["prompt"]
             .as_str()
             .unwrap()
-            .contains("initial-quote-data")
+            .contains("initial-quote-data-12")
     );
     assert!(
         captured["prompt"]
