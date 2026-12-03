@@ -74,3 +74,16 @@ resolve a pending approval or create a native worker turn. Codex CLI, Claude Cod
 Adapters without that capability can rehydrate the task and context under the
 existing TaskGrant only when the workflow permits it. The dual-backend conformance test exercises
 Claude Code's CLI transport and Pi's RPC transport with local fixture executables.
+
+## Delivery to the active runner
+
+A managed model turn receives every accepted interaction in its pending event
+window and recent earlier context. If a new revision arrives during that turn,
+the worker defers completion so the next turn can process the new input.
+
+A delegated run owns its session throughout its lifecycle. A queued delegated
+step can consume its initial inputs. A step waiting for approval can accumulate
+business input for an authorized resume. An adapter already running cannot safely
+accept new interactive input through this interface. The discovery response
+then has no allowed events, and a new submission returns HTTP 409. An exact
+retry of a previously accepted request returns its original receipt.
