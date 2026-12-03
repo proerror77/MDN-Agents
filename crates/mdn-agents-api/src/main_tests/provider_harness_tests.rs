@@ -565,10 +565,16 @@ async fn complete_task_is_explicit_validated_and_terminal() {
     );
 
     let (state, session) = harness_test_session().await;
-    let completed =
-        apply_provider_completion(&state, session.id, None, "completed", "objective satisfied")
-            .await
-            .expect("complete session");
+    let completed = apply_provider_completion(
+        &state,
+        session.id,
+        None,
+        "completed",
+        "objective satisfied",
+        None,
+    )
+    .await
+    .expect("complete session");
     assert!(matches!(completed.status, SessionStatus::Terminated));
     let events = state.list_events(session.id).await.expect("events");
     assert!(
@@ -642,19 +648,26 @@ async fn complete_task_defers_while_durable_actions_are_unresolved() {
         .await
         .expect("pending approval");
 
-    let deferred = apply_provider_completion(&state, session.id, None, "completed", "too early")
-        .await
-        .expect("pending approval must defer completion without failing the session");
+    let deferred =
+        apply_provider_completion(&state, session.id, None, "completed", "too early", None)
+            .await
+            .expect("pending approval must defer completion without failing the session");
     assert!(matches!(deferred.status, SessionStatus::RequiresAction));
 
     state
         .decide_approval(approval.id, "rejected")
         .await
         .expect("resolve approval only");
-    let deferred =
-        apply_provider_completion(&state, session.id, None, "completed", "still too early")
-            .await
-            .expect("waiting tool call must independently defer completion");
+    let deferred = apply_provider_completion(
+        &state,
+        session.id,
+        None,
+        "completed",
+        "still too early",
+        None,
+    )
+    .await
+    .expect("waiting tool call must independently defer completion");
     assert!(matches!(deferred.status, SessionStatus::RequiresAction));
     assert!(!matches!(
         state.get_session(session.id).await.expect("session").status,
@@ -717,6 +730,7 @@ async fn expired_approval_resolves_waiting_tool_before_completion() {
         None,
         "completed",
         "expired work resolved",
+        None,
     )
     .await
     .expect("resolved expiration must not wedge completion");
@@ -817,7 +831,8 @@ async fn completion_and_tool_invocation_start_are_session_atomic() {
             session.id,
             None,
             "completed",
-            "atomic completion"
+            "atomic completion",
+            None
         ),
         insertion_state.commit_tool_invocation_start(
             running_call,
@@ -1289,7 +1304,8 @@ async fn postgres_completion_and_tool_invocation_start_are_session_atomic() {
             session.id,
             None,
             "completed",
-            "atomic postgres completion"
+            "atomic postgres completion",
+            None
         ),
         insertion_state.commit_tool_invocation_start(
             running_call,
@@ -1315,6 +1331,7 @@ async fn postgres_completion_and_tool_invocation_start_are_session_atomic() {
             None,
             "completed",
             "completed after resolving race",
+            None,
         )
         .await
         .expect("complete after resolving inserted tool");
@@ -1816,6 +1833,160 @@ async fn shared_workflow_completion_fixture(
 }
 
 #[tokio::test]
+async fn managed_step_branches_on_validated_provider_output() {
+    let _env = env_lock().lock().unwrap();
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_TYPED_STEP_KEY", "local-test-only");
+    for (output, branch_status) in [
+        (Some(json!({"ready":true})), Some("queued")),
+        (Some(json!({"ready":false})), Some("skipped")),
+        (None, None),
+        (Some(json!({})), None),
+        (Some(json!({"ready":"true"})), None),
+    ] {
+        assert_managed_step_output(output, branch_status).await;
+    }
+}
+
+async fn assert_managed_step_output(output: Option<Value>, branch_status: Option<&str>) {
+    let (state, seed) = harness_test_session().await;
+    let (template, _, _) = shared_workflow_completion_fixture(&state, &seed).await;
+    let mut definition = state
+        .get_workflow_definition(template.workflow_definition_id)
+        .await
+        .unwrap();
+    let schema =
+        json!({"type":"object", "required":["ready"], "properties":{"ready":{"type":"boolean"}}});
+    definition.step_graph = json!({"steps":[
+        {"key":"review", "type":"agent", "start":true, "output_schema":schema},
+        {"key":"draft", "type":"agent", "depends_on":["review"],
+         "condition":{"source_step":"review","path":"ready","equals":true}}
+    ]});
+    let definition = state.update_workflow_definition(definition).await.unwrap();
+
+    let mut arguments = json!({"status":"completed","summary":"Review finished"});
+    if let Some(value) = &output {
+        arguments["output"] = value.clone();
+    }
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let respond = move |Json(body): Json<Value>| {
+        let sender = request_tx.clone();
+        let completion = json!({
+            "id": "finish-review",
+            "type": "function",
+            "function": {"name":"complete_task", "arguments":arguments.to_string()}
+        });
+        async move {
+            sender.send(body).unwrap();
+            Json(json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}]}))
+        }
+    };
+    let provider = Router::new().route("/v1/chat/completions", axum::routing::post(respond));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    state
+        .create_provider(CreateProviderRecord {
+            name: "openai-compatible".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{address}")),
+            default_model: None,
+            config: json!({"api_key_env":"MDN_AGENTS_TEST_TYPED_STEP_KEY"}),
+        })
+        .await
+        .unwrap();
+
+    let app = build_router(state.clone());
+    let headers = [("x-mdn-agents-roles", "operator")];
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id":definition.id}),
+            &headers,
+        ),
+    )
+    .await;
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    assert_eq!(steps.len(), 1);
+    let first = &steps[0];
+    assert_eq!(first.input_payload["graph_step"]["output_schema"], schema);
+    let (status, body) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{}/run", first.id),
+            json!({"agent_id":first.agent_id,"lease_seconds":300}),
+            &headers,
+        ),
+    )
+    .await;
+    server.abort();
+    let request = requests.try_recv().unwrap_or_else(|_| {
+        panic!("the managed worker did not call the provider: HTTP {status} {body}")
+    });
+    let tool = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "complete_task")
+        .unwrap();
+    assert!(
+        tool["function"]["parameters"]["properties"]
+            .get("output")
+            .is_some()
+    );
+
+    let step = state.get_workflow_step_run(first.id).await.unwrap();
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    let branch = steps.iter().find(|step| step.step_key == "draft");
+    let run = state.get_workflow_run(run.id).await.unwrap();
+    let calls = state
+        .list_tool_calls(Some(run.primary_session_id))
+        .await
+        .unwrap();
+    let witness = calls.iter().find(|c| {
+        c.tool_name == "complete_task"
+            && c.status == "completed"
+            && c.result
+                .as_ref()
+                .is_some_and(|r| r["status"] == "completed")
+    });
+    if let Some(branch_status) = branch_status {
+        assert!(status.is_success(), "worker response: {body}");
+        let output = output.unwrap();
+        assert_eq!(step.status, "completed");
+        assert_eq!(step.output_payload["result"], output);
+        assert_eq!(
+            step.output_payload["worker_execution"]["status"],
+            "completed"
+        );
+        assert_eq!(
+            branch.expect("materialized draft branch").status,
+            branch_status
+        );
+        assert_eq!(run.status == "completed", branch_status == "skipped");
+        assert_eq!(
+            witness
+                .expect("durable business completion")
+                .result
+                .as_ref()
+                .unwrap()["output"],
+            output
+        );
+    } else {
+        assert_ne!(step.status, "completed", "invalid output {output:?}");
+        assert!(step.output_payload.get("result").is_none());
+        assert_ne!(run.status, "completed");
+        assert!(witness.is_none());
+        if let Some(branch) = branch {
+            assert_eq!(branch.status, "skipped");
+            assert_eq!(branch.output_payload["skip_reason"], "dependency_failed");
+        }
+    }
+}
+
+#[tokio::test]
 async fn workflow_step_completion_keeps_shared_session_open_until_last_step() {
     let (state, session) = harness_test_session().await;
     let (run, grant, mut step) = shared_workflow_completion_fixture(&state, &session).await;
@@ -1844,6 +2015,7 @@ async fn workflow_step_completion_keeps_shared_session_open_until_last_step() {
             Some(grant.id),
             "completed",
             "step objective satisfied",
+            None,
         )
         .await
         .unwrap();
@@ -2050,6 +2222,7 @@ async fn assert_workflow_completion_recovers_before_queue_ack(
         Some(grant.id),
         "completed",
         "first step done",
+        None,
     )
     .await
     .unwrap();
@@ -2428,6 +2601,7 @@ async fn cancellation_after_model_completion_does_not_advance_the_workflow() {
         Some(grant.id),
         "completed",
         "first step done",
+        None,
     )
     .await
     .unwrap();
