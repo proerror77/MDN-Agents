@@ -87,3 +87,30 @@ business input for an authorized resume. An adapter already running cannot safel
 accept new interactive input through this interface. The discovery response
 then has no allowed events, and a new submission returns HTTP 409. An exact
 retry of a previously accepted request returns its original receipt.
+
+### CLI input delivery
+
+For inputs up to 32 KiB, local CLI wrappers can continue reading the positional
+prompt and `MDN_AGENTS_AGENT_TASK`. For larger inputs, the Codex adapter supplies
+`-` as the prompt to `codex exec` or `codex exec resume`. The Claude adapter
+uses print mode and reads the prompt from standard input. When configured with
+`--input-format stream-json`, Claude receives one JSON user message.
+Both adapters use a seekable, anonymous file in the session workspace as standard
+input. The child can read it independently of output collection and cancellation.
+The standard binaries resume the recorded external session ID. Wrapper commands
+retain the existing `MDN_AGENTS_RESUME_EXTERNAL_REF` convention.
+See the [Codex CLI reference](https://developers.openai.com/codex/cli/reference/) and
+[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
+
+Pi receives the full prompt through its existing RPC input. For larger prompts,
+its optional environment copy uses `MDN_AGENTS_AGENT_TASK_FILE`. Large resume
+deltas use `MDN_AGENTS_RESUME_DELTA_EVENTS_FILE` on local CLI and Pi processes.
+Read these files as UTF-8. The latter contains the original JSON array.
+
+A custom command can declare file support in its managed runtime profile by
+setting `env.MDN_AGENTS_CLI_INPUT_FILES` to the string `"1"`. For a large
+prompt it must read `MDN_AGENTS_AGENT_TASK_FILE` instead of a positional prompt.
+For a large delta it must read `MDN_AGENTS_RESUME_DELTA_EVENTS_FILE`. File
+references are absolute, private to the execution, and removed on return,
+failure, cancellation or timeout. An undeclared legacy command retains its small
+input protocol and cannot advertise typed interaction delivery.

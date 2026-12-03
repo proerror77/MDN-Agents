@@ -55,6 +55,7 @@ mod agent_runtime_profile_release;
 mod approval_runtime;
 mod artifact_files;
 mod authorization;
+mod cli_input;
 mod codex_app_server;
 mod codex_app_server_ops;
 mod context_packet_runtime;

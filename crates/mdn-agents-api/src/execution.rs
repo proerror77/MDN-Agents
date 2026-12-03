@@ -48,6 +48,8 @@ use crate::{
     revalidate_task_grant_for_tool_invocation,
 };
 
+pub(crate) use crate::cli_input::profile_supports_interactions as agent_cli_interaction_input_supported;
+
 const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 const DEFAULT_RUNTIME_ADAPTER_EVENT_LIMIT: usize = 200;
@@ -5278,22 +5280,33 @@ async fn run_agent_cli_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.current_dir(&workspace);
-    for arg in &config.args {
-        command.arg(arg);
-    }
     let request_args = request.args.clone();
-    for arg in &request_args {
-        command.arg(arg);
-    }
-    command.arg(&request.task);
     command.env("MDN_AGENTS_AGENT_CLI_PROFILE", &profile);
-    command.env("MDN_AGENTS_AGENT_TASK", &request.task);
-    for (key, value) in &config.env {
-        command.env(key, value);
-    }
+    command.envs(config.env.iter().map(|(key, value)| (key, value)));
+    let mut inputs = crate::cli_input::CliInputs::default();
+    let mut resume_ref = None;
     for (key, value) in &options.extra_env {
-        command.env(key, value);
+        if key == crate::cli_input::DELTA_ENV {
+            inputs
+                .attach_env(&mut command, &workspace, key, value)
+                .await?;
+        } else {
+            command.env(key, value);
+        }
+        if key == "MDN_AGENTS_RESUME_EXTERNAL_REF" {
+            resume_ref = Some(value.as_str());
+        }
     }
+    inputs
+        .configure(
+            &mut command,
+            &workspace,
+            &config,
+            &request_args,
+            &request.task,
+            resume_ref,
+        )
+        .await?;
     if options.strip_platform_secrets {
         strip_platform_secrets_from_command(&mut command);
     }

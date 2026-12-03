@@ -362,16 +362,27 @@ async fn run_pi_rpc_turn(
     }
 
     command.env("MDN_AGENTS_AGENT_CLI_PROFILE", &profile);
-    command.env(
-        "MDN_AGENTS_AGENT_TASK",
-        truncate_output(&req.prompt, 32 * 1024).text,
-    );
     command.env("MDN_AGENTS_RUNTIME_PROTOCOL", "pi_rpc");
     for (key, value) in &config.env {
         command.env(key, value);
     }
+    let mut inputs = crate::cli_input::CliInputs::default();
+    inputs
+        .attach_env(
+            &mut command,
+            &workspace,
+            crate::cli_input::TASK_ENV,
+            &req.prompt,
+        )
+        .await?;
     for (key, value) in &req.extra_env {
-        command.env(key, value);
+        if key == crate::cli_input::DELTA_ENV {
+            inputs
+                .attach_env(&mut command, &workspace, key, value)
+                .await?;
+        } else {
+            command.env(key, value);
+        }
     }
     // Strip platform secrets last so neither host env nor profile env can leak them.
     strip_platform_secrets_from_command(&mut command);
