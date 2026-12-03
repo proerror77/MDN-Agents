@@ -33,6 +33,8 @@ pub(crate) struct HarnessContext {
     pub(crate) context_packet_id: Option<Uuid>,
     pub(crate) rendered_context_packet: Option<Value>,
     pub(crate) provider_tool_names: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) step_output: Option<StepOutputContract>,
     pub(crate) event_count: usize,
     pub(crate) pending_event_seq_start: Option<i64>,
     pub(crate) pending_event_seq_end: Option<i64>,
@@ -677,7 +679,8 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
 
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
-        let tools = provider_tool_schemas(&context.provider_tool_names);
+        let tools =
+            provider_tool_schemas(&context.provider_tool_names, context.step_output.as_ref());
         let system_prompt = if context.system_prompt.trim().is_empty() {
             PROVIDER_HARNESS_RUNTIME_CONTRACT.to_string()
         } else {
@@ -1072,7 +1075,16 @@ pub(crate) fn default_provider_tool_names() -> Vec<String> {
         .collect()
 }
 
-fn provider_tool_schemas(allowed_tool_names: &[String]) -> Value {
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct StepOutputContract {
+    pub(crate) step_id: Uuid,
+    pub(crate) schema: Value,
+}
+
+fn provider_tool_schemas(
+    allowed_tool_names: &[String],
+    step_output: Option<&StepOutputContract>,
+) -> Value {
     let allowed = allowed_tool_names
         .iter()
         .map(String::as_str)
@@ -1087,8 +1099,35 @@ fn provider_tool_schemas(allowed_tool_names: &[String]) -> Value {
                     .and_then(Value::as_str)
                     .is_some_and(|name| allowed.contains(name))
             })
+            .map(|mut tool| {
+                if tool["function"]["name"] == "complete_task" && let Some(contract) = step_output {
+                    let function = &mut tool["function"];
+                    function["description"] = json!("Return output matching step_output.schema to complete this step. When blocked, give a summary and omit output.");
+                    // References in the standalone schema resolve against its own root.
+                    // Keep that schema in the context for tools with local references.
+                    function["parameters"]["properties"]["output"] = if uses_schema_reference(&contract.schema) {
+                        json!({"description": "Business output matching the standalone step_output.schema in context."})
+                    } else {
+                        contract.schema.clone()
+                    };
+                }
+                tool
+            })
             .collect(),
     )
+}
+
+fn uses_schema_reference(node: &Value) -> bool {
+    match node {
+        Value::Object(fields) => {
+            fields.contains_key("$ref")
+                || fields.contains_key("$dynamicRef")
+                || fields.contains_key("$id")
+                || fields.values().any(uses_schema_reference)
+        }
+        Value::Array(items) => items.iter().any(uses_schema_reference),
+        _ => false,
+    }
 }
 
 fn provider_tool_schema_catalog() -> Vec<Value> {
@@ -1433,6 +1472,7 @@ mod tests {
             task_grant_id: None,
             context_packet_id: None,
             rendered_context_packet: None,
+            step_output: None,
             provider_tool_names: Vec::new(),
             event_count: 0,
             pending_event_seq_start: None,
@@ -1532,12 +1572,14 @@ mod tests {
                 .any(|tool| tool == "native.connector.call")
         );
         assert_eq!(
-            provider_tool_schemas(&["native.connector.call".to_string()])[0]["function"]["name"],
+            provider_tool_schemas(&["native.connector.call".to_string()], None)[0]["function"]["name"],
             "native.connector.call"
         );
         assert!(default_tools.iter().any(|tool| tool == "mcp.call"));
-        let mcp_only =
-            provider_tool_schemas(&["mcp.call".to_string(), "custom.unknown".to_string()]);
+        let mcp_only = provider_tool_schemas(
+            &["mcp.call".to_string(), "custom.unknown".to_string()],
+            None,
+        );
         assert_eq!(mcp_only.as_array().map(Vec::len), Some(1));
         assert_eq!(mcp_only[0]["function"]["name"], "mcp.call");
     }

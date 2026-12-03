@@ -291,10 +291,31 @@ impl AppState {
                 ));
             }
         };
+        let output_step_id = tool_call
+            .args
+            .get("workflow_step_run_id")
+            .map(|id| serde_json::from_value::<Uuid>(id.clone()))
+            .transpose()?;
         let updated_at = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                if let Some(id) = output_step_id
+                    && !store.workflow_step_runs.get(&id).is_some_and(|step| {
+                        matches!(step.status.as_str(), "running" | "requires_action")
+                            && step.task_grant_id == tool_call.task_grant_id
+                            && step.session_id.or_else(|| {
+                                store
+                                    .workflow_runs
+                                    .get(&step.workflow_run_id)
+                                    .map(|run| run.primary_session_id)
+                            }) == Some(tool_call.session_id)
+                    })
+                {
+                    return Err(AppError::bad_request(
+                        "typed completion belongs to an inactive step",
+                    ));
+                }
                 let session = store
                     .sessions
                     .get(&tool_call.session_id)
@@ -388,6 +409,21 @@ impl AppState {
                     return Err(AppError::bad_request(
                         "session is terminal and cannot complete again",
                     ));
+                }
+                if let Some(id) = output_step_id {
+                    let active = sqlx::query_scalar::<_, Uuid>(
+                        "SELECT step.id FROM workflow_step_runs step
+                         JOIN workflow_runs run ON run.tenant_id = step.tenant_id AND run.id = step.workflow_run_id
+                         WHERE step.tenant_id = $1 AND step.id = $2 AND step.task_grant_id = $3
+                           AND COALESCE(step.session_id, run.primary_session_id) = $4
+                           AND step.status IN ('running','requires_action') FOR SHARE OF step"
+                    ).bind(tenant_id).bind(id).bind(tool_call.task_grant_id).bind(tool_call.session_id)
+                    .fetch_optional(&mut *tx).await?;
+                    if active.is_none() {
+                        return Err(AppError::bad_request(
+                            "typed completion belongs to an inactive step",
+                        ));
+                    }
                 }
                 let unresolved = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(

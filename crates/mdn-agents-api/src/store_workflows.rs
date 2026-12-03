@@ -1736,23 +1736,82 @@ impl AppState {
         &self,
         step: WorkflowStepRun,
     ) -> Result<WorkflowStepRun, AppError> {
+        self.save_workflow_step_run(step, None).await
+    }
+
+    pub(crate) async fn patch_typed_workflow_step(
+        &self,
+        expected: &WorkflowStepRun,
+        mut step: WorkflowStepRun,
+        owner: Option<&str>,
+    ) -> Result<WorkflowStepRun, AppError> {
+        if expected.id != step.id {
+            return Err(AppError::conflict(
+                "workflow step snapshot does not match the update",
+            ));
+        }
+        if expected.status == "running"
+            && expected.claimed_by_worker.is_some()
+            && (expected.claimed_by_worker.as_deref() != owner
+                || expected.claim_owner_version != crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+        {
+            return Err(AppError::forbidden(
+                "workflow step update requires the current claim owner",
+            ));
+        }
+        // PostgreSQL stores microseconds. Consecutive patches must have distinct versions.
+        step.updated_at = step
+            .updated_at
+            .max(expected.updated_at + chrono::Duration::microseconds(1));
+        self.save_workflow_step_run(step, Some(expected)).await
+    }
+
+    async fn save_workflow_step_run(
+        &self,
+        step: WorkflowStepRun,
+        expected: Option<&WorkflowStepRun>,
+    ) -> Result<WorkflowStepRun, AppError> {
+        let missing_or_changed = || {
+            if expected.is_some() {
+                AppError::conflict("workflow step changed since it was read")
+            } else {
+                AppError::not_found("workflow step run not found")
+            }
+        };
         let updated = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                if !store.workflow_step_runs.contains_key(&step.id) {
-                    return Err(AppError::not_found("workflow step run not found"));
+                let current = store
+                    .workflow_step_runs
+                    .get(&step.id)
+                    .ok_or_else(missing_or_changed)?;
+                if expected.is_some_and(|old| {
+                    old.updated_at != current.updated_at
+                        || old.status != current.status
+                        || old.claimed_by_worker != current.claimed_by_worker
+                        || old.claim_owner_version != current.claim_owner_version
+                        || old.lease_expires_at != current.lease_expires_at
+                        || old.output_payload != current.output_payload
+                }) {
+                    return Err(missing_or_changed());
                 }
                 store.workflow_step_runs.insert(step.id, step.clone());
                 Ok(step)
             }
             StoreBackend::Postgres(pool) => {
+                let condition = if expected.is_some() {
+                    "AND status = $20 AND updated_at = $21 AND claimed_by_worker IS NOT DISTINCT FROM $22
+                     AND claim_owner_version = $23 AND lease_expires_at IS NOT DISTINCT FROM $24 AND output_payload = $25"
+                } else {
+                    ""
+                };
                 let sql = format!(
                     "UPDATE workflow_step_runs
                      SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $16, runtime_event_cursor = $17, resume_after_event_seq = $18, active_attempt_id = $19
-                     WHERE tenant_id = $1 AND id = $2
+                     WHERE tenant_id = $1 AND id = $2 {condition}
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
                 );
-                let row = sqlx::query(&sql)
+                let mut query = sqlx::query(&sql)
                     .bind(self.current_tenant_id())
                     .bind(step.id)
                     .bind(&step.status)
@@ -1771,10 +1830,20 @@ impl AppState {
                     .bind(&step.external_run_ref)
                     .bind(&step.runtime_event_cursor)
                     .bind(step.resume_after_event_seq)
-                    .bind(step.active_attempt_id)
+                    .bind(step.active_attempt_id);
+                if let Some(old) = expected {
+                    query = query
+                        .bind(&old.status)
+                        .bind(old.updated_at)
+                        .bind(&old.claimed_by_worker)
+                        .bind(old.claim_owner_version)
+                        .bind(old.lease_expires_at)
+                        .bind(&old.output_payload);
+                }
+                let row = query
                     .fetch_optional(pool)
                     .await?
-                    .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                    .ok_or_else(missing_or_changed)?;
                 workflow_step_run_from_row(row)
             }
         }?;

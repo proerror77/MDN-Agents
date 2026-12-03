@@ -1816,6 +1816,181 @@ async fn shared_workflow_completion_fixture(
 }
 
 #[tokio::test]
+async fn managed_step_branches_on_validated_provider_output() {
+    let _env = env_lock().lock().unwrap();
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_TYPED_STEP_KEY", "local-test-only");
+    for (output, branch_status) in [
+        (Some(json!({"ready":true})), Some("queued")),
+        (Some(json!({"ready":false})), Some("skipped")),
+        (None, None),
+        (Some(json!({})), None),
+        (Some(json!({"ready":"true"})), None),
+    ] {
+        assert_managed_step_output(output, branch_status).await;
+    }
+}
+
+async fn assert_managed_step_output(output: Option<Value>, branch_status: Option<&str>) {
+    let (state, seed) = harness_test_session().await;
+    let (template, _, _) = shared_workflow_completion_fixture(&state, &seed).await;
+    let mut definition = state
+        .get_workflow_definition(template.workflow_definition_id)
+        .await
+        .unwrap();
+    let schema =
+        json!({"type":"object", "required":["ready"], "properties":{"ready":{"type":"boolean"}}});
+    definition.step_graph = json!({"steps":[
+        {"key":"review", "type":"agent", "start":true, "output_schema":schema},
+        {"key":"draft", "type":"agent", "depends_on":["review"],
+         "condition":{"source_step":"review","path":"ready","equals":true}}
+    ]});
+    let definition = state.update_workflow_definition(definition).await.unwrap();
+
+    let mut arguments = json!({"status":"completed","summary":"Review finished"});
+    if let Some(value) = &output {
+        arguments["output"] = value.clone();
+    }
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let respond = move |Json(body): Json<Value>| {
+        let sender = request_tx.clone();
+        let completion = json!({
+            "id": "finish-review",
+            "type": "function",
+            "function": {"name":"complete_task", "arguments":arguments.to_string()}
+        });
+        async move {
+            sender.send(body).unwrap();
+            Json(json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}]}))
+        }
+    };
+    let provider = Router::new().route("/v1/chat/completions", axum::routing::post(respond));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    state
+        .create_provider(CreateProviderRecord {
+            name: "openai-compatible".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{address}")),
+            default_model: None,
+            config: json!({"api_key_env":"MDN_AGENTS_TEST_TYPED_STEP_KEY"}),
+        })
+        .await
+        .unwrap();
+
+    let app = build_router(state.clone());
+    let headers = [("x-mdn-agents-roles", "operator")];
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id":definition.id}),
+            &headers,
+        ),
+    )
+    .await;
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    assert_eq!(steps.len(), 1);
+    let first = &steps[0];
+    assert_eq!(first.input_payload["graph_step"]["output_schema"], schema);
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{}/run", first.id),
+            json!({"agent_id":first.agent_id,"lease_seconds":300}),
+            &headers,
+        ),
+    )
+    .await;
+    server.abort();
+    let request = requests.try_recv().unwrap_or_else(|_| {
+        panic!("the managed worker did not call the provider: HTTP {status} {body}")
+    });
+    let tool = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "complete_task")
+        .unwrap();
+    assert!(
+        tool["function"]["parameters"]["properties"]
+            .get("output")
+            .is_some()
+    );
+
+    let step = state.get_workflow_step_run(first.id).await.unwrap();
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    let branch = steps.iter().find(|step| step.step_key == "draft");
+    let run = state.get_workflow_run(run.id).await.unwrap();
+    let calls = state
+        .list_tool_calls(Some(run.primary_session_id))
+        .await
+        .unwrap();
+    let witness = calls.iter().find(|c| {
+        c.tool_name == "complete_task"
+            && c.status == "completed"
+            && c.result
+                .as_ref()
+                .is_some_and(|r| r["status"] == "completed")
+    });
+    if let Some(branch_status) = branch_status {
+        assert!(status.is_success(), "worker response: {body}");
+        let output = output.unwrap();
+        assert_eq!(step.status, "completed");
+        assert_eq!(step.output_payload["result"], output);
+        assert_eq!(
+            step.output_payload["worker_execution"]["status"],
+            "completed"
+        );
+        assert_eq!(
+            branch.expect("materialized draft branch").status,
+            branch_status
+        );
+        assert_eq!(run.status == "completed", branch_status == "skipped");
+        let step_url = format!("/api/workflow-step-runs/{}", step.id);
+        let patch = |payload| json_request_with_headers("PATCH", &step_url, payload, &headers);
+        let (patch_status, _) = request_value(
+            app.clone(),
+            patch(json!({"output_payload":{"result": output}})),
+        )
+        .await;
+        assert!(patch_status.is_success());
+        let (invalid, _) = request_value(
+            app,
+            patch(json!({"output_payload":{"result": output,
+            "worker_execution":{"session_loop_job_id":Uuid::new_v4()}}})),
+        )
+        .await;
+        assert!(invalid.is_client_error());
+        let reloaded = state.get_workflow_step_run(step.id).await.unwrap();
+        assert_eq!(
+            reloaded.output_payload["worker_execution"],
+            step.output_payload["worker_execution"]
+        );
+
+        assert_eq!(
+            witness
+                .expect("durable business completion")
+                .result
+                .as_ref()
+                .unwrap()["output"],
+            output
+        );
+    } else {
+        assert_ne!(step.status, "completed", "invalid output {output:?}");
+        assert!(step.output_payload.get("result").is_none());
+        assert_ne!(run.status, "completed");
+        assert!(witness.is_none());
+        if let Some(branch) = branch {
+            assert_eq!(branch.status, "skipped");
+            assert_eq!(branch.output_payload["skip_reason"], "dependency_failed");
+        }
+    }
+}
+
+#[tokio::test]
 async fn workflow_step_completion_keeps_shared_session_open_until_last_step() {
     let (state, session) = harness_test_session().await;
     let (run, grant, mut step) = shared_workflow_completion_fixture(&state, &session).await;
@@ -2020,6 +2195,224 @@ async fn workflow_completion_retries_cleanup_for_terminal_sessions() {
     );
 }
 
+async fn expire_workflow_completion_claims(state: &AppState, job_id: Uuid, step_id: Uuid) {
+    let expired = Utc::now() - chrono::Duration::seconds(1);
+    match &state.store {
+        StoreBackend::Memory(inner) => {
+            let mut store = inner.write().await;
+            store
+                .session_loop_jobs
+                .get_mut(&job_id)
+                .unwrap()
+                .lease_expires_at = Some(expired);
+            store
+                .workflow_step_runs
+                .get_mut(&step_id)
+                .unwrap()
+                .lease_expires_at = Some(expired);
+        }
+        StoreBackend::Postgres(pool) => {
+            sqlx::query("UPDATE session_loop_jobs SET lease_expires_at = $2 WHERE id = $1")
+                .bind(job_id)
+                .bind(expired)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE workflow_step_runs SET lease_expires_at = $2 WHERE id = $1")
+                .bind(step_id)
+                .bind(expired)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_typed_completion_recovers_through_the_replacement_worker() {
+    let _env = env_lock().lock().unwrap();
+    let _token = EnvVarGuard::set("MDN_AGENTS_WORKER_TOKEN", "typed-recovery-local");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        "Bearer typed-recovery-local".parse().unwrap(),
+    );
+    headers.insert(
+        "x-mdn-agents-worker-id",
+        "replacement-worker".parse().unwrap(),
+    );
+    for child in [false, true] {
+        for saved in [false, true] {
+            assert_terminal_typed_recovery(&headers, child, saved, false).await;
+        }
+    }
+    assert_terminal_typed_recovery(&headers, false, false, true).await;
+}
+
+async fn assert_terminal_typed_recovery(
+    headers: &HeaderMap,
+    child: bool,
+    saved: bool,
+    interrupted: bool,
+) {
+    let (state, primary) = harness_test_session().await;
+    let (run, root, mut parent_step) = shared_workflow_completion_fixture(&state, &primary).await;
+    let schema = json!({"type":"boolean"});
+    let mut definition = state
+        .get_workflow_definition(run.workflow_definition_id)
+        .await
+        .unwrap();
+    let (session, grant, mut step) = if child {
+        let child_session = state
+            .create_session(CreateSession {
+                agent_id: primary.agent_id,
+                environment_id: None,
+                title: "Isolated review session".into(),
+                message: None,
+            })
+            .await
+            .unwrap();
+        let mut child_step = parent_step.clone();
+        child_step.id = Uuid::new_v4();
+        child_step.step_key = "isolated-review".into();
+        child_step.session_id = Some(child_session.id);
+        child_step.task_grant_id = None;
+        let graph_step = json!({"key":child_step.step_key, "type":"agent",
+            "depends_on":[parent_step.step_key], "output_schema":schema});
+        definition.step_graph =
+            json!({"steps":[{"key":parent_step.step_key,"type":"agent","start":true}, graph_step]});
+        child_step.input_payload["graph_step"] = graph_step;
+        parent_step.status = "completed".into();
+        state
+            .update_claimed_workflow_step_run(parent_step, "workflow-worker")
+            .await
+            .unwrap();
+        let mut child_grant = root.clone();
+        child_grant.id = Uuid::new_v4();
+        child_grant.parent_grant_id = Some(root.id);
+        child_grant.workflow_step_run_id = Some(child_step.id);
+        child_grant.session_id = Some(child_session.id);
+        child_grant.grantee_session_id = Some(child_session.id);
+        let (step, grant) = state
+            .create_workflow_step_run_with_task_grant(child_step, child_grant)
+            .await
+            .unwrap();
+        (child_session, grant, step)
+    } else {
+        let graph_step = json!({"key":parent_step.step_key, "start":true, "type":"agent", "output_schema":schema});
+        definition.step_graph = json!({"steps":[graph_step]});
+        parent_step.input_payload["graph_step"] = graph_step;
+        let step = state.update_workflow_step_run(parent_step).await.unwrap();
+        (primary, root, step)
+    };
+    state.update_workflow_definition(definition).await.unwrap();
+    let event = state
+        .append_event(
+            "user",
+            None,
+            session.id,
+            "user.message",
+            json!({"message":"Check review"}),
+        )
+        .await
+        .unwrap();
+    let job = state
+        .enqueue_session_loop_job(session.id, Some(event.id), "workflow.step.run")
+        .await
+        .unwrap();
+    let job = state
+        .start_session_loop_job(job.id, "workflow-worker")
+        .await
+        .unwrap();
+    let contract = crate::provider::StepOutputContract {
+        step_id: step.id,
+        schema,
+    };
+    let session = apply_provider_completion_with_step(
+        &state,
+        session.id,
+        Some(grant.id),
+        "completed",
+        "Ready",
+        Some((&contract, job.id, Some(&json!(true)))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.status, SessionStatus::Terminated);
+    let mut different_job = job.clone();
+    different_job.id = Uuid::new_v4();
+    assert!(
+        successful_provider_completion_for_job(&state, &different_job)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Interrupt between the committed provider witness, step storage, and graph advancement.
+    if saved {
+        step.status = "completed".into();
+        step.output_payload =
+            json!({"result":true,"worker_execution":{"session_loop_job_id":job.id}});
+        state
+            .update_claimed_workflow_step_run(step.clone(), "workflow-worker")
+            .await
+            .unwrap();
+    }
+    if interrupted {
+        append_incoming_session_event(
+            &state,
+            session.id,
+            serde_json::from_value(
+                json!({"type":"user.interrupt","payload":{"reason":"Cancel review"}}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    expire_workflow_completion_claims(&state, job.id, step.id).await;
+    let visible = crate::handlers::execution_jobs::worker_list_session_loop_jobs(&state, headers)
+        .await
+        .unwrap();
+    assert!(visible.iter().any(|candidate| candidate.id == job.id));
+    let handled =
+        crate::handlers::execution_jobs::worker_run_session_loop_job(&state, job.id, headers)
+            .await
+            .unwrap();
+    let stored = state.get_workflow_step_run(step.id).await.unwrap();
+    let run = state.get_workflow_run(run.id).await.unwrap();
+    assert_eq!(
+        state.get_session(session.id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    if interrupted {
+        assert_eq!(handled.status, SessionLoopJobStatus::Failed);
+        assert_ne!(stored.status, "completed");
+        assert_ne!(run.status, "completed");
+    } else {
+        assert_eq!(handled.status, SessionLoopJobStatus::Completed);
+        assert_eq!(stored.status, "completed");
+        assert_eq!(stored.output_payload["result"], true);
+        assert_eq!(
+            stored.output_payload["worker_execution"]["session_loop_job_id"],
+            json!(job.id)
+        );
+        assert_eq!(run.status, "completed");
+    }
+    assert_eq!(
+        state.list_tool_calls(Some(session.id)).await.unwrap().len(),
+        1
+    );
+    assert!(
+        state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.event_type != "llm.request")
+    );
+}
+
 async fn assert_workflow_completion_recovers_before_queue_ack(
     state: &AppState,
     session: &Session,
@@ -2061,36 +2454,7 @@ async fn assert_workflow_completion_recovers_before_queue_ack(
             .await
             .unwrap();
     }
-    let expired = Utc::now() - chrono::Duration::seconds(1);
-    match &state.store {
-        StoreBackend::Memory(inner) => {
-            let mut store = inner.write().await;
-            store
-                .session_loop_jobs
-                .get_mut(&job.id)
-                .unwrap()
-                .lease_expires_at = Some(expired);
-            store
-                .workflow_step_runs
-                .get_mut(&step.id)
-                .unwrap()
-                .lease_expires_at = Some(expired);
-        }
-        StoreBackend::Postgres(pool) => {
-            sqlx::query("UPDATE session_loop_jobs SET lease_expires_at = $2 WHERE id = $1")
-                .bind(job.id)
-                .bind(expired)
-                .execute(pool)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE workflow_step_runs SET lease_expires_at = $2 WHERE id = $1")
-                .bind(step.id)
-                .bind(expired)
-                .execute(pool)
-                .await
-                .unwrap();
-        }
-    }
+    expire_workflow_completion_claims(state, job.id, step.id).await;
     let claimed = state
         .start_session_loop_job(job.id, "replacement-worker")
         .await

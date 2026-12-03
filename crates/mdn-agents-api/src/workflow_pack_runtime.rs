@@ -323,7 +323,7 @@ pub(crate) async fn workflow_pack_materialized_bindings_with_runtime_targets(
     let mut bindings = workflow_pack_materialized_bindings(installation, profile_assets, "staged")?;
     let agent_targets = workflow_pack_materialize_agents(state, installation).await?;
     let workflow_definitions =
-        workflow_pack_materialize_workflow_definitions(installation, &agent_targets)?;
+        workflow_pack_materialize_workflow_definitions(installation, &agent_targets, &bindings)?;
     for binding in &mut bindings {
         match binding.binding_type.as_str() {
             "agent" => {
@@ -696,6 +696,7 @@ pub(crate) fn workflow_pack_risk_level_slug(risk_level: &workflow_pack::RiskLeve
 pub(crate) fn workflow_pack_materialize_workflow_definitions(
     installation: &WorkflowPackInstallation,
     agent_targets: &BTreeMap<String, WorkflowPackAgentRuntimeTarget>,
+    bindings: &[WorkflowPackBinding],
 ) -> Result<BTreeMap<String, WorkflowDefinition>, AppError> {
     let (manifest, package_dir) = workflow_pack_manifest_and_dir_from_installation(installation)?;
     let mut definitions = BTreeMap::new();
@@ -719,15 +720,30 @@ pub(crate) fn workflow_pack_materialize_workflow_definitions(
             workflow_pack_workflow_runtime_capability_contract(&workflow_file)?;
         let event_ingestion_policy = workflow_pack_workflow_event_ingestion_policy(&workflow_file)?;
         let semantic_scopes = workflow_pack_workflow_semantic_scopes(&manifest, &workflow_file)?;
-        validate_workflow_execution_binding(
-            &execution_strategy,
-            runtime_adapter.as_deref(),
-            &runtime_capability_contract,
-        )?;
         let mut step_graph = workflow_definition_step_graph_for_execution(
             &execution_strategy,
             &workflow_pack_workflow_step_graph(&manifest, workflow, &workflow_file)?,
         );
+        validate_workflow_execution_binding(
+            &execution_strategy,
+            runtime_adapter.as_deref(),
+            &runtime_capability_contract,
+            &step_graph,
+        )?;
+        if let Some(steps) = step_graph.get_mut("steps").and_then(Value::as_array_mut) {
+            for step in steps {
+                if let Some(name) = step.get("output_schema").and_then(Value::as_str) {
+                    let schema = crate::workflow_output::load_pack_output_schema(
+                        &package_dir,
+                        bindings,
+                        name,
+                    )?;
+                    step["output_schema"] = schema;
+                } else if let Some(schema) = step.get("output_schema") {
+                    crate::workflow_output::validate_schema(schema)?;
+                }
+            }
+        }
         workflow_pack_bind_step_agents(&mut step_graph, workflow, agent_targets)?;
         workflow_graph_start_steps(&step_graph)?;
         let default_agent_id = agent_targets
@@ -1074,10 +1090,20 @@ fn workflow_pack_apply_manifest_governance_to_step_graph(
             AppError::bad_request("workflow pack step_graph steps must be JSON objects")
         })?;
         explicit_step.insert("workflow_agent_ref".to_string(), json!(expected_agent_ref));
+        if let Some(declared) = generated_step.get("output_schema") {
+            if explicit_step
+                .get("output_schema")
+                .is_some_and(|explicit| explicit != declared)
+            {
+                return Err(AppError::bad_request(
+                    "pack step_graph output_schema conflicts with its workflow step",
+                ));
+            }
+            explicit_step.insert("output_schema".to_string(), declared.clone());
+        }
         for key in [
             "type",
             "task",
-            "output_schema",
             "required_profiles",
             "required_schemas",
             "skills",

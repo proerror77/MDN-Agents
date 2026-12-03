@@ -89,10 +89,7 @@ fn postgres_workflow_step(
     }
 }
 
-#[tokio::test]
-#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
-async fn postgres_terminal_workflow_run_rejects_new_step_reservations() {
-    let state = postgres_workflow_store_state().await;
+async fn queued_workflow_store_run(state: &AppState) -> WorkflowRun {
     state.seed_demo_agent().await.expect("seed demo agent");
     let agent = state
         .list_agents()
@@ -140,7 +137,7 @@ async fn postgres_terminal_workflow_run_rejects_new_step_reservations() {
         })
         .await
         .expect("create postgres workflow session");
-    let run = state
+    state
         .create_workflow_run(postgres_workflow_run(
             definition.id,
             session.id,
@@ -148,7 +145,82 @@ async fn postgres_terminal_workflow_run_rejects_new_step_reservations() {
             now,
         ))
         .await
-        .expect("create postgres workflow run");
+        .expect("create postgres workflow run")
+}
+
+async fn assert_typed_step_patch_rejects_stale_snapshot(state: &AppState) {
+    let run = queued_workflow_store_run(state).await;
+    let mut step = postgres_workflow_step(run.id, "decision", Utc::now());
+    step.input_payload = json!({"graph_step":{"output_schema":{"type":"boolean"}}});
+    let original = state.create_workflow_step_run(step).await.unwrap();
+    let snapshot = state.get_workflow_step_run(original.id).await.unwrap();
+    let mut first = snapshot.clone();
+    first.status = "completed".into();
+    first.output_payload = json!({"result": true});
+    let mut stale = first.clone();
+    stale.output_payload = json!({"result": false});
+    let stored = state
+        .patch_typed_workflow_step(&snapshot, first, None)
+        .await
+        .unwrap();
+    let rejected = state
+        .patch_typed_workflow_step(&snapshot, stale, None)
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.status, StatusCode::CONFLICT);
+    assert_eq!(
+        state
+            .get_workflow_step_run(stored.id)
+            .await
+            .unwrap()
+            .output_payload,
+        json!({"result":true})
+    );
+
+    let mut claimed = postgres_workflow_step(run.id, "owned", Utc::now());
+    claimed.input_payload = snapshot.input_payload.clone();
+    claimed.status = "running".into();
+    claimed.claimed_by_worker = Some("worker-1".into());
+    claimed.claim_owner_version = WORKFLOW_STEP_CLAIM_OWNER_VERSION;
+    let owned = state.create_workflow_step_run(claimed).await.unwrap();
+    let owned = state.get_workflow_step_run(owned.id).await.unwrap();
+    let denied = state
+        .patch_typed_workflow_step(&owned, owned.clone(), Some("worker-2"))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    let mut renewed = owned.clone();
+    renewed.lease_expires_at = Some(Utc::now() + chrono::Duration::minutes(5));
+    state
+        .update_claimed_workflow_step_run(renewed, "worker-1")
+        .await
+        .unwrap();
+    let changed = state
+        .patch_typed_workflow_step(&owned, owned.clone(), Some("worker-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(changed.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn memory_typed_step_patch_rejects_stale_snapshot() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    assert_typed_step_patch_rejects_stale_snapshot(&state).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_typed_step_patch_rejects_stale_snapshot() {
+    let state = postgres_workflow_store_state().await;
+    assert_typed_step_patch_rejects_stale_snapshot(&state).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_terminal_workflow_run_rejects_new_step_reservations() {
+    let state = postgres_workflow_store_state().await;
+    let run = queued_workflow_store_run(&state).await;
+    let now = Utc::now();
     state
         .create_workflow_step_run_if_key_absent(postgres_workflow_step(run.id, "initial-step", now))
         .await

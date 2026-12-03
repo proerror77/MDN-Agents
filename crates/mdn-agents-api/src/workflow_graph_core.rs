@@ -128,6 +128,7 @@ pub(crate) fn validate_workflow_execution_binding(
     execution_strategy: &str,
     runtime_adapter: Option<&str>,
     runtime_capability_contract: &Value,
+    step_graph: &Value,
 ) -> Result<(), AppError> {
     let contract = RuntimeCapabilityContract::from_value(runtime_capability_contract)?;
     if execution_strategy == "delegated_runtime" && runtime_adapter.is_none() {
@@ -138,6 +139,32 @@ pub(crate) fn validate_workflow_execution_binding(
     if let Some(adapter) = runtime_adapter {
         let descriptor = RuntimeAdapterRegistry::workflow_adapter_descriptor(adapter)?;
         contract.validate_against(descriptor.name, &descriptor.capabilities)?;
+    }
+    if let Some(steps) = step_graph.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            validate_step_output_executor(
+                step,
+                execution_strategy,
+                &workflow_graph_step_type(step),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_step_output_executor(
+    step: &Value,
+    execution_strategy: &str,
+    step_type: &str,
+) -> Result<(), AppError> {
+    if step.get("output_schema").is_some()
+        && (execution_strategy == "delegated_runtime"
+            || step_type == "delegated_runtime"
+            || workflow_graph_step_is_adapter_owned_compensation(step))
+    {
+        return Err(AppError::bad_request(
+            "step output_schema requires a managed Agent executor; delegated runtime and compensation adapters do not deliver typed results",
+        ));
     }
     Ok(())
 }
@@ -863,6 +890,7 @@ pub(crate) async fn create_workflow_run_from_definition(
         &execution_strategy,
         runtime_adapter.as_deref(),
         &definition.runtime_capability_contract,
+        &definition.step_graph,
     )?;
     let session_input = CreateSession {
         agent_id: definition.default_agent_id,
@@ -980,8 +1008,30 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
     input_context: Value,
     output_payload: Value,
 ) -> Result<WorkflowStepRun, AppError> {
-    let step_key = workflow_graph_step_key(graph_step)?;
     let step_type = workflow_graph_step_type(graph_step);
+    validate_step_output_executor(graph_step, &run.execution_strategy, &step_type)?;
+    let mut pinned_step;
+    let graph_step = if graph_step
+        .get("output_schema")
+        .is_some_and(Value::is_string)
+    {
+        pinned_step = graph_step.clone();
+        crate::workflow_output::pin_graph_step_schema(
+            state,
+            run.pack_installation_id,
+            &mut pinned_step,
+        )
+        .await?;
+        &pinned_step
+    } else {
+        graph_step
+    };
+    if status == "completed"
+        && let Some(schema) = graph_step.get("output_schema")
+    {
+        crate::workflow_output::validate_step_output(schema, output_payload.get("result"))?;
+    }
+    let step_key = workflow_graph_step_key(graph_step)?;
     let agent_id = workflow_graph_step_agent_id(definition, graph_step)?;
     let graph_agent_version_id = workflow_graph_step_agent_version_id(graph_step)?;
     let environment_id =
@@ -1279,7 +1329,6 @@ pub(crate) fn workflow_graph_step_input_payload(
 ) -> Value {
     let mut payload = serde_json::Map::new();
     payload.insert("source".to_string(), json!("step_graph"));
-    payload.insert("graph_step".to_string(), graph_step.clone());
     payload.insert("workflow_input".to_string(), run.input_payload.clone());
     payload.insert(
         "runtime_delegation".to_string(),
@@ -1298,6 +1347,7 @@ pub(crate) fn workflow_graph_step_input_payload(
             payload.insert(key, value);
         }
     }
+    payload.insert("graph_step".to_string(), graph_step.clone());
     Value::Object(payload)
 }
 
@@ -1348,6 +1398,9 @@ pub(crate) fn validate_workflow_graph_definition(step_graph: &Value) -> Result<(
             ));
         }
         let key = workflow_graph_step_key(step)?;
+        if let Some(schema) = step.get("output_schema") {
+            crate::workflow_output::validate_schema(schema)?;
+        }
         if !keys.insert(key.clone()) {
             return Err(AppError::bad_request(format!(
                 "workflow graph step key {key} is duplicated"
@@ -1770,7 +1823,39 @@ pub(crate) fn workflow_graph_condition_evaluation(
     let source_step = workflow_graph_latest_step(existing_steps, source_step_key).cloned();
     let actual = source_step
         .as_ref()
-        .and_then(|step| workflow_graph_json_path(&step.output_payload, &path).cloned())
+        .and_then(|step| {
+            let typed = step
+                .input_payload
+                .pointer("/graph_step/output_schema")
+                .is_some();
+            if !typed {
+                return workflow_graph_json_path(&step.output_payload, &path);
+            }
+            // Older operator-completed steps kept the business object's fields at the root.
+            let result = step.output_payload.get("result");
+            let business = result.unwrap_or(&step.output_payload);
+            let path = path.strip_prefix("$.").unwrap_or(&path);
+            if result.is_none()
+                && (path == "$" || path.split('.').next() == Some("worker_execution"))
+            {
+                return None;
+            }
+            if path == "$" {
+                Some(business)
+            } else {
+                path.split('.')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .try_fold(business, |value, part| {
+                        if value.is_array() {
+                            value.get(part.parse::<usize>().ok()?)
+                        } else {
+                            value.get(part)
+                        }
+                    })
+            }
+        })
+        .cloned()
         .unwrap_or(Value::Null);
     let (expected, matched) = workflow_graph_leaf_condition_result(condition, &actual)?;
     Ok(WorkflowGraphConditionEvaluation {
