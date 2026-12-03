@@ -1,5 +1,7 @@
 # Three-Repository Integration Architecture: MDN Agents × MDN Foundry × Operation Forge Ontology
 
+For platform-wide ownership and installation evidence, see [Foundry platform acceptance](foundry-platform-acceptance.md).
+
 This document defines the code-verified architectural boundary and integration contract across three independent repositories that compose one enterprise Agent + Ontology stack:
 
 | Repository | Role | Source of Truth |
