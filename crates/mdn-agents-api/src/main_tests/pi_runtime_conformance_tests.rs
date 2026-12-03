@@ -16,7 +16,11 @@ fn write_conformance_harness_script(adapter_name: &str) -> ConformanceHarnessFil
     fs::create_dir_all(&dir).expect("create conformance harness dir");
     let resume_capture_path = dir.join("resume_capture.json");
     let rpc_trace_path = dir.join("pi_rpc_trace.json");
-    let command_path = dir.join(format!("mock-{adapter_name}-conformance.py"));
+    let command_path = if adapter_name == "claude_code" {
+        dir.join("claude")
+    } else {
+        dir.join(format!("mock-{adapter_name}-conformance.py"))
+    };
 
     let script = format!(
         r#"#!/usr/bin/env python3
@@ -40,7 +44,15 @@ for forbidden in ("MDN_AGENTS_WORKER_TOKEN", "MDN_AGENTS_DEV_ADMIN_TOKEN", "DATA
 MCP_URL = os.environ["MDN_AGENTS_BRIDGE_MCP_URL"]
 SUBGRANT_URL = os.environ["MDN_AGENTS_BRIDGE_SUBGRANT_URL"]
 TOKEN = os.environ["MDN_AGENTS_BRIDGE_TOKEN"]
-IS_RESUME = bool(os.environ.get("MDN_AGENTS_RESUME_DELTA_EVENTS"))
+def read_delta():
+    path = os.environ.get("MDN_AGENTS_RESUME_DELTA_EVENTS_FILE")
+    if path:
+        assert "MDN_AGENTS_RESUME_DELTA_EVENTS" not in os.environ
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    return json.loads(os.environ.get("MDN_AGENTS_RESUME_DELTA_EVENTS", "[]"))
+
+IS_RESUME = bool(os.environ.get("MDN_AGENTS_RESUME_EXTERNAL_REF"))
 
 def post_json(url, payload, token):
     req = urllib.request.Request(
@@ -199,7 +211,8 @@ def run_turn_2_resumed_actions(prompt_text):
             {{
                 "external_ref": os.environ.get("MDN_AGENTS_RESUME_EXTERNAL_REF"),
                 "cursor": os.environ.get("MDN_AGENTS_RESUME_CURSOR"),
-                "delta": json.loads(os.environ.get("MDN_AGENTS_RESUME_DELTA_EVENTS", "[]")),
+                "delta": read_delta(),
+                "delta_file": bool(os.environ.get("MDN_AGENTS_RESUME_DELTA_EVENTS_FILE")),
                 "prompt": prompt_text,
             }},
             fh,
@@ -322,14 +335,22 @@ if ADAPTER == "pi":
     with open(RPC_TRACE, "w", encoding="utf-8") as fh:
         json.dump(existing, fh)
 else:
-    # Existing claude_code stream-json harness
+    # Match the stock Claude CLI's print, positional/stdin, and same-session resume contract.
+    args = sys.argv[1:]
+    assert "--print" in args, args
+    args.remove("--print")
+    if IS_RESUME:
+        assert args[:2] == ["--resume", os.environ["MDN_AGENTS_RESUME_EXTERNAL_REF"]], args
+        args = args[2:]
+        assert not args and "MDN_AGENTS_AGENT_TASK" not in os.environ, "large prompt must use stdin"
+    assert len(args) <= 1, args
+    prompt_text = args[0] if args else sys.stdin.buffer.read().decode("utf-8")
     if not IS_RESUME:
-        assert all(f"initial-quote-data-{{i:02d}}" in os.environ.get("MDN_AGENTS_AGENT_TASK", "") for i in range(13)), "CLI initial turn omitted an accepted interaction"
+        assert all(f"initial-quote-data-{{i:02d}}" in prompt_text for i in range(13)), "CLI initial turn omitted an accepted interaction"
         emit({{"type": "system", "subtype": "init", "session_id": "claude-conformance-sess-1"}})
         run_turn_1_governed_actions()
         emit({{"type": "assistant", "message": "Claude suspended awaiting approval."}})
     else:
-        prompt_text = os.environ.get("MDN_AGENTS_AGENT_TASK", "")
         run_turn_2_resumed_actions(prompt_text)
         emit({{
             "type": "result",
@@ -636,13 +657,9 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
     let mut suspended = state.get_workflow_step_run(step_uuid).await.unwrap();
     suspended.resume_after_event_seq = Some(resume_after_seq);
     state.update_workflow_step_run(suspended).await.unwrap();
-    let accepted = submit_delegated_review_note(
-        app_after_restart.clone(),
-        session_id,
-        26,
-        "adjusted-quote-data",
-    )
-    .await;
+    let adjusted = format!("adjusted-quote-data{}-終點", "x".repeat(48 * 1024));
+    let accepted =
+        submit_delegated_review_note(app_after_restart.clone(), session_id, 26, &adjusted).await;
     assert!(accepted["seq"].as_i64().unwrap() > resume_after_seq);
     assert_eq!(
         state.get_workflow_step_run(step_uuid).await.unwrap().status,
@@ -764,19 +781,15 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
     );
     assert_eq!(interactions[0]["kind"], "business_event");
     assert_eq!(interactions[0]["event_seq"], accepted["seq"]);
-    assert_eq!(interactions[0]["payload"]["input"], "adjusted-quote-data");
+    assert_eq!(interactions[0]["payload"]["input"], adjusted);
+    assert_eq!(captured["delta_file"], true);
     assert!(
         captured["prompt"]
             .as_str()
             .unwrap()
             .contains("initial-quote-data-12")
     );
-    assert!(
-        captured["prompt"]
-            .as_str()
-            .unwrap()
-            .contains("adjusted-quote-data")
-    );
+    assert!(captured["prompt"].as_str().unwrap().contains(&adjusted));
 
     for revision in 13..26 {
         assert!(

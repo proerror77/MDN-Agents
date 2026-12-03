@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     AppError, AppState,
     execution::{
-        AgentCliProfileConfigSource, ProcessGroupGuard, RuntimeAdapterEvent,
+        AgentCliProfileConfig, AgentCliProfileConfigSource, ProcessGroupGuard, RuntimeAdapterEvent,
         RuntimeAdapterTurnRecording, agent_cli_cancel_grace_period,
         agent_cli_profile_config_for_session, execution_output_limit_bytes,
         normalize_agent_cli_profile, record_runtime_adapter_turn_metadata,
@@ -282,6 +282,22 @@ async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+pub(crate) fn pi_rpc_profile_args(
+    config: &AgentCliProfileConfig,
+    profile: &str,
+    extra_args: &[String],
+) -> Result<Vec<String>, AppError> {
+    if config.remote_computer_required {
+        return Err(AppError::bad_request(format!(
+            "agent runtime profile requires Remote Computer execution: {profile}"
+        )));
+    }
+    let mut args = config.args.clone();
+    args.extend_from_slice(extra_args);
+    validate_pi_governed_args(&args)?;
+    Ok(args)
+}
+
 async fn run_pi_rpc_turn(
     state: &AppState,
     ctx: &AdapterExecutionContext,
@@ -292,19 +308,12 @@ async fn run_pi_rpc_turn(
     let profile = normalize_agent_cli_profile(&req.profile)?;
     let config = agent_cli_profile_config_for_session(state, ctx.session_id, &profile).await?;
     let runtime_type = config.runtime_type.clone();
-    if config.remote_computer_required {
-        return Err(AppError::bad_request(format!(
-            "agent runtime profile requires Remote Computer execution: {profile}"
-        )));
-    }
+    let effective_args = pi_rpc_profile_args(&config, &profile, &req.extra_args)?;
     if ctx.bridge.is_none() {
         return Err(AppError::bad_request(
             "pi runtime adapter requires Forge Governance Bridge credentials before launch",
         ));
     }
-    let mut effective_args = config.args.clone();
-    effective_args.extend(req.extra_args.iter().cloned());
-    validate_pi_governed_args(&effective_args)?;
 
     let task_grant = state.get_task_grant(ctx.task_grant_id).await?;
     let scoped_tools =

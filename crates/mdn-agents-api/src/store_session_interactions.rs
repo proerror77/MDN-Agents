@@ -202,7 +202,7 @@ impl AppState {
         let InteractionOwner::Delegated(adapter) = &owner else {
             return Ok(owner);
         };
-        if matches!(adapter.as_str(), "pi" | "codex_app_server") {
+        if adapter == "codex_app_server" {
             return Ok(owner);
         }
         if !crate::RuntimeAdapterRegistry::descriptor(adapter).is_some_and(|descriptor| {
@@ -214,6 +214,15 @@ impl AppState {
         match crate::execution::agent_cli_profile_config_for_session(self, session_id, adapter)
             .await
         {
+            Ok(config) if adapter == "pi" => {
+                if config.runtime_type == "pi"
+                    && crate::pi_rpc_adapter::pi_rpc_profile_args(&config, adapter, &[]).is_ok()
+                {
+                    Ok(owner)
+                } else {
+                    Ok(InteractionOwner::Busy)
+                }
+            }
             Ok(config) if crate::execution::agent_cli_interaction_input_supported(&config) => {
                 Ok(owner)
             }

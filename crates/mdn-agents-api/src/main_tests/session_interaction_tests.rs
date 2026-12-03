@@ -298,6 +298,25 @@ async fn coalesced_session_interactions_reach_the_model_in_order() {
 
 #[tokio::test]
 async fn delegated_interaction_uses_its_bound_cli_input_capability() {
+    check_delegated_interaction_profile(
+        "opencode",
+        json!({"env":{"MDN_AGENTS_CLI_INPUT_FILES":"1"}}),
+        json!({"env":{}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pi_interaction_uses_the_bound_remote_and_governed_argument_checks() {
+    check_delegated_interaction_profile(
+        "pi",
+        json!({"remote_computer_required":false}),
+        json!({"default_args":["--tools","read"]}),
+    )
+    .await;
+}
+
+async fn check_delegated_interaction_profile(adapter: &str, enabled: Value, disabled: Value) {
     let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
     let app = build_router(state.clone());
     let profile: AgentRuntimeProfile = request_json(
@@ -305,7 +324,7 @@ async fn delegated_interaction_uses_its_bound_cli_input_capability() {
         json_request_with_headers(
             "POST",
             "/api/agent-runtime-profiles",
-            json!({"name":"opencode","runtime_type":"opencode","command":"opencode"}),
+            json!({"name":adapter,"runtime_type":adapter,"command":adapter,"remote_computer_required":adapter == "pi"}),
             ADMIN,
         ),
     )
@@ -334,7 +353,7 @@ async fn delegated_interaction_uses_its_bound_cli_input_capability() {
     let definition: WorkflowDefinition = request_json(app.clone(), json_request_with_headers(
         "POST", "/api/workflow-definitions", json!({"name":"External review","entrypoint":"review",
         "default_agent_id":agent.id,"default_environment_id":environment.id,"release_state":"released",
-        "execution_strategy":"delegated_runtime","runtime_adapter":"opencode"}), ADMIN,
+        "execution_strategy":"delegated_runtime","runtime_adapter":adapter}), ADMIN,
     )).await;
     let run: WorkflowRun = request_json(
         app.clone(),
@@ -375,23 +394,18 @@ async fn delegated_interaction_uses_its_bound_cli_input_capability() {
     assert_eq!(unavailable["allowed_events"], json!([]));
     assert_eq!(post(first.clone()).await.0, StatusCode::CONFLICT);
 
-    let configure = |env: Value| {
+    let configure = |payload: Value| {
         request_value(
             app.clone(),
             json_request_with_headers(
                 "PATCH",
                 &format!("/api/agent-runtime-profiles/{}", profile.id),
-                json!({"env":env}),
+                payload,
                 ADMIN,
             ),
         )
     };
-    assert!(
-        configure(json!({"MDN_AGENTS_CLI_INPUT_FILES":"1"}))
-            .await
-            .0
-            .is_success()
-    );
+    assert!(configure(enabled).await.0.is_success());
     let (_, available) = read().await;
     assert_eq!(
         available["allowed_events"],
@@ -401,7 +415,15 @@ async fn delegated_interaction_uses_its_bound_cli_input_capability() {
     let (status, receipt) = post(first.clone()).await;
     assert!(status.is_success(), "{receipt}");
 
-    assert!(configure(json!({})).await.0.is_success());
+    // A suspended delegated step keeps the same delivery requirements as its first queued turn.
+    let mut step = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    step.status = "waiting_approval".into();
+    state.update_workflow_step_run(step).await.unwrap();
+    assert!(configure(disabled).await.0.is_success());
     let (_, closed) = read().await;
     assert_eq!(closed["allowed_events"], json!([]));
     let (status, replay) = post(first).await;
