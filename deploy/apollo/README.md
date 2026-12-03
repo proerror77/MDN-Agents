@@ -7,10 +7,12 @@
 
 ## Build & Sign Bundle
 
+Apollo Hub accepts `dev`, `rc`, and `release`. The packager defaults to `dev`.
+
 ```bash
 node scripts/pack-apollo-release.mjs \
   --out-dir dist/apollo \
-  --channel stable \
+  --channel release \
   --oci-image ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:<64hex> \
   --signing-key /path/to/publisher-ed25519.pem \
   --key-id publisher-prod-2026

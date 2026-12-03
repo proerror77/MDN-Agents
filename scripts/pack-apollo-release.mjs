@@ -29,6 +29,15 @@ import process from "node:process";
 import { gzipSync } from "node:zlib";
 
 export const RELEASE_SIGNATURE_FORMAT = "mdn-apollo-release-signature-v1";
+const RELEASE_CHANNELS = ["dev", "rc", "release"];
+
+function releaseChannel(value = "dev") {
+  if (!RELEASE_CHANNELS.includes(value)) {
+    throw new Error(`Invalid Apollo release channel: ${value} (expected ${RELEASE_CHANNELS.join(", ")})`);
+  }
+  return value;
+}
+
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
 const OCI_DIGEST_REGEX = /^[a-z0-9][a-z0-9._/:+-]*@sha256:[a-f0-9]{64}$/i;
 
@@ -90,7 +99,7 @@ export function buildReleaseEnvelope(metadata, { privateKeyPem = null, keyId = "
     solutionVersion: metadata.solutionVersion,
     kind: metadata.kind,
     archiveDigest: metadata.archiveDigest,
-    channel: metadata.channel ?? "dev",
+    channel: releaseChannel(metadata.channel),
     foundryVersion: metadata.foundryVersion ?? null,
     dependencies: metadata.dependencies ?? {},
     compatibility: metadata.compatibility ?? null,
@@ -266,7 +275,7 @@ function parseArgs(argv) {
   const opts = {
     outDir: process.env.APOLLO_OUT_DIR || ".mdn-agents/apollo-release",
     version: process.env.APOLLO_RELEASE_VERSION || null,
-    channel: process.env.APOLLO_RELEASE_CHANNEL || "dev",
+    channel: process.env.APOLLO_RELEASE_CHANNEL,
     ociImage: process.env.APOLLO_OCI_IMAGE || null,
     signingKeyFile: process.env.APOLLO_PUBLISHER_PRIVATE_KEY_FILE || null,
     signingKeyPem: process.env.APOLLO_PUBLISHER_PRIVATE_KEY_PEM || null,
@@ -296,7 +305,7 @@ function parseArgs(argv) {
     else if (arg === "--signed-at") opts.signedAt = next();
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/pack-apollo-release.mjs [--out-dir <dir>] [--version <semver>] [--channel <dev|canary|stable>] [--oci-image <repo@sha256:64hex>] [--signing-key <pem-file>] [--verify-public-key <pub-pem>] [--key-id <id>]",
+        `Usage: node scripts/pack-apollo-release.mjs [--out-dir <dir>] [--version <semver>] [--channel <${RELEASE_CHANNELS.join("|")}>] [--oci-image <repo@sha256:64hex>] [--signing-key <pem-file>] [--verify-public-key <pub-pem>] [--key-id <id>]`,
       );
       process.exit(0);
     } else {
@@ -311,7 +320,7 @@ export async function packApolloRelease(rawOptions = {}) {
   const version =
     rawOptions.version ||
     readCargoPackageVersion(join(repoRoot, "crates/mdn-agents-api/Cargo.toml"));
-  const channel = rawOptions.channel || "dev";
+  const channel = releaseChannel(rawOptions.channel);
   const foundryCompat = rawOptions.foundryCompat || ">=0.1.0";
   const agentsCompat = rawOptions.agentsCompat || `>=${majorMinorFloor(version)}`;
   const ociImage = normalizeOciImage(rawOptions.ociImage);
