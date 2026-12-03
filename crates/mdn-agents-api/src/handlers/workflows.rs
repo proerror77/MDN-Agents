@@ -1456,6 +1456,13 @@ async fn create_workflow_step_run(
         crate::validate_step_output_executor(graph_step, &run.execution_strategy, &step_type)?;
         crate::workflow_output::pin_graph_step_schema(&state, run.pack_installation_id, graph_step)
             .await?;
+        if graph_step.get("output_schema").is_some()
+            && input.output_payload.get("worker_execution").is_some()
+        {
+            return Err(AppError::bad_request(
+                "worker_execution is recorded by the workflow worker",
+            ));
+        }
         if let Some(schema) = graph_step.get("output_schema")
             && (status == "completed" || input.output_payload.get("result").is_some())
         {
@@ -1511,7 +1518,7 @@ async fn update_workflow_step_run(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(input): Json<UpdateWorkflowStepRun>,
+    Json(mut input): Json<UpdateWorkflowStepRun>,
 ) -> Result<Json<WorkflowStepRun>, AppError> {
     let current = state.get_workflow_step_run(id).await?;
     let run = state.get_workflow_run(current.workflow_run_id).await?;
@@ -1546,6 +1553,22 @@ async fn update_workflow_step_run(
                 &run.execution_strategy,
                 &current.step_type,
             )?;
+        }
+        if let Some(submitted) = input.output_payload.as_mut() {
+            let fields = submitted.as_object_mut().ok_or_else(|| {
+                AppError::bad_request("workflow step output_payload must be a JSON object")
+            })?;
+            let evidence = current.output_payload.get("worker_execution");
+            if fields.get("worker_execution").is_some()
+                && fields.get("worker_execution") != evidence
+            {
+                return Err(AppError::bad_request(
+                    "worker_execution is recorded by the workflow worker",
+                ));
+            }
+            if let Some(evidence) = evidence {
+                fields.insert("worker_execution".into(), evidence.clone());
+            }
         }
         let output = input
             .output_payload

@@ -1912,7 +1912,7 @@ async fn assert_managed_step_output(output: Option<Value>, branch_status: Option
     let first = &steps[0];
     assert_eq!(first.input_payload["graph_step"]["output_schema"], schema);
     let (status, body) = request_value(
-        app,
+        app.clone(),
         json_request_with_headers(
             "POST",
             &format!("/api/workflow-step-runs/{}/run", first.id),
@@ -1966,6 +1966,27 @@ async fn assert_managed_step_output(output: Option<Value>, branch_status: Option
             branch_status
         );
         assert_eq!(run.status == "completed", branch_status == "skipped");
+        let step_url = format!("/api/workflow-step-runs/{}", step.id);
+        let patch = |payload| json_request_with_headers("PATCH", &step_url, payload, &headers);
+        let (patch_status, _) = request_value(
+            app.clone(),
+            patch(json!({"output_payload":{"result": output}})),
+        )
+        .await;
+        assert!(patch_status.is_success());
+        let (invalid, _) = request_value(
+            app,
+            patch(json!({"output_payload":{"result": output,
+            "worker_execution":{"session_loop_job_id":Uuid::new_v4()}}})),
+        )
+        .await;
+        assert!(invalid.is_client_error());
+        let reloaded = state.get_workflow_step_run(step.id).await.unwrap();
+        assert_eq!(
+            reloaded.output_payload["worker_execution"],
+            step.output_payload["worker_execution"]
+        );
+
         assert_eq!(
             witness
                 .expect("durable business completion")
