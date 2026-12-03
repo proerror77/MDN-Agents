@@ -48,12 +48,10 @@ pub(crate) async fn decide_approval(
             .execute_approved_tool(&state, &updated)
             .await?;
         match outcome {
-            ExecutionWorkerOutcome::Completed { job_id } => {
-                if job_id.is_none() {
-                    project_session_event_to_loop(&state, &decision_event).await?;
-                }
+            ExecutionWorkerOutcome::NoTool => {
+                project_session_event_to_loop(&state, &decision_event).await?;
             }
-            ExecutionWorkerOutcome::Queued => {
+            ExecutionWorkerOutcome::Job(ExecutionJobStatus::Queued) => {
                 set_managed_session_status(
                     &state,
                     updated.session_id,
@@ -62,6 +60,8 @@ pub(crate) async fn decide_approval(
                 )
                 .await?;
             }
+            // Execution events own continuation and reconciliation after a worker handles the job.
+            ExecutionWorkerOutcome::Job(_) => {}
         }
     }
     state

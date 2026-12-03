@@ -101,8 +101,8 @@ pub(crate) trait ExecutionWorker: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ExecutionWorkerOutcome {
-    Completed { job_id: Option<Uuid> },
-    Queued,
+    NoTool,
+    Job(crate::ExecutionJobStatus),
 }
 
 pub(crate) struct InlineExecutionWorker;
@@ -119,12 +119,10 @@ impl ExecutionWorker for InlineExecutionWorker {
         approval: &Approval,
     ) -> Result<ExecutionWorkerOutcome, AppError> {
         let Some(job) = enqueue_approved_job(state, approval).await? else {
-            return Ok(ExecutionWorkerOutcome::Completed { job_id: None });
+            return Ok(ExecutionWorkerOutcome::NoTool);
         };
-        let completed = run_execution_job(state, job.id, "inline").await?;
-        Ok(ExecutionWorkerOutcome::Completed {
-            job_id: Some(completed.id),
-        })
+        let handled = run_execution_job(state, job.id, "inline").await?;
+        Ok(ExecutionWorkerOutcome::Job(handled.status))
     }
 }
 
@@ -142,7 +140,7 @@ impl ExecutionWorker for QueueBackedExecutionWorker {
         approval: &Approval,
     ) -> Result<ExecutionWorkerOutcome, AppError> {
         let Some(job) = enqueue_approved_job(state, approval).await? else {
-            return Ok(ExecutionWorkerOutcome::Completed { job_id: None });
+            return Ok(ExecutionWorkerOutcome::NoTool);
         };
         state
             .append_event(
@@ -153,7 +151,7 @@ impl ExecutionWorker for QueueBackedExecutionWorker {
                 json!({"execution_job_id": job.id, "approval_id": approval.id, "tool_call_id": job.tool_call_id, "tool": job.tool_name}),
             )
             .await?;
-        Ok(ExecutionWorkerOutcome::Queued)
+        Ok(ExecutionWorkerOutcome::Job(job.status))
     }
 }
 
@@ -637,7 +635,10 @@ pub(crate) async fn run_claimed_execution_job(
                         )
                         .await
                     }
-                    DurableToolOutcome::Failure if error.execution_outcome_known => {
+                    DurableToolOutcome::Failure
+                        if error.execution_outcome_known
+                            || job.tool_name == "native.connector.call" =>
+                    {
                         retry_or_fail_started_execution_job(
                             state,
                             executing,
@@ -757,6 +758,15 @@ async fn reconcile_durable_tool_outcome(
         return Err(AppError::internal(
             "tool status conflicts with its durable terminal event",
         ));
+    }
+    if let Some(event) = &event
+        && tool_call.tool_name == "native.connector.call"
+        && matches!(
+            event.payload["content"]["status"].as_str(),
+            Some("provider_rejected" | "dry_run_prepared" | "live_disabled" | "provider_responded")
+        )
+    {
+        return project_native_connector_event(state, job, &tool_call, event).await;
     }
     match event {
         Some(event) if event.event_type == "tool.result" => {
@@ -979,119 +989,105 @@ async fn execute_approved_native_connector(
             tool_call.tool_name
         )));
     }
-    let connector_id = tool_call
-        .args
-        .get("connector_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if crate::native_connectors::is_supported_ecommerce_connector(connector_id) {
-        return execute_approved_ecommerce_native_connector(state, approval, tool_call, commit)
-            .await;
-    }
-    if crate::native_connectors::is_supported_github_connector(connector_id) {
-        return execute_approved_github_native_connector(state, approval, tool_call, commit).await;
-    }
-    Err(AppError::bad_request(format!(
-        "native connector has no registered executor: {connector_id}"
-    )))
-}
-
-async fn execute_approved_ecommerce_native_connector(
-    state: &AppState,
-    approval: &Approval,
-    tool_call: &ToolCall,
-    commit: &mut ExecutionCommit<'_>,
-) -> Result<(), AppError> {
+    use crate::native_connectors::{NativeConnectorOutcome, prepare_native_connector};
+    // Prepare and validate the request before spending the approval or crossing the send boundary.
+    let prepared = prepare_native_connector(&tool_call.args)?;
     commit.begin().await?;
     let token =
         crate::consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
-            .await?;
-    let adapter_result =
-        crate::native_connectors::execute_ecommerce_connector_call(&tool_call.args).await?;
-    let result = json!({
-        "approval": "approved",
-        "status": "native_connector_committed",
-        "approval_commit_token_id": token.id,
-        "normalized_args_hash": token.normalized_args_hash,
-        "target_binding": token.target_binding,
-        "adapter_result": adapter_result,
-    });
-    commit
-        .append_tool_outcome(tool_call, "tool.result", result.clone(), true)
-        .await?;
-    state
-        .update_tool_call_status(tool_call.id, "completed", Some(result.clone()), None)
-        .await?;
-    state
-        .append_audit_log(new_audit_log(
-            Some(approval.session_id),
-            "worker",
-            Some(tool_call.id),
-            "tool.completed",
-            "tool_call",
-            Some(tool_call.id),
+            .await
+            .map_err(AppError::with_known_execution_outcome)?;
+    let outcome = prepared.execute().await?;
+    let (event_type, content) = match outcome {
+        NativeConnectorOutcome::Returned { status, adapter } => (
+            "tool.result",
             json!({
-                "tool": tool_call.tool_name,
-                "approval_id": approval.id,
-                "approval_commit_token_id": token.id,
-                "normalized_args_hash": token.normalized_args_hash,
-                "connector_id": tool_call.args.get("connector_id").cloned().unwrap_or(Value::Null),
-                "operation": tool_call.args.get("operation").cloned().unwrap_or(Value::Null),
-                "adapter_status": result["adapter_result"]["status"],
-                "resumed_after_approval": true
+                "status": status, "adapter_result": adapter,
             }),
-        ))
+        ),
+        NativeConnectorOutcome::Rejected { http_status } => (
+            "tool.error",
+            json!({
+                "status": "provider_rejected",
+                "http_status": http_status,
+                "error": format!("native connector request rejected by provider (HTTP {http_status})"),
+            }),
+        ),
+    };
+    let content = merge_json_object(
+        content,
+        json!({
+            "approval": "approved",
+            "approval_commit_token_id": token.id,
+            "normalized_args_hash": token.normalized_args_hash,
+            "target_binding": token.target_binding,
+        }),
+    );
+    let event = commit
+        .append_tool_outcome(tool_call, event_type, content.clone(), true)
         .await?;
+    let job = commit
+        .started()
+        .ok_or_else(|| AppError::internal("native connector claim missing"))?;
+    project_native_connector_event(state, job, tool_call, &event).await?;
+    if event_type == "tool.error" {
+        return Err(AppError::bad_gateway(
+            content["error"]
+                .as_str()
+                .unwrap_or("native connector request rejected"),
+        )
+        .with_known_execution_outcome());
+    }
     Ok(())
 }
 
-async fn execute_approved_github_native_connector(
+async fn project_native_connector_event(
     state: &AppState,
-    approval: &Approval,
+    job: &ExecutionJob,
     tool_call: &ToolCall,
-    commit: &mut ExecutionCommit<'_>,
-) -> Result<(), AppError> {
-    commit.begin().await?;
-    let token =
-        crate::consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
+    event: &crate::SessionEvent,
+) -> Result<DurableToolOutcome, AppError> {
+    let content = &event.payload["content"];
+    let rejected = event.event_type == "tool.error";
+    let (status, action, outcome) = if rejected {
+        ("failed", "tool.failed", DurableToolOutcome::Failure)
+    } else {
+        ("completed", "tool.completed", DurableToolOutcome::Success)
+    };
+    let result = (!rejected).then(|| content.clone());
+    let error = rejected.then(|| content.clone());
+    if tool_call.status != status || tool_call.result != result || tool_call.error != error {
+        state
+            .project_claimed_tool_status(job, status, result, error)
             .await?;
-    let adapter_result =
-        crate::native_connectors::execute_github_connector_call(&tool_call.args).await?;
-    let result = json!({
-        "approval": "approved",
-        "status": "native_connector_committed",
-        "approval_commit_token_id": token.id,
-        "normalized_args_hash": token.normalized_args_hash,
-        "target_binding": token.target_binding,
-        "adapter_result": adapter_result,
+    }
+    let mut details = json!({
+        "tool": tool_call.tool_name, "approval_id": job.approval_id,
+        "execution_job_id": job.id, "approval_commit_token_id": content["approval_commit_token_id"],
+        "normalized_args_hash": content["normalized_args_hash"],
+        "connector_id": tool_call.args["connector_id"], "operation": tool_call.args["operation"],
+        "status": content["status"], "adapter_status": content["adapter_result"]["status"],
+        "resumed_after_approval": true
     });
-    commit
-        .append_tool_outcome(tool_call, "tool.result", result.clone(), true)
-        .await?;
+    if rejected {
+        details["error"] = json!({
+            "status": content["status"], "error": content["error"], "http_status": content["http_status"],
+        });
+    }
+    let mut audit = new_audit_log(
+        Some(job.session_id),
+        "worker",
+        Some(tool_call.id),
+        action,
+        "tool_call",
+        Some(tool_call.id),
+        details,
+    );
+    audit.id = deterministic_record_id(event.id, "audit", &[action]);
     state
-        .update_tool_call_status(tool_call.id, "completed", Some(result.clone()), None)
+        .append_audit_log_for_execution_claim(job, job.status.clone(), audit)
         .await?;
-    state
-        .append_audit_log(new_audit_log(
-            Some(approval.session_id),
-            "worker",
-            Some(tool_call.id),
-            "tool.completed",
-            "tool_call",
-            Some(tool_call.id),
-            json!({
-                "tool": tool_call.tool_name,
-                "approval_id": approval.id,
-                "approval_commit_token_id": token.id,
-                "normalized_args_hash": token.normalized_args_hash,
-                "connector_id": tool_call.args.get("connector_id").cloned().unwrap_or(Value::Null),
-                "operation": tool_call.args.get("operation").cloned().unwrap_or(Value::Null),
-                "adapter_status": result["adapter_result"]["status"],
-                "resumed_after_approval": true
-            }),
-        ))
-        .await?;
-    Ok(())
+    Ok(outcome)
 }
 
 async fn enforce_approved_tool_pre_action_dependency_gate(
@@ -1571,6 +1567,11 @@ async fn append_execution_outcome_unknown_evidence(
             payload.clone(),
         )
         .await?;
+    if job.tool_name == "native.connector.call" {
+        state.project_claimed_tool_status(job, "outcome_unknown", None, Some(json!({
+            "status": "outcome_unknown", "requires_reconciliation": true, "execution_job_id": job.id,
+        }))).await?;
+    }
     let mut audit = new_audit_log(
         Some(job.session_id),
         "worker",

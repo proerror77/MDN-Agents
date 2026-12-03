@@ -89,41 +89,6 @@ pub(crate) fn is_supported_ecommerce_connector(connector_id: &str) -> bool {
     )
 }
 
-pub(crate) fn is_supported_github_connector(connector_id: &str) -> bool {
-    connector_id == "github-connector"
-}
-
-pub(crate) async fn execute_github_connector_call(args: &Value) -> Result<Value, AppError> {
-    let call = NativeConnectorCall::from_args(args)?;
-    if !is_supported_github_connector(&call.connector_id) {
-        return Err(AppError::bad_request(format!(
-            "unsupported github connector {}",
-            call.connector_id
-        )));
-    }
-    let live_enabled =
-        env_bool(LIVE_ENABLED_ENV) || env_bool("MDN_AGENTS_GITHUB_CONNECTOR_LIVE_ENABLED");
-    let resolve_secrets = live_enabled && !call.dry_run;
-    let request = build_github_request(&call, resolve_secrets)?;
-    if call.dry_run || !live_enabled {
-        return Ok(json!({
-            "status": if call.dry_run { "dry_run_prepared" } else { "live_disabled" },
-            "connector_id": call.connector_id,
-            "operation": call.operation,
-            "live_enabled": live_enabled,
-            "request": request.redacted(),
-        }));
-    }
-    let response = execute_http_request(&request).await?;
-    Ok(json!({
-        "status": "live_called",
-        "connector_id": call.connector_id,
-        "operation": call.operation,
-        "request": request.redacted(),
-        "response": response,
-    }))
-}
-
 pub(crate) fn build_native_connector_production_readiness() -> NativeConnectorProductionReadiness {
     let specs = native_connector_production_specs();
     let live_enabled = env_bool(LIVE_ENABLED_ENV) || env_bool(ECOMMERCE_LIVE_ENABLED_ENV);
@@ -178,38 +143,171 @@ pub(crate) fn build_native_connector_production_readiness() -> NativeConnectorPr
     }
 }
 
-pub(crate) async fn execute_ecommerce_connector_call(args: &Value) -> Result<Value, AppError> {
+pub(crate) enum PreparedNativeConnector {
+    Local {
+        status: &'static str,
+        adapter: Value,
+    },
+    Http {
+        client: reqwest::Client,
+        request: reqwest::Request,
+        adapter: Value,
+        top: bool,
+    },
+}
+
+pub(crate) enum NativeConnectorOutcome {
+    Returned {
+        status: &'static str,
+        adapter: Value,
+    },
+    Rejected {
+        http_status: u16,
+    },
+}
+
+pub(crate) fn prepare_native_connector(args: &Value) -> Result<PreparedNativeConnector, AppError> {
     let call = NativeConnectorCall::from_args(args)?;
-    if !is_supported_ecommerce_connector(&call.connector_id) {
+    let github = call.connector_id == "github-connector";
+    if !github && !is_supported_ecommerce_connector(&call.connector_id) {
         return Err(AppError::bad_request(format!(
-            "unsupported ecommerce connector {}",
+            "native connector has no registered executor: {}",
             call.connector_id
         )));
     }
-
-    let live_enabled = env_bool(LIVE_ENABLED_ENV) || env_bool(ECOMMERCE_LIVE_ENABLED_ENV);
-    let resolve_secrets = live_enabled && !call.dry_run;
-    let request = build_live_request(&call, resolve_secrets)?;
-    if call.dry_run || !live_enabled {
-        return Ok(json!({
-            "status": if call.dry_run { "dry_run_prepared" } else { "live_disabled" },
-            "connector_id": call.connector_id,
-            "operation": call.operation,
-            "api_name": call.api_name,
-            "live_enabled": live_enabled,
-            "request": request.redacted(),
-        }));
-    }
-
-    let response = execute_http_request(&request).await?;
-    Ok(json!({
-        "status": "live_called",
+    let live_flag = if github {
+        "MDN_AGENTS_GITHUB_CONNECTOR_LIVE_ENABLED"
+    } else {
+        ECOMMERCE_LIVE_ENABLED_ENV
+    };
+    let live_enabled = env_bool(LIVE_ENABLED_ENV) || env_bool(live_flag);
+    let send = live_enabled && !call.dry_run;
+    let request = if github {
+        build_github_request(&call, send)?
+    } else {
+        build_live_request(&call, send)?
+    };
+    let mut adapter = json!({
         "connector_id": call.connector_id,
         "operation": call.operation,
-        "api_name": call.api_name,
         "request": request.redacted(),
-        "response": response,
-    }))
+    });
+    if !github {
+        adapter["api_name"] = json!(call.api_name);
+    }
+    if !send {
+        let status = if call.dry_run {
+            "dry_run_prepared"
+        } else {
+            "live_disabled"
+        };
+        adapter["status"] = json!(status);
+        adapter["live_enabled"] = json!(live_enabled);
+        return Ok(PreparedNativeConnector::Local { status, adapter });
+    }
+    let top = request.adapter == "alibaba_top";
+    let (client, request) = prepare_http_request(&request)?;
+    Ok(PreparedNativeConnector::Http {
+        client,
+        request,
+        adapter,
+        top,
+    })
+}
+
+impl PreparedNativeConnector {
+    pub(crate) async fn execute(self) -> Result<NativeConnectorOutcome, AppError> {
+        match self {
+            Self::Local { status, adapter } => {
+                Ok(NativeConnectorOutcome::Returned { status, adapter })
+            }
+            Self::Http {
+                client,
+                request,
+                mut adapter,
+                top,
+            } => {
+                let response = client.execute(request).await.map_err(|_| {
+                    AppError::bad_gateway("native connector response was not received")
+                })?;
+                let status = response.status();
+                // A gateway or timeout response can arrive after a write took effect.
+                if !status.is_success() {
+                    return if definite_http_rejection(status.as_u16()) {
+                        Ok(NativeConnectorOutcome::Rejected {
+                            http_status: status.as_u16(),
+                        })
+                    } else {
+                        Err(AppError::bad_gateway(format!(
+                            "native connector outcome is unknown after HTTP {status}"
+                        )))
+                    };
+                }
+                let body = response.text().await.map_err(|_| {
+                    AppError::bad_gateway("native connector response was incomplete")
+                })?;
+                if top {
+                    let envelope: Value = serde_json::from_str(&body).map_err(|_| {
+                        AppError::bad_gateway("invalid TOP response; connector outcome is unknown")
+                    })?;
+                    if let Some(error) = envelope.get("error_response") {
+                        if definite_top_rejection(error) {
+                            return Ok(NativeConnectorOutcome::Rejected {
+                                http_status: status.as_u16(),
+                            });
+                        }
+                        return Err(AppError::bad_gateway(
+                            "TOP returned an error without a definite rejection",
+                        ));
+                    }
+                }
+                let mut chars = body.chars();
+                let preview = chars.by_ref().take(16_384).collect::<String>();
+                adapter["status"] = json!("live_called");
+                adapter["response"] = json!({
+                    "http_status": status.as_u16(),
+                    "success": true,
+                    "body_preview": preview,
+                    "body_truncated": chars.next().is_some(),
+                });
+                Ok(NativeConnectorOutcome::Returned {
+                    status: "provider_responded",
+                    adapter,
+                })
+            }
+        }
+    }
+}
+
+// The provider explicitly refused these requests. Other statuses need reconciliation.
+fn definite_http_rejection(status: u16) -> bool {
+    matches!(
+        status,
+        400 | 401
+            | 403
+            | 404
+            | 405
+            | 406
+            | 410
+            | 411
+            | 412
+            | 413
+            | 414
+            | 415
+            | 417
+            | 421
+            | 422
+            | 429
+    )
+}
+
+// TOP documents permission, signature and argument validation errors separately from remote-service errors.
+fn definite_top_rejection(error: &Value) -> bool {
+    let code = error["code"]
+        .as_u64()
+        .or_else(|| error["code"].as_str()?.parse().ok());
+    matches!(code, Some(12 | 13 | 21..=25 | 40 | 41))
+        || error["sub_code"].as_str() == Some("isv.invalid-parameter")
 }
 
 #[derive(Debug, Clone)]
@@ -1141,8 +1239,12 @@ fn build_amazon_sp_api_request(
     })
 }
 
-async fn execute_http_request(request: &LiveHttpRequest) -> Result<Value, AppError> {
+fn prepare_http_request(
+    request: &LiveHttpRequest,
+) -> Result<(reqwest::Client, reqwest::Request), AppError> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECONDS))
         .build()?;
     let mut headers = HeaderMap::new();
@@ -1163,16 +1265,10 @@ async fn execute_http_request(request: &LiveHttpRequest) -> Result<Value, AppErr
     if let Some(body) = &request.body {
         builder = builder.json(body);
     }
-    let response = builder.send().await?;
-    let status = response.status();
-    let body = response.text().await?;
-    let body_preview: String = body.chars().take(16_384).collect();
-    Ok(json!({
-        "http_status": status.as_u16(),
-        "success": status.is_success(),
-        "body_preview": body_preview,
-        "body_truncated": body.chars().count() > body_preview.chars().count(),
-    }))
+    let request = builder
+        .build()
+        .map_err(|_| AppError::bad_request("invalid native connector HTTP request"))?;
+    Ok((client, request))
 }
 
 fn operation_api_name(connector_id: &str, operation: &str) -> &'static str {
@@ -1498,6 +1594,27 @@ mod tests {
     }
 
     #[test]
+    fn native_rejection_requires_definitive_provider_evidence() {
+        for refused in [400, 401, 403, 404, 412, 415, 422, 429] {
+            assert!(definite_http_rejection(refused), "{refused}");
+        }
+        for ambiguous in [307, 408, 409, 500, 502, 503, 504] {
+            assert!(!definite_http_rejection(ambiguous), "{ambiguous}");
+        }
+        assert!(definite_top_rejection(&json!({"code": "40"})));
+        assert!(definite_top_rejection(&json!({"code": 41})));
+        assert!(definite_top_rejection(
+            &json!({"code": 50, "sub_code": "isv.invalid-parameter"})
+        ));
+        assert!(!definite_top_rejection(
+            &json!({"code": 15, "sub_code": "isp.remote-service-error"})
+        ));
+        assert!(!definite_top_rejection(
+            &json!({"msg": "unexpected response"})
+        ));
+    }
+
+    #[test]
     fn alibaba_top_request_signs_without_leaking_secrets() {
         let _lock = env_lock().lock().expect("env lock");
         let _app_key = EnvGuard::set("TMALL_TOP_APP_KEY", "app-key");
@@ -1530,13 +1647,17 @@ mod tests {
         let _app_secret = EnvGuard::set("TAOBAO_TOP_APP_SECRET", "app-secret");
         let _session = EnvGuard::set("TAOBAO_TOP_SESSION", "session-token");
 
-        let result = execute_ecommerce_connector_call(&json!({
+        let PreparedNativeConnector::Local {
+            adapter: result, ..
+        } = prepare_native_connector(&json!({
             "connector_id": "taobao-open-platform",
             "operation": "review-reply-submit",
             "payload": {"oid": "O1", "tid": "T1", "reply": "thanks"}
         }))
-        .await
-        .expect("prepared request");
+        .expect("prepared request")
+        else {
+            panic!("live transport must be disabled")
+        };
         assert_eq!(result["status"], json!("live_disabled"));
         assert_eq!(result["request"]["adapter"], json!("alibaba_top"));
         assert!(!result.to_string().contains("session-token"));
@@ -1548,7 +1669,9 @@ mod tests {
         let _session_cookie = EnvGuard::set("XIANYU_SESSION_COOKIE", "cookie-secret");
         let _device_id = EnvGuard::set("XIANYU_DEVICE_ID", "device-secret");
 
-        let result = execute_ecommerce_connector_call(&json!({
+        let PreparedNativeConnector::Local {
+            adapter: result, ..
+        } = prepare_native_connector(&json!({
             "connector_id": "xianyu-goofish",
             "operation": "chat-message-send",
             "payload": {
@@ -1557,8 +1680,10 @@ mod tests {
                 "message_text": "approved draft"
             }
         }))
-        .await
-        .expect("prepared request");
+        .expect("prepared request")
+        else {
+            panic!("live transport must be disabled")
+        };
         assert_eq!(result["status"], json!("live_disabled"));
         assert_eq!(result["request"]["adapter"], json!("xianyu_goofish"));
         assert_eq!(
