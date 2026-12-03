@@ -22,6 +22,23 @@ DECLARE
     delegated_step_status TEXT;
     delegated_run_delegation_status TEXT;
 BEGIN
+    -- A business interaction does not claim a delegated session or resolve an approval.
+    IF NEW.event_type = 'session.interaction.applied' AND (
+        EXISTS (
+            SELECT 1 FROM workflow_runs
+            WHERE tenant_id = NEW.tenant_id AND primary_session_id = NEW.session_id
+              AND execution_strategy = 'delegated_runtime'
+        ) OR EXISTS (
+            SELECT 1 FROM workflow_step_runs AS step
+            JOIN workflow_runs AS run ON run.tenant_id = step.tenant_id AND run.id = step.workflow_run_id
+            WHERE step.tenant_id = NEW.tenant_id AND COALESCE(step.session_id, run.primary_session_id) = NEW.session_id
+              AND (run.execution_strategy = 'delegated_runtime'
+                   OR (step.step_type = 'delegated_runtime' AND step.status NOT IN ('completed','failed','canceled','skipped')))
+        )
+    ) THEN
+        RETURN NEW;
+    END IF;
+
     IF NEW.event_type = 'tool.result'
       AND NEW.payload ->> 'origin' = 'delegated_bridge' THEN
         RETURN NEW;

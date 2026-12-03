@@ -12,7 +12,6 @@ use crate::store_session_loop_jobs::{
     enqueue_memory_loop_job, memory_loop_high_watermark, notify_memory_work_available,
     queued_loop_job,
 };
-use crate::store_workflows::memory_delegated_step_for_session;
 use crate::{AppError, AppState, SessionEvent};
 
 const APPLIED: &str = "session.interaction.applied";
@@ -224,7 +223,7 @@ impl AppState {
                         contract,
                     )?;
                     event.seq = offset as i64 + 1;
-                    let blocked = memory_delegated_step_for_session(&store, session_id).is_some()
+                    let blocked = interaction_owned_by_delegated_run(&store, session_id)
                         || jobs.iter().any(|job| {
                             events.iter().any(|e| {
                                 e.event_type == "tool.result"
@@ -296,6 +295,21 @@ impl AppState {
             .await;
         Ok(event)
     }
+}
+
+// A dedicated delegated run owns its primary and child sessions even between leases.
+fn interaction_owned_by_delegated_run(store: &MemoryStore, session_id: Uuid) -> bool {
+    store.workflow_runs.values().any(|run| {
+        run.execution_strategy == "delegated_runtime" && run.primary_session_id == session_id
+    }) || store.workflow_step_runs.values().any(|step| {
+        let Some(run) = store.workflow_runs.get(&step.workflow_run_id) else {
+            return false;
+        };
+        step.session_id.unwrap_or(run.primary_session_id) == session_id
+            && (run.execution_strategy == "delegated_runtime"
+                || (step.step_type == "delegated_runtime"
+                    && !crate::workflow_step_status_terminal(&step.status)))
+    })
 }
 
 fn enqueue_interaction(store: &mut MemoryStore, environment: Option<Uuid>, event: &SessionEvent) {

@@ -279,6 +279,7 @@ if ADAPTER == "pi":
             emit({{"type": "agent_start"}})
             emit({{"type": "turn_start"}})
             if not IS_RESUME:
+                assert "initial-quote-data" in cmd.get("message", ""), "Pi initial turn missing accepted interaction"
                 emit({{
                     "type": "tool_execution_start",
                     "toolCallId": "pi-tc-1",
@@ -316,6 +317,7 @@ if ADAPTER == "pi":
 else:
     # Existing claude_code stream-json harness
     if not IS_RESUME:
+        assert "initial-quote-data" in os.environ.get("MDN_AGENTS_AGENT_TASK", ""), "CLI initial turn missing accepted interaction"
         emit({{"type": "system", "subtype": "init", "session_id": "claude-conformance-sess-1"}})
         run_turn_1_governed_actions()
         emit({{"type": "assistant", "message": "Claude suspended awaiting approval."}})
@@ -345,6 +347,20 @@ else:
         resume_capture_path,
         rpc_trace_path,
     }
+}
+
+async fn submit_delegated_review_note(
+    app: Router,
+    session_id: Uuid,
+    revision: i64,
+    note: &str,
+) -> Value {
+    let events: Value = request_json(app, json_request_with_headers(
+        "POST", &format!("/api/sessions/{session_id}/events"), json!({"events":[{
+            "type":"user.interaction", "payload":{"request_id":Uuid::new_v4(), "expected_revision":revision,
+                "event_name":"quote.note", "input":note}
+        }]}), &[("x-mdn-agents-roles","admin")])).await;
+    events[0].clone()
 }
 
 async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
@@ -391,6 +407,10 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
                 "provider": "mock",
                 "model": "mock-1",
                 "tools": ["file.read", "file.write", "artifact.create", "shell.exec"],
+                "runtime_config":{"session_interaction":{
+                    "states":["review"],"initial_state":"review","context_types":{"note":{"type":"string"}},
+                    "events":{"quote.note":{"from":["review"],"to":"review","context_type":"note"}}
+                }},
                 "system_prompt": "Execute governed conformance workflow"
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -474,6 +494,28 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
     let step_id = steps[0]["id"].as_str().expect("step id").to_string();
     let step_uuid = Uuid::parse_str(&step_id).expect("step uuid");
 
+    let native_jobs_before = state
+        .list_session_loop_jobs_for_session(session_id)
+        .await
+        .unwrap()
+        .len();
+    submit_delegated_review_note(
+        app_before_restart.clone(),
+        session_id,
+        0,
+        "initial-quote-data",
+    )
+    .await;
+    assert_eq!(
+        state
+            .list_session_loop_jobs_for_session(session_id)
+            .await
+            .unwrap()
+            .len(),
+        native_jobs_before,
+        "the queued delegated step owns its session before any worker claims it"
+    );
+
     // Turn 1: Worker #1 runs step -> out-of-grant tool denied, subgrant non-escalation verified,
     // artifact created, file.write suspends step in waiting_approval and releases claim.
     let first_run: Value = request_json(
@@ -541,6 +583,35 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
         .into_iter()
         .filter(|j| j.session_id == session_id)
         .count();
+
+    let accepted = submit_delegated_review_note(
+        app_after_restart.clone(),
+        session_id,
+        1,
+        "adjusted-quote-data",
+    )
+    .await;
+    assert!(accepted["seq"].as_i64().unwrap() > resume_after_seq);
+    assert_eq!(
+        state.get_workflow_step_run(step_uuid).await.unwrap().status,
+        "waiting_approval"
+    );
+    assert_eq!(
+        state
+            .get_approval(pending_approval.id)
+            .await
+            .unwrap()
+            .status,
+        "pending"
+    );
+    assert_eq!(
+        state
+            .list_session_loop_jobs_for_session(session_id)
+            .await
+            .unwrap()
+            .len(),
+        jobs_before_approve
+    );
 
     // Operator approves -> file.write commits ONCE -> zero native LLM SessionLoopJob -> step auto-rearms!
     let approved: Value = request_json(
@@ -628,6 +699,31 @@ async fn run_dual_backend_governed_workflow_conformance(adapter_name: &str) {
             .any(|item| item["kind"] == json!("tool_result")
                 && item["tool_name"] == json!("file.write")),
         "[{adapter_name}] missing tool_result delta event: {delta:?}"
+    );
+
+    let interactions: Vec<_> = delta
+        .iter()
+        .filter(|item| item["event_type"] == "session.interaction.applied")
+        .collect();
+    assert_eq!(
+        interactions.len(),
+        1,
+        "resume includes only new interactions in the delta"
+    );
+    assert_eq!(interactions[0]["kind"], "business_event");
+    assert_eq!(interactions[0]["event_seq"], accepted["seq"]);
+    assert_eq!(interactions[0]["payload"]["input"], "adjusted-quote-data");
+    assert!(
+        captured["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("initial-quote-data")
+    );
+    assert!(
+        captured["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("adjusted-quote-data")
     );
 
     // Pi-specific RPC handshake & switch_session verification!

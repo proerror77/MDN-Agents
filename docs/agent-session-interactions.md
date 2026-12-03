@@ -64,3 +64,11 @@ the events available to the caller. Submit a `user.interaction` to
 Retain the request ID and payload when retrying a lost response. Read the
 session again after a revision conflict. Use the accepted event sequence with
 `?at_seq=` to inspect the interaction as of that point.
+
+A delegated session sends accepted business data to its existing adapter. The
+initial turn receives a snapshot. On an authorized resume the adapter receives
+prior context and subsequent events in sequence. A business event does not
+resolve a pending approval or create a native worker turn. Codex CLI, Claude Code CLI, Codex App Server and Pi advertise native resume.
+Adapters without that capability can rehydrate the task and context under the
+existing TaskGrant only when the workflow permits it. The dual-backend conformance test exercises
+Claude Code's CLI transport and Pi's RPC transport with local fixture executables.
