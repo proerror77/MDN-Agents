@@ -194,7 +194,9 @@ pub(crate) async fn build_harness_context(
         || context_packet_refresh_is_deferred(events);
     let (task_grant_id, context_packet_id, rendered_context_packet, provider_tool_names) =
         build_provider_context_packet(state, session_id, refresh_context).await?;
+    let step_output = active_step_output_contract(state, session_id, task_grant_id).await?;
     Ok(HarnessContext {
+        step_output,
         session_id,
         agent_version_id: agent_version.id,
         agent_version: agent_version.version,
@@ -413,9 +415,58 @@ pub(crate) fn provider_tool_names_for_grant_and_agent_version(
     names
 }
 
+async fn active_step_output_contract(
+    state: &AppState,
+    session_id: Uuid,
+    grant_id: Option<Uuid>,
+) -> Result<Option<crate::provider::StepOutputContract>, AppError> {
+    let Some(grant_id) = grant_id else {
+        return Ok(None);
+    };
+    let steps = state
+        .list_active_workflow_steps_for_session(session_id)
+        .await?;
+    let candidates: Vec<_> = steps
+        .iter()
+        .filter(|step| step.task_grant_id == Some(grant_id))
+        .collect();
+    let running = candidates.iter().any(|step| step.status == "running");
+    let mut active = candidates
+        .into_iter()
+        .filter(|step| !running || step.status == "running");
+    let Some(step) = active.next() else {
+        return Ok(None);
+    };
+    if let Some(other) = active.next() {
+        if [step, other]
+            .into_iter()
+            .chain(active)
+            .any(|s| s.input_payload["graph_step"].get("output_schema").is_some())
+        {
+            return Err(AppError::conflict(
+                "cannot bind a typed output to multiple active steps",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(crate::workflow_output::step_output_schema(state, step)
+        .await?
+        .map(|schema| crate::provider::StepOutputContract {
+            step_id: step.id,
+            schema,
+        }))
+}
+
+#[derive(Debug)]
+pub(crate) struct ProviderCompletion<'a> {
+    status: &'a str,
+    summary: &'a str,
+    output: Option<&'a Value>,
+}
+
 pub(crate) fn provider_completion_request(
     tool_calls: &[ProviderToolCall],
-) -> Result<Option<(String, String)>, AppError> {
+) -> Result<Option<ProviderCompletion<'_>>, AppError> {
     let Some(call) = tool_calls
         .iter()
         .find(|call| call.tool_name == "complete_task")
@@ -449,7 +500,11 @@ pub(crate) fn provider_completion_request(
             "complete_task summary must not be empty",
         ));
     }
-    Ok(Some((status.to_string(), summary.to_string())))
+    Ok(Some(ProviderCompletion {
+        status,
+        summary,
+        output: call.args.get("output"),
+    }))
 }
 
 pub(crate) async fn apply_provider_completion(
@@ -458,7 +513,17 @@ pub(crate) async fn apply_provider_completion(
     task_grant_id: Option<Uuid>,
     status: &str,
     summary: &str,
+    step_output: Option<(&crate::provider::StepOutputContract, Option<&Value>)>,
 ) -> Result<Session, AppError> {
+    let mut args = json!({"status": status, "summary": summary});
+    if let Some((contract, output)) = step_output {
+        if status == "completed" {
+            args["output"] = output
+                .cloned()
+                .ok_or_else(|| AppError::bad_request("typed step completion requires output"))?;
+        }
+        args["workflow_step_run_id"] = json!(contract.step_id);
+    }
     let session_status = if status == "completed" {
         if workflow_step_keeps_session_open(state, session_id, task_grant_id).await? {
             SessionStatus::Idle
@@ -470,7 +535,6 @@ pub(crate) async fn apply_provider_completion(
     };
     let thread = ensure_primary_session_thread(state, session_id).await?;
     let thread_status = managed_thread_status_for_session(&session_status);
-    let args = json!({"status": status, "summary": summary});
     let now = Utc::now();
     let tool_call = ToolCall {
         id: Uuid::new_v4(),
@@ -533,7 +597,13 @@ pub(crate) async fn run_provider_harness(
     provider_label: &str,
     pending_event_seq_start: Option<i64>,
     pending_event_seq_end: Option<i64>,
-) -> Result<ProviderResponse, AppError> {
+) -> Result<
+    (
+        ProviderResponse,
+        Option<crate::provider::StepOutputContract>,
+    ),
+    AppError,
+> {
     let context = build_harness_context(
         state,
         session_id,
@@ -565,6 +635,7 @@ pub(crate) async fn run_provider_harness(
             json!({"span_id": span_id, "provider": provider_label, "client": provider.name(), "context": context}),
         )
         .await?;
+    let requested_output = context.step_output.clone();
     let response = match provider.complete(context).await {
         Ok(response) => response,
         Err(error) => {
@@ -643,7 +714,7 @@ pub(crate) async fn run_provider_harness(
             }),
         )
         .await?;
-    Ok(response)
+    Ok((response, requested_output))
 }
 
 pub(crate) async fn provider_client_for_session(
@@ -1274,7 +1345,7 @@ pub(crate) async fn run_session_loop(
     } else {
         None
     };
-    let provider_response = run_provider_harness(
+    let (provider_response, requested_output) = run_provider_harness(
         state,
         id,
         provider.as_ref(),
@@ -1341,6 +1412,36 @@ pub(crate) async fn run_session_loop(
 
     let completion = provider_completion_request(&provider_response.tool_calls)?;
     let session_task_grant_id = active_task_grant.as_ref().map(|(_, grant)| grant.id);
+    if let Some(completion) = &completion {
+        if requested_output != active_step_output_contract(state, id, session_task_grant_id).await?
+        {
+            return Err(AppError::conflict(
+                "workflow step changed during the provider turn",
+            ));
+        }
+        if completion.status == "completed"
+            && let Some(contract) = &requested_output
+            && let Err(error) =
+                crate::workflow_output::validate_step_output(&contract.schema, completion.output)
+        {
+            state
+                .append_event(
+                    "system",
+                    Some(contract.step_id),
+                    id,
+                    "workflow.step.output_invalid",
+                    json!({"workflow_step_run_id": contract.step_id, "reason":error.message}),
+                )
+                .await?;
+            return set_managed_session_status(
+                state,
+                id,
+                SessionStatus::RequiresAction,
+                &error.message,
+            )
+            .await;
+        }
+    }
     let mut waiting_for_approval = false;
     for tool_call in &provider_response.tool_calls {
         if tool_call.tool_name == "complete_task" {
@@ -1397,9 +1498,18 @@ pub(crate) async fn run_session_loop(
             .await?;
     }
 
-    if let Some((status, summary)) = completion {
-        return apply_provider_completion(state, id, session_task_grant_id, &status, &summary)
-            .await;
+    if let Some(completion) = completion {
+        return apply_provider_completion(
+            state,
+            id,
+            session_task_grant_id,
+            completion.status,
+            completion.summary,
+            requested_output
+                .as_ref()
+                .map(|contract| (contract, completion.output)),
+        )
+        .await;
     }
 
     let session = if waiting_for_approval {

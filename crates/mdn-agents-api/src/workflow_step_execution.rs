@@ -3025,6 +3025,7 @@ pub(crate) async fn update_workflow_step_after_worker_session(
     let now = Utc::now();
     let mut next_status =
         managed_workflow_step_outcome(session, session_loop_job, error_message.as_deref());
+    let mut business_output = None;
     if matches!(
         session.status,
         SessionStatus::Idle | SessionStatus::Terminated
@@ -3033,7 +3034,16 @@ pub(crate) async fn update_workflow_step_after_worker_session(
         && let Some(call) = successful_provider_completion_for_job(state, session_loop_job).await?
         && call.task_grant_id == step.task_grant_id
     {
-        next_status = "completed";
+        match crate::workflow_output::step_output_schema(state, step).await? {
+            Some(schema) if call.args["workflow_step_run_id"] == json!(step.id) => {
+                let output = call.args.get("output");
+                crate::workflow_output::validate_step_output(&schema, output)?;
+                business_output = output.cloned();
+                next_status = "completed";
+            }
+            None if call.args.get("workflow_step_run_id").is_none() => next_status = "completed",
+            _ => {}
+        }
     }
     let mut next = step.clone();
     next.status = next_status.to_string();
@@ -3056,6 +3066,9 @@ pub(crate) async fn update_workflow_step_after_worker_session(
             "session_loop_resume": session_loop_resume
         }
     });
+    if let Some(output) = business_output {
+        next.output_payload["result"] = output;
+    }
     next.claimed_by_worker = Some(worker_id.to_string());
     next.claim_owner_version = WORKFLOW_STEP_CLAIM_OWNER_VERSION;
     next.lease_expires_at = None;

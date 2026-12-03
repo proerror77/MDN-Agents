@@ -40,7 +40,7 @@ semantics should be `workflow.run.created`, `workflow.step.assigned`,
 
 ## Managed step output
 
-A managed workflow step can declare an object-valued JSON Schema. The provider
+A managed workflow step can declare an output type using JSON Schema. The provider
 returns its business data in the `output` argument of `complete_task`. The runtime
 validates this value before accepting a successful completion. Branch conditions
 such as `ready == true` read fields from that output. Worker metadata remains

@@ -307,6 +307,7 @@ pub(crate) fn build_live_eval_harness_context(
         context_packet_id: None,
         rendered_context_packet,
         provider_tool_names,
+        step_output: None,
         event_count: 1,
         pending_event_seq_start: Some(1),
         pending_event_seq_end: Some(1),
