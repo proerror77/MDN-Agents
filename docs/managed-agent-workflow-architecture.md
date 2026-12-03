@@ -42,9 +42,18 @@ semantics should be `workflow.run.created`, `workflow.step.assigned`,
 
 A managed workflow step can declare an output type using JSON Schema. The provider
 returns its business data in the `output` argument of `complete_task`. The runtime
-validates this value before accepting a successful completion. Branch conditions
-such as `ready == true` read fields from that output. Worker metadata remains
-available for investigation.
+validates this value before accepting a successful completion. For example, a
+review step can require a Boolean field named `ready`. A valid response is:
+
+```json
+{"status":"completed","summary":"Review finished","output":{"ready":false}}
+```
+
+The step stores the business value in `output_payload.result` and the worker
+evidence in `output_payload.worker_execution`. A branch using the path `ready`
+reads the Boolean from the business value. A missing required field or a string
+such as `"false"` leaves the step waiting for a corrected result. The session
+records `workflow.step.output_invalid` with the validation reason.
 
 A blocked step can report a summary while it waits for more input. An untyped
 step can complete with its existing summary. The configurable completion rule
