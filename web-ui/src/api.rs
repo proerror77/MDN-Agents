@@ -103,6 +103,8 @@ pub struct Approval {
 pub struct WorkerJob {
     pub id: String,
     #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -123,6 +125,10 @@ pub struct ToolCall {
     pub tool_name: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub error: Option<Value>,
     #[serde(default)]
     pub created_at: String,
 }

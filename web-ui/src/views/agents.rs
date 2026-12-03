@@ -1,4 +1,4 @@
-use crate::api::{Agent, Session, api_get};
+use crate::api::{Agent, Session, ToolCall, WorkerJob, api_get};
 use crate::components::{
     ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, RuntimePipeline, VersionBlock,
 };
@@ -16,6 +16,44 @@ const SESSION_DETAIL_ROUTE: &str = "/api/sessions/{session_id}";
 const SESSION_EVENTS_ROUTE: &str = "/api/sessions/{session_id}/events";
 const SESSION_ARTIFACTS_ROUTE: &str = "/api/sessions/{session_id}/artifacts";
 const SESSION_AUDIT_LOGS_ROUTE: &str = "/api/sessions/{session_id}/audit-logs";
+
+fn tool_call_detail(call: &ToolCall, jobs: &[WorkerJob], lang: UiLang) -> String {
+    let id = short_id(&call.id);
+    if call.tool_name != "native.connector.call" {
+        return id;
+    }
+    let result = call.result.as_ref();
+    let status = call
+        .error
+        .as_ref()
+        .and_then(|error| error["status"].as_str())
+        .or_else(|| result.and_then(|result| result["status"].as_str()));
+    let status = if status == Some("native_connector_committed") {
+        result.and_then(|result| result["adapter_result"]["status"].as_str())
+    } else {
+        status
+    };
+    let label = match status {
+        Some("dry_run_prepared") => lang.text("Preview only", "仅预演"),
+        Some("live_disabled") => lang.text("Live execution disabled", "未启用真实执行"),
+        Some("live_called" | "provider_responded") => lang.text(
+            "Provider responded · outcome unverified",
+            "平台已响应 · 业务结果待核实",
+        ),
+        Some("provider_rejected") => lang.text("Provider rejected", "平台已拒绝"),
+        Some("outcome_unknown") => lang.text("Outcome unknown", "业务结果未知"),
+        _ if call.status == "outcome_unknown"
+            || call.status == "completed"
+            || jobs.iter().any(|job| {
+                job.tool_call_id.as_ref() == Some(&call.id) && job.status == "outcome_unknown"
+            }) =>
+        {
+            lang.text("Outcome unknown", "业务结果未知")
+        }
+        _ => return id,
+    };
+    format!("{id} · {label}")
+}
 
 #[derive(Properties, Clone, PartialEq)]
 pub(crate) struct AgentsProps {
@@ -278,7 +316,7 @@ pub(crate) fn AgentsView(props: &AgentsProps) -> Html {
             </Panel>
             <Panel title={lang.text("Tool Calls", "工具调用")}>
                 <Rows empty={lang.text("No tool calls.", "没有工具调用。")} rows={data.tool_calls.data.iter().take(8).map(|call| {
-                    (call.status.clone(), label_or(&call.tool_name, "tool").to_string(), short_id(&call.id))
+                    (call.status.clone(), label_or(&call.tool_name, "tool").to_string(), tool_call_detail(call, &data.execution_jobs.data, lang))
                 }).collect::<Vec<_>>()} />
             </Panel>
             <Panel title={lang.text("Deployment Version", "部署版本")}>
@@ -390,5 +428,47 @@ fn AgentTopology(props: &AgentTopologyProps) -> Html {
                 <FlowMeter label={props.lang.text("Released", "已发布")} value={props.agents.iter().filter(|agent| status_tone(&agent.release_state) == "good").count()} max={props.agents.len().max(1)} tone="good" />
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod native_connector_display_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shows_native_outcomes_including_legacy_and_uncertain_jobs() {
+        let mut call = ToolCall {
+            id: "refund-123".to_string(),
+            tool_name: "native.connector.call".to_string(),
+            status: "completed".to_string(),
+            ..Default::default()
+        };
+        for (status, expected) in [
+            ("dry_run_prepared", "Preview only"),
+            ("live_disabled", "Live execution disabled"),
+            ("live_called", "Provider responded · outcome unverified"),
+            ("unknown_legacy_value", "Outcome unknown"),
+        ] {
+            call.result = Some(
+                json!({"status": "native_connector_committed", "adapter_result": {"status": status}}),
+            );
+            assert!(tool_call_detail(&call, &[], UiLang::En).ends_with(expected));
+        }
+        call.result = None;
+        call.status = "failed".to_string();
+        call.error = Some(json!({"status": "provider_rejected"}));
+        assert!(tool_call_detail(&call, &[], UiLang::Zh).ends_with("平台已拒绝"));
+        call.error = None;
+        call.status = "running".to_string();
+        let job = WorkerJob {
+            tool_call_id: Some(call.id.clone()),
+            status: "outcome_unknown".to_string(),
+            ..Default::default()
+        };
+        assert!(tool_call_detail(&call, &[job], UiLang::Zh).ends_with("业务结果未知"));
+        call.tool_name = "another.tool".to_string();
+        call.result = Some(json!({"status": "provider_responded"}));
+        assert_eq!(tool_call_detail(&call, &[], UiLang::Zh), short_id(&call.id));
     }
 }
