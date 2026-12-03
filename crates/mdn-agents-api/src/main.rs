@@ -160,6 +160,7 @@ mod worker_readiness;
 mod worker_scheduler;
 mod workflow_graph_advancement;
 mod workflow_graph_core;
+mod workflow_output;
 mod workflow_pack;
 mod workflow_pack_runtime;
 mod workflow_step_execution;

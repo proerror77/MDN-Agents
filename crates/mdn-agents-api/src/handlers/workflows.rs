@@ -373,7 +373,14 @@ async fn create_workflow_definition(
             "workflow definition step_graph must be a JSON object",
         ));
     }
-    validate_workflow_graph_definition(&input.step_graph)?;
+    let mut input_graph = input.step_graph;
+    crate::workflow_output::pin_definition_schemas(
+        &state,
+        input.pack_installation_id,
+        &mut input_graph,
+    )
+    .await?;
+    validate_workflow_graph_definition(&input_graph)?;
     if !input.handoff_rules.is_object() {
         return Err(AppError::bad_request(
             "workflow definition handoff_rules must be a JSON object",
@@ -394,7 +401,7 @@ async fn create_workflow_definition(
         &input.runtime_capability_contract,
     )?;
     let step_graph =
-        workflow_definition_step_graph_for_execution(&execution_strategy, &input.step_graph);
+        workflow_definition_step_graph_for_execution(&execution_strategy, &input_graph);
     let (pack_id, pack_version) = if let Some(installation_id) = input.pack_installation_id {
         let installation = state
             .get_workflow_pack_installation(installation_id)
@@ -507,12 +514,18 @@ async fn update_workflow_definition(
         definition.output_schema_ref = output_schema_ref.and_then(normalize_optional_text);
         changed_fields.push("output_schema_ref");
     }
-    if let Some(step_graph) = input.step_graph {
+    if let Some(mut step_graph) = input.step_graph {
         if !step_graph.is_object() {
             return Err(AppError::bad_request(
                 "workflow definition step_graph must be a JSON object",
             ));
         }
+        crate::workflow_output::pin_definition_schemas(
+            &state,
+            definition.pack_installation_id,
+            &mut step_graph,
+        )
+        .await?;
         validate_workflow_graph_definition(&step_graph)?;
         definition.step_graph = step_graph;
         changed_fields.push("step_graph");
@@ -1352,7 +1365,10 @@ async fn create_workflow_step_run(
             })?,
             None => false,
         };
-        if isolated_handoff_context || approval_required {
+        if isolated_handoff_context
+            || approval_required
+            || graph_step.get("output_schema").is_some()
+        {
             return Err(AppError::forbidden(
                 "governed definition-owned workflow steps cannot be created through the workflow step API",
             ));
@@ -1425,6 +1441,19 @@ async fn create_workflow_step_run(
             ));
         }
     }
+    let mut input_payload = input.input_payload;
+    if let Some(graph_step) = input_payload.get_mut("graph_step") {
+        crate::workflow_output::pin_graph_step_schema(&state, run.pack_installation_id, graph_step)
+            .await?;
+        if let Some(schema) = graph_step.get("output_schema")
+            && (status == "completed" || input.output_payload.get("result").is_some())
+        {
+            crate::workflow_output::validate_step_output(
+                schema,
+                input.output_payload.get("result"),
+            )?;
+        }
+    }
     let now = Utc::now();
     let step = state
         .create_workflow_step_run_if_key_absent(WorkflowStepRun {
@@ -1440,7 +1469,7 @@ async fn create_workflow_step_run(
             task_grant_id: input.task_grant_id,
             environment_id: session.environment_id,
             status,
-            input_payload: input.input_payload,
+            input_payload,
             output_payload: input.output_payload,
             artifact_ids: input.artifact_ids,
             approval_ids: input.approval_ids,
@@ -1496,6 +1525,25 @@ async fn update_workflow_step_run(
         ));
     }
 
+    if (input.output_payload.is_some()
+        || (previous_status != next_status && next_status == "completed"))
+        && let Some(schema) = crate::workflow_output::step_output_schema(&state, &current).await?
+    {
+        let output = input
+            .output_payload
+            .as_ref()
+            .unwrap_or(&current.output_payload);
+        if next_status == "completed" || output.get("result").is_some() {
+            crate::workflow_output::validate_step_output(&schema, output.get("result"))?;
+        }
+        if previous_status == "completed"
+            && output.get("result") != current.output_payload.get("result")
+        {
+            return Err(AppError::conflict(
+                "a completed workflow step result cannot change after graph advancement",
+            ));
+        }
+    }
     let now = Utc::now();
     let current_claimed_by_worker = current.claimed_by_worker.clone();
     let mut next = current;
