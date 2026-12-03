@@ -2888,6 +2888,8 @@ pub(crate) async fn successful_provider_completion_for_job(
     let call = state.get_tool_call(call_id).await?;
     Ok((call.session_id == job.session_id
         && call.tool_name == "complete_task"
+        && (call.args.get("workflow_step_run_id").is_none()
+            || call.args["session_loop_job_id"] == json!(job.id))
         && call.status == "completed"
         && call.result.as_ref().is_some_and(|result| {
             result["status"] == "completed" && event.payload["content"] == *result
@@ -2927,8 +2929,7 @@ pub(crate) async fn finish_completed_workflow_session(
     Ok(())
 }
 
-/// Resume a recorded shared-step completion after a crash without calling the
-/// model or tools again. Graph materialization already reserves step keys.
+/// Recover the original workflow completion without starting a second provider turn.
 pub(crate) async fn resume_recorded_workflow_completion(
     state: &AppState,
     job: &SessionLoopJob,
@@ -2936,17 +2937,66 @@ pub(crate) async fn resume_recorded_workflow_completion(
     let Some(call) = successful_provider_completion_for_job(state, job).await? else {
         return Ok(None);
     };
-    if !workflow_step_keeps_session_open(state, job.session_id, call.task_grant_id).await? {
-        return Ok(None);
+    let session = state.get_session(job.session_id).await?;
+    let typed_step = call.args.get("workflow_step_run_id");
+    if typed_step.is_none() {
+        // A terminal untyped completion can acknowledge its original queue window.
+        if matches!(
+            session.status,
+            SessionStatus::Terminated | SessionStatus::Failed
+        ) {
+            return Ok(Some(session));
+        }
+        if !workflow_step_keeps_session_open(state, job.session_id, call.task_grant_id).await? {
+            return Ok(None);
+        }
     }
-    let grant = state
-        .get_task_grant(call.task_grant_id.expect("shared workflow grant"))
-        .await?;
+    let Some(grant_id) = call.task_grant_id else {
+        return Ok(None);
+    };
+    let grant = state.get_task_grant(grant_id).await?;
     let run = state.get_workflow_run(grant.workflow_run_id).await?;
     if !workflow_run_status_allows_execution(&run.status) && run.status != "completed" {
         return Ok(None);
     }
-    if run.status != "completed" {
+    if let Some(id) = typed_step {
+        let step = state
+            .get_workflow_step_run(serde_json::from_value(id.clone())?)
+            .await?;
+        if session.status == SessionStatus::Failed
+            || step.workflow_run_id != run.id
+            || step.task_grant_id != Some(grant_id)
+            || step.session_id.unwrap_or(run.primary_session_id) != job.session_id
+            || !matches!(
+                step.status.as_str(),
+                "running" | "requires_action" | "completed"
+            )
+        {
+            return Ok(None);
+        }
+        let Some(schema) = crate::workflow_output::step_output_schema(state, &step).await? else {
+            return Ok(None);
+        };
+        let output = call.args.get("output");
+        crate::workflow_output::validate_step_output(&schema, output)?;
+        if step.status == "completed" {
+            if step.output_payload["worker_execution"]["session_loop_job_id"] != json!(job.id)
+                || step.output_payload.get("result") != output
+            {
+                return Ok(None);
+            }
+            if run.status != "completed" {
+                advance_workflow_graph_after_step_update(state, &run, &step).await?;
+            }
+        } else if !workflow_run_status_allows_execution(&run.status) || grant.status != "active" {
+            return Ok(None);
+        }
+        // Running steps are published by settle_session_loop_attempt under the replacement lease.
+        if session.status == SessionStatus::Terminated && session.id != run.primary_session_id {
+            cleanup_remote_computer_session_runtimes(state, session.id, "workflow step completed")
+                .await?;
+        }
+    } else if run.status != "completed" {
         for step in state
             .list_workflow_step_runs(run.id)
             .await?

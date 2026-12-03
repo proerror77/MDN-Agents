@@ -513,16 +513,17 @@ pub(crate) async fn apply_provider_completion(
     task_grant_id: Option<Uuid>,
     status: &str,
     summary: &str,
-    step_output: Option<(&crate::provider::StepOutputContract, Option<&Value>)>,
+    step_output: Option<(&crate::provider::StepOutputContract, Uuid, Option<&Value>)>,
 ) -> Result<Session, AppError> {
     let mut args = json!({"status": status, "summary": summary});
-    if let Some((contract, output)) = step_output {
+    if let Some((contract, job_id, output)) = step_output {
         if status == "completed" {
             args["output"] = output
                 .cloned()
                 .ok_or_else(|| AppError::bad_request("typed step completion requires output"))?;
         }
         args["workflow_step_run_id"] = json!(contract.step_id);
+        args["session_loop_job_id"] = json!(job_id);
     }
     let session_status = if status == "completed" {
         if workflow_step_keeps_session_open(state, session_id, task_grant_id).await? {
@@ -1507,7 +1508,7 @@ pub(crate) async fn run_session_loop(
             completion.summary,
             requested_output
                 .as_ref()
-                .map(|contract| (contract, completion.output)),
+                .map(|contract| (contract, job.id, completion.output)),
         )
         .await;
     }

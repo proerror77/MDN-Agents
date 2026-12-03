@@ -2213,6 +2213,212 @@ async fn workflow_completion_retries_cleanup_for_terminal_sessions() {
     );
 }
 
+async fn expire_workflow_completion_claims(state: &AppState, job_id: Uuid, step_id: Uuid) {
+    let expired = Utc::now() - chrono::Duration::seconds(1);
+    match &state.store {
+        StoreBackend::Memory(inner) => {
+            let mut store = inner.write().await;
+            store
+                .session_loop_jobs
+                .get_mut(&job_id)
+                .unwrap()
+                .lease_expires_at = Some(expired);
+            store
+                .workflow_step_runs
+                .get_mut(&step_id)
+                .unwrap()
+                .lease_expires_at = Some(expired);
+        }
+        StoreBackend::Postgres(pool) => {
+            sqlx::query("UPDATE session_loop_jobs SET lease_expires_at = $2 WHERE id = $1")
+                .bind(job_id)
+                .bind(expired)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE workflow_step_runs SET lease_expires_at = $2 WHERE id = $1")
+                .bind(step_id)
+                .bind(expired)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_typed_completion_recovers_through_the_replacement_worker() {
+    let _env = env_lock().lock().unwrap();
+    let _token = EnvVarGuard::set("MDN_AGENTS_WORKER_TOKEN", "typed-recovery-local");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        "Bearer typed-recovery-local".parse().unwrap(),
+    );
+    headers.insert(
+        "x-mdn-agents-worker-id",
+        "replacement-worker".parse().unwrap(),
+    );
+    for child in [false, true] {
+        for saved in [false, true] {
+            assert_terminal_typed_recovery(&headers, child, saved, false).await;
+        }
+    }
+    assert_terminal_typed_recovery(&headers, false, false, true).await;
+}
+
+async fn assert_terminal_typed_recovery(
+    headers: &HeaderMap,
+    child: bool,
+    saved: bool,
+    interrupted: bool,
+) {
+    let (state, session) = harness_test_session().await;
+    let (run, grant, mut step) = shared_workflow_completion_fixture(&state, &session).await;
+    let schema = json!({"type":"boolean"});
+    let graph_step =
+        json!({"key":step.step_key, "start":true, "type":"agent", "output_schema":schema});
+    let mut definition = state
+        .get_workflow_definition(run.workflow_definition_id)
+        .await
+        .unwrap();
+    definition.step_graph = json!({"steps":[graph_step]});
+    state.update_workflow_definition(definition).await.unwrap();
+    step.input_payload["graph_step"] = graph_step;
+    let mut step = state.update_workflow_step_run(step).await.unwrap();
+    if child {
+        let parent = state
+            .create_session(CreateSession {
+                agent_id: session.agent_id,
+                environment_id: None,
+                title: "Parent workflow session".into(),
+                message: None,
+            })
+            .await
+            .unwrap();
+        let mut root = harness_task_grant(parent.id, parent.agent_id);
+        root.workflow_run_id = run.id;
+        let root = state.create_task_grant(root).await.unwrap();
+        let StoreBackend::Memory(inner) = &state.store else {
+            unreachable!()
+        };
+        let mut store = inner.write().await;
+        let run = store.workflow_runs.get_mut(&run.id).unwrap();
+        run.primary_session_id = parent.id;
+        run.root_task_grant_id = Some(root.id);
+        store
+            .task_grants
+            .get_mut(&grant.id)
+            .unwrap()
+            .parent_grant_id = Some(root.id);
+    }
+    let event = state
+        .append_event(
+            "user",
+            None,
+            session.id,
+            "user.message",
+            json!({"message":"Check review"}),
+        )
+        .await
+        .unwrap();
+    let job = state
+        .enqueue_session_loop_job(session.id, Some(event.id), "workflow.step.run")
+        .await
+        .unwrap();
+    let job = state
+        .start_session_loop_job(job.id, "workflow-worker")
+        .await
+        .unwrap();
+    let contract = crate::provider::StepOutputContract {
+        step_id: step.id,
+        schema,
+    };
+    let session = apply_provider_completion(
+        &state,
+        session.id,
+        Some(grant.id),
+        "completed",
+        "Ready",
+        Some((&contract, job.id, Some(&json!(true)))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.status, SessionStatus::Terminated);
+    let mut different_job = job.clone();
+    different_job.id = Uuid::new_v4();
+    assert!(
+        successful_provider_completion_for_job(&state, &different_job)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Interrupt between the committed provider witness, step storage, and graph advancement.
+    if saved {
+        step.status = "completed".into();
+        step.output_payload =
+            json!({"result":true,"worker_execution":{"session_loop_job_id":job.id}});
+        state
+            .update_claimed_workflow_step_run(step.clone(), "workflow-worker")
+            .await
+            .unwrap();
+    }
+    if interrupted {
+        append_incoming_session_event(
+            &state,
+            session.id,
+            serde_json::from_value(
+                json!({"type":"user.interrupt","payload":{"reason":"Cancel review"}}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    expire_workflow_completion_claims(&state, job.id, step.id).await;
+    let visible = crate::handlers::execution_jobs::worker_list_session_loop_jobs(&state, headers)
+        .await
+        .unwrap();
+    assert!(visible.iter().any(|candidate| candidate.id == job.id));
+    let handled =
+        crate::handlers::execution_jobs::worker_run_session_loop_job(&state, job.id, headers)
+            .await
+            .unwrap();
+    let stored = state.get_workflow_step_run(step.id).await.unwrap();
+    let run = state.get_workflow_run(run.id).await.unwrap();
+    assert_eq!(
+        state.get_session(session.id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    if interrupted {
+        assert_eq!(handled.status, SessionLoopJobStatus::Failed);
+        assert_ne!(stored.status, "completed");
+        assert_ne!(run.status, "completed");
+    } else {
+        assert_eq!(handled.status, SessionLoopJobStatus::Completed);
+        assert_eq!(stored.status, "completed");
+        assert_eq!(stored.output_payload["result"], true);
+        assert_eq!(
+            stored.output_payload["worker_execution"]["session_loop_job_id"],
+            json!(job.id)
+        );
+        assert_eq!(run.status, "completed");
+    }
+    assert_eq!(
+        state.list_tool_calls(Some(session.id)).await.unwrap().len(),
+        1
+    );
+    assert!(
+        state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.event_type != "llm.request")
+    );
+}
+
 async fn assert_workflow_completion_recovers_before_queue_ack(
     state: &AppState,
     session: &Session,
@@ -2255,36 +2461,7 @@ async fn assert_workflow_completion_recovers_before_queue_ack(
             .await
             .unwrap();
     }
-    let expired = Utc::now() - chrono::Duration::seconds(1);
-    match &state.store {
-        StoreBackend::Memory(inner) => {
-            let mut store = inner.write().await;
-            store
-                .session_loop_jobs
-                .get_mut(&job.id)
-                .unwrap()
-                .lease_expires_at = Some(expired);
-            store
-                .workflow_step_runs
-                .get_mut(&step.id)
-                .unwrap()
-                .lease_expires_at = Some(expired);
-        }
-        StoreBackend::Postgres(pool) => {
-            sqlx::query("UPDATE session_loop_jobs SET lease_expires_at = $2 WHERE id = $1")
-                .bind(job.id)
-                .bind(expired)
-                .execute(pool)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE workflow_step_runs SET lease_expires_at = $2 WHERE id = $1")
-                .bind(step.id)
-                .bind(expired)
-                .execute(pool)
-                .await
-                .unwrap();
-        }
-    }
+    expire_workflow_completion_claims(state, job.id, step.id).await;
     let claimed = state
         .start_session_loop_job(job.id, "replacement-worker")
         .await

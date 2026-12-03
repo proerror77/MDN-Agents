@@ -214,17 +214,11 @@ async fn run_session_loop_job_as_worker(
     enforce_worker_pool_binding(state, headers, job.session_id, job.environment_id).await?;
     let running = state.start_session_loop_job(id, worker_id).await?;
     if !session_accepts_worker_execution(state, job.session_id).await? {
-        let session = state.get_session(job.session_id).await?;
-        let outcome = if crate::successful_provider_completion_for_job(state, &running)
+        let outcome = crate::resume_recorded_workflow_completion(state, &running)
             .await?
-            .is_some()
-        {
-            Ok(session)
-        } else {
-            Err(AppError::bad_request(
-                "session is terminal and cannot run session loop work",
-            ))
-        };
+            .ok_or_else(|| {
+                AppError::bad_request("session is terminal and cannot run session loop work")
+            });
         let settled =
             crate::settle_session_loop_attempt(state, &running, worker_id, &outcome, None).await?;
         state.append_event("worker", Some(settled.job.id), settled.job.session_id, "session.loop.skipped",
