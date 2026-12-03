@@ -2255,45 +2255,57 @@ async fn assert_terminal_typed_recovery(
     saved: bool,
     interrupted: bool,
 ) {
-    let (state, session) = harness_test_session().await;
-    let (run, grant, mut step) = shared_workflow_completion_fixture(&state, &session).await;
+    let (state, primary) = harness_test_session().await;
+    let (run, root, mut parent_step) = shared_workflow_completion_fixture(&state, &primary).await;
     let schema = json!({"type":"boolean"});
-    let graph_step =
-        json!({"key":step.step_key, "start":true, "type":"agent", "output_schema":schema});
     let mut definition = state
         .get_workflow_definition(run.workflow_definition_id)
         .await
         .unwrap();
-    definition.step_graph = json!({"steps":[graph_step]});
-    state.update_workflow_definition(definition).await.unwrap();
-    step.input_payload["graph_step"] = graph_step;
-    let mut step = state.update_workflow_step_run(step).await.unwrap();
-    if child {
-        let parent = state
+    let (session, grant, mut step) = if child {
+        let child_session = state
             .create_session(CreateSession {
-                agent_id: session.agent_id,
+                agent_id: primary.agent_id,
                 environment_id: None,
-                title: "Parent workflow session".into(),
+                title: "Isolated review session".into(),
                 message: None,
             })
             .await
             .unwrap();
-        let mut root = harness_task_grant(parent.id, parent.agent_id);
-        root.workflow_run_id = run.id;
-        let root = state.create_task_grant(root).await.unwrap();
-        let StoreBackend::Memory(inner) = &state.store else {
-            unreachable!()
-        };
-        let mut store = inner.write().await;
-        let run = store.workflow_runs.get_mut(&run.id).unwrap();
-        run.primary_session_id = parent.id;
-        run.root_task_grant_id = Some(root.id);
-        store
-            .task_grants
-            .get_mut(&grant.id)
-            .unwrap()
-            .parent_grant_id = Some(root.id);
-    }
+        let mut child_step = parent_step.clone();
+        child_step.id = Uuid::new_v4();
+        child_step.step_key = "isolated-review".into();
+        child_step.session_id = Some(child_session.id);
+        child_step.task_grant_id = None;
+        let graph_step = json!({"key":child_step.step_key, "type":"agent",
+            "depends_on":[parent_step.step_key], "output_schema":schema});
+        definition.step_graph =
+            json!({"steps":[{"key":parent_step.step_key,"type":"agent","start":true}, graph_step]});
+        child_step.input_payload["graph_step"] = graph_step;
+        parent_step.status = "completed".into();
+        state
+            .update_claimed_workflow_step_run(parent_step, "workflow-worker")
+            .await
+            .unwrap();
+        let mut child_grant = root.clone();
+        child_grant.id = Uuid::new_v4();
+        child_grant.parent_grant_id = Some(root.id);
+        child_grant.workflow_step_run_id = Some(child_step.id);
+        child_grant.session_id = Some(child_session.id);
+        child_grant.grantee_session_id = Some(child_session.id);
+        let (step, grant) = state
+            .create_workflow_step_run_with_task_grant(child_step, child_grant)
+            .await
+            .unwrap();
+        (child_session, grant, step)
+    } else {
+        let graph_step = json!({"key":parent_step.step_key, "start":true, "type":"agent", "output_schema":schema});
+        definition.step_graph = json!({"steps":[graph_step]});
+        parent_step.input_payload["graph_step"] = graph_step;
+        let step = state.update_workflow_step_run(parent_step).await.unwrap();
+        (primary, root, step)
+    };
+    state.update_workflow_definition(definition).await.unwrap();
     let event = state
         .append_event(
             "user",
