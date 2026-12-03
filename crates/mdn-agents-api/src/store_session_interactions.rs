@@ -25,6 +25,12 @@ pub(crate) struct MemoryInteractionIndex {
     requests: HashMap<Uuid, usize>,
 }
 
+impl MemoryInteractionIndex {
+    pub(crate) fn revision(&self) -> i64 {
+        self.ordered.len() as i64
+    }
+}
+
 struct Submission<'a> {
     session_id: Uuid,
     version_id: Uuid,

@@ -296,10 +296,25 @@ impl AppState {
             .get("workflow_step_run_id")
             .map(|id| serde_json::from_value::<Uuid>(id.clone()))
             .transpose()?;
+        let observed_revision = tool_call
+            .args
+            .get("interaction_revision")
+            .and_then(Value::as_i64);
+        let stale_input =
+            || AppError::conflict("new session input arrived during the provider turn");
         let updated_at = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                if let Some(revision) = observed_revision
+                    && store
+                        .interactions
+                        .get(&tool_call.session_id)
+                        .map_or(0, |i| i.revision())
+                        != revision
+                {
+                    return Err(stale_input());
+                }
                 if let Some(id) = output_step_id
                     && !store.workflow_step_runs.get(&id).is_some_and(|step| {
                         matches!(step.status.as_str(), "running" | "requires_action")
@@ -409,6 +424,16 @@ impl AppState {
                     return Err(AppError::bad_request(
                         "session is terminal and cannot complete again",
                     ));
+                }
+                if let Some(revision) = observed_revision {
+                    let latest = sqlx::query_scalar::<_, i64>(
+                        "SELECT (payload->>'revision')::bigint FROM session_events
+                         WHERE tenant_id=$1 AND session_id=$2 AND event_type='session.interaction.applied'
+                         ORDER BY seq DESC LIMIT 1"
+                    ).bind(tenant_id).bind(tool_call.session_id).fetch_optional(&mut *tx).await?.unwrap_or(0);
+                    if latest != revision {
+                        return Err(stale_input());
+                    }
                 }
                 if let Some(id) = output_step_id {
                     let active = sqlx::query_scalar::<_, Uuid>(

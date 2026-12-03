@@ -157,6 +157,28 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
     assert_eq!(past["revision"], 1);
     assert_eq!(past["state"], "review");
     assert_eq!(past["allowed_events"], json!([]));
+    // A provider turn that saw only revision one cannot close over revision two.
+    let deferred = apply_provider_completion_with_step(
+        &state,
+        session.id,
+        None,
+        "completed",
+        "Older turn",
+        None,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deferred.status, SessionStatus::RequiresAction);
+    assert!(
+        state
+            .list_tool_calls(Some(session.id))
+            .await
+            .unwrap()
+            .iter()
+            .all(|call| call.tool_name != "complete_task")
+    );
+
     let new_session: Session = request_json(
         app.clone(),
         json_request_with_headers("POST", "/api/sessions", json!({"agent_id":agent.id}), ADMIN),

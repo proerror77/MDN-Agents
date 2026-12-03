@@ -633,8 +633,16 @@ pub(crate) async fn apply_provider_completion(
     status: &str,
     summary: &str,
 ) -> Result<Session, AppError> {
-    apply_provider_completion_with_step(state, session_id, task_grant_id, status, summary, None)
-        .await
+    apply_provider_completion_with_step(
+        state,
+        session_id,
+        task_grant_id,
+        status,
+        summary,
+        None,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn apply_provider_completion_with_step(
@@ -644,8 +652,12 @@ pub(crate) async fn apply_provider_completion_with_step(
     status: &str,
     summary: &str,
     step_output: Option<(&crate::provider::StepOutputContract, Uuid, Option<&Value>)>,
+    interaction_revision: Option<i64>,
 ) -> Result<Session, AppError> {
     let mut args = json!({"status": status, "summary": summary});
+    if let Some(revision) = interaction_revision {
+        args["interaction_revision"] = json!(revision);
+    }
     if let Some((contract, job_id, output)) = step_output {
         if status == "completed" {
             args["output"] = output
@@ -721,6 +733,13 @@ pub(crate) async fn apply_provider_completion_with_step(
     Ok(session)
 }
 
+#[derive(Debug)]
+pub(crate) struct ProviderTurn {
+    response: ProviderResponse,
+    requested_output: Option<crate::provider::StepOutputContract>,
+    interaction_revision: Option<i64>,
+}
+
 pub(crate) async fn run_provider_harness(
     state: &AppState,
     session_id: Uuid,
@@ -728,13 +747,7 @@ pub(crate) async fn run_provider_harness(
     provider_label: &str,
     pending_event_seq_start: Option<i64>,
     pending_event_seq_end: Option<i64>,
-) -> Result<
-    (
-        ProviderResponse,
-        Option<crate::provider::StepOutputContract>,
-    ),
-    AppError,
-> {
+) -> Result<ProviderTurn, AppError> {
     let context = build_harness_context(
         state,
         session_id,
@@ -766,6 +779,7 @@ pub(crate) async fn run_provider_harness(
             json!({"span_id": span_id, "provider": provider_label, "client": provider.name(), "context": context}),
         )
         .await?;
+    let interaction_revision = context.interaction.as_ref().map(|i| i.revision);
     let requested_output = context.step_output.clone();
     let response = match provider.complete(context).await {
         Ok(response) => response,
@@ -845,7 +859,11 @@ pub(crate) async fn run_provider_harness(
             }),
         )
         .await?;
-    Ok((response, requested_output))
+    Ok(ProviderTurn {
+        response,
+        requested_output,
+        interaction_revision,
+    })
 }
 
 pub(crate) async fn provider_client_for_session(
@@ -1476,7 +1494,11 @@ pub(crate) async fn run_session_loop(
     } else {
         None
     };
-    let (provider_response, requested_output) = run_provider_harness(
+    let ProviderTurn {
+        response: provider_response,
+        requested_output,
+        interaction_revision,
+    } = run_provider_harness(
         state,
         id,
         provider.as_ref(),
@@ -1639,6 +1661,7 @@ pub(crate) async fn run_session_loop(
             requested_output
                 .as_ref()
                 .map(|contract| (contract, job.id, completion.output)),
+            interaction_revision,
         )
         .await;
     }
