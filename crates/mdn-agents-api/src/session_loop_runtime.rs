@@ -270,7 +270,17 @@ pub(crate) async fn build_harness_context(
     let (task_grant_id, context_packet_id, rendered_context_packet, provider_tool_names) =
         build_provider_context_packet(state, session_id, refresh_context).await?;
     let step_output = active_step_output_contract(state, session_id, task_grant_id).await?;
+    let interaction = if agent_version.runtime_config.get("session_interaction").is_some() {
+        let session = state.get_session(session_id).await?;
+        if session.agent_version_id == Some(agent_version.id) {
+            let definition = crate::session_interaction::InteractionContract::from_config(&agent_version.runtime_config)?;
+            let events = state.interaction_events(session_id, pending_event_seq_end, 12).await?;
+            Some(crate::session_interaction_view::InteractionSnapshot::from_events(
+                definition.as_ref(), session.agent_version_id, events)?)
+        } else { None }
+    } else { None };
     Ok(HarnessContext {
+        interaction,
         step_output,
         session_id,
         agent_version_id: agent_version.id,

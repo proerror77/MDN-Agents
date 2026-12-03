@@ -1,0 +1,72 @@
+use super::*;
+
+const ADMIN: &[(&str,&str)] = &[("x-mdn-agents-subject","reviewer"),("x-mdn-agents-roles","admin")];
+const VIEWER: &[(&str,&str)] = &[("x-mdn-agents-subject","reader"),("x-mdn-agents-roles","viewer")];
+
+fn contract() -> Value {
+    json!({"states":["waiting","review","done"],"initial_state":"waiting",
+        "context_types":{"adjustment":{"type":"object","required":["reason"],
+            "properties":{"reason":{"type":"string","minLength":1}},"additionalProperties":false}},
+        "events":{"quote.adjust":{"from":["waiting"],"to":"review","context_type":"adjustment"},
+            "quote.review":{"from":["review"],"to":"done","context_type":"adjustment"}}})
+}
+
+#[tokio::test]
+async fn session_interaction_uses_the_pinned_version_and_authenticated_original_session() {
+    let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    let app = build_router(state.clone());
+    let agent: Agent = request_json(app.clone(), json_request_with_headers("POST","/api/agents",
+        json!({"name":"Quote reviewer","provider":"mock","runtime_config":{"session_interaction":contract()}}),ADMIN)).await;
+    let session: Session = request_json(app.clone(), json_request_with_headers("POST","/api/sessions",json!({"agent_id":agent.id}),ADMIN)).await;
+    let view = format!("/api/sessions/{}/interaction",session.id);
+    let inbox = format!("/api/sessions/{}/events",session.id);
+    let request = |app:Router, method:&str, path:&str, body:Value, headers:&[(&str,&str)]|
+        request_value(app,json_request_with_headers(method,path,body,headers));
+    let (code, initial) = request(app.clone(),"GET",&view,Value::Null,ADMIN).await;
+    assert!(code.is_success(),"{initial}");
+    assert_eq!(initial["revision"],0);
+    assert_eq!(initial["state"],"waiting");
+    assert_eq!(initial["allowed_events"],json!(["quote.adjust"]));
+    let (_, viewer) = request(app.clone(),"GET",&view,Value::Null,VIEWER).await;
+    assert_eq!(viewer["allowed_events"],json!([]),"{viewer}");
+
+    let event = |key:Uuid,rev:i64,name:&str,input:Value| json!({"events":[{
+        "type":"user.interaction","payload":{"request_id":key,"expected_revision":rev,"event_name":name,"input":input}}]});
+    let key=Uuid::new_v4();
+    let good=event(key,0,"quote.adjust",json!({"reason":"updated volume"}));
+    assert_eq!(request(app.clone(),"POST",&inbox,good.clone(),VIEWER).await.0,StatusCode::FORBIDDEN);
+    assert!(request(app.clone(),"POST",&inbox,event(key,0,"quote.adjust",json!({"reason":19})),ADMIN).await.0.is_client_error());
+    assert!(request(app.clone(),"POST",&inbox,json!({"events":[{"type":"session.interaction.applied","payload":{}}]}),ADMIN).await.0.is_client_error());
+    let (code,accepted)=request(app.clone(),"POST",&inbox,good.clone(),ADMIN).await;
+    assert!(code.is_success(),"{accepted}");
+    let seq=accepted[0]["seq"].as_i64().unwrap();
+    let (_, duplicate)=request(app.clone(),"POST",&inbox,good,ADMIN).await;
+    assert_eq!(duplicate,accepted);
+    assert_eq!(request(app.clone(),"POST",&inbox,event(key,0,"quote.adjust",json!({"reason":"different"})),ADMIN).await.0,StatusCode::CONFLICT);
+    assert_eq!(request(app.clone(),"POST",&inbox,event(Uuid::new_v4(),0,"quote.review",json!({"reason":"late"})),ADMIN).await.0,StatusCode::CONFLICT);
+    let (_, live)=request(app.clone(),"GET",&view,Value::Null,ADMIN).await;
+    assert_eq!(live["state"],"review");
+    assert_eq!(live["revision"],1);
+    assert_eq!(live["items"][0]["value"]["reason"],"updated volume");
+    assert_eq!(live["items"][0]["actor_subject"],"reviewer");
+    let jobs=state.list_session_loop_jobs_for_session(session.id).await.unwrap();
+    assert!(jobs.iter().any(|job|job.pending_event_seq_end==Some(seq)));
+    let model=build_harness_context(&state,session.id,Some(seq),Some(seq)).await.unwrap();
+    let packet=serde_json::to_value(model).unwrap();
+    assert_eq!(packet["interaction"]["items"][0]["request_id"],json!(key));
+
+    let current=state.agent_version_for_session(session.id).await.unwrap();
+    let mut next_version=serde_json::to_value(&current).unwrap();
+    next_version["runtime_config"]=json!({});
+    state.create_agent_version(agent.id,serde_json::from_value(next_version).unwrap()).await.unwrap();
+    let (code,_)=request(app.clone(),"POST",&inbox,event(Uuid::new_v4(),1,"quote.review",json!({"reason":"reviewed"})),ADMIN).await;
+    assert!(code.is_success());
+    let (_, past)=request(app.clone(),"GET",&format!("{view}?at_seq={seq}"),Value::Null,ADMIN).await;
+    assert_eq!(past["revision"],1);
+    assert_eq!(past["state"],"review");
+    assert_eq!(past["allowed_events"],json!([]));
+    let new_session:Session=request_json(app.clone(), json_request_with_headers("POST","/api/sessions",json!({"agent_id":agent.id}),ADMIN)).await;
+    let (_,new_view)=request(app,"GET",&format!("/api/sessions/{}/interaction",new_session.id),Value::Null,ADMIN).await;
+    assert!(new_view["definition"].is_null());
+    assert_ne!(new_view["agent_version_id"],live["agent_version_id"]);
+}

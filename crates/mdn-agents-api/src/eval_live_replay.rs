@@ -299,6 +299,7 @@ pub(crate) fn build_live_eval_harness_context(
         provider_tool_names.push("complete_task".to_string());
     }
     HarnessContext {
+        interaction: None,
         session_id: Uuid::new_v4(),
         agent_version_id: agent_version.id,
         agent_version: agent_version.version,

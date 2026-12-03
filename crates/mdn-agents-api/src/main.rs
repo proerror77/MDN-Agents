@@ -105,6 +105,8 @@ mod semantic_memory_governance;
 mod semantic_synthesis_runtime;
 mod semantic_synthesis_schedules;
 mod session_handoff_runtime;
+mod session_interaction;
+mod session_interaction_view;
 mod session_loop_runtime;
 mod shell_runner;
 mod stage2_readiness;

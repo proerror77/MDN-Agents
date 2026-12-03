@@ -56,6 +56,8 @@ impl Drop for EnvVarGuard {
     }
 }
 
+#[path = "main_tests/session_interaction_tests.rs"]
+mod session_interaction_tests;
 #[path = "main_tests/agent_manager_delegation_tests.rs"]
 mod agent_manager_delegation_tests;
 #[path = "main_tests/approval_notification_controller_tests.rs"]

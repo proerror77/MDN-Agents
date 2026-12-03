@@ -8,7 +8,10 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::StreamExt as _;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use uuid::Uuid;
+use crate::session_interaction_view::{pinned_contract, InteractionSnapshot};
 
 use crate::{
     AddMessage, AppError, AppState, Artifact, AuditLog, AuthorizationRequest, ContextPacket,
@@ -31,6 +34,7 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_events).post(send_session_events),
         )
         .route("/api/sessions/{id}/stream", get(stream_events))
+        .route("/api/sessions/{id}/interaction", get(get_session_interaction))
         .route("/api/sessions/{id}/artifacts", get(list_artifacts))
         .route(
             "/api/sessions/{id}/tool-calls",
@@ -337,13 +341,59 @@ async fn list_events(
     Ok(Json(state.list_events(id).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitInteraction {
+    event_name: String,
+    request_id: Uuid,
+    expected_revision: i64,
+    input: Value,
+}
+
+#[derive(Deserialize)]
+struct InteractionQuery {
+    at_seq: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn get_session_interaction(
+    State(state): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap,
+    Query(query): Query<InteractionQuery>
+) -> Result<Json<Value>, AppError> {
+    authorize_request(&state, &headers, Permission::SessionsRead, "session", Some(id)).await?;
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) || query.at_seq.is_some_and(|seq| seq < 0) {
+        return Err(AppError::bad_request("limit must be 1..200 and at_seq must be nonnegative"));
+    }
+    let session = state.get_session(id).await?;
+    let definition = pinned_contract(&state, &session).await?;
+    let events = if definition.is_some() {
+        state.interaction_events(id, query.at_seq, limit).await?
+    } else { Vec::new() };
+    let snapshot = InteractionSnapshot::from_events(definition.as_ref(), session.agent_version_id, events)?;
+    let mut allowed = Vec::new();
+    if let (Some(contract), Some(current)) = (&definition, &snapshot.state)
+        && query.at_seq.is_none()
+        && !matches!(session.status, crate::SessionStatus::Terminated | crate::SessionStatus::Failed)
+    {
+        match authorize_request(&state, &headers, Permission::SessionsWrite, "session", Some(id)).await {
+            Ok(()) => allowed = contract.allowed_events(current),
+            Err(error) if error.status == axum::http::StatusCode::FORBIDDEN => {},
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Json(json!({"session_id":id,"agent_version_id":session.agent_version_id,
+        "definition":definition, "state":snapshot.state,"revision":snapshot.revision,
+        "allowed_events":allowed,"items":snapshot.items})))
+}
+
 async fn send_session_events(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
     Json(input): Json<SendSessionEvents>,
 ) -> Result<Json<Vec<SessionEvent>>, AppError> {
-    authorize_request(
+    let principal = crate::request_auth::authorized_resource_principal(
         &state,
         &headers,
         Permission::SessionsWrite,
@@ -353,6 +403,17 @@ async fn send_session_events(
     .await?;
     let mut stored_events = Vec::new();
     for event in input.events {
+        if event.event_type == "user.interaction" {
+            let input: SubmitInteraction = serde_json::from_value(event.payload)?;
+            let session = state.get_session(id).await?;
+            let contract = pinned_contract(&state, &session).await?
+                .ok_or_else(|| AppError::bad_request("this session has no pinned interaction definition"))?;
+            let version = session.agent_version_id.ok_or_else(|| AppError::conflict("session has no pinned Agent version"))?;
+            let stored = state.commit_interaction(id, version, input.request_id, input.expected_revision,
+                &principal.subject_id, &input.event_name, &input.input, &contract).await?;
+            stored_events.push(stored);
+            continue;
+        }
         let stored = append_incoming_session_event(&state, id, event).await?;
         project_session_event_to_loop(&state, &stored).await?;
         stored_events.push(stored);

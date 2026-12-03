@@ -55,6 +55,16 @@ pub(crate) async fn authorize_request(
     resource_type: impl Into<String>,
     resource_id: Option<Uuid>,
 ) -> Result<(), AppError> {
+    authorized_resource_principal(state, headers, permission, resource_type, resource_id).await.map(|_| ())
+}
+
+pub(crate) async fn authorized_resource_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    permission: Permission,
+    resource_type: impl Into<String>,
+    resource_id: Option<Uuid>,
+) -> Result<Principal, AppError> {
     let principal = principal_from_request(state, headers).await?;
     let request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
@@ -63,7 +73,8 @@ pub(crate) async fn authorize_request(
         resource_id,
     };
     state.authorizer.authorize(&principal, &request).await?;
-    enforce_resource_scope(state, &principal, &request).await
+    enforce_resource_scope(state, &principal, &request).await?;
+    Ok(principal)
 }
 
 pub(crate) async fn authorize_collection_request(
