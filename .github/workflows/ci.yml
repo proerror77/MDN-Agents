@@ -68,7 +68,7 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           node --check scripts/stage2-mock-controller.js
-          node --check scripts/pack-apollo-release.mjs
+          node --test scripts/pack-apollo-release.test.mjs
           node --check scripts/lib/mdn-foundry-e2e-harness.mjs
           node --check scripts/lib/live-replay-mock-server.mjs
           node --check scripts/lib/oidc-ingress-drill-proxy.mjs

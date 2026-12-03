@@ -7,10 +7,12 @@
 
 ## Build & Sign Bundle
 
+Apollo Hub accepts `dev`, `rc`, and `release`. The packager defaults to `dev`.
+
 ```bash
 node scripts/pack-apollo-release.mjs \
   --out-dir dist/apollo \
-  --channel stable \
+  --channel release \
   --oci-image ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:<64hex> \
   --signing-key /path/to/publisher-ed25519.pem \
   --key-id publisher-prod-2026
@@ -21,3 +23,5 @@ Outputs in `dist/apollo/`:
 - `<packsDigest>.tar.gz` and `mdn-agents-packs-<version>.tar.gz`
 - `mdn-agents.attestation.json` and `mdn-agents-packs.attestation.json` (`mdn-apollo-release-signature-v1`)
 - `release-catalog.json` (ready for `PUT /api/v1/artifacts/:digest` + `POST /api/v1/releases`)
+
+Run `node --test scripts/pack-apollo-release.test.mjs` to verify the packager. Set `MDN_APOLLO_DIR` to a local Apollo checkout with installed dependencies to also upload and register both signed artifacts on an isolated loopback Hub. The test generates its own signing key and uses a temporary SQLite database.

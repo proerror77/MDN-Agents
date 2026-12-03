@@ -42,8 +42,8 @@ on:
         type: choice
         options:
           - "dev"
-          - "canary"
-          - "stable"
+          - "rc"
+          - "release"
       deploy_ecs:
         description: SSH to Alibaba Cloud ECS (mdn-agents-tokyo) and deploy this image
         required: false
