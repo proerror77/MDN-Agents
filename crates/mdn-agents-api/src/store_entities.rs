@@ -227,6 +227,7 @@ impl AppState {
         agent_id: Uuid,
         input: CreateAgent,
     ) -> Result<(Agent, AgentVersion), AppError> {
+        crate::session_interaction::InteractionContract::from_config(&input.runtime_config)?;
         let release_state = normalize_agent_release_state(&input.release_state)?;
         if release_state == "active" && agent_release_enforcement_required() {
             return Err(AppError::bad_request(
@@ -300,6 +301,7 @@ impl AppState {
         version: i32,
         runtime_config: serde_json::Value,
     ) -> Result<(), AppError> {
+        crate::session_interaction::InteractionContract::from_config(&runtime_config)?;
         let runtime_profile_snapshot = self
             .agent_runtime_profile_snapshot(agent.runtime_profile_id)
             .await?;
@@ -455,6 +457,7 @@ impl AppState {
             ));
         }
         validate_agent_version_json(&input.runtime_config, "runtime_config")?;
+        crate::session_interaction::InteractionContract::from_config(&input.runtime_config)?;
         validate_agent_version_json(&input.approval_policy, "approval_policy")?;
         validate_agent_version_json(&input.remote_computer_profile, "remote_computer_profile")?;
         validate_agent_version_json(&input.semantic_scopes, "semantic_scopes")?;

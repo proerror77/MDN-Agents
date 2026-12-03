@@ -76,6 +76,8 @@ mod github_security_tests;
 mod migration_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
+#[path = "main_tests/session_interaction_tests.rs"]
+mod session_interaction_tests;
 
 #[path = "main_tests/foundry_bridge_tests.rs"]
 mod foundry_bridge_tests;
@@ -10025,6 +10027,96 @@ fn governed_handoff_back_to_primary_agent_requires_isolated_context() {
         )
         .expect("root agent step is valid")
     );
+}
+
+#[tokio::test]
+async fn workflow_pack_session_interaction_pins_the_agent_contract() {
+    let _env = env_lock().lock().expect("env lock");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let app = build_router(state.clone());
+    let manifest = ai_governance_update_manifest_path_string("0.1.1");
+    let fixture = Path::new(&manifest).parent().unwrap();
+    let path = fixture.join("agents/reader.agent.yaml");
+    let source = fs::read_to_string(&path).unwrap();
+    let contract = json!({
+        "states":["awaiting","ready"], "initial_state":"awaiting",
+        "context_types":{"Amount":{"type":"integer","minimum":1}},
+        "events":{"quote.adjust":{"from":["awaiting"],"to":"ready","context_type":"Amount"}}
+    });
+    fs::write(
+        &path,
+        format!("{source}\nsession_interaction: {contract}\n"),
+    )
+    .unwrap();
+    let headers = [("x-mdn-agents-roles", "admin")];
+    let installed: WorkflowPackInstallation = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-packs/install",
+            json!({"manifest_path":manifest}),
+            &headers,
+        ),
+    )
+    .await;
+    let _: WorkflowPackInstallation = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-packs/installations/{}/stage", installed.id),
+            json!({}),
+            &headers,
+        ),
+    )
+    .await;
+    let agents = state.list_agents().await.unwrap();
+    let reader = agents
+        .iter()
+        .find(|a| a.name == "AI Governance Pack / reader")
+        .unwrap();
+    let writer = agents
+        .iter()
+        .find(|a| a.name == "AI Governance Pack / writer")
+        .unwrap();
+    assert!(
+        state
+            .current_agent_version(writer.id)
+            .await
+            .unwrap()
+            .runtime_config
+            .get("session_interaction")
+            .is_none()
+    );
+    let v1 = state.current_agent_version(reader.id).await.unwrap();
+    assert_eq!(v1.runtime_config["session_interaction"], contract);
+    let session = state
+        .create_session(CreateSession {
+            agent_id: reader.id,
+            environment_id: None,
+            title: "contract pin".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let mut updated = serde_json::to_value(&v1).unwrap();
+    updated["runtime_config"]["session_interaction"]["initial_state"] = json!("undefined");
+    assert!(
+        state
+            .create_agent_version(reader.id, serde_json::from_value(updated.clone()).unwrap())
+            .await
+            .is_err()
+    );
+    updated["runtime_config"]["session_interaction"]["initial_state"] = json!("ready");
+    let v2 = state
+        .create_agent_version(reader.id, serde_json::from_value(updated).unwrap())
+        .await
+        .unwrap();
+    assert_ne!(v1.id, v2.id);
+    let pinned = state.agent_version_for_session(session.id).await.unwrap();
+    assert_eq!(pinned.id, v1.id);
+    assert_eq!(pinned.runtime_config["session_interaction"], contract);
+    fs::remove_dir_all(fixture).unwrap();
 }
 
 #[tokio::test]

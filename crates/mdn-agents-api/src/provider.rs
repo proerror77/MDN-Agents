@@ -25,6 +25,8 @@ pub(crate) struct NativeConnectorReadback {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HarnessContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) interaction: Option<crate::session_interaction_view::InteractionSnapshot>,
     pub(crate) session_id: Uuid,
     pub(crate) agent_version_id: Uuid,
     pub(crate) agent_version: i32,
@@ -1465,6 +1467,7 @@ mod tests {
 
     fn mock_harness_context() -> HarnessContext {
         HarnessContext {
+            interaction: None,
             session_id: Uuid::new_v4(),
             agent_version_id: Uuid::new_v4(),
             agent_version: 1,

@@ -230,6 +230,8 @@ pub(crate) struct AgentFileContract {
     pub(crate) id: String,
     pub(crate) role: AgentRole,
     pub(crate) instructions: String,
+    #[serde(default)]
+    pub(crate) session_interaction: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1037,6 +1039,10 @@ impl WorkflowPackManifest {
         }
         if contract.instructions.trim().is_empty() {
             bail!("agent file {} must declare instructions", agent.path);
+        }
+        if let Some(declaration) = &contract.session_interaction {
+            crate::session_interaction::InteractionContract::from_declaration(declaration)
+                .map_err(|err| anyhow::anyhow!("agent {}: {}", agent.id, err.message))?;
         }
         Ok(())
     }

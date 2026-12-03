@@ -3,6 +3,7 @@ pub(crate) mod deploy;
 pub(crate) mod overview;
 pub(crate) mod packs;
 pub(crate) mod semantic;
+mod session_interaction;
 pub(crate) mod settings;
 pub(crate) mod wizard;
 pub(crate) mod workflows;

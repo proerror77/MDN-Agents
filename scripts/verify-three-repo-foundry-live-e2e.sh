@@ -786,6 +786,14 @@ AGENT_ID="$(jq_req '.id' "$(mf_post "/api/agents" "$(jq -n \
     team_id:$tid,
     runtime_profile_id:$rpid,
     name:"CRM Governance Agent",
+    runtime_config:{
+      session_interaction:{
+        states:["waiting","review"], initial_state:"waiting",
+        context_types:{qualification:{type:"object", required:["opportunity_id","next_action"],
+          properties:{opportunity_id:{type:"string"},next_action:{type:"string",minLength:1}},additionalProperties:false}},
+        events:{"crm.qualify":{from:["waiting"],to:"review",context_type:"qualification"}}
+      }
+    },
     provider:"mock",
     model:"mock-1",
     system_prompt:"Operate CRM ontology safely via governed MDN Foundry MCP",
@@ -895,6 +903,22 @@ WF_RUN_ID="$(jq_req '.id' "$WF_RUN_JSON")"
 WF_SESSION_ID="$(jq_req '.primary_session_id' "$WF_RUN_JSON")"
 TASK_GRANT_ID="$(jq_req '.[0].id' "$(mf_get "/api/workflow-runs/${WF_RUN_ID}/task-grants")")"
 
+INTERACTION_KEY="$(node -p 'crypto.randomUUID()')"
+INTERACTION_INPUT="$(jq -nc --arg key "$INTERACTION_KEY" --arg opp "$FOUNDRY_OPP_ID" '{
+  events:[{type:"user.interaction",payload:{request_id:$key, expected_revision:0, event_name:"crm.qualify",
+    input:{opportunity_id:$opp,next_action:"Executive architecture briefing scheduled via MDN Agents"}}}]}')"
+INTERACTION_ACK="$(mf_post "/api/sessions/${WF_SESSION_ID}/events" "$INTERACTION_INPUT")"
+INTERACTION_SEQ="$(jq_req '.[0].seq' "$INTERACTION_ACK")"
+INTERACTION_VIEW="$(mf_get "/api/sessions/${WF_SESSION_ID}/interaction?at_seq=${INTERACTION_SEQ}")"
+if ! jq -e --arg key "$INTERACTION_KEY" --arg opp "$FOUNDRY_OPP_ID" --arg session "$WF_SESSION_ID" '
+  .session_id == $session and .state == "review" and .revision == 1
+  and (.items | length) == 1 and .items[0].request_id == $key
+  and .items[0].actor_subject == "e2e-operator-1" and .items[0].value.opportunity_id == $opp
+' >/dev/null <<<"$INTERACTION_VIEW"; then
+  fail_redacted "expected typed qualification on the original session" "$INTERACTION_VIEW"
+fi
+QUALIFICATION_ACTION="$(jq_req '.items[0].value.next_action' "$INTERACTION_VIEW")"
+
 POLICY_REV_ID="$(jq_req '.id' "$(mf_post "/api/policy/revisions" '{
   "name":"foundry-mcp-write-approval-v1",
   "body":{
@@ -921,6 +945,7 @@ ACTION_REQ_ID="mdn-agents-e2e-advance-${RUN_SUFFIX}"
 TOOL_EXEC_RESP="$(mf_post "/api/tools/mcp.call/execute" "$(jq -n \
   --arg sid "$WF_SESSION_ID" \
   --arg tgid "$TASK_GRANT_ID" \
+  --arg next_action "$QUALIFICATION_ACTION" \
   --arg req "$ACTION_REQ_ID" \
   --arg opp "$FOUNDRY_OPP_ID" \
   --argjson rev "$FOUNDRY_OPP_REV" '{
@@ -936,7 +961,7 @@ TOOL_EXEC_RESP="$(mf_post "/api/tools/mcp.call/execute" "$(jq -n \
           opportunity:{type:"Opportunity",id:$opp},
           expectedRevision:$rev,
           stage:"qualified",
-          nextAction:"Executive architecture briefing scheduled via MDN Agents"
+          nextAction:$next_action
         }
       }
     }
@@ -1521,6 +1546,8 @@ assert_no_secret_leak_file "live_replay mock log" "$LIVE_MOCK_LOG"
 
 SUMMARY_PATH="${EVIDENCE_DIR}/summary.json"
 SUMMARY_CONTENT="$(jq -n \
+  --arg interaction_key "$INTERACTION_KEY" \
+  --argjson interaction_seq "$INTERACTION_SEQ" \
   --arg evidence_class "$EVIDENCE_CLASS" \
   --arg mode "$FOUNDRY_MODE" \
   --arg ontology_id "$FOUNDRY_ONTOLOGY_ID" \
@@ -1569,6 +1596,7 @@ SUMMARY_CONTENT="$(jq -n \
       upserted_objects: $synced_objects,
       context_packet_verified: true
     },
+    interaction: {request_id:$interaction_key, seq:$interaction_seq, state:"review", revision:1},
     governed_write: {
       action: "AdvanceOpportunityStage",
       request_id: $action_request_id,

@@ -433,6 +433,7 @@ pub(crate) async fn workflow_pack_materialize_agents(
             installation,
             agent_ref,
             allowed_targets,
+            contract.session_interaction,
         )?;
         let skills = agent_skills.get(&agent_ref.id).cloned().unwrap_or_default();
         let mut system_prompt = contract.instructions;
@@ -656,11 +657,17 @@ pub(crate) fn workflow_pack_agent_runtime_config(
     installation: &WorkflowPackInstallation,
     agent: &workflow_pack::AgentRef,
     allowed_targets: Vec<Value>,
+    session_interaction: Option<Value>,
 ) -> Result<Value, AppError> {
     let mut runtime_config = base.clone();
     let object = runtime_config.as_object_mut().ok_or_else(|| {
         AppError::bad_request("workflow pack base agent runtime_config must be an object")
     })?;
+    // Each pack agent declares its own events, even when its template agent is interactive.
+    object.remove("session_interaction");
+    if let Some(declaration) = session_interaction {
+        object.insert("session_interaction".to_string(), declaration);
+    }
     object.insert(
         "workflow_pack".to_string(),
         json!({
