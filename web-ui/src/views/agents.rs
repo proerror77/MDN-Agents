@@ -1,3 +1,4 @@
+use super::session_interaction::SessionInteraction;
 use crate::api::{Agent, Session, ToolCall, WorkerJob, api_get};
 use crate::components::{
     ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, RuntimePipeline, VersionBlock,
@@ -331,6 +332,9 @@ pub(crate) fn AgentsView(props: &AgentsProps) -> Html {
                         }) }
                     </select>
                 </label>
+                if !selected_session_id.is_empty() {
+                    <SessionInteraction key={(*selected_session_id).clone()} session_id={(*selected_session_id).clone()} lang={lang} />
+                }
                 <h3>{ lang.text("Session Detail", "会话详情") }</h3>
                 <JsonPreview value={selected_session_detail.as_ref().cloned().unwrap_or(Value::Null)} />
                 <h3>{ lang.text("Session Events", "会话事件") }</h3>

@@ -14,7 +14,7 @@ serde_json = "1"
 serde-wasm-bindgen = "0.6"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "Node", "Storage", "Window"] }
+web-sys = { version = "0.3", features = ["Crypto", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "Node", "Storage", "Window"] }
 yew = { version = "0.23", features = ["csr"] }
 
 [profile.release]
