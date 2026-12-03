@@ -23275,6 +23275,122 @@ async fn staged_policy_rollout_selects_candidate_by_session_bucket() {
 }
 
 #[tokio::test]
+async fn trusted_ingress_binds_subject_to_peer_and_membership() {
+    let _lock = env_lock().lock().unwrap();
+    let _dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _admin = EnvVarGuard::remove("MDN_AGENTS_DEV_ADMIN_TOKEN");
+    let _trust = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "true");
+    let key = "loopback-only-test-key-with-at-least-32-bytes";
+    let _key = EnvVarGuard::set("MDN_AGENTS_TRUSTED_INGRESS_TOKEN", key);
+    let _worker = EnvVarGuard::set("MDN_AGENTS_WORKER_TOKEN", "unit-test-worker");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let org = state
+        .create_organization(
+            CreateOrganization {
+                name: "Ingress".into(),
+                slug: "ingress".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    state
+        .create_membership(
+            org.id,
+            CreateMembership {
+                user_id: "local-operator".into(),
+                team_id: None,
+                project_id: None,
+                role: "operator".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-mdn-agents-subject", "local-operator".parse().unwrap());
+    assert_eq!(
+        principal_from_request(&state, &headers)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    headers.insert("authorization", "Bearer wrong".parse().unwrap());
+    assert_eq!(
+        principal_from_request(&state, &headers)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    headers.insert("authorization", format!("Bearer {key}").parse().unwrap());
+    let p = principal_from_request(&state, &headers).await.unwrap();
+    assert_eq!(p.subject_id, "local-operator");
+    assert_eq!(p.roles, vec![Role::Operator]);
+    headers.insert("x-mdn-agents-roles", "admin".parse().unwrap());
+    assert_eq!(
+        principal_from_request(&state, &headers)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    headers.remove("x-mdn-agents-roles");
+    headers.insert("x-mdn-agents-subject", "unprovisioned".parse().unwrap());
+    assert_eq!(
+        principal_from_request(&state, &headers)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    headers.insert("authorization", "Bearer unit-test-worker".parse().unwrap());
+    assert_eq!(
+        principal_from_request(&state, &headers)
+            .await
+            .unwrap()
+            .roles,
+        vec![Role::Worker]
+    );
+    assert!(crate::execution::is_forbidden_platform_secret_env_key(
+        "MDN_AGENTS_TRUSTED_INGRESS_TOKEN"
+    ));
+    let invite = state
+        .create_tenant_invitation(
+            org.id,
+            serde_json::from_value(json!({
+                "email":"new-member@example.test","role":"viewer","expires_in_hours":1
+            }))
+            .unwrap(),
+            "fixture".to_string(),
+        )
+        .await
+        .unwrap();
+    let app = build_router(state.clone());
+    let accept = |token: Option<&str>| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/invitations/accept")
+            .header("content-type", "application/json")
+            .header("x-mdn-agents-subject", "new-member");
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        req.body(Body::from(json!({"token":invite.token}).to_string()))
+            .unwrap()
+    };
+    for missing_or_bad in [None, Some("wrong"), Some("unit-test-worker")] {
+        let (status, _) = request_value(app.clone(), accept(missing_or_bad)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let accepted: AcceptedTenantInvitation = request_json(app, accept(Some(key))).await;
+    assert_eq!(accepted.membership.user_id, "new-member");
+    assert_eq!(accepted.membership.role, "viewer");
+    let _unsafe_dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    assert!(trusted_ingress_token().is_err());
+}
+
+#[tokio::test]
 async fn principal_auth_fails_closed_without_dev_auth() {
     let _env_guard = env_lock().lock().expect("env lock");
     let _insecure_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");

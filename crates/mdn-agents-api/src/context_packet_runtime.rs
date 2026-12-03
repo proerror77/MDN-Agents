@@ -3070,6 +3070,47 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
+/// The native ingress authenticates its peer; tenant memberships supply the user's roles.
+pub(crate) fn trusted_ingress_token() -> Result<Option<String>, AppError> {
+    let Some(raw) = std::env::var_os("MDN_AGENTS_TRUSTED_INGRESS_TOKEN") else {
+        return Ok(None);
+    };
+    let token = raw
+        .into_string()
+        .map_err(|_| AppError::internal("invalid trusted ingress configuration"))?;
+    if !trusted_subject_header_enabled()
+        || insecure_dev_auth_enabled()
+        || std::env::var("MDN_AGENTS_DEV_ADMIN_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("MDN_AGENTS_WORKER_TOKEN").is_ok_and(|v| v.trim() == token)
+        || token.len() < 32
+        || !token.bytes().all(|c| c.is_ascii_graphic())
+    {
+        return Err(AppError::internal(
+            "trusted ingress requires a distinct strong bearer, trusted subject headers and disabled development authentication",
+        ));
+    }
+    Ok(Some(token))
+}
+
+fn authenticate_ingress_peer(headers: &HeaderMap, expected: &str) -> Result<(), AppError> {
+    use subtle::ConstantTimeEq;
+    let denied = || AppError::unauthorized("trusted ingress authentication required");
+    let token = extract_bearer_token(headers).ok_or_else(denied)?;
+    let presented = Sha256::digest(token.as_bytes());
+    let expected = Sha256::digest(expected.as_bytes());
+    if !bool::from(presented.as_slice().ct_eq(expected.as_slice())) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn verify_subject_ingress(headers: &HeaderMap) -> Result<(), AppError> {
+    if let Some(secret) = trusted_ingress_token()? {
+        authenticate_ingress_peer(headers, &secret)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn principal_from_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -3090,6 +3131,7 @@ pub(crate) async fn principal_from_request(
         });
     }
 
+    verify_subject_ingress(headers)?;
     let dev_token_authenticated = dev_admin_token_authenticated(headers);
     if dev_token_authenticated {
         return Ok(Principal {
@@ -3307,6 +3349,7 @@ fn configured_worker_subject() -> String {
 }
 
 pub(crate) fn subject_from_headers(headers: &HeaderMap) -> Result<String, AppError> {
+    verify_subject_ingress(headers)?;
     let Some(subject) = header_value(headers, "x-mdn-agents-subject") else {
         return Err(AppError::bad_request(
             "x-mdn-agents-subject header is required",

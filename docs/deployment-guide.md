@@ -85,6 +85,20 @@ After starting the API with Docker shell runner mode, verify it with:
 BASE_URL=http://127.0.0.1:8787 ./scripts/verify-docker-shell-runner.sh
 ```
 
+## Authenticated identity ingress on a shared host
+
+A local reverse proxy can authenticate users and pass their subjects to the API.
+Set `MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT=true` on the API. Configure a separate
+random `MDN_AGENTS_TRUSTED_INGRESS_TOKEN` of at least 32 printable bytes on the
+proxy and API. Keep development authentication and the development admin token
+disabled. The worker uses its own credential.
+
+Strip incoming identity, authorization and forwarding headers at the proxy.
+After authenticating the user, send the trusted subject and the ingress bearer
+to the private backend. The API resolves roles from tenant membership records.
+Store the credential outside release packages and browser assets.
+Use loopback locally or a private encrypted link between hosts.
+
 ## Docker Compose
 
 Start the local stack:

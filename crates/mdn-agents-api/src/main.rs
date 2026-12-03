@@ -592,6 +592,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
+    trusted_ingress_token().map_err(|err| anyhow::anyhow!(err.message))?;
     let process_role = ProcessRole::from_env()?;
     let state = build_state(process_role).await?;
     if process_role == ProcessRole::Worker {
