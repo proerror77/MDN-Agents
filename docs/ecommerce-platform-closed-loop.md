@@ -64,3 +64,19 @@ pack closed-loop contract ready != customer live connector ready
 Live execution still requires the shared live gate, platform credentials,
 platform-specific control-plane URLs or policies, and a consumed approval commit
 token.
+
+## Interpreting an approved native connector call
+
+An approval authorizes a specific request. A completed worker job records the end
+of the attempt. A preview, disabled connector, or HTTP response each carries a
+different business meaning. A refund is confirmed only when the marketplace
+provides evidence for the original refund. Reconcile an uncertain write against
+that operation before attempting another submission.
+
+Palantir documents direct agent access to external services through configured
+Sources. For an Ontology Action it distinguishes a writeback webhook, whose
+failure blocks the object edit, from a side-effect webhook, which can finish
+after the edit. A successful external write can also precede a failed object
+edit. MDN uses the native connector path for these calls and reports the evidence
+that path actually obtained. See [external systems](https://www.palantir.com/docs/foundry/agents/sources/)
+and [Action webhooks](https://www.palantir.com/docs/foundry/action-types/webhooks/).
