@@ -23355,6 +23355,37 @@ async fn trusted_ingress_binds_subject_to_peer_and_membership() {
     assert!(crate::execution::is_forbidden_platform_secret_env_key(
         "MDN_AGENTS_TRUSTED_INGRESS_TOKEN"
     ));
+    let invite = state
+        .create_tenant_invitation(
+            org.id,
+            serde_json::from_value(json!({
+                "email":"new-member@example.test","role":"viewer","expires_in_hours":1
+            }))
+            .unwrap(),
+            "fixture".to_string(),
+        )
+        .await
+        .unwrap();
+    let app = build_router(state.clone());
+    let accept = |token: Option<&str>| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/invitations/accept")
+            .header("content-type", "application/json")
+            .header("x-mdn-agents-subject", "new-member");
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        req.body(Body::from(json!({"token":invite.token}).to_string()))
+            .unwrap()
+    };
+    for missing_or_bad in [None, Some("wrong"), Some("unit-test-worker")] {
+        let (status, _) = request_value(app.clone(), accept(missing_or_bad)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let accepted: AcceptedTenantInvitation = request_json(app, accept(Some(key))).await;
+    assert_eq!(accepted.membership.user_id, "new-member");
+    assert_eq!(accepted.membership.role, "viewer");
     let _unsafe_dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
     assert!(trusted_ingress_token().is_err());
 }

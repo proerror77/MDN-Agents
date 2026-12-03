@@ -3104,6 +3104,13 @@ fn authenticate_ingress_peer(headers: &HeaderMap, expected: &str) -> Result<(), 
     Ok(())
 }
 
+fn verify_subject_ingress(headers: &HeaderMap) -> Result<(), AppError> {
+    if let Some(secret) = trusted_ingress_token()? {
+        authenticate_ingress_peer(headers, &secret)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn principal_from_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -3124,9 +3131,7 @@ pub(crate) async fn principal_from_request(
         });
     }
 
-    if let Some(expected) = trusted_ingress_token()? {
-        authenticate_ingress_peer(headers, &expected)?;
-    }
+    verify_subject_ingress(headers)?;
     let dev_token_authenticated = dev_admin_token_authenticated(headers);
     if dev_token_authenticated {
         return Ok(Principal {
@@ -3344,6 +3349,7 @@ fn configured_worker_subject() -> String {
 }
 
 pub(crate) fn subject_from_headers(headers: &HeaderMap) -> Result<String, AppError> {
+    verify_subject_ingress(headers)?;
     let Some(subject) = header_value(headers, "x-mdn-agents-subject") else {
         return Err(AppError::bad_request(
             "x-mdn-agents-subject header is required",
