@@ -295,3 +295,123 @@ async fn coalesced_session_interactions_reach_the_model_in_order() {
     assert!(calls.iter().any(|c| c.tool_name == "complete_task"
         && c.result.as_ref().unwrap()["summary"] == "Reviewed 65 adjustments"));
 }
+
+#[tokio::test]
+async fn delegated_interaction_uses_its_bound_cli_input_capability() {
+    let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    let app = build_router(state.clone());
+    let profile: AgentRuntimeProfile = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agent-runtime-profiles",
+            json!({"name":"opencode","runtime_type":"opencode","command":"opencode"}),
+            ADMIN,
+        ),
+    )
+    .await;
+    let environment: Environment = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/environments",
+            json!({"name":"delegated-input","runtime_profile_id":profile.id}),
+            ADMIN,
+        ),
+    )
+    .await;
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({"name":"Interactive external reviewer","provider":"mock",
+        "runtime_config":{"session_interaction":contract()}}),
+            ADMIN,
+        ),
+    )
+    .await;
+    let definition: WorkflowDefinition = request_json(app.clone(), json_request_with_headers(
+        "POST", "/api/workflow-definitions", json!({"name":"External review","entrypoint":"review",
+        "default_agent_id":agent.id,"default_environment_id":environment.id,"release_state":"released",
+        "execution_strategy":"delegated_runtime","runtime_adapter":"opencode"}), ADMIN,
+    )).await;
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id":definition.id}),
+            ADMIN,
+        ),
+    )
+    .await;
+    let sid = run.primary_session_id;
+    let read = || {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "GET",
+                &format!("/api/sessions/{sid}/interaction"),
+                Value::Null,
+                ADMIN,
+            ),
+        )
+    };
+    let post = |payload: Value| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/sessions/{sid}/events"),
+                payload,
+                ADMIN,
+            ),
+        )
+    };
+    let first = json!({"events":[{"type":"user.interaction","payload":{"event_name":"quote.adjust","expected_revision":0,
+        "request_id":Uuid::new_v4(),"input":{"reason":"typed quote"}}}]});
+    let (_, unavailable) = read().await;
+    assert_eq!(unavailable["allowed_events"], json!([]));
+    assert_eq!(post(first.clone()).await.0, StatusCode::CONFLICT);
+
+    let configure = |env: Value| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "PATCH",
+                &format!("/api/agent-runtime-profiles/{}", profile.id),
+                json!({"env":env}),
+                ADMIN,
+            ),
+        )
+    };
+    assert!(
+        configure(json!({"MDN_AGENTS_CLI_INPUT_FILES":"1"}))
+            .await
+            .0
+            .is_success()
+    );
+    let (_, available) = read().await;
+    assert_eq!(
+        available["allowed_events"],
+        json!(["quote.adjust"]),
+        "{available}"
+    );
+    let (status, receipt) = post(first.clone()).await;
+    assert!(status.is_success(), "{receipt}");
+
+    assert!(configure(json!({})).await.0.is_success());
+    let (_, closed) = read().await;
+    assert_eq!(closed["allowed_events"], json!([]));
+    let (status, replay) = post(first).await;
+    assert!(status.is_success());
+    assert_eq!(receipt, replay);
+    let next = json!({"events":[{"type":"user.interaction","payload":{"event_name":"quote.review","expected_revision":1,
+        "request_id":Uuid::new_v4(),"input":{"reason":"missing transport"}}}]});
+    assert_eq!(post(next).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        state.interaction_events(sid, None, 8).await.unwrap().len(),
+        1
+    );
+}

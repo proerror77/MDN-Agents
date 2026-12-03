@@ -11,22 +11,26 @@ CREATE INDEX session_interaction_history
 CREATE FUNCTION session_interaction_owner(target_tenant UUID, target_session UUID)
 RETURNS TEXT LANGUAGE sql STABLE AS $$
     WITH owners AS (
-        SELECT r.status AS run_status, r.delegation_status, s.status AS step_status, s.claimed_by_worker
+        SELECT r.status AS run_status, r.delegation_status, r.runtime_adapter, s.status AS step_status, s.claimed_by_worker
         FROM workflow_runs r LEFT JOIN workflow_step_runs s
           ON s.tenant_id = r.tenant_id AND s.workflow_run_id = r.id
          AND COALESCE(s.session_id, r.primary_session_id) = target_session
         WHERE r.tenant_id = target_tenant
           AND ((r.execution_strategy = 'delegated_runtime' AND (r.primary_session_id = target_session OR s.id IS NOT NULL))
                OR (s.step_type = 'delegated_runtime' AND s.status NOT IN ('completed','failed','canceled','skipped')))
+    ), windows AS (
+        SELECT *, run_status IN ('queued','running','requires_action')
+             AND COALESCE(delegation_status,'') NOT IN ('cancel_requested','cancelled','canceled','completed','failed','outcome_unknown')
+             AND step_status IN ('queued','scheduled','waiting_approval') AND claimed_by_worker IS NULL AS accepts
+        FROM owners
     )
     SELECT CASE
         WHEN COUNT(*) = 0 THEN 'native'
         WHEN bool_or(step_status = 'running') THEN 'busy'
-        WHEN bool_or(run_status IN ('queued','running','requires_action')
-             AND COALESCE(delegation_status,'') NOT IN ('cancel_requested','cancelled','canceled','completed','failed','outcome_unknown')
-             AND step_status IN ('queued','scheduled','waiting_approval') AND claimed_by_worker IS NULL) THEN 'delegated'
+        WHEN count(DISTINCT COALESCE(runtime_adapter,'')) FILTER (WHERE accepts) = 1
+             THEN COALESCE('delegated:' || NULLIF(min(runtime_adapter) FILTER (WHERE accepts),''), 'busy')
         ELSE 'busy'
-    END FROM owners;
+    END FROM windows;
 $$;
 
 CREATE OR REPLACE FUNCTION project_session_event_to_loop_job()

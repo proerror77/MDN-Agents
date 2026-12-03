@@ -169,18 +169,57 @@ impl AppState {
         &self,
         session_id: Uuid,
     ) -> Result<bool, AppError> {
+        Ok(self.available_interaction_owner(session_id).await? != InteractionOwner::Busy)
+    }
+
+    async fn available_interaction_owner(
+        &self,
+        session_id: Uuid,
+    ) -> Result<InteractionOwner, AppError> {
         let tenant = self.current_tenant_id();
-        match &self.store {
+        let owner = match &self.store {
             StoreBackend::Memory(inner) => {
                 let store = inner.read().await;
-                Ok(tenant == self.configured_tenant_id() && store.sessions.get(&session_id).is_some_and(|session|
-                    !matches!(session.status, crate::SessionStatus::Terminated | crate::SessionStatus::Failed))
-                    && memory_interaction_owner(&store, session_id) != InteractionOwner::Busy)
+                if tenant != self.configured_tenant_id()
+                    || !store.sessions.get(&session_id).is_some_and(|session| {
+                        !matches!(
+                            session.status,
+                            crate::SessionStatus::Terminated | crate::SessionStatus::Failed
+                        )
+                    })
+                {
+                    return Ok(InteractionOwner::Busy);
+                }
+                memory_interaction_owner(&store, session_id)
             }
-            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE tenant_id = $1 AND id = $2 AND status NOT IN ('terminated','failed'))
-                    AND session_interaction_owner($1,$2) <> 'busy'"
-            ).bind(tenant).bind(session_id).fetch_one(pool).await?),
+            StoreBackend::Postgres(pool) => {
+                let name = sqlx::query_scalar::<_, String>(
+                    "SELECT session_interaction_owner($1,$2) FROM sessions WHERE tenant_id=$1 AND id=$2 AND status NOT IN ('terminated','failed')"
+                ).bind(tenant).bind(session_id).fetch_optional(pool).await?;
+                InteractionOwner::from_database(name.as_deref().unwrap_or("busy"))
+            }
+        };
+        let InteractionOwner::Delegated(adapter) = &owner else {
+            return Ok(owner);
+        };
+        if matches!(adapter.as_str(), "pi" | "codex_app_server") {
+            return Ok(owner);
+        }
+        if !crate::RuntimeAdapterRegistry::descriptor(adapter).is_some_and(|descriptor| {
+            descriptor.workflow_delegation_allowed && descriptor.cli_executable
+        }) {
+            return Ok(InteractionOwner::Busy);
+        }
+        // Match the profile the worker will actually resolve for this session and adapter.
+        match crate::execution::agent_cli_profile_config_for_session(self, session_id, adapter)
+            .await
+        {
+            Ok(config) if crate::execution::agent_cli_interaction_input_supported(&config) => {
+                Ok(owner)
+            }
+            Ok(_) => Ok(InteractionOwner::Busy),
+            Err(error) if error.status.is_client_error() => Ok(InteractionOwner::Busy),
+            Err(error) => Err(error),
         }
     }
 
@@ -226,6 +265,9 @@ impl AppState {
             input,
         };
         let tenant = self.current_tenant_id();
+        // Profile resolution can read the store. Check its result only after the original
+        // receipt lookup and recheck the adapter identity under the session/claim lock.
+        let available = self.available_interaction_owner(session_id).await;
         let event = match &self.store {
             StoreBackend::Memory(inner) => {
                 if tenant != self.configured_tenant_id() {
@@ -259,9 +301,7 @@ impl AppState {
                         return command.replay(&events[*i]);
                     }
                     let owner = memory_interaction_owner(&store, session_id);
-                    if owner == InteractionOwner::Busy {
-                        return Err(delegated_input_closed());
-                    }
+                    owner.ensure_available(available)?;
                     let latest = index
                         .and_then(|index| index.ordered.last())
                         .map(|i| &events[*i].payload);
@@ -272,7 +312,7 @@ impl AppState {
                         contract,
                     )?;
                     event.seq = offset as i64 + 1;
-                    let blocked = owner == InteractionOwner::Delegated
+                    let blocked = matches!(owner, InteractionOwner::Delegated(_))
                         || jobs.iter().any(|job| {
                             events.iter().any(|e| {
                                 e.event_type == "tool.result"
@@ -319,15 +359,12 @@ impl AppState {
                     return Ok(original);
                 }
                 // Workflow claims acquire this same tenant/session advisory lock before marking the step running.
-                let busy: bool =
-                    sqlx::query_scalar("SELECT session_interaction_owner($1,$2) = 'busy'")
-                        .bind(tenant)
-                        .bind(session_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                if busy {
-                    return Err(delegated_input_closed());
-                }
+                let name: String = sqlx::query_scalar("SELECT session_interaction_owner($1,$2)")
+                    .bind(tenant)
+                    .bind(session_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                InteractionOwner::from_database(&name).ensure_available(available)?;
                 let previous: Option<Value> = sqlx::query_scalar(
                     "SELECT payload FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND event_type = 'session.interaction.applied'
                      ORDER BY seq DESC LIMIT 1"
@@ -359,8 +396,28 @@ impl AppState {
 #[derive(PartialEq, Eq)]
 enum InteractionOwner {
     Native,
-    Delegated,
+    Delegated(String),
     Busy,
+}
+
+impl InteractionOwner {
+    fn from_database(name: &str) -> Self {
+        match name {
+            "native" => Self::Native,
+            _ => name
+                .strip_prefix("delegated:")
+                .filter(|adapter| !adapter.is_empty())
+                .map_or(Self::Busy, |adapter| Self::Delegated(adapter.to_owned())),
+        }
+    }
+
+    fn ensure_available(&self, available: Result<Self, AppError>) -> Result<(), AppError> {
+        if self == &Self::Native || (self != &Self::Busy && self == &available?) {
+            Ok(())
+        } else {
+            Err(delegated_input_closed())
+        }
+    }
 }
 
 fn delegated_input_closed() -> AppError {
@@ -408,7 +465,15 @@ fn memory_interaction_owner(store: &MemoryStore, session_id: Uuid) -> Interactio
             )
             && step.claimed_by_worker.is_none()
         {
-            owner = InteractionOwner::Delegated;
+            let Some(adapter) = run.runtime_adapter.as_deref().filter(|v| !v.is_empty()) else {
+                return InteractionOwner::Busy;
+            };
+            if let InteractionOwner::Delegated(existing) = &owner
+                && existing != adapter
+            {
+                return InteractionOwner::Busy;
+            }
+            owner = InteractionOwner::Delegated(adapter.to_owned());
         } else if owner == InteractionOwner::Native {
             owner = InteractionOwner::Busy;
         }
