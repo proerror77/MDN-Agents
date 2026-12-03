@@ -367,31 +367,44 @@ async fn run_pi_rpc_turn(
         command.env(key, value);
     }
     let mut inputs = crate::cli_input::CliInputs::default();
-    inputs
-        .attach_env(
-            &mut command,
-            &workspace,
-            crate::cli_input::TASK_ENV,
-            &req.prompt,
-        )
-        .await?;
-    for (key, value) in &req.extra_env {
-        if key == crate::cli_input::DELTA_ENV {
-            inputs
-                .attach_env(&mut command, &workspace, key, value)
-                .await?;
-        } else {
-            command.env(key, value);
-        }
-    }
-    // Strip platform secrets last so neither host env nor profile env can leak them.
-    strip_platform_secrets_from_command(&mut command);
-
     let timeout_seconds = req
         .timeout_seconds
         .or(config.timeout_seconds)
         .unwrap_or(180)
         .clamp(1, 900);
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds));
+    tokio::pin!(deadline);
+    let prepare = async {
+        inputs
+            .attach_env(
+                &mut command,
+                &workspace,
+                crate::cli_input::TASK_ENV,
+                &req.prompt,
+            )
+            .await?;
+        for (key, value) in &req.extra_env {
+            if key == crate::cli_input::DELTA_ENV {
+                inputs
+                    .attach_env(&mut command, &workspace, key, value)
+                    .await?;
+            } else {
+                command.env(key, value);
+            }
+        }
+        Ok::<_, AppError>(())
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => return Ok(AdapterTurnOutcome::Cancelled {
+            external_run_ref: req.resume_session_ref, cursor: req.resume_cursor, reason: "Pi RPC cancelled before launch".into(),
+        }),
+        _ = &mut deadline => return Err(AppError::bad_request("Pi RPC input preparation timed out")),
+        result = prepare => result?,
+    }
+    // Strip platform secrets last so neither host env nor profile env can leak them.
+    strip_platform_secrets_from_command(&mut command);
+
     let cancel_grace_period = agent_cli_cancel_grace_period();
 
     let mut child = command.spawn()?;
@@ -429,9 +442,6 @@ async fn run_pi_rpc_turn(
     let mut latest_cursor: Option<String> = None;
     let mut rpc_error: Option<String> = None;
     let mut stdin_open = true;
-
-    let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds));
-    tokio::pin!(deadline);
 
     let mut cancelled = *cancel_rx.borrow();
     let mut timed_out = false;

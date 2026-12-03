@@ -91,6 +91,22 @@ impl CliInputs {
         }
     }
 
+    pub(crate) async fn attach_cli_delta(
+        &mut self,
+        command: &mut Command,
+        workspace: &Path,
+        config: &AgentCliProfileConfig,
+        contents: &str,
+    ) -> Result<(), AppError> {
+        if contents.len() > INLINE_BYTES && Transport::for_profile(config) == Transport::Legacy {
+            return Err(AppError::bad_request(
+                "large CLI resume input requires an admin-configured MDN_AGENTS_CLI_INPUT_FILES=1 profile",
+            ));
+        }
+        self.attach_env(command, workspace, DELTA_ENV, contents)
+            .await
+    }
+
     pub(crate) async fn configure(
         &mut self,
         command: &mut Command,
@@ -100,7 +116,7 @@ impl CliInputs {
         task: &str,
         resume_ref: Option<&str>,
     ) -> Result<(), AppError> {
-        let args: Vec<&str> = config
+        let mut args: Vec<&str> = config
             .args
             .iter()
             .chain(extra_args)
@@ -128,6 +144,10 @@ impl CliInputs {
             return Err(AppError::bad_request(
                 "large CLI input requires an admin-configured MDN_AGENTS_CLI_INPUT_FILES=1 profile",
             ));
+        }
+
+        if mode == Transport::Codex && large && args.last() == Some(&"-") {
+            args.pop();
         }
 
         // Wrappers keep their original small-argument protocol. The standard executables use
@@ -398,6 +418,34 @@ print(json.dumps([sys.argv[1:], hashlib.sha256(task).hexdigest(), hashlib.sha256
                 .await
                 .is_err()
         );
+        assert!(
+            inputs
+                .attach_cli_delta(&mut cmd, dir.path(), &config, &"d".repeat(150_000))
+                .await
+                .is_err()
+        );
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+    #[tokio::test]
+    async fn interrupted_file_delivery_removes_the_session_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, staged) = tokio::sync::oneshot::channel();
+        let workspace = dir.path().to_owned();
+        let job = tokio::spawn(async move {
+            let mut inputs = CliInputs::default();
+            let mut command = Command::new("unused");
+            inputs
+                .attach_env(&mut command, &workspace, DELTA_ENV, &"d".repeat(160_000))
+                .await
+                .unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(inputs);
+        });
+        staged.await.unwrap();
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }

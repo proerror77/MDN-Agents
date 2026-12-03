@@ -5238,6 +5238,20 @@ async fn run_agent_cli_with_commit(
     }
 }
 
+async fn wait_for_cli_cancel(cancel: Option<&mut watch::Receiver<bool>>) {
+    let Some(rx) = cancel else {
+        return std::future::pending().await;
+    };
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 async fn run_agent_cli_inner(
     state: &AppState,
     session_id: Uuid,
@@ -5284,38 +5298,53 @@ async fn run_agent_cli_inner(
     command.env("MDN_AGENTS_AGENT_CLI_PROFILE", &profile);
     command.envs(config.env.iter().map(|(key, value)| (key, value)));
     let mut inputs = crate::cli_input::CliInputs::default();
-    let mut resume_ref = None;
-    for (key, value) in &options.extra_env {
-        if key == crate::cli_input::DELTA_ENV {
-            inputs
-                .attach_env(&mut command, &workspace, key, value)
-                .await?;
-        } else {
-            command.env(key, value);
-        }
-        if key == "MDN_AGENTS_RESUME_EXTERNAL_REF" {
-            resume_ref = Some(value.as_str());
-        }
-    }
-    inputs
-        .configure(
-            &mut command,
-            &workspace,
-            &config,
-            &request_args,
-            &request.task,
-            resume_ref,
-        )
-        .await?;
-    if options.strip_platform_secrets {
-        strip_platform_secrets_from_command(&mut command);
-    }
-
     let timeout_seconds = request
         .timeout_seconds
         .or(config.timeout_seconds)
         .unwrap_or(180)
         .clamp(1, 900);
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds));
+    tokio::pin!(deadline);
+    let prepare = async {
+        let mut resume_ref = None;
+        for (key, value) in &options.extra_env {
+            if key == crate::cli_input::DELTA_ENV {
+                inputs
+                    .attach_cli_delta(&mut command, &workspace, &config, value)
+                    .await?;
+            } else {
+                command.env(key, value);
+            }
+            if key == "MDN_AGENTS_RESUME_EXTERNAL_REF" {
+                resume_ref = Some(value.as_str());
+            }
+        }
+        inputs
+            .configure(
+                &mut command,
+                &workspace,
+                &config,
+                &request_args,
+                &request.task,
+                resume_ref,
+            )
+            .await?;
+        Ok::<_, AppError>(())
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_cli_cancel(options.cancel_rx.as_mut()) => {
+            return Ok(AgentCliStreamingOutcome::Cancelled {
+                external_run_ref: None, cursor: None, reason: "agent CLI cancelled before launch".into(),
+            });
+        }
+        _ = &mut deadline => return Err(AppError::bad_request("agent CLI input preparation timed out")),
+        result = prepare => result?,
+    }
+    if options.strip_platform_secrets {
+        strip_platform_secrets_from_command(&mut command);
+    }
+
     if let Some(commit) = commit {
         commit.begin().await?;
     }
@@ -5351,9 +5380,6 @@ async fn run_agent_cli_inner(
     let mut external_run_ref: Option<String> = None;
     let mut latest_cursor: Option<String> = None;
 
-    let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds));
-    tokio::pin!(deadline);
-
     let mut cancelled = options.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
     let mut timed_out = false;
 
@@ -5361,21 +5387,7 @@ async fn run_agent_cli_inner(
         raw_line.clear();
         let read_result = tokio::select! {
             biased;
-            _ = async {
-                match options.cancel_rx.as_mut() {
-                    Some(rx) => {
-                        loop {
-                            if *rx.borrow() {
-                                break;
-                            }
-                            if rx.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = wait_for_cli_cancel(options.cancel_rx.as_mut()) => {
                 cancelled = true;
                 break;
             }
@@ -5476,21 +5488,7 @@ async fn run_agent_cli_inner(
     if !timed_out && !cancelled {
         tokio::select! {
             biased;
-            _ = async {
-                match options.cancel_rx.as_mut() {
-                    Some(rx) => {
-                        loop {
-                            if *rx.borrow() {
-                                break;
-                            }
-                            if rx.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = wait_for_cli_cancel(options.cancel_rx.as_mut()) => {
                 cancelled = true;
             }
             _ = &mut deadline => {
