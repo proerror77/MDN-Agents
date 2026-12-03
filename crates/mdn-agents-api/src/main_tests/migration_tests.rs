@@ -897,12 +897,14 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         .connect(&database_url)
         .await?;
 
+    // PostgreSQL rolls back the fixture data, the backfill, and the old trigger definitions together.
+    let mut transaction = pool.begin().await?;
     let outcome: Result<()> = async {
         sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
             .bind(tenant_id)
             .bind("Legacy execution completion test")
             .bind(format!("legacy-execution-completion-{}", tenant_id.simple()))
-            .execute(&pool)
+            .execute(&mut *transaction)
             .await?;
         sqlx::query(
             "INSERT INTO agents (id, tenant_id, name, kind, provider, model, system_prompt)
@@ -911,7 +913,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         .bind(agent_id)
         .bind(tenant_id)
         .bind("Legacy execution completion test agent")
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await?;
         sqlx::query(
             "INSERT INTO sessions (id, tenant_id, agent_id, title, status)
@@ -921,7 +923,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         .bind(tenant_id)
         .bind(agent_id)
         .bind("Legacy execution completion test session")
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await?;
         for (index, tool_call_id) in tool_call_ids.iter().enumerate() {
             let status = if index < 2 { "completed" } else { "running" };
@@ -934,7 +936,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
             .bind(tenant_id)
             .bind(session_id)
             .bind(status)
-            .execute(&pool)
+            .execute(&mut *transaction)
             .await?;
             sqlx::query(
                 "INSERT INTO approvals
@@ -945,7 +947,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
             .bind(tenant_id)
             .bind(session_id)
             .bind(tool_call_id)
-            .execute(&pool)
+            .execute(&mut *transaction)
             .await?;
         }
         for index in 0..2 {
@@ -963,7 +965,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
             .bind(approval_ids[index])
             .bind(tool_call_ids[index])
             .bind(7_i64 + index as i64)
-            .execute(&pool)
+            .execute(&mut *transaction)
             .await?;
         }
         sqlx::query(
@@ -978,7 +980,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         .bind(session_id)
         .bind(approval_ids[2])
         .bind(tool_call_ids[2])
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await?;
         for index in 0..2 {
             let result_seq = 1_i64 + (index as i64 * 2);
@@ -1011,7 +1013,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
                 "worker_id": "legacy-worker",
                 "reason": "approved execution completed"
             }))
-            .execute(&pool)
+            .execute(&mut *transaction)
             .await?;
         }
         sqlx::query(
@@ -1027,7 +1029,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
             "tool_call_id": tool_call_ids[2],
             "content": {"approval": "approved", "value": "still hidden"}
         }))
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await?;
 
         let pre_migration_jobs = sqlx::query_scalar::<_, i64>(
@@ -1035,14 +1037,14 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         )
         .bind(tenant_id)
         .bind(session_id)
-        .fetch_one(&pool)
+        .fetch_one(&mut *transaction)
         .await?;
         anyhow::ensure!(pre_migration_jobs == 0);
 
         sqlx::raw_sql(include_str!(
             "../../../../db/migrations/0078_execution_completion_projection.sql"
         ))
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await?;
 
         for (index, completion_event_id) in completion_event_ids.iter().enumerate() {
@@ -1051,7 +1053,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
             )
             .bind(tenant_id)
             .bind(completion_event_id)
-            .fetch_one(&pool)
+            .fetch_one(&mut *transaction)
             .await?;
             anyhow::ensure!(payload["attempt_count"] == json!(1));
             anyhow::ensure!(payload["claim_generation"] == json!(7_i64 + index as i64));
@@ -1063,7 +1065,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         )
         .bind(tenant_id)
         .bind(session_id)
-        .fetch_one(&pool)
+        .fetch_one(&mut *transaction)
         .await?;
         anyhow::ensure!(migrated_ranges == 1);
 
@@ -1075,7 +1077,7 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         .bind(Uuid::new_v4())
         .bind(tenant_id)
         .bind(session_id)
-        .execute(&pool)
+        .execute(&mut *transaction)
         .await?;
         let range = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
             "SELECT pending_event_seq_start, pending_event_seq_end
@@ -1084,45 +1086,14 @@ async fn postgres_execution_completion_migration_backfills_safe_legacy_range() -
         )
         .bind(tenant_id)
         .bind(session_id)
-        .fetch_one(&pool)
+        .fetch_one(&mut *transaction)
         .await?;
         anyhow::ensure!(range == (Some(1), Some(4)), "unexpected recovery range: {range:?}");
         Ok(())
     }
     .await;
 
-    let cleanup: Result<()> = async {
-        let mut transaction = pool.begin().await?;
-        for table in [
-            "session_loop_jobs",
-            "execution_jobs",
-            "approvals",
-            "tool_calls",
-            "session_events",
-            "sessions",
-            "agents",
-        ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE tenant_id = $1"))
-                .bind(tenant_id)
-                .execute(&mut *transaction)
-                .await?;
-        }
-        sqlx::query("DELETE FROM tenants WHERE id = $1")
-            .bind(tenant_id)
-            .execute(&mut *transaction)
-            .await?;
-        // Replaying 0078 overwrote project_session_event_to_loop_job(); restore the latest
-        // idempotent trigger definition from 0085 so subsequent tests see the current schema.
-        sqlx::raw_sql(include_str!(
-            "../../../../db/migrations/0085_runtime_bridge_and_delegation_actions.sql"
-        ))
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(())
-    }
-    .await;
-    cleanup?;
+    transaction.rollback().await?;
     outcome
 }
 
