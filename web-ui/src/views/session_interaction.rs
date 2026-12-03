@@ -60,6 +60,46 @@ impl Snapshot {
     }
 }
 
+async fn read_snapshot(path: &str, attempt: Option<(i64, String)>) -> Result<Snapshot, String> {
+    let mut current: Snapshot = api_get(path).await?;
+    let Some((revision, request_id)) = attempt else {
+        return Ok(current);
+    };
+    let Some(first) = current
+        .items
+        .first()
+        .filter(|item| item.revision > revision)
+    else {
+        return Ok(current);
+    };
+    // The live read is paged. Locate the submitted revision without scanning the session history.
+    let mut low = revision;
+    let mut high = first.seq - 1;
+    while low <= high {
+        let seq = low + (high - low) / 2;
+        let old: Snapshot = api_get(&format!("{path}?at_seq={seq}&limit=1")).await?;
+        if old.session_id != current.session_id || old.agent_version_id != current.agent_version_id
+        {
+            return Err("Unexpected session or Agent version in historical response".into());
+        }
+        match old.revision.cmp(&revision) {
+            std::cmp::Ordering::Less => low = seq + 1,
+            std::cmp::Ordering::Greater => high = seq - 1,
+            std::cmp::Ordering::Equal => {
+                if let Some(item) = old
+                    .items
+                    .into_iter()
+                    .find(|item| item.request_id == request_id)
+                {
+                    current.items.insert(0, item);
+                }
+                break;
+            }
+        }
+    }
+    Ok(current)
+}
+
 #[derive(Clone, Serialize)]
 struct Submission {
     event_name: String,
@@ -151,10 +191,11 @@ pub(super) struct SessionInteraction {
 }
 
 impl SessionInteraction {
-    fn read(ctx: &Context<Self>) {
+    fn read(ctx: &Context<Self>, pending: Option<&Submission>) {
         let path = INTERACTION.replace("{session_id}", &ctx.props().session_id);
+        let attempt = pending.map(|item| (item.expected_revision + 1, item.request_id.clone()));
         ctx.link()
-            .send_future(async move { Msg::Loaded(api_get(&path).await) });
+            .send_future(async move { Msg::Loaded(read_snapshot(&path, attempt).await) });
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, lang: UiLang) {
@@ -246,7 +287,7 @@ impl Component for SessionInteraction {
     type Properties = Props;
 
     fn create(ctx: &Context<Self>) -> Self {
-        Self::read(ctx);
+        Self::read(ctx, None);
         Self {
             snapshot: None,
             selected: String::new(),
@@ -264,7 +305,7 @@ impl Component for SessionInteraction {
             Msg::Refresh if !self.busy => {
                 self.notice.clear();
                 self.busy = true;
-                Self::read(ctx);
+                Self::read(ctx, self.pending.as_ref());
             }
             Msg::Loaded(Ok(snapshot)) if snapshot.session_id == ctx.props().session_id => {
                 self.busy = false;
@@ -331,7 +372,7 @@ impl Component for SessionInteraction {
             }
             Msg::Sent(result) => {
                 self.post_error = result.err();
-                Self::read(ctx);
+                Self::read(ctx, self.pending.as_ref());
             }
             _ => return false,
         }
