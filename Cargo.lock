@@ -2865,6 +2865,7 @@ dependencies = [
  "sha2",
  "sqlparser",
  "sqlx",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-tungstenite",

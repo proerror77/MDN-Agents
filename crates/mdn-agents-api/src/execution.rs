@@ -5140,6 +5140,7 @@ pub(crate) fn is_forbidden_platform_secret_env_key(key: &str) -> bool {
     matches!(
         upper.as_str(),
         "MDN_AGENTS_WORKER_TOKEN"
+            | "MDN_AGENTS_TRUSTED_INGRESS_TOKEN"
             | "MDN_AGENTS_DEV_ADMIN_TOKEN"
             | "DATABASE_URL"
             | "MDN_AGENTS_MASTER_KEY"
