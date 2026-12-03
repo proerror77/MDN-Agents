@@ -23,3 +23,5 @@ Outputs in `dist/apollo/`:
 - `<packsDigest>.tar.gz` and `mdn-agents-packs-<version>.tar.gz`
 - `mdn-agents.attestation.json` and `mdn-agents-packs.attestation.json` (`mdn-apollo-release-signature-v1`)
 - `release-catalog.json` (ready for `PUT /api/v1/artifacts/:digest` + `POST /api/v1/releases`)
+
+Run `node --test scripts/pack-apollo-release.test.mjs` to verify the packager. Set `MDN_APOLLO_DIR` to a local Apollo checkout with installed dependencies to also upload and register both signed artifacts on an isolated loopback Hub. The test generates its own signing key and uses a temporary SQLite database.
