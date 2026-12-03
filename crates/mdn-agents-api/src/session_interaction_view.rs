@@ -70,6 +70,40 @@ impl InteractionSnapshot {
     }
 }
 
+/// Previous context is bounded. Never discard accepted inputs in the leased event window.
+pub(crate) async fn worker_interaction_events(
+    state: &AppState,
+    session_id: Uuid,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Result<Vec<SessionEvent>, AppError> {
+    let Some((first, last)) = start.zip(end) else {
+        return state.interaction_events(session_id, end, 12).await;
+    };
+    let mut events = state
+        .interaction_events(session_id, Some(first.saturating_sub(1)), 12)
+        .await?;
+    let mut pages = Vec::new();
+    let mut cursor = last;
+    while cursor >= first {
+        let mut page = state
+            .interaction_events(session_id, Some(cursor), 64)
+            .await?;
+        let Some(oldest) = page.first().map(|event| event.seq) else {
+            break;
+        };
+        let exhausted = page.len() < 64 || oldest <= first;
+        page.retain(|event| event.seq >= first);
+        pages.push(page);
+        if exhausted {
+            break;
+        }
+        cursor = oldest - 1;
+    }
+    events.extend(pages.into_iter().rev().flatten());
+    Ok(events)
+}
+
 pub(crate) async fn pinned_contract(
     state: &AppState,
     session: &Session,

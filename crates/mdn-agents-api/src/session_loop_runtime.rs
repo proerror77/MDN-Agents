@@ -280,9 +280,13 @@ pub(crate) async fn build_harness_context(
             let definition = crate::session_interaction::InteractionContract::from_config(
                 &agent_version.runtime_config,
             )?;
-            let events = state
-                .interaction_events(session_id, pending_event_seq_end, 12)
-                .await?;
+            let events = crate::session_interaction_view::worker_interaction_events(
+                state,
+                session_id,
+                pending_event_seq_start,
+                pending_event_seq_end,
+            )
+            .await?;
             Some(
                 crate::session_interaction_view::InteractionSnapshot::from_events(
                     definition.as_ref(),

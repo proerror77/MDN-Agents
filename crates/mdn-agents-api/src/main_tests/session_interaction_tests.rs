@@ -173,3 +173,103 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
     assert!(new_view["definition"].is_null());
     assert_ne!(new_view["agent_version_id"], live["agent_version_id"]);
 }
+
+#[tokio::test]
+async fn coalesced_session_interactions_reach_the_model_in_order() {
+    let _guard = env_lock().lock().unwrap();
+    let _key = EnvVarGuard::set("MDN_TEST_INTERACTION_PROVIDER_KEY", "synthetic-only");
+    let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    let mut config = contract();
+    config["events"]["quote.adjust"]["to"] = json!("waiting");
+    let agent = state
+        .create_agent(
+            serde_json::from_value(json!({
+                "name":"Burst reviewer","provider":"interaction-fixture","model":"local",
+                "runtime_config":{"session_interaction":config}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "Burst".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let definition = crate::session_interaction::InteractionContract::from_config(
+        &state
+            .agent_version_for_session(session.id)
+            .await
+            .unwrap()
+            .runtime_config,
+    )
+    .unwrap()
+    .unwrap();
+    for i in 0..65 {
+        state
+            .commit_interaction(
+                session.id,
+                session.agent_version_id.unwrap(),
+                Uuid::new_v4(),
+                i,
+                "operator",
+                "quote.adjust",
+                &json!({"reason":i.to_string()}),
+                &definition,
+            )
+            .await
+            .unwrap();
+    }
+    let jobs = state
+        .list_session_loop_jobs_for_session(session.id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let (send, mut observed) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let provider = Router::new().route("/v1/chat/completions",axum::routing::post(move |Json(body):Json<Value>| {
+        let send=send.clone();
+        async move {
+            let context:Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let items = &context["interaction"]["items"];
+            send.send(items.clone()).unwrap();
+            let count=items.as_array().unwrap().len();
+            Json(json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
+                "id":"finish", "type":"function","function":{"name":"complete_task",
+                "arguments":json!({"status":"completed","summary":format!("Reviewed {count} adjustments")}).to_string()}}]}}]}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    state
+        .create_provider(CreateProviderRecord {
+            name: "interaction-fixture".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{addr}")),
+            default_model: Some("local".into()),
+            config: json!({"api_key_env":"MDN_TEST_INTERACTION_PROVIDER_KEY"}),
+        })
+        .await
+        .unwrap();
+    let claimed = state
+        .start_session_loop_job(jobs[0].id, "interaction-test")
+        .await
+        .unwrap();
+    let completed = run_session_loop(&state, &claimed).await.unwrap();
+    serve.abort();
+    assert_eq!(completed.status, SessionStatus::Terminated);
+    let received = observed.try_recv().unwrap();
+    let items = received.as_array().unwrap();
+    assert_eq!(items.len(), 65);
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(item["value"]["reason"], i.to_string());
+        assert_eq!(item["revision"], i + 1);
+    }
+    let calls = state.list_tool_calls(Some(session.id)).await.unwrap();
+    assert!(calls.iter().any(|c| c.tool_name == "complete_task"
+        && c.result.as_ref().unwrap()["summary"] == "Reviewed 65 adjustments"));
+}
