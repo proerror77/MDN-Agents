@@ -107,7 +107,10 @@ its optional environment copy uses `MDN_AGENTS_AGENT_TASK_FILE`. Large resume
 deltas use `MDN_AGENTS_RESUME_DELTA_EVENTS_FILE` on local CLI and Pi processes.
 Read these files as UTF-8. The latter contains the original JSON array.
 
-A custom command can declare file support in its managed runtime profile by
+The built-in stdin transport requires a matching runtime type and executable
+name: `codex_cli` with `codex`, or `claude_code` with `claude`. Their
+`.exe` entrypoints also qualify. A differently named wrapper can keep either
+type for output parsing. It declares file support in its managed runtime profile by
 setting `env.MDN_AGENTS_CLI_INPUT_FILES` to the string `"1"`. For a large
 prompt it must read `MDN_AGENTS_AGENT_TASK_FILE` instead of a positional prompt.
 For a large delta it must read `MDN_AGENTS_RESUME_DELTA_EVENTS_FILE`. File

@@ -29,9 +29,14 @@ impl Transport {
         {
             return Self::File;
         }
-        match config.runtime_type.as_str() {
-            "codex_cli" => Self::Codex,
-            "claude_code" => Self::Claude,
+        // A type label describes output parsing as well. A wrapper with that label need
+        // not implement the vendor's stdin or resume protocol.
+        let executable = Path::new(&config.command)
+            .file_name()
+            .and_then(|name| name.to_str());
+        match (config.runtime_type.as_str(), executable) {
+            ("codex_cli", Some("codex" | "codex.exe")) => Self::Codex,
+            ("claude_code", Some("claude" | "claude.exe")) => Self::Claude,
             _ => Self::Legacy,
         }
     }
@@ -123,17 +128,6 @@ impl CliInputs {
             .map(String::as_str)
             .collect();
         let mode = Transport::for_profile(config);
-        let executable = Path::new(&config.command)
-            .file_name()
-            .and_then(|name| name.to_str());
-        let vendor_binary = matches!(
-            (mode, executable),
-            (Transport::Codex, Some("codex"))
-                | (
-                    Transport::Claude,
-                    Some("claude" | "claude-code" | "claude_code")
-                )
-        );
         let framed = mode == Transport::Claude
             && (args
                 .windows(2)
@@ -152,17 +146,16 @@ impl CliInputs {
 
         // Wrappers keep their original small-argument protocol. The standard executables use
         // their own documented resume switches; wrapper profiles can consume the existing resume env.
-        if mode == Transport::Codex && (vendor_binary || large) && !args.contains(&"exec") {
+        if mode == Transport::Codex && !args.contains(&"exec") {
             command.arg("exec");
         }
         command.args(&args);
-        if mode == Transport::Claude
-            && (vendor_binary || large || framed)
-            && !args.iter().any(|arg| matches!(*arg, "-p" | "--print"))
-        {
+        if mode == Transport::Claude && !args.iter().any(|arg| matches!(*arg, "-p" | "--print")) {
             command.arg("--print");
         }
-        if let Some(id) = resume_ref.filter(|_| vendor_binary) {
+        if let Some(id) =
+            resume_ref.filter(|_| matches!(mode, Transport::Codex | Transport::Claude))
+        {
             if id.starts_with('-') || id.is_empty() {
                 return Err(AppError::bad_request(
                     "invalid native CLI resume session identifier",
@@ -425,6 +418,89 @@ print(json.dumps([sys.argv[1:], hashlib.sha256(task).hexdigest(), hashlib.sha256
                 .is_err()
         );
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+    #[tokio::test]
+    async fn vendor_label_on_a_custom_command_requires_file_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let large_task = "t".repeat(180_000);
+        let large_delta = "d".repeat(160_000);
+        for (kind, executable) in [
+            ("claude_code", "review-wrapper"),
+            ("codex_cli", "codex-proxy"),
+            ("claude_code", "claude_code"),
+        ] {
+            let mut config = profile(kind);
+            config.command = dir.path().join(executable).to_string_lossy().into_owned();
+            let mut inputs = CliInputs::default();
+            let mut legacy = Command::new(&config.command);
+            assert!(!profile_supports_interactions(&config));
+            inputs
+                .configure(
+                    &mut legacy,
+                    dir.path(),
+                    &config,
+                    &[],
+                    "original prompt",
+                    Some("wrapper-session"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                legacy.as_std().get_args().collect::<Vec<_>>(),
+                ["original prompt"]
+            );
+            assert!(
+                inputs
+                    .configure(&mut legacy, dir.path(), &config, &[], &large_task, None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                inputs
+                    .attach_cli_delta(&mut legacy, dir.path(), &config, &large_delta)
+                    .await
+                    .is_err()
+            );
+
+            config
+                .env
+                .push(("MDN_AGENTS_CLI_INPUT_FILES".into(), "1".into()));
+            assert!(profile_supports_interactions(&config));
+            let mut cmd = Command::new("python3");
+            cmd.current_dir(dir.path()).args(["-c", READ]);
+            inputs
+                .attach_cli_delta(&mut cmd, dir.path(), &config, &large_delta)
+                .await
+                .unwrap();
+            inputs
+                .configure(
+                    &mut cmd,
+                    dir.path(),
+                    &config,
+                    &[],
+                    &large_task,
+                    Some("wrapper-session"),
+                )
+                .await
+                .unwrap();
+            crate::execution::strip_platform_secrets_from_command(&mut cmd);
+            let out = cmd.output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let read: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(read[0], json!([]));
+            assert_eq!(
+                read[1],
+                json!(format!("{:x}", Sha256::digest(large_task.as_bytes())))
+            );
+            assert_eq!(
+                read[2],
+                json!(format!("{:x}", Sha256::digest(large_delta.as_bytes())))
+            );
+        }
     }
     #[tokio::test]
     async fn interrupted_file_delivery_removes_the_session_inputs() {
