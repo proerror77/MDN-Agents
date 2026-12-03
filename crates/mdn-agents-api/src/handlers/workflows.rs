@@ -1586,7 +1586,25 @@ async fn update_workflow_step_run(
         }
     }
     let now = Utc::now();
-    let current_claimed_by_worker = current.claimed_by_worker.clone();
+    let owner = if previous_status == "running"
+        && let Some(claimed) = &current.claimed_by_worker
+    {
+        let principal = principal_from_request(&state, &headers).await?;
+        let owner = workflow_step_execution_owner(&principal, &headers)?;
+        if claimed != &owner {
+            return Err(AppError::forbidden(
+                "workflow step update requires the current claim owner",
+            ));
+        }
+        Some(owner)
+    } else {
+        None
+    };
+    let snapshot = current
+        .input_payload
+        .pointer("/graph_step/output_schema")
+        .is_some()
+        .then(|| current.clone());
     let mut next = current;
     next.status = next_status;
     if let Some(output_payload) = input.output_payload {
@@ -1617,19 +1635,12 @@ async fn update_workflow_step_run(
     }
     next.updated_at = now;
 
-    let updated = if previous_status == "running" {
-        if let Some(claimed_by_worker) = current_claimed_by_worker.as_deref() {
-            let principal = principal_from_request(&state, &headers).await?;
-            let owner = workflow_step_execution_owner(&principal, &headers)?;
-            if claimed_by_worker != owner {
-                return Err(AppError::forbidden(
-                    "workflow step update requires the current claim owner",
-                ));
-            }
-            state.update_claimed_workflow_step_run(next, &owner).await?
-        } else {
-            state.update_workflow_step_run(next).await?
-        }
+    let updated = if let Some(snapshot) = snapshot {
+        state
+            .patch_typed_workflow_step(&snapshot, next, owner.as_deref())
+            .await?
+    } else if let Some(owner) = owner {
+        state.update_claimed_workflow_step_run(next, &owner).await?
     } else {
         state.update_workflow_step_run(next).await?
     };
