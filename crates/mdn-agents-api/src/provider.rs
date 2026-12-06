@@ -15,7 +15,7 @@ use crate::{
     secrets::{SecretProvider, SecretProviderConfig, SecretRef, secret_provider_from_env},
 };
 
-const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MDN Agents's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded semantic, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed context detail, use only the listed semantic tools and include the current context_packet_id in the tool arguments. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains. Use recent_native_connector_outcomes when reporting external results. A dry run prepares a preview; live_disabled sends no request. A provider response alone does not confirm a business write. An unknown outcome requires reconciliation before resubmission.";
+const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MDN Agents's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded semantic, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed context detail, use only the listed semantic tools and include the current context_packet_id in the tool arguments. Read recent_tool_results for durable outputs returned by earlier tool executions in this session (such as runtime-generated IDs, revisions, and Foundry/MCP action results) and pass them accurately to subsequent tool calls before completing the task. When recent_foundry_changes is present, treat those Foundry ontology_changes or machinery_replanned events as authoritative external state updates and re-check current facts from the refreshed rendered_context_packet or semantic/MCP tools before taking action. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains. Use recent_native_connector_outcomes when reporting external results. A dry run prepares a preview; live_disabled sends no request. A provider response alone does not confirm a business write. An unknown outcome requires reconciliation before resubmission.";
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct NativeConnectorReadback {
@@ -51,6 +51,9 @@ pub(crate) struct HarnessContext {
     pub(crate) execution_failed_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) recent_native_connector_outcomes: Vec<NativeConnectorReadback>,
+    pub(crate) recent_tool_results: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recent_foundry_changes: Vec<Value>,
     pub(crate) recent_custom_tool_results: Vec<Value>,
     pub(crate) recent_execution_completed: Vec<Value>,
     pub(crate) recent_execution_failed: Vec<Value>,
@@ -1490,6 +1493,8 @@ mod tests {
             execution_completed_count: 0,
             execution_failed_count: 0,
             recent_native_connector_outcomes: Vec::new(),
+            recent_tool_results: Vec::new(),
+            recent_foundry_changes: Vec::new(),
             recent_custom_tool_results: Vec::new(),
             recent_execution_completed: Vec::new(),
             recent_execution_failed: Vec::new(),

@@ -160,6 +160,8 @@ const HARNESS_EVENT_TYPES: &[&str] = &[
     "session.goal.blocked",
     "context_packet.refresh_deferred",
     "context_packet.refresh_completed",
+    "foundry.ontology_changes",
+    "foundry.machinery_replanned",
 ];
 const HARNESS_GOAL_TYPES: &[&str] = &[
     "session.goal.created",
@@ -171,11 +173,32 @@ const HARNESS_REFRESH_TYPES: &[&str] = &[
     "context_packet.refresh_deferred",
     "context_packet.refresh_completed",
 ];
+const HARNESS_FOUNDRY_CHANGE_TYPES: &[&str] = &[
+    "foundry.ontology_changes",
+    "foundry.machinery_replanned",
+];
 
 pub(crate) struct HarnessEventHistory {
     pub(crate) event_count: usize,
     pub(crate) pending_event_count: usize,
     pub(crate) events: Vec<SessionEvent>,
+}
+
+fn is_harness_history_tool_result(event: &SessionEvent) -> bool {
+    if event.event_type != "tool.result" {
+        return false;
+    }
+    let tool = event.payload.get("tool").and_then(Value::as_str);
+    let origin = event.payload.get("origin").and_then(Value::as_str);
+    if tool.is_some_and(|name| name.eq_ignore_ascii_case("native.connector.call")) {
+        return false;
+    }
+    if tool.is_some_and(|name| name.eq_ignore_ascii_case("complete_task"))
+        && origin == Some("session_loop")
+    {
+        return false;
+    }
+    true
 }
 
 impl AppState {
@@ -218,6 +241,26 @@ impl AppState {
                     .take(10)
                     .map(|event| event.seq)
                     .collect();
+                let recent_tool_results: std::collections::HashSet<_> = events
+                    .iter()
+                    .rev()
+                    .filter(|event| {
+                        is_harness_history_tool_result(event)
+                            && end.is_none_or(|end| event.seq <= end)
+                    })
+                    .take(20)
+                    .map(|event| event.seq)
+                    .collect();
+                let recent_foundry_changes: std::collections::HashSet<_> = events
+                    .iter()
+                    .rev()
+                    .filter(|event| {
+                        HARNESS_FOUNDRY_CHANGE_TYPES.contains(&event.event_type.as_str())
+                            && end.is_none_or(|end| event.seq <= end)
+                    })
+                    .take(10)
+                    .map(|event| event.seq)
+                    .collect();
                 Ok(HarnessEventHistory {
                     event_count: events.len(),
                     pending_event_count: events.iter().filter(|event| in_window(event.seq)).count(),
@@ -226,7 +269,11 @@ impl AppState {
                             start.is_none() || end.is_none() || in_window(event.seq)
                             // Completion witnesses may follow the selected window.
                             || event.event_type == "execution.completed"
-                            || Some(event.seq) == last_user || Some(event.seq) == last_refresh || goals.contains(&event.seq)
+                            || Some(event.seq) == last_user
+                            || Some(event.seq) == last_refresh
+                            || goals.contains(&event.seq)
+                            || recent_tool_results.contains(&event.seq)
+                            || recent_foundry_changes.contains(&event.seq)
                         )
                     }).cloned().collect(),
                 })
@@ -247,10 +294,12 @@ impl AppState {
                          OR event_type = 'execution.completed'
                          OR seq = (SELECT MAX(seq) FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND seq <= $5 AND ($4::bigint IS NULL OR seq <= $4) AND event_type = 'user.message')
                          OR seq = (SELECT MAX(seq) FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND seq <= $5 AND event_type = ANY($7))
-                         OR seq IN (SELECT seq FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND seq <= $5 AND ($4::bigint IS NULL OR seq <= $4) AND event_type = ANY($8) ORDER BY seq DESC LIMIT 10))
+                         OR seq IN (SELECT seq FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND seq <= $5 AND ($4::bigint IS NULL OR seq <= $4) AND event_type = ANY($8) ORDER BY seq DESC LIMIT 10)
+                         OR seq IN (SELECT seq FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND seq <= $5 AND ($4::bigint IS NULL OR seq <= $4) AND event_type = 'tool.result' AND LOWER(COALESCE(payload ->> 'tool', '')) <> 'native.connector.call' AND NOT (LOWER(COALESCE(payload ->> 'tool', '')) = 'complete_task' AND COALESCE(payload ->> 'origin', '') = 'session_loop') ORDER BY seq DESC LIMIT 20)
+                         OR seq IN (SELECT seq FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND seq <= $5 AND ($4::bigint IS NULL OR seq <= $4) AND event_type = ANY($9) ORDER BY seq DESC LIMIT 10))
                      ORDER BY seq ASC",
                 ).bind(self.current_tenant_id()).bind(session_id).bind(start).bind(end).bind(high)
-                    .bind(HARNESS_EVENT_TYPES).bind(HARNESS_REFRESH_TYPES).bind(HARNESS_GOAL_TYPES).fetch_all(pool).await?;
+                    .bind(HARNESS_EVENT_TYPES).bind(HARNESS_REFRESH_TYPES).bind(HARNESS_GOAL_TYPES).bind(HARNESS_FOUNDRY_CHANGE_TYPES).fetch_all(pool).await?;
                 Ok(HarnessEventHistory {
                     event_count: count as usize,
                     pending_event_count: pending as usize,
@@ -614,6 +663,144 @@ impl AppState {
         self.emit_committed_session_events(std::slice::from_ref(&event))
             .await;
         Ok(event)
+    }
+
+    /// Atomically appends a deterministic Foundry change-wake event or replays
+    /// an already-committed event by `event_id`. Replay is checked BEFORE
+    /// rejecting terminal sessions so post-commit retries succeed cleanly even
+    /// after the session later terminates; brand-new wakes to terminal sessions
+    /// fail with `409 Conflict`.
+    pub(crate) async fn append_foundry_change_wake_event(
+        &self,
+        event_id: Uuid,
+        session_id: Uuid,
+        event_type: &str,
+        payload: Value,
+    ) -> Result<(SessionEvent, bool), AppError> {
+        let (event, replayed) = match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let session_status = store
+                    .sessions
+                    .get(&session_id)
+                    .map(|session| session.status.clone())
+                    .ok_or_else(|| AppError::not_found("session not found"))?;
+                if let Some(existing) = store
+                    .events
+                    .values()
+                    .flatten()
+                    .find(|event| event.id == event_id)
+                {
+                    validate_idempotent_event_identity(
+                        existing, "system", None, session_id, event_type, &payload,
+                    )?;
+                    return Ok((existing.clone(), true));
+                }
+                if matches!(
+                    session_status,
+                    crate::SessionStatus::Terminated | crate::SessionStatus::Failed
+                ) {
+                    return Err(AppError::conflict(
+                        "session is terminal and cannot accept new Foundry change wake events",
+                    ));
+                }
+                let seq = store
+                    .events
+                    .get(&session_id)
+                    .map_or(1, |events| events.len() as i64 + 1);
+                let event = SessionEvent {
+                    id: event_id,
+                    session_id,
+                    seq,
+                    parent_event_id: None,
+                    actor_type: "system".to_string(),
+                    actor_id: None,
+                    event_type: event_type.to_string(),
+                    payload,
+                    created_at: Utc::now(),
+                };
+                store
+                    .events
+                    .entry(session_id)
+                    .or_default()
+                    .push(event.clone());
+                (event, false)
+            }
+            StoreBackend::Postgres(pool) => {
+                let tenant_id = self.current_tenant_id();
+                let mut tx = pool.begin().await?;
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+                let session_status = sqlx::query_scalar::<_, String>(
+                    "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("session not found"))?;
+                if let Some(row) = sqlx::query(
+                    "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+                     FROM session_events
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(event_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                {
+                    let event = event_from_row(row)?;
+                    validate_idempotent_event_identity(
+                        &event, "system", None, session_id, event_type, &payload,
+                    )?;
+                    tx.commit().await?;
+                    return Ok((event, true));
+                }
+                if matches!(session_status.as_str(), "terminated" | "failed") {
+                    return Err(AppError::conflict(
+                        "session is terminal and cannot accept new Foundry change wake events",
+                    ));
+                }
+                let row = sqlx::query(
+                    "WITH next_seq AS (
+                        SELECT COALESCE(MAX(seq), 0) + 1 AS seq
+                        FROM session_events
+                        WHERE tenant_id = $1 AND session_id = $2
+                     )
+                     INSERT INTO session_events
+                        (id, tenant_id, session_id, seq, actor_type, actor_id, event_type, payload, created_at)
+                     SELECT $3, $1, $2, next_seq.seq, 'system', NULL, $4, $5, $6
+                     FROM next_seq
+                     RETURNING id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .bind(event_id)
+                .bind(event_type)
+                .bind(payload)
+                .bind(Utc::now())
+                .fetch_one(&mut *tx)
+                .await?;
+                let event = event_from_row(row)?;
+                sqlx::query("SELECT pg_notify($1, $2)")
+                    .bind(POSTGRES_SESSION_EVENT_CHANNEL)
+                    .bind(session_event_notify_payload(tenant_id, &event))
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                (event, false)
+            }
+        };
+        if !replayed {
+            self.emit_committed_session_events(std::slice::from_ref(&event))
+                .await;
+        }
+        Ok((event, replayed))
     }
 
     pub(crate) async fn emit_committed_session_events(&self, events: &[SessionEvent]) {
