@@ -16,18 +16,18 @@ use std::sync::{Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 
-fn env_lock() -> &'static Mutex<()> {
+pub(crate) fn env_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-struct EnvVarGuard {
+pub(crate) struct EnvVarGuard {
     key: &'static str,
     previous: Option<String>,
 }
 
 impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
+    pub(crate) fn set(key: &'static str, value: &str) -> Self {
         let previous = std::env::var(key).ok();
         unsafe {
             std::env::set_var(key, value);
@@ -35,7 +35,7 @@ impl EnvVarGuard {
         Self { key, previous }
     }
 
-    fn remove(key: &'static str) -> Self {
+    pub(crate) fn remove(key: &'static str) -> Self {
         let previous = std::env::var(key).ok();
         unsafe {
             std::env::remove_var(key);
@@ -22004,6 +22004,7 @@ async fn agent_release_required_controller_skips_auto_promotion_when_missing() {
                         .to_rfc3339()
                         .as_str(),
                 ),
+                None,
             )
             .expect("automation policy"),
         )

@@ -13,8 +13,9 @@ use crate::{
     AgentReleaseDeploymentValidationRun, AgentReleaseOrchestrationValidationRun,
     AgentReleaseRolloutSummary, AppError, AppState, AuthorizationRequest, CreateAgentRelease,
     Permission, RejectAgentReleasePromotion, RequestAgentReleasePromotion,
-    agent_release_controller_configured, agent_release_controller_required,
-    agent_release_deployment_controller_configured, agent_release_deployment_controller_required,
+    agent_release_controller_blocked_reason, agent_release_controller_configured,
+    agent_release_controller_required, agent_release_deployment_controller_configured,
+    agent_release_deployment_controller_required,
     agent_release_orchestration_controller_configured,
     agent_release_orchestration_controller_required, agent_release_rollback_controller_configured,
     agent_release_rollback_controller_required, authorize_request,
@@ -416,17 +417,19 @@ async fn request_agent_release_promotion(
     };
     state.authorizer.authorize(&principal, &request).await?;
     enforce_resource_scope(&state, &principal, &request).await?;
+    let resolved = input.into_parts()?;
     let release = state
         .request_agent_release_promotion(
             id,
-            input.release,
+            resolved.release,
             principal.subject_id.clone(),
-            optional_trimmed(input.approver_subject.as_deref()),
-            optional_trimmed(input.reason.as_deref()),
+            optional_trimmed(resolved.approver_subject.as_deref()),
+            optional_trimmed(resolved.reason.as_deref()),
             normalize_release_automation_policy(
-                input.auto_approve,
-                input.activate_after.as_deref(),
-                input.expires_at.as_deref(),
+                resolved.auto_approve,
+                resolved.activate_after.as_deref(),
+                resolved.expires_at.as_deref(),
+                resolved.apollo.as_ref(),
             )?,
         )
         .await?;
@@ -445,6 +448,7 @@ async fn request_agent_release_promotion(
                 "eval_run_id": release.eval_run_id,
                 "min_score": release.min_score,
                 "approver_subject": release.approver_subject,
+                "apollo": release.automation_policy.get("apollo").cloned().unwrap_or(Value::Null),
             }),
         ))
         .await?;
@@ -550,7 +554,7 @@ async fn decide_agent_release_promotion(
                     };
                 if controller_execution.get("status").and_then(Value::as_str) != Some("promoted") {
                     let failure_reason =
-                        "agent release controller did not confirm promotion".to_string();
+                        agent_release_controller_blocked_reason(&controller_execution);
                     let failed = state
                         .fail_agent_release_promotion(
                             agent_id,
