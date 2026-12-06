@@ -3102,7 +3102,10 @@ async fn spawn_mock_action_chain_mcp_server(
                     .lock()
                     .await
                     .push((tool_name.clone(), args.clone()));
-                let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let payload = match action {
                     "CreateDraftOrder" => json!({
                         "applied": true,
@@ -3558,10 +3561,7 @@ async fn managed_openai_provider_reads_action_a_tool_result_and_passes_runtime_i
     assert_eq!(calls.len(), 2, "expected Action A and Action B MCP calls");
     assert_eq!(calls[0].1["action"], json!("CreateDraftOrder"));
     assert_eq!(calls[1].1["action"], json!("CommitDraftOrder"));
-    assert_eq!(
-        calls[1].1["input"]["object_id"],
-        json!(generated_object_id)
-    );
+    assert_eq!(calls[1].1["input"]["object_id"], json!(generated_object_id));
     assert_eq!(
         calls[1].1["input"]["expected_revision"],
         json!(initial_revision)
@@ -3648,7 +3648,8 @@ fi
             .expect("chmod mock delegated shim");
     }
 
-    let _bridge_base = EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &format!("http://{api_addr}"));
+    let _bridge_base =
+        EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &format!("http://{api_addr}"));
     let _allow = EnvVarGuard::set("MDN_AGENTS_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
     let _profiles = EnvVarGuard::set("MDN_AGENTS_AGENT_CLI_ALLOWED_PROFILES", "claude_code");
     let _cmd = EnvVarGuard::set(
@@ -4016,10 +4017,14 @@ async fn uncompleted_execution_job_tool_result_stays_hidden_from_recent_tool_res
         )
         .await
         .expect("append stale claim_generation completion");
-    let still_hidden =
-        build_harness_context(&state, session.id, Some(tool_result.seq), Some(spoofed_by_payload_call.seq))
-            .await
-            .expect("build context without matching completion witness");
+    let still_hidden = build_harness_context(
+        &state,
+        session.id,
+        Some(tool_result.seq),
+        Some(spoofed_by_payload_call.seq),
+    )
+    .await
+    .expect("build context without matching completion witness");
     assert!(still_hidden.recent_tool_results.is_empty());
     assert_eq!(still_hidden.pending_event_count, 0);
 
@@ -4112,7 +4117,11 @@ async fn native_connector_raw_payload_stays_excluded_from_recent_tool_results_an
         .expect("start connector job");
     let executing = state
         .execution_queue
-        .begin_executing_started(connector_job.id, "connector-worker", running.claim_generation)
+        .begin_executing_started(
+            connector_job.id,
+            "connector-worker",
+            running.claim_generation,
+        )
         .await
         .expect("execute connector job");
     let connector_result_event = state
@@ -4388,9 +4397,7 @@ async fn oversized_tool_result_content_is_bounded_with_utf8_safe_truncation() {
             .expect("UTF-8 preview")
             .contains("obj-oversized")
     );
-    assert!(
-        serde_json::to_string(content).unwrap().len() <= MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES
-    );
+    assert!(serde_json::to_string(content).unwrap().len() <= MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES);
 }
 
 async fn assert_harness_recent_tool_results_history_and_counters(
@@ -4424,7 +4431,13 @@ async fn assert_harness_recent_tool_results_history_and_counters(
             }),
         };
         let event = state
-            .append_event("tool", Some(Uuid::new_v4()), session.id, "tool.result", payload)
+            .append_event(
+                "tool",
+                Some(Uuid::new_v4()),
+                session.id,
+                "tool.result",
+                payload,
+            )
             .await
             .expect("append earlier tool.result");
         earlier_seqs.push(event.seq);
@@ -4446,7 +4459,13 @@ async fn assert_harness_recent_tool_results_history_and_counters(
             })
         };
         state
-            .append_event("tool", Some(Uuid::new_v4()), session.id, "tool.result", payload)
+            .append_event(
+                "tool",
+                Some(Uuid::new_v4()),
+                session.id,
+                "tool.result",
+                payload,
+            )
             .await
             .expect("append excluded tool.result");
     }
@@ -4556,13 +4575,19 @@ fn sample_foundry_ontology_changes_event(
 ) -> (String, Value) {
     let key = derive_foundry_wake_idempotency_key(subscription, after, through, request_id);
     let mut payload = serde_json::Map::new();
-    payload.insert("schema_version".into(), json!(FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION));
+    payload.insert(
+        "schema_version".into(),
+        json!(FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION),
+    );
     payload.insert("source_system".into(), json!(FOUNDRY_SOURCE_SYSTEM));
     payload.insert("event".into(), json!("ontology_changes"));
     payload.insert("subscription".into(), json!(subscription.to_string()));
     payload.insert("request_id".into(), json!(request_id));
     payload.insert("conversation_id".into(), json!(conversation_id));
-    payload.insert("commits".into(), json!({ "after": after, "through": through }));
+    payload.insert(
+        "commits".into(),
+        json!({ "after": after, "through": through }),
+    );
     payload.insert("types".into(), json!(["Order", "Shipment"]));
     payload.insert("links".into(), json!(["OrderShipment"]));
     if let Some(transitions) = geofence_transitions {
@@ -4650,7 +4675,9 @@ fn foundry_change_wake_idempotency_key_and_event_id_match_foundry_vector() {
     assert!(migration.contains("CREATE OR REPLACE FUNCTION project_session_event_to_loop_job"));
     assert!(migration.contains("'foundry.ontology_changes'"));
     assert!(migration.contains("'foundry.machinery_replanned'"));
-    assert!(migration.contains("session_interaction_owner(NEW.tenant_id, NEW.session_id) <> 'native'"));
+    assert!(
+        migration.contains("session_interaction_owner(NEW.tenant_id, NEW.session_id) <> 'native'")
+    );
     assert!(migration.contains("run.execution_strategy = 'delegated_runtime'"));
     assert!(migration.contains("FROM session_events AS hidden_result"));
     assert!(migration.contains("ON CONFLICT (tenant_id, session_id)"));
@@ -4779,7 +4806,11 @@ async fn foundry_change_wakes_ingest_wake_same_session_refresh_context_and_surfa
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "ontology_changes ingest failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "ontology_changes ingest failed: {body}"
+    );
     let returned = body.as_array().expect("events array");
     assert_eq!(returned.len(), 1);
     assert_eq!(returned[0]["id"], json!(expected_event1_id));
@@ -4932,7 +4963,10 @@ async fn foundry_change_wake_idempotency_replays_across_retries_and_terminal_ses
         .filter(|job| job.session_id == session.id)
         .collect::<Vec<_>>();
     assert_eq!(jobs_after_first.len(), 1);
-    assert_eq!(jobs_after_first[0].reason, FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE);
+    assert_eq!(
+        jobs_after_first[0].reason,
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE
+    );
 
     // 2. Duplicate retry while session is active -> exact same id & seq, zero extra jobs or events.
     let events_count_before_retry = state.list_events(session.id).await.unwrap().len();
@@ -5107,7 +5141,10 @@ async fn foundry_change_wake_validation_rejects_mismatched_keys_and_malformed_pa
 
     // 3. Missing idempotency_key (neither body nor header) -> 400
     let mut missing_key_wake = valid_wake.clone();
-    missing_key_wake.as_object_mut().unwrap().remove("idempotency_key");
+    missing_key_wake
+        .as_object_mut()
+        .unwrap()
+        .remove("idempotency_key");
     let (status, _) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -5246,7 +5283,8 @@ fi
             .expect("chmod shim");
     }
 
-    let _bridge_base = EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &format!("http://{api_addr}"));
+    let _bridge_base =
+        EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &format!("http://{api_addr}"));
     let _allow = EnvVarGuard::set("MDN_AGENTS_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
     let _profiles = EnvVarGuard::set("MDN_AGENTS_AGENT_CLI_ALLOWED_PROFILES", "claude_code");
     let _cmd = EnvVarGuard::set(
@@ -5320,7 +5358,8 @@ fi
     )
     .await;
     let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).unwrap();
-    let session_id = Uuid::parse_str(run["primary_session_id"].as_str().expect("session id")).unwrap();
+    let session_id =
+        Uuid::parse_str(run["primary_session_id"].as_str().expect("session id")).unwrap();
     let steps: Vec<Value> = request_json(
         app.clone(),
         Request::builder()
@@ -5387,7 +5426,11 @@ fi
         ),
     )
     .await;
-    assert_eq!(wake_status, StatusCode::OK, "delegated wake ingest failed: {wake_body}");
+    assert_eq!(
+        wake_status,
+        StatusCode::OK,
+        "delegated wake ingest failed: {wake_body}"
+    );
 
     // Verify ZERO competing native SessionLoopJob was spawned and step remains waiting_approval!
     let native_jobs: Vec<_> = state
@@ -5432,7 +5475,11 @@ fi
         ),
     )
     .await;
-    assert_eq!(approve_status, StatusCode::OK, "approve failed: {approve_body}");
+    assert_eq!(
+        approve_status,
+        StatusCode::OK,
+        "approve failed: {approve_body}"
+    );
 
     let resumed: Value = request_json(
         app,
@@ -5485,7 +5532,14 @@ async fn assert_harness_foundry_change_history_parity(state: &AppState, session:
         let through = (idx * 10 + 5).to_string();
         let req_id = format!("subscription:{subscription}:{after}");
         let (key, incoming) = if idx % 2 == 0 {
-            sample_foundry_ontology_changes_event(subscription, &conv_id, &after, &through, &req_id, None)
+            sample_foundry_ontology_changes_event(
+                subscription,
+                &conv_id,
+                &after,
+                &through,
+                &req_id,
+                None,
+            )
         } else {
             sample_foundry_machinery_replanned_event(
                 subscription,
@@ -5517,7 +5571,10 @@ async fn assert_harness_foundry_change_history_parity(state: &AppState, session:
     let context = build_harness_context(state, session.id, Some(current_seq), Some(current_seq))
         .await
         .expect("build foundry history context");
-    assert_eq!(context.recent_foundry_changes.len(), MAX_HARNESS_FOUNDRY_CHANGES);
+    assert_eq!(
+        context.recent_foundry_changes.len(),
+        MAX_HARNESS_FOUNDRY_CHANGES
+    );
     assert_eq!(context.recent_foundry_changes[0]["seq"], json!(current_seq));
     assert_eq!(
         context.recent_foundry_changes[0]["in_pending_window"],
@@ -5546,4 +5603,175 @@ async fn harness_foundry_change_history_parity_in_memory() {
 async fn postgres_harness_foundry_change_history_parity() {
     let (state, session) = postgres_harness_test_session().await;
     assert_harness_foundry_change_history_parity(&state, &session).await;
+}
+
+#[tokio::test]
+async fn foundry_change_wake_preserves_provenance_audit_log_and_enforces_optional_subject_allowlist()
+ {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _clear_allowlist = EnvVarGuard::remove("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS");
+    let (state, session) = harness_test_session().await;
+    let app = build_router(state.clone());
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let req_id = format!("subscription:{subscription}:40");
+    let (key1, wake1) =
+        sample_foundry_ontology_changes_event(subscription, &conv_id, "40", "45", &req_id, None);
+    let expected_event1_id = derive_foundry_wake_event_id(session.id, &key1);
+    let url = format!("/api/sessions/{}/events", session.id);
+
+    // 1. Caller cannot spoof `source_subject` in the JSON payload.
+    let mut spoofed = wake1.clone();
+    spoofed["payload"]["source_subject"] = json!("spoofed-foundry-bot");
+    let (spoof_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [spoofed] }),
+            &[
+                ("x-mdn-agents-subject", "operator-real"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(spoof_status, StatusCode::BAD_REQUEST);
+
+    // 2. Valid Foundry wake preserves deterministic event.id, stamps caller provenance, and writes an audit log.
+    let (s1, b1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake1.clone()] }),
+            &[
+                ("x-mdn-agents-subject", "foundry-bridge-1"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "foundry wake failed: {b1}");
+    assert_eq!(b1[0]["id"], json!(expected_event1_id));
+    assert_eq!(
+        b1[0]["payload"]["source_subject"],
+        json!("foundry-bridge-1")
+    );
+    let first_seq = b1[0]["seq"].as_i64().expect("seq");
+
+    let audit_logs = state.list_audit_logs(Some(session.id)).await.unwrap();
+    let wake_audits: Vec<_> = audit_logs
+        .iter()
+        .filter(|log| log.action == "session.foundry_change_wake_ingested")
+        .collect();
+    assert_eq!(wake_audits.len(), 1);
+    assert_eq!(
+        wake_audits[0].details["source_subject"],
+        json!("foundry-bridge-1")
+    );
+    assert_eq!(
+        wake_audits[0].details["event_id"],
+        json!(expected_event1_id)
+    );
+    assert_eq!(wake_audits[0].details["idempotency_key"], json!(key1));
+
+    // 3. Failover retry from a second Foundry worker subject replays cleanly with original `source_subject` and no duplicate audit log.
+    let (s2, b2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake1] }),
+            &[
+                ("x-mdn-agents-subject", "foundry-bridge-2"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "failover replay failed: {b2}");
+    assert_eq!(b2[0]["id"], json!(expected_event1_id));
+    assert_eq!(b2[0]["seq"], json!(first_seq));
+    assert_eq!(
+        b2[0]["payload"]["source_subject"],
+        json!("foundry-bridge-1")
+    );
+    let wake_audits_after_replay = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| log.action == "session.foundry_change_wake_ingested")
+        .count();
+    assert_eq!(wake_audits_after_replay, 1);
+
+    // 4. Optional `MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS` blocks non-allowlisted `SessionsWrite` callers with 403.
+    let _allowlist = EnvVarGuard::set(
+        "MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS",
+        "foundry-service-account,foundry-bridge-prod",
+    );
+    let (key2, wake2) = sample_foundry_machinery_replanned_event(
+        subscription,
+        &conv_id,
+        "45",
+        "48",
+        &format!("subscription:{subscription}:45"),
+        "rel-allowlist-1",
+    );
+    let expected_event2_id = derive_foundry_wake_event_id(session.id, &key2);
+    let events_before_denied = state.list_events(session.id).await.unwrap().len();
+
+    let (denied_status, denied_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake2.clone()] }),
+            &[
+                ("x-mdn-agents-subject", "regular-operator"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key2),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        denied_status,
+        StatusCode::FORBIDDEN,
+        "non-allowlisted subject must be rejected: {denied_body}"
+    );
+    assert_eq!(
+        state.list_events(session.id).await.unwrap().len(),
+        events_before_denied
+    );
+
+    // Allowlisted Foundry service subject succeeds and records provenance + audit log.
+    let (allowed_status, allowed_body) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake2] }),
+            &[
+                ("x-mdn-agents-subject", "foundry-service-account"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key2),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        allowed_status,
+        StatusCode::OK,
+        "allowlisted Foundry subject must succeed: {allowed_body}"
+    );
+    assert_eq!(allowed_body[0]["id"], json!(expected_event2_id));
+    assert_eq!(
+        allowed_body[0]["payload"]["source_subject"],
+        json!("foundry-service-account")
+    );
 }

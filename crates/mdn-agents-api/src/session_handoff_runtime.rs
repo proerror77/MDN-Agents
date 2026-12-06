@@ -52,13 +52,10 @@ fn validate_clean_foundry_str<'a>(
     label: &str,
     max_len: usize,
 ) -> Result<&'a str, AppError> {
-    let raw = value
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::bad_request(format!("foundry change wake requires string {label}")))?;
-    if raw.trim().is_empty()
-        || raw.len() > max_len
-        || raw.chars().any(|ch| ch.is_control())
-    {
+    let raw = value.and_then(Value::as_str).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires string {label}"))
+    })?;
+    if raw.trim().is_empty() || raw.len() > max_len || raw.chars().any(|ch| ch.is_control()) {
         return Err(AppError::bad_request(format!(
             "foundry change wake has invalid {label}"
         )));
@@ -70,9 +67,9 @@ fn parse_non_negative_commit_digits<'a>(
     value: Option<&'a Value>,
     label: &str,
 ) -> Result<&'a str, AppError> {
-    let digits = value
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::bad_request(format!("foundry change wake requires string {label}")))?;
+    let digits = value.and_then(Value::as_str).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires string {label}"))
+    })?;
     if digits.is_empty() || digits.len() > 64 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(AppError::bad_request(format!(
             "foundry change wake {label} must be a non-negative integer string"
@@ -91,9 +88,9 @@ fn compare_decimal_uint(left: &str, right: &str) -> std::cmp::Ordering {
 }
 
 fn validate_foundry_object_ref(value: Option<&Value>, label: &str) -> Result<Value, AppError> {
-    let obj = value
-        .and_then(Value::as_object)
-        .ok_or_else(|| AppError::bad_request(format!("foundry change wake requires object {label}")))?;
+    let obj = value.and_then(Value::as_object).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires object {label}"))
+    })?;
     if obj.len() != 2 || !obj.contains_key("type") || !obj.contains_key("id") {
         return Err(AppError::bad_request(format!(
             "foundry change wake {label} must contain only type and id"
@@ -108,9 +105,9 @@ fn validate_sorted_unique_foundry_names(
     value: Option<&Value>,
     label: &str,
 ) -> Result<Vec<String>, AppError> {
-    let items = value
-        .and_then(Value::as_array)
-        .ok_or_else(|| AppError::bad_request(format!("foundry change wake requires array {label}")))?;
+    let items = value.and_then(Value::as_array).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires array {label}"))
+    })?;
     if items.len() > MAX_FOUNDRY_WAKE_COLLECTION_ITEMS {
         return Err(AppError::bad_request(format!(
             "foundry change wake {label} exceeds maximum length"
@@ -142,9 +139,9 @@ pub(crate) fn validate_and_canonicalize_foundry_change_wake(
         .ok_or_else(|| {
             AppError::bad_request("foundry change wake event requires idempotency_key")
         })?;
-    let obj = payload
-        .as_object()
-        .ok_or_else(|| AppError::bad_request("foundry change wake payload must be a JSON object"))?;
+    let obj = payload.as_object().ok_or_else(|| {
+        AppError::bad_request("foundry change wake payload must be a JSON object")
+    })?;
 
     let expected_event_name = match event_type {
         FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE => "ontology_changes",
@@ -183,10 +180,7 @@ pub(crate) fn validate_and_canonicalize_foundry_change_wake(
         ],
         _ => unreachable!(),
     };
-    if let Some(unexpected) = obj
-        .keys()
-        .find(|key| !allowed_keys.contains(&key.as_str()))
-    {
+    if let Some(unexpected) = obj.keys().find(|key| !allowed_keys.contains(&key.as_str())) {
         return Err(AppError::bad_request(format!(
             "foundry change wake payload contains unexpected field {unexpected}"
         )));
@@ -208,7 +202,8 @@ pub(crate) fn validate_and_canonicalize_foundry_change_wake(
             "foundry change wake requires payload.event == {expected_event_name}"
         )));
     }
-    let subscription_raw = validate_clean_foundry_str(obj.get("subscription"), "payload.subscription", 64)?;
+    let subscription_raw =
+        validate_clean_foundry_str(obj.get("subscription"), "payload.subscription", 64)?;
     let subscription = Uuid::parse_str(subscription_raw).map_err(|_| {
         AppError::bad_request("foundry change wake payload.subscription must be a valid UUID")
     })?;
@@ -224,7 +219,9 @@ pub(crate) fn validate_and_canonicalize_foundry_change_wake(
     let commits = obj
         .get("commits")
         .and_then(Value::as_object)
-        .ok_or_else(|| AppError::bad_request("foundry change wake requires payload.commits object"))?;
+        .ok_or_else(|| {
+            AppError::bad_request("foundry change wake requires payload.commits object")
+        })?;
     if commits.len() != 2 || !commits.contains_key("after") || !commits.contains_key("through") {
         return Err(AppError::bad_request(
             "foundry change wake payload.commits must contain only after and through",
@@ -239,7 +236,8 @@ pub(crate) fn validate_and_canonicalize_foundry_change_wake(
         ));
     }
 
-    let canonical_key = derive_foundry_wake_idempotency_key(subscription, after, through, request_id);
+    let canonical_key =
+        derive_foundry_wake_idempotency_key(subscription, after, through, request_id);
     if provided_key != canonical_key {
         return Err(AppError::bad_request(
             "foundry change wake idempotency_key does not match canonical commit window identity",
@@ -331,6 +329,28 @@ pub(crate) fn validate_and_canonicalize_foundry_change_wake(
     Ok((canonical_key, Value::Object(canonical)))
 }
 
+pub(crate) fn authorize_foundry_change_wake_ingress(principal: &Principal) -> Result<(), AppError> {
+    let Ok(raw) = std::env::var("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS") else {
+        return Ok(());
+    };
+    let allowed: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    if allowed.is_empty() {
+        return Ok(());
+    }
+    let subject = principal.subject_id.trim();
+    if allowed.contains(&subject) {
+        return Ok(());
+    }
+    Err(AppError::forbidden(format!(
+        "principal '{}' is not authorized by MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS to inject Foundry change wake events",
+        principal.subject_id
+    )))
+}
+
 #[cfg(test)]
 pub(crate) async fn append_incoming_session_event(
     state: &AppState,
@@ -338,7 +358,7 @@ pub(crate) async fn append_incoming_session_event(
     event: IncomingSessionEvent,
 ) -> Result<SessionEvent, AppError> {
     let (stored, _) =
-        append_incoming_session_event_with_idempotency(state, session_id, event, None, None)
+        append_incoming_session_event_with_idempotency(state, session_id, event, None, None, None)
             .await?;
     Ok(stored)
 }
@@ -349,15 +369,22 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
     event: IncomingSessionEvent,
     body_idempotency_key: Option<&str>,
     header_idempotency_key: Option<&str>,
+    source_subject: Option<&str>,
 ) -> Result<(SessionEvent, bool), AppError> {
     match event.event_type.as_str() {
         FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => {
-            let (canonical_key, canonical_payload) = validate_and_canonicalize_foundry_change_wake(
-                &event.event_type,
-                &event.payload,
-                body_idempotency_key,
-                header_idempotency_key,
-            )?;
+            let (canonical_key, mut canonical_payload) =
+                validate_and_canonicalize_foundry_change_wake(
+                    &event.event_type,
+                    &event.payload,
+                    body_idempotency_key,
+                    header_idempotency_key,
+                )?;
+            if let Some(subject) = source_subject.map(str::trim).filter(|s| !s.is_empty())
+                && let Some(obj) = canonical_payload.as_object_mut()
+            {
+                obj.insert("source_subject".to_string(), json!(subject));
+            }
             let event_id = derive_foundry_wake_event_id(session_id, &canonical_key);
             state
                 .append_foundry_change_wake_event(
@@ -377,7 +404,10 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
                     AppError::bad_request("user.message event requires payload.message")
                 })?
                 .to_string();
-            Ok((append_user_message_event(state, session_id, message).await?, false))
+            Ok((
+                append_user_message_event(state, session_id, message).await?,
+                false,
+            ))
         }
         "user.custom_tool_result" => {
             let stored = state

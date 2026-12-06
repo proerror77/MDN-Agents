@@ -171,8 +171,7 @@ fn harness_recent_tool_results(
                 || event
                     .actor_id
                     .is_some_and(|id| native_connector_tool_calls.contains(&id))
-                || payload_tool_call_id
-                    .is_some_and(|id| native_connector_tool_calls.contains(&id))
+                || payload_tool_call_id.is_some_and(|id| native_connector_tool_calls.contains(&id))
                 || payload_execution_job_id.is_some_and(|id| native_connector_jobs.contains(&id));
             let is_internal_complete_task = tool_name
                 .is_some_and(|name| name.eq_ignore_ascii_case("complete_task"))
@@ -194,7 +193,11 @@ fn harness_recent_tool_results(
             if let Some(origin) = origin {
                 item.insert("origin".to_string(), json!(origin));
             }
-            if let Some(job_id) = event.payload.get("execution_job_id").filter(|v| !v.is_null()) {
+            if let Some(job_id) = event
+                .payload
+                .get("execution_job_id")
+                .filter(|v| !v.is_null())
+            {
                 item.insert("execution_job_id".to_string(), job_id.clone());
             }
             item.insert(
@@ -300,9 +303,9 @@ pub(crate) async fn build_harness_context(
                                 .payload
                                 .get("claim_generation")
                                 .is_none_or(|claim_gen| {
-                                    claim_gen
-                                        .as_i64()
-                                        .is_some_and(|generation| generation <= job.claim_generation)
+                                    claim_gen.as_i64().is_some_and(|generation| {
+                                        generation <= job.claim_generation
+                                    })
                                 })
                     }),
             };

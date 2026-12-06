@@ -18,11 +18,12 @@ use crate::{
     CreateSession, Permission, RenderContextPacketRequest, RenderedExecutionContext,
     SendSessionEvents, Session, SessionEvent, SessionThread, StreamEventsQuery, ToolCall,
     append_incoming_session_event_with_idempotency, append_user_message_event,
-    authorize_collection_request, authorize_request, authorize_session_run, enqueue_session_loop,
-    ensure_primary_session_thread, generate_and_persist_context_packet,
-    is_foundry_change_wake_event, principal_from_request, project_session_event_to_loop,
-    render_execution_context_for_packet, session_accepts_worker_execution, store_events,
-    validate_and_canonicalize_foundry_change_wake, visible_session_ids_for_principal,
+    authorize_collection_request, authorize_foundry_change_wake_ingress, authorize_request,
+    authorize_session_run, enqueue_session_loop, ensure_primary_session_thread,
+    generate_and_persist_context_packet, is_foundry_change_wake_event, new_audit_log,
+    principal_from_request, project_session_event_to_loop, render_execution_context_for_packet,
+    session_accepts_worker_execution, store_events, validate_and_canonicalize_foundry_change_wake,
+    visible_session_ids_for_principal,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -466,9 +467,9 @@ async fn send_session_events(
                 .ok_or_else(|| AppError::bad_request("events must be a JSON array"))?;
             let mut keys = Vec::with_capacity(items.len());
             for item in items {
-                let item_obj = item
-                    .as_object()
-                    .ok_or_else(|| AppError::bad_request("each session event must be a JSON object"))?;
+                let item_obj = item.as_object().ok_or_else(|| {
+                    AppError::bad_request("each session event must be a JSON object")
+                })?;
                 let key = match item_obj.get("idempotency_key") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(raw)) => {
@@ -492,13 +493,14 @@ async fn send_session_events(
         }
     };
     let input: SendSessionEvents = serde_json::from_value(raw_body)?;
-    if input.events.len() > 1
-        && header_idempotency_key.is_some()
-        && input
-            .events
-            .iter()
-            .any(|event| is_foundry_change_wake_event(&event.event_type))
-    {
+    let has_foundry_wake = input
+        .events
+        .iter()
+        .any(|event| is_foundry_change_wake_event(&event.event_type));
+    if has_foundry_wake {
+        authorize_foundry_change_wake_ingress(&principal)?;
+    }
+    if input.events.len() > 1 && header_idempotency_key.is_some() && has_foundry_wake {
         return Err(AppError::bad_request(
             "Idempotency-Key header is only supported on single-event requests; use per-event idempotency_key for batches",
         ));
@@ -556,8 +558,32 @@ async fn send_session_events(
             } else {
                 None
             },
+            Some(principal.subject_id.as_str()),
         )
         .await?;
+        if is_foundry_change_wake_event(&stored.event_type) && !replayed {
+            state
+                .append_audit_log(new_audit_log(
+                    Some(id),
+                    "user",
+                    None,
+                    "session.foundry_change_wake_ingested",
+                    "session_event",
+                    Some(stored.id),
+                    json!({
+                        "source_subject": principal.subject_id,
+                        "source_roles": principal.roles,
+                        "session_id": id,
+                        "event_id": stored.id,
+                        "event_type": stored.event_type,
+                        "idempotency_key": stored.payload.get("idempotency_key"),
+                        "subscription": stored.payload.get("subscription"),
+                        "request_id": stored.payload.get("request_id"),
+                        "commits": stored.payload.get("commits"),
+                    }),
+                ))
+                .await?;
+        }
         if !replayed || session_accepts_worker_execution(&state, id).await? {
             project_session_event_to_loop(&state, &stored).await?;
         }

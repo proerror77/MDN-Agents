@@ -173,10 +173,8 @@ const HARNESS_REFRESH_TYPES: &[&str] = &[
     "context_packet.refresh_deferred",
     "context_packet.refresh_completed",
 ];
-const HARNESS_FOUNDRY_CHANGE_TYPES: &[&str] = &[
-    "foundry.ontology_changes",
-    "foundry.machinery_replanned",
-];
+const HARNESS_FOUNDRY_CHANGE_TYPES: &[&str] =
+    &["foundry.ontology_changes", "foundry.machinery_replanned"];
 
 pub(crate) struct HarnessEventHistory {
     pub(crate) event_count: usize,
@@ -264,18 +262,21 @@ impl AppState {
                 Ok(HarnessEventHistory {
                     event_count: events.len(),
                     pending_event_count: events.iter().filter(|event| in_window(event.seq)).count(),
-                    events: events.iter().filter(|event| {
-                        HARNESS_EVENT_TYPES.contains(&event.event_type.as_str()) && (
-                            start.is_none() || end.is_none() || in_window(event.seq)
+                    events: events
+                        .iter()
+                        .filter(|event| {
+                            HARNESS_EVENT_TYPES.contains(&event.event_type.as_str())
+                                && (start.is_none() || end.is_none() || in_window(event.seq)
                             // Completion witnesses may follow the selected window.
                             || event.event_type == "execution.completed"
                             || Some(event.seq) == last_user
                             || Some(event.seq) == last_refresh
                             || goals.contains(&event.seq)
                             || recent_tool_results.contains(&event.seq)
-                            || recent_foundry_changes.contains(&event.seq)
-                        )
-                    }).cloned().collect(),
+                            || recent_foundry_changes.contains(&event.seq))
+                        })
+                        .cloned()
+                        .collect(),
                 })
             }
             StoreBackend::Postgres(pool) => {
@@ -691,8 +692,8 @@ impl AppState {
                     .flatten()
                     .find(|event| event.id == event_id)
                 {
-                    validate_idempotent_event_identity(
-                        existing, "system", None, session_id, event_type, &payload,
+                    validate_idempotent_foundry_wake_identity(
+                        existing, session_id, event_type, &payload,
                     )?;
                     return Ok((existing.clone(), true));
                 }
@@ -755,8 +756,8 @@ impl AppState {
                 .await?
                 {
                     let event = event_from_row(row)?;
-                    validate_idempotent_event_identity(
-                        &event, "system", None, session_id, event_type, &payload,
+                    validate_idempotent_foundry_wake_identity(
+                        &event, session_id, event_type, &payload,
                     )?;
                     tx.commit().await?;
                     return Ok((event, true));
@@ -810,6 +811,36 @@ impl AppState {
                 publish_session_event(event);
             }
         }
+    }
+}
+
+fn strip_foundry_wake_provenance(payload: &Value) -> Value {
+    let mut normalized = payload.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.remove("source_subject");
+    }
+    normalized
+}
+
+fn validate_idempotent_foundry_wake_identity(
+    event: &SessionEvent,
+    session_id: Uuid,
+    event_type: &str,
+    payload: &Value,
+) -> Result<(), AppError> {
+    let existing_payload = strip_foundry_wake_provenance(&event.payload);
+    let incoming_payload = strip_foundry_wake_provenance(payload);
+    if event.actor_type == "system"
+        && event.actor_id.is_none()
+        && event.session_id == session_id
+        && event.event_type == event_type
+        && existing_payload == incoming_payload
+    {
+        Ok(())
+    } else {
+        Err(AppError::bad_request(
+            "idempotent session event identity collision",
+        ))
     }
 }
 
