@@ -101,13 +101,26 @@ where
                             if controller_execution.get("status").and_then(Value::as_str)
                                 != Some("promoted")
                             {
+                                let failure_reason = controller_execution
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .map(|detail| {
+                                        format!(
+                                            "agent release controller did not confirm promotion: {detail}"
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        "agent release controller did not confirm promotion"
+                                            .to_string()
+                                    });
                                 state
                                     .fail_agent_release_promotion(
                                         release.agent_id,
                                         release.id,
                                         "system".to_string(),
-                                        "agent release controller did not confirm promotion"
-                                            .to_string(),
+                                        failure_reason,
                                     )
                                     .await?;
                                 skipped_count += 1;
@@ -115,6 +128,7 @@ where
                                 results.push(json!({
                                     "release_id": release.id,
                                     "agent_id": release.agent_id,
+                                    "agent_version_id": release.agent_version_id,
                                     "status": "skipped",
                                     "reason": "controller_not_promoted",
                                     "controller_execution": controller_execution,
@@ -136,6 +150,7 @@ where
                             results.push(json!({
                                 "release_id": release.id,
                                 "agent_id": release.agent_id,
+                                "agent_version_id": release.agent_version_id,
                                 "status": "skipped",
                                 "reason": "controller_failed",
                                 "controller_execution": {
@@ -159,6 +174,7 @@ where
                 results.push(json!({
                     "release_id": promoted.id,
                     "agent_id": promoted.agent_id,
+                    "agent_version_id": promoted.agent_version_id,
                     "status": "promoted",
                     "reason": "auto_approved",
                     "controller_execution": controller_execution,
@@ -173,6 +189,7 @@ where
                         Some(promoted.id),
                         json!({
                             "agent_id": promoted.agent_id,
+                            "agent_version_id": promoted.agent_version_id,
                             "environment": promoted.environment,
                             "eval_score": promoted.eval_score,
                             "min_score": promoted.min_score,
@@ -241,13 +258,95 @@ pub(crate) fn agent_release_automation_run_status(run: &AgentReleaseAutomationRu
     .to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentReleaseControllerMode {
+    GenericWebhook,
+    Apollo,
+}
+
+fn non_empty_env<F>(lookup: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_env_bool<F>(lookup: &F, key: &str) -> Option<bool>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = non_empty_env(lookup, key)?;
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn generic_controller_url<F>(lookup: &F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    non_empty_env(lookup, "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL")
+}
+
+fn apollo_hub_base_url<F>(lookup: &F, allow_generic_fallback: bool) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    non_empty_env(lookup, "MDN_AGENTS_APOLLO_HUB_URL")
+        .or_else(|| {
+            if allow_generic_fallback {
+                generic_controller_url(lookup)
+            } else {
+                None
+            }
+        })
+        .map(|value| value.trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_agent_release_controller_mode<F>(
+    lookup: &F,
+    release: &AgentRelease,
+) -> Result<AgentReleaseControllerMode, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw_mode) = non_empty_env(lookup, "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE") {
+        return match raw_mode.to_ascii_lowercase().as_str() {
+            "apollo" => Ok(AgentReleaseControllerMode::Apollo),
+            "webhook" | "http" | "generic" => Ok(AgentReleaseControllerMode::GenericWebhook),
+            _ => Err(AppError::bad_request(format!(
+                "unsupported MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE: {raw_mode}"
+            ))),
+        };
+    }
+    let has_apollo_url = apollo_hub_base_url(lookup, false).is_some();
+    let has_generic_url = generic_controller_url(lookup).is_some();
+    if has_apollo_url && (release.automation_policy.get("apollo").is_some() || !has_generic_url) {
+        return Ok(AgentReleaseControllerMode::Apollo);
+    }
+    Ok(AgentReleaseControllerMode::GenericWebhook)
+}
+
 pub(crate) fn agent_release_controller_configured<F>(lookup: &F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    lookup("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL")
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
+    match non_empty_env(lookup, "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE")
+        .map(|mode| mode.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("apollo") => apollo_hub_base_url(lookup, true).is_some(),
+        Some("webhook" | "http" | "generic") => generic_controller_url(lookup).is_some(),
+        Some(_) => false,
+        None => {
+            generic_controller_url(lookup).is_some() || apollo_hub_base_url(lookup, false).is_some()
+        }
+    }
 }
 
 pub(crate) fn agent_release_controller_required<F>(lookup: &F) -> bool
@@ -286,19 +385,32 @@ pub(crate) async fn execute_agent_release_controller<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let endpoint = lookup("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            AppError::bad_request("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL is required")
-        })?;
+    match resolve_agent_release_controller_mode(lookup, release)? {
+        AgentReleaseControllerMode::GenericWebhook => {
+            execute_generic_http_release_controller(lookup, release, requested_at).await
+        }
+        AgentReleaseControllerMode::Apollo => {
+            execute_apollo_release_controller(lookup, release, requested_at).await
+        }
+    }
+}
+
+async fn execute_generic_http_release_controller<F>(
+    lookup: &F,
+    release: &AgentRelease,
+    requested_at: DateTime<Utc>,
+) -> Result<Value, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let endpoint = generic_controller_url(lookup).ok_or_else(|| {
+        AppError::bad_request("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL is required")
+    })?;
     let timeout_seconds = lookup("MDN_AGENTS_AGENT_RELEASE_TIMEOUT_SECONDS")
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|seconds| (1..=120).contains(seconds))
         .unwrap_or(15);
-    let token = lookup("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_TOKEN")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let token = non_empty_env(lookup, "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_TOKEN");
     let payload = json!({
         "type": "mdn-agents.agent_release_rollout",
         "idempotency_key": release.id,
@@ -333,6 +445,2147 @@ where
         "message": body.get("message").and_then(Value::as_str),
         "steps": body.get("steps").cloned().unwrap_or_else(|| json!([])),
     }))
+}
+
+#[derive(Debug, Default, Clone)]
+struct ApolloPolicyBinding {
+    rollout_scope: Option<String>,
+    require_runtime_rollout: Option<bool>,
+    solution: Option<String>,
+    solution_version: Option<String>,
+    archive_digest: Option<String>,
+    kind: Option<String>,
+    oci_image: Option<String>,
+    channel: Option<String>,
+    installation_id: Option<String>,
+    customer: Option<String>,
+    plan_id: Option<String>,
+    wave_id: Option<String>,
+    require_signature: Option<bool>,
+    verify_wave: Option<bool>,
+    sync_desired: Option<bool>,
+    create_wave: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApolloRolloutClassification {
+    BehaviorOnly,
+    RuntimeArtifact {
+        rollout_scope: String,
+    },
+    Conflict {
+        blocked_reason: &'static str,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ApolloHubRelease {
+    archive_digest: String,
+    solution: String,
+    solution_version: String,
+    kind: String,
+    oci_image: Option<String>,
+    channel: Option<String>,
+    signed: bool,
+    recalled: bool,
+    recall_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ApolloHubInstallation {
+    installation_id: String,
+    customer: Option<String>,
+    stage: Option<String>,
+    channel: Option<String>,
+    desired_solution: Option<String>,
+    desired_solution_version: Option<String>,
+    desired_archive_digest: Option<String>,
+    desired_overlay_digest: Option<String>,
+    desired_recalled: bool,
+    actual: Option<Value>,
+    components: Option<Value>,
+    health_status: Option<String>,
+    drift: Option<String>,
+    blocked_reason: Option<String>,
+    paused: bool,
+    pause_reason: Option<String>,
+    require_approval: bool,
+    signature_verified: bool,
+    last_reported_at: Option<String>,
+    last_verified_at: Option<String>,
+    stale_notified_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ApolloActualArtifactReadback {
+    digest: Option<String>,
+    version: Option<String>,
+    component_digest: Option<String>,
+    component_version: Option<String>,
+    inconsistent_top_digest: Option<String>,
+}
+
+struct ApolloExecutionContext<'a> {
+    release: &'a AgentRelease,
+    checked_at: DateTime<Utc>,
+    hub_url: Option<String>,
+    rollout_scope: String,
+    solution: Option<String>,
+    solution_version: Option<String>,
+    product_kind: Option<String>,
+    channel: Option<String>,
+    oci_image: Option<String>,
+    release_signed: Option<bool>,
+    release_recalled: Option<bool>,
+    release_digest: Option<String>,
+    plan_id: Option<String>,
+    plan_digest: Option<String>,
+    wave_id: Option<String>,
+    wave_state: Option<String>,
+    installation_id: Option<String>,
+    actual_digest: Option<String>,
+    health_status: Option<String>,
+    readback: Option<Value>,
+    steps: Vec<Value>,
+}
+
+impl<'a> ApolloExecutionContext<'a> {
+    fn new(
+        release: &'a AgentRelease,
+        checked_at: DateTime<Utc>,
+        hub_url: Option<String>,
+        rollout_scope: String,
+    ) -> Self {
+        Self {
+            release,
+            checked_at,
+            hub_url,
+            rollout_scope,
+            solution: None,
+            solution_version: None,
+            product_kind: None,
+            channel: None,
+            oci_image: None,
+            release_signed: None,
+            release_recalled: None,
+            release_digest: None,
+            plan_id: None,
+            plan_digest: None,
+            wave_id: None,
+            wave_state: None,
+            installation_id: None,
+            actual_digest: None,
+            health_status: None,
+            readback: None,
+            steps: Vec::new(),
+        }
+    }
+
+    fn record_step(&mut self, step: &str, status: &str, detail: Value) {
+        self.steps.push(json!({
+            "step": step,
+            "status": status,
+            "detail": detail,
+        }));
+    }
+
+    fn deployment_id(&self) -> Option<String> {
+        let installation_id = self.installation_id.as_deref()?;
+        let suffix = self
+            .wave_id
+            .as_deref()
+            .or(self.plan_id.as_deref())
+            .or(self.release_digest.as_deref())
+            .map(|value| value.chars().take(16).collect::<String>())?;
+        Some(format!("apollo:{installation_id}:{suffix}"))
+    }
+
+    fn into_promoted(self, message: impl Into<String>) -> Value {
+        let deployment_id = self.deployment_id();
+        let message = message.into();
+        json!({
+            "attempted": true,
+            "controller": "apollo",
+            "status": "promoted",
+            "provider_status": "apollo_readback_verified",
+            "rollout_scope": self.rollout_scope,
+            "apollo_deployment_required": true,
+            "release_id": self.release.id,
+            "agent_id": self.release.agent_id,
+            "agent_version_id": self.release.agent_version_id,
+            "environment": self.release.environment,
+            "apollo_hub_url": self.hub_url,
+            "apollo_solution": self.solution,
+            "apollo_solution_version": self.solution_version,
+            "apollo_product_kind": self.product_kind,
+            "apollo_channel": self.channel,
+            "apollo_oci_image": self.oci_image,
+            "apollo_release_signed": self.release_signed,
+            "apollo_release_recalled": self.release_recalled,
+            "apollo_release_digest": self.release_digest,
+            "apollo_archive_digest": self.release_digest,
+            "apollo_plan_id": self.plan_id,
+            "apollo_plan_digest": self.plan_digest,
+            "apollo_wave_id": self.wave_id,
+            "apollo_wave_state": self.wave_state,
+            "apollo_installation_id": self.installation_id,
+            "apollo_actual_digest": self.actual_digest,
+            "apollo_health_status": self.health_status,
+            "apollo_blocked_reason": Value::Null,
+            "reason": "apollo_readback_confirmed",
+            "apollo_readback": self.readback,
+            "deployment_id": deployment_id,
+            "message": message,
+            "steps": self.steps,
+            "checked_at": self.checked_at,
+        })
+    }
+
+    fn into_blocked(self, blocked_reason: &str, reason: impl Into<String>) -> Value {
+        let reason = reason.into();
+        let deployment_id = self.deployment_id();
+        json!({
+            "attempted": true,
+            "controller": "apollo",
+            "status": "blocked",
+            "provider_status": blocked_reason,
+            "rollout_scope": self.rollout_scope,
+            "apollo_deployment_required": true,
+            "release_id": self.release.id,
+            "agent_id": self.release.agent_id,
+            "agent_version_id": self.release.agent_version_id,
+            "environment": self.release.environment,
+            "apollo_hub_url": self.hub_url,
+            "apollo_solution": self.solution,
+            "apollo_solution_version": self.solution_version,
+            "apollo_product_kind": self.product_kind,
+            "apollo_channel": self.channel,
+            "apollo_oci_image": self.oci_image,
+            "apollo_release_signed": self.release_signed,
+            "apollo_release_recalled": self.release_recalled,
+            "apollo_release_digest": self.release_digest,
+            "apollo_archive_digest": self.release_digest,
+            "apollo_plan_id": self.plan_id,
+            "apollo_plan_digest": self.plan_digest,
+            "apollo_wave_id": self.wave_id,
+            "apollo_wave_state": self.wave_state,
+            "apollo_installation_id": self.installation_id,
+            "apollo_actual_digest": self.actual_digest,
+            "apollo_health_status": self.health_status,
+            "apollo_blocked_reason": blocked_reason,
+            "reason": reason,
+            "apollo_readback": self.readback,
+            "deployment_id": deployment_id,
+            "message": reason,
+            "steps": self.steps,
+            "checked_at": self.checked_at,
+        })
+    }
+}
+
+fn json_string_any(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn json_bool_any(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_bool))
+}
+
+fn parse_apollo_policy_binding(release: &AgentRelease) -> ApolloPolicyBinding {
+    let Some(apollo) = release
+        .automation_policy
+        .get("apollo")
+        .and_then(Value::as_object)
+    else {
+        return ApolloPolicyBinding::default();
+    };
+    let env_mapped_installation = ["environment_installations", "installation_map"]
+        .iter()
+        .find_map(|key| apollo.get(*key).and_then(Value::as_object))
+        .and_then(|map| {
+            map.get(&release.environment)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        });
+    ApolloPolicyBinding {
+        rollout_scope: json_string_any(apollo, &["rollout_scope", "rolloutScope"]),
+        require_runtime_rollout: json_bool_any(
+            apollo,
+            &["require_runtime_rollout", "requireRuntimeRollout"],
+        ),
+        solution: json_string_any(apollo, &["solution"]),
+        solution_version: json_string_any(apollo, &["solution_version", "solutionVersion"]),
+        archive_digest: json_string_any(apollo, &["archive_digest", "archiveDigest"]),
+        kind: json_string_any(apollo, &["kind", "product_kind", "productKind"]),
+        oci_image: json_string_any(apollo, &["oci_image", "ociImage"]),
+        channel: json_string_any(apollo, &["channel"]),
+        installation_id: json_string_any(apollo, &["installation_id", "installationId"])
+            .or(env_mapped_installation),
+        customer: json_string_any(apollo, &["customer"]),
+        plan_id: json_string_any(apollo, &["plan_id", "planId", "plan_digest", "planDigest"]),
+        wave_id: json_string_any(apollo, &["wave_id", "waveId"]),
+        require_signature: json_bool_any(apollo, &["require_signature", "requireSignature"]),
+        verify_wave: json_bool_any(apollo, &["verify_wave", "verifyWave"]),
+        sync_desired: json_bool_any(
+            apollo,
+            &[
+                "sync_desired",
+                "syncDesired",
+                "auto_set_desired",
+                "autoSetDesired",
+                "bind_desired",
+                "bindDesired",
+            ],
+        ),
+        create_wave: json_bool_any(apollo, &["create_wave", "createWave"]),
+    }
+}
+
+fn resolve_apollo_env_installation_mapping<F>(lookup: &F, environment: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = non_empty_env(lookup, "MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS")
+        .or_else(|| non_empty_env(lookup, "MDN_AGENTS_APOLLO_ENV_INSTALLATIONS"))?;
+    if raw.starts_with('{')
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+    {
+        return map
+            .get(environment)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    for entry in raw.split(',') {
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        if key.trim() == environment {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn classify_apollo_rollout(
+    binding: &ApolloPolicyBinding,
+    default_require_runtime_rollout: bool,
+) -> ApolloRolloutClassification {
+    let require_runtime_rollout = binding
+        .require_runtime_rollout
+        .unwrap_or(default_require_runtime_rollout);
+    if let Some(raw_scope) = binding.rollout_scope.as_deref() {
+        return match raw_scope.to_ascii_lowercase().as_str() {
+            "behavior_only" | "behavior" | "agent_behavior_only" | "prompt_only" => {
+                if binding.require_runtime_rollout == Some(true) {
+                    ApolloRolloutClassification::Conflict {
+                        blocked_reason: "conflicting_rollout_scope",
+                        reason: "apollo.rollout_scope is behavior_only but apollo.require_runtime_rollout is true".to_string(),
+                    }
+                } else if binding.archive_digest.is_some() {
+                    ApolloRolloutClassification::Conflict {
+                        blocked_reason: "conflicting_rollout_scope",
+                        reason: "apollo.rollout_scope is behavior_only but apollo.archive_digest is also bound".to_string(),
+                    }
+                } else {
+                    ApolloRolloutClassification::BehaviorOnly
+                }
+            }
+            "runtime" | "runtime_artifact" | "artifact" | "apollo" | "agent" => {
+                ApolloRolloutClassification::RuntimeArtifact {
+                    rollout_scope: "runtime_artifact".to_string(),
+                }
+            }
+            "pack" | "pack_artifact" | "agent-pack" | "agent_pack" | "overlay" | "function" => {
+                ApolloRolloutClassification::RuntimeArtifact {
+                    rollout_scope: "pack_artifact".to_string(),
+                }
+            }
+            other => ApolloRolloutClassification::Conflict {
+                blocked_reason: "invalid_rollout_scope",
+                reason: format!("unsupported apollo.rollout_scope '{other}'"),
+            },
+        };
+    }
+
+    let has_artifact_binding = binding.archive_digest.is_some()
+        || binding.solution.is_some()
+        || binding.solution_version.is_some()
+        || binding.kind.is_some()
+        || binding.oci_image.is_some()
+        || binding.plan_id.is_some()
+        || binding.wave_id.is_some()
+        || binding.installation_id.is_some();
+
+    if !has_artifact_binding && !require_runtime_rollout {
+        return ApolloRolloutClassification::BehaviorOnly;
+    }
+
+    let rollout_scope = if binding.kind.as_deref().is_some_and(is_apollo_addon_kind) {
+        "pack_artifact"
+    } else {
+        "runtime_artifact"
+    }
+    .to_string();
+
+    ApolloRolloutClassification::RuntimeArtifact { rollout_scope }
+}
+
+fn is_apollo_addon_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "agent-pack" | "overlay" | "function"
+    )
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn apollo_url_with_segments(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, AppError> {
+    let mut url = reqwest::Url::parse(base_url).map_err(|error| {
+        AppError::bad_request(format!(
+            "invalid MDN_AGENTS_APOLLO_HUB_URL '{base_url}': {error}"
+        ))
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AppError::bad_request(
+            "MDN_AGENTS_APOLLO_HUB_URL must use http:// or https://",
+        ));
+    }
+    {
+        let mut path_segments = url.path_segments_mut().map_err(|_| {
+            AppError::bad_request("MDN_AGENTS_APOLLO_HUB_URL cannot be a relative base URL")
+        })?;
+        path_segments.pop_if_empty();
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+fn apollo_auth_request(
+    request: reqwest::RequestBuilder,
+    token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let request = request.header(reqwest::header::ACCEPT, "application/json");
+    match token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    }
+}
+
+async fn apollo_json_response(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<(reqwest::StatusCode, Value), AppError> {
+    let status = response.status();
+    let text = response.text().await?;
+    if text.trim().is_empty() {
+        return Ok((status, Value::Null));
+    }
+    let body = serde_json::from_str::<Value>(&text).map_err(|error| AppError {
+        status: axum::http::StatusCode::BAD_GATEWAY,
+        message: format!("{context} returned invalid JSON (HTTP {status}): {error}"),
+        execution_outcome_known: false,
+        execution_retry_safe: false,
+    })?;
+    Ok((status, body))
+}
+
+fn apollo_error_message(body: &Value, status: reqwest::StatusCode) -> String {
+    body.get("error")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+fn parse_apollo_hub_release(value: &Value) -> Option<ApolloHubRelease> {
+    let object = value.as_object()?;
+    let archive_digest = object
+        .get("archiveDigest")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let solution = object
+        .get("solution")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let solution_version = object
+        .get("solutionVersion")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("solution")
+        .to_string();
+    let oci_image = object
+        .get("ociImage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let channel = object
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let signed_flag = object.get("signed").and_then(Value::as_bool);
+    let has_sig_value = object
+        .get("signature")
+        .and_then(|envelope| envelope.get("signature"))
+        .and_then(|sig| sig.get("value"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    let signed = signed_flag.unwrap_or(has_sig_value);
+    let recalled = object
+        .get("recalled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let recall_reason = object
+        .get("recallReason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Some(ApolloHubRelease {
+        archive_digest,
+        solution,
+        solution_version,
+        kind,
+        oci_image,
+        channel,
+        signed,
+        recalled,
+        recall_reason,
+    })
+}
+
+fn parse_apollo_hub_installation(value: &Value) -> Option<ApolloHubInstallation> {
+    let object = value.as_object()?;
+    let installation_id = object
+        .get("installationId")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let desired = object.get("desired").and_then(Value::as_object);
+    Some(ApolloHubInstallation {
+        installation_id,
+        customer: json_string_any(object, &["customer"]),
+        stage: json_string_any(object, &["stage"]),
+        channel: json_string_any(object, &["channel"]),
+        desired_solution: desired.and_then(|d| json_string_any(d, &["solution"])),
+        desired_solution_version: desired.and_then(|d| json_string_any(d, &["solutionVersion"])),
+        desired_archive_digest: desired
+            .and_then(|d| json_string_any(d, &["archiveDigest"]))
+            .map(|value| value.to_ascii_lowercase()),
+        desired_overlay_digest: desired
+            .and_then(|d| json_string_any(d, &["overlayDigest"]))
+            .map(|value| value.to_ascii_lowercase()),
+        desired_recalled: desired
+            .and_then(|d| d.get("recalled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        actual: object.get("actual").filter(|v| !v.is_null()).cloned(),
+        components: object.get("components").filter(|v| !v.is_null()).cloned(),
+        health_status: json_string_any(object, &["healthStatus", "health_status"]),
+        drift: json_string_any(object, &["drift"]),
+        blocked_reason: json_string_any(object, &["blockedReason", "blocked_reason"]),
+        paused: object
+            .get("paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        pause_reason: json_string_any(object, &["pauseReason", "pause_reason"]),
+        require_approval: object
+            .get("requireApproval")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        signature_verified: object
+            .get("signatureVerified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        last_reported_at: json_string_any(object, &["lastReportedAt", "lastHeartbeatAt"]),
+        last_verified_at: json_string_any(object, &["lastVerifiedAt", "lastSuccessfulProbeAt"]),
+        stale_notified_at: json_string_any(object, &["staleNotifiedAt"]),
+    })
+}
+
+fn extract_component_entry<'a>(
+    installation: &'a ApolloHubInstallation,
+    solution: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    installation
+        .actual
+        .as_ref()
+        .and_then(|actual| actual.get("components"))
+        .and_then(|components| components.get(solution))
+        .and_then(Value::as_object)
+        .or_else(|| {
+            installation
+                .components
+                .as_ref()
+                .and_then(|components| components.get(solution))
+                .and_then(Value::as_object)
+        })
+}
+
+fn extract_actual_artifact_readback(
+    installation: &ApolloHubInstallation,
+    solution: &str,
+    kind: &str,
+) -> ApolloActualArtifactReadback {
+    let actual_obj = installation.actual.as_ref().and_then(Value::as_object);
+    let actual_solution = actual_obj.and_then(|actual| json_string_any(actual, &["solution"]));
+    let top_digest = actual_obj
+        .and_then(|actual| json_string_any(actual, &["archiveDigest"]))
+        .map(|value| value.to_ascii_lowercase());
+    let top_version = actual_obj.and_then(|actual| json_string_any(actual, &["solutionVersion"]));
+    let overlay_digest = actual_obj
+        .and_then(|actual| json_string_any(actual, &["overlayDigest"]))
+        .map(|value| value.to_ascii_lowercase());
+    let component = extract_component_entry(installation, solution);
+    let component_digest = component
+        .and_then(|comp| json_string_any(comp, &["archiveDigest", "archive_digest"]))
+        .map(|value| value.to_ascii_lowercase());
+    let component_version = component.and_then(|comp| json_string_any(comp, &["version"]));
+
+    let kind_lc = kind.trim().to_ascii_lowercase();
+    if kind_lc == "overlay" {
+        let digest = overlay_digest
+            .or_else(|| component_digest.clone())
+            .or_else(|| {
+                if actual_solution.as_deref() == Some(solution) {
+                    top_digest.clone()
+                } else {
+                    None
+                }
+            });
+        let version = component_version.clone().or_else(|| {
+            if actual_solution.as_deref() == Some(solution) {
+                top_version.clone()
+            } else {
+                None
+            }
+        });
+        return ApolloActualArtifactReadback {
+            digest,
+            version,
+            component_digest,
+            component_version,
+            inconsistent_top_digest: None,
+        };
+    }
+
+    if is_apollo_addon_kind(&kind_lc) {
+        let (digest, version) = if component_digest.is_some() {
+            (component_digest.clone(), component_version.clone())
+        } else if actual_solution.as_deref() == Some(solution) {
+            (top_digest.clone(), top_version.clone())
+        } else {
+            (None, component_version.clone())
+        };
+        return ApolloActualArtifactReadback {
+            digest,
+            version,
+            component_digest,
+            component_version,
+            inconsistent_top_digest: None,
+        };
+    }
+
+    // Primary solution / agent / engine / bundle:
+    // Prefer top-level `actual.archiveDigest` when `actual.solution == solution` (or absent),
+    // and check `actual.components[solution]` for multi-component installations.
+    let same_base_solution =
+        actual_solution.is_none() || actual_solution.as_deref() == Some(solution);
+    if same_base_solution {
+        let inconsistent_top_digest = match (&top_digest, &component_digest) {
+            (Some(top), Some(comp)) if top != comp => Some(top.clone()),
+            _ => None,
+        };
+        let digest = top_digest.or_else(|| component_digest.clone());
+        let version = top_version.or_else(|| component_version.clone());
+        ApolloActualArtifactReadback {
+            digest,
+            version,
+            component_digest,
+            component_version,
+            inconsistent_top_digest,
+        }
+    } else {
+        ApolloActualArtifactReadback {
+            digest: component_digest.clone(),
+            version: component_version.clone(),
+            component_digest,
+            component_version,
+            inconsistent_top_digest: None,
+        }
+    }
+}
+
+fn build_apollo_readback_snapshot(
+    installation: &ApolloHubInstallation,
+    artifact: &ApolloActualArtifactReadback,
+    checked_at: DateTime<Utc>,
+) -> Value {
+    let actual_obj = installation.actual.as_ref().and_then(Value::as_object);
+    json!({
+        "installation_id": installation.installation_id,
+        "customer": installation.customer,
+        "stage": installation.stage,
+        "channel": installation.channel,
+        "desired_solution": installation.desired_solution,
+        "desired_solution_version": installation.desired_solution_version,
+        "desired_archive_digest": installation.desired_archive_digest,
+        "desired_overlay_digest": installation.desired_overlay_digest,
+        "desired_recalled": installation.desired_recalled,
+        "actual_solution": actual_obj.and_then(|a| json_string_any(a, &["solution"])),
+        "actual_solution_version": actual_obj.and_then(|a| json_string_any(a, &["solutionVersion"])),
+        "actual_archive_digest": actual_obj.and_then(|a| json_string_any(a, &["archiveDigest"])),
+        "actual_component_digest": artifact.component_digest,
+        "actual_component_version": artifact.component_version,
+        "resolved_actual_digest": artifact.digest,
+        "resolved_actual_version": artifact.version,
+        "health_status": installation.health_status,
+        "drift": installation.drift,
+        "blocked_reason": installation.blocked_reason,
+        "paused": installation.paused,
+        "pause_reason": installation.pause_reason,
+        "require_approval": installation.require_approval,
+        "signature_verified": installation.signature_verified,
+        "last_reported_at": installation.last_reported_at,
+        "last_verified_at": installation.last_verified_at,
+        "stale_notified_at": installation.stale_notified_at,
+        "checked_at": checked_at,
+    })
+}
+
+fn stage_matches_environment(stage: Option<&str>, environment: &str, allow_alias: bool) -> bool {
+    let Some(stage) = stage.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    if stage.eq_ignore_ascii_case(environment) {
+        return true;
+    }
+    if !allow_alias {
+        return false;
+    }
+    matches!(
+        (
+            stage.to_ascii_lowercase().as_str(),
+            environment.to_ascii_lowercase().as_str()
+        ),
+        ("prod", "production") | ("production", "prod")
+    )
+}
+
+fn is_partial_rollback_readback(installation: &ApolloHubInstallation) -> bool {
+    installation
+        .blocked_reason
+        .as_deref()
+        .is_some_and(|reason| reason.to_ascii_lowercase().contains("partial_rollback"))
+        || installation
+            .health_status
+            .as_deref()
+            .is_some_and(|status| status.eq_ignore_ascii_case("partial_rollback"))
+        || installation
+            .drift
+            .as_deref()
+            .is_some_and(|drift| drift.eq_ignore_ascii_case("partial_rollback"))
+}
+
+async fn execute_apollo_release_controller<F>(
+    lookup: &F,
+    release: &AgentRelease,
+    requested_at: DateTime<Utc>,
+) -> Result<Value, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let binding = parse_apollo_policy_binding(release);
+    let default_require_runtime_rollout =
+        parse_env_bool(lookup, "MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT").unwrap_or(false);
+
+    let rollout_scope = match classify_apollo_rollout(&binding, default_require_runtime_rollout) {
+        ApolloRolloutClassification::BehaviorOnly => {
+            return Ok(json!({
+                "attempted": true,
+                "controller": "apollo",
+                "status": "promoted",
+                "provider_status": "behavior_only_promoted",
+                "rollout_scope": "behavior_only",
+                "apollo_deployment_required": false,
+                "release_id": release.id,
+                "agent_id": release.agent_id,
+                "agent_version_id": release.agent_version_id,
+                "environment": release.environment,
+                "apollo_release_digest": Value::Null,
+                "apollo_archive_digest": Value::Null,
+                "apollo_plan_id": Value::Null,
+                "apollo_plan_digest": Value::Null,
+                "apollo_wave_id": Value::Null,
+                "apollo_installation_id": Value::Null,
+                "apollo_actual_digest": Value::Null,
+                "apollo_health_status": Value::Null,
+                "apollo_blocked_reason": Value::Null,
+                "reason": "behavior_only_no_apollo_runtime_rollout",
+                "apollo_readback": Value::Null,
+                "deployment_id": Value::Null,
+                "message": "Behavior-only AgentVersion promotion requires no Apollo runtime rollout",
+                "steps": [
+                    {
+                        "step": "classify_rollout_scope",
+                        "status": "ok",
+                        "detail": {
+                            "rollout_scope": "behavior_only",
+                            "apollo_deployment_required": false
+                        }
+                    }
+                ],
+                "checked_at": requested_at,
+            }));
+        }
+        ApolloRolloutClassification::Conflict {
+            blocked_reason,
+            reason,
+        } => {
+            let mut ctx = ApolloExecutionContext::new(
+                release,
+                requested_at,
+                apollo_hub_base_url(lookup, true),
+                "runtime_artifact".to_string(),
+            );
+            ctx.solution = binding.solution.clone();
+            ctx.solution_version = binding.solution_version.clone();
+            ctx.release_digest = binding.archive_digest.clone();
+            ctx.installation_id = binding.installation_id.clone();
+            ctx.plan_id = binding.plan_id.clone();
+            ctx.wave_id = binding.wave_id.clone();
+            ctx.record_step(
+                "classify_rollout_scope",
+                "blocked",
+                json!({ "blocked_reason": blocked_reason }),
+            );
+            return Ok(ctx.into_blocked(blocked_reason, reason));
+        }
+        ApolloRolloutClassification::RuntimeArtifact { rollout_scope } => rollout_scope,
+    };
+
+    let hub_base = apollo_hub_base_url(lookup, true).ok_or_else(|| {
+        AppError::bad_request(
+            "MDN_AGENTS_APOLLO_HUB_URL is required when Apollo release controller mode is enabled",
+        )
+    })?;
+    let mut ctx =
+        ApolloExecutionContext::new(release, requested_at, Some(hub_base.clone()), rollout_scope);
+    let expected_solution = binding
+        .solution
+        .clone()
+        .or_else(|| non_empty_env(lookup, "MDN_AGENTS_APOLLO_SOLUTION"));
+    let expected_solution_version = binding.solution_version.clone();
+    let expected_kind = binding.kind.clone();
+    let expected_oci_image = binding.oci_image.clone();
+    let expected_channel = binding.channel.clone();
+    let configured_installation_id = binding
+        .installation_id
+        .clone()
+        .or_else(|| resolve_apollo_env_installation_mapping(lookup, &release.environment))
+        .or_else(|| non_empty_env(lookup, "MDN_AGENTS_APOLLO_INSTALLATION_ID"));
+    let requested_plan_id = binding.plan_id.clone();
+    let requested_wave_id = binding.wave_id.clone();
+    let require_signature = binding
+        .require_signature
+        .or_else(|| parse_env_bool(lookup, "MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE"))
+        .unwrap_or(true);
+    let sync_desired = binding
+        .sync_desired
+        .or_else(|| parse_env_bool(lookup, "MDN_AGENTS_APOLLO_SYNC_DESIRED"))
+        .unwrap_or(false);
+    let create_wave = binding.create_wave.unwrap_or(false);
+
+    ctx.solution = expected_solution.clone();
+    ctx.solution_version = expected_solution_version.clone();
+    ctx.product_kind = expected_kind.clone();
+    ctx.channel = expected_channel.clone();
+    ctx.oci_image = expected_oci_image.clone();
+    ctx.installation_id = configured_installation_id.clone();
+    ctx.plan_id = requested_plan_id.clone();
+    ctx.wave_id = requested_wave_id.clone();
+
+    let Some(raw_digest) = binding.archive_digest.as_deref() else {
+        ctx.record_step(
+            "validate_apollo_binding",
+            "blocked",
+            json!({ "missing": "archive_digest" }),
+        );
+        return Ok(ctx.into_blocked(
+            "missing_apollo_artifact_digest",
+            "Apollo runtime rollout requires automation_policy.apollo.archive_digest",
+        ));
+    };
+    let expected_digest = raw_digest.trim().to_ascii_lowercase();
+    ctx.release_digest = Some(expected_digest.clone());
+    if !is_valid_sha256_hex(&expected_digest) {
+        ctx.record_step(
+            "validate_apollo_binding",
+            "blocked",
+            json!({ "archive_digest": expected_digest }),
+        );
+        return Ok(ctx.into_blocked(
+            "invalid_apollo_archive_digest",
+            format!("Apollo archive_digest '{raw_digest}' is not a valid 64-hex SHA-256 digest"),
+        ));
+    }
+
+    let timeout_seconds = non_empty_env(lookup, "MDN_AGENTS_APOLLO_TIMEOUT_SECONDS")
+        .or_else(|| non_empty_env(lookup, "MDN_AGENTS_AGENT_RELEASE_TIMEOUT_SECONDS"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (1..=120).contains(seconds))
+        .unwrap_or(15);
+    let token = non_empty_env(lookup, "MDN_AGENTS_APOLLO_HUB_TOKEN")
+        .or_else(|| non_empty_env(lookup, "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_TOKEN"));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_seconds))
+        .build()?;
+
+    // Step 1: Verify release exists in Apollo Hub catalog (`GET /api/v1/releases`)
+    let releases_url = apollo_url_with_segments(&hub_base, &["api", "v1", "releases"])?;
+    let releases_response = apollo_auth_request(client.get(releases_url), token.as_deref())
+        .send()
+        .await?;
+    let (releases_status, releases_body) =
+        apollo_json_response(releases_response, "Apollo Hub GET /api/v1/releases").await?;
+    if !releases_status.is_success() {
+        return Err(AppError::bad_request(format!(
+            "Apollo Hub GET /api/v1/releases failed with status {releases_status}: {}",
+            apollo_error_message(&releases_body, releases_status)
+        )));
+    }
+    let releases_array = releases_body.as_array().ok_or_else(|| AppError {
+        status: axum::http::StatusCode::BAD_GATEWAY,
+        message: "Apollo Hub GET /api/v1/releases must return a JSON array".to_string(),
+        execution_outcome_known: false,
+        execution_retry_safe: false,
+    })?;
+    let hub_release = releases_array
+        .iter()
+        .filter_map(parse_apollo_hub_release)
+        .find(|item| item.archive_digest == expected_digest);
+
+    let Some(hub_release) = hub_release else {
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({
+                "route": "GET /api/v1/releases",
+                "expected_digest": expected_digest,
+                "catalog_count": releases_array.len()
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_not_found",
+            format!(
+                "Apollo Hub catalog does not contain release with archiveDigest '{expected_digest}'"
+            ),
+        ));
+    };
+
+    ctx.solution = Some(hub_release.solution.clone());
+    ctx.solution_version = Some(hub_release.solution_version.clone());
+    ctx.product_kind = Some(hub_release.kind.clone());
+    ctx.channel = hub_release.channel.clone();
+    ctx.oci_image = hub_release.oci_image.clone();
+    ctx.release_signed = Some(hub_release.signed);
+    ctx.release_recalled = Some(hub_release.recalled);
+    if binding.rollout_scope.is_none() && is_apollo_addon_kind(&hub_release.kind) {
+        ctx.rollout_scope = "pack_artifact".to_string();
+    }
+
+    if hub_release.recalled {
+        let recall_detail = hub_release
+            .recall_reason
+            .as_deref()
+            .unwrap_or("recalled in Apollo Hub");
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({ "recalled": true, "recall_reason": recall_detail }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_recalled",
+            format!("Apollo Hub release '{expected_digest}' is recalled: {recall_detail}"),
+        ));
+    }
+    if require_signature && !hub_release.signed {
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({ "signed": false, "require_signature": true }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_unsigned",
+            format!(
+                "Apollo Hub release '{}@{}' ({expected_digest}) is not signed",
+                hub_release.solution, hub_release.solution_version
+            ),
+        ));
+    }
+    if let Some(expected_sol) = expected_solution.as_deref()
+        && hub_release.solution != expected_sol
+    {
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({
+                "expected_solution": expected_sol,
+                "hub_solution": hub_release.solution
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_solution_mismatch",
+            format!(
+                "Apollo Hub release '{expected_digest}' belongs to solution '{}', expected '{expected_sol}'",
+                hub_release.solution
+            ),
+        ));
+    }
+    if let Some(expected_ver) = expected_solution_version.as_deref()
+        && hub_release.solution_version != expected_ver
+    {
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({
+                "expected_solution_version": expected_ver,
+                "hub_solution_version": hub_release.solution_version
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_version_mismatch",
+            format!(
+                "Apollo Hub release '{expected_digest}' has solutionVersion '{}', expected '{expected_ver}'",
+                hub_release.solution_version
+            ),
+        ));
+    }
+    if let Some(expected_k) = expected_kind.as_deref()
+        && hub_release.kind != expected_k
+    {
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({ "expected_kind": expected_k, "hub_kind": hub_release.kind }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_kind_mismatch",
+            format!(
+                "Apollo Hub release '{expected_digest}' has kind '{}', expected '{expected_k}'",
+                hub_release.kind
+            ),
+        ));
+    }
+    if let Some(expected_oci) = expected_oci_image.as_deref()
+        && hub_release.oci_image.as_deref() != Some(expected_oci)
+    {
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({
+                "expected_oci_image": expected_oci,
+                "hub_oci_image": hub_release.oci_image
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_oci_image_mismatch",
+            format!(
+                "Apollo Hub release '{expected_digest}' ociImage mismatch: expected '{expected_oci}'"
+            ),
+        ));
+    }
+    if let Some(expected_ch) = expected_channel.as_deref()
+        && hub_release.channel.as_deref() != Some(expected_ch)
+    {
+        ctx.record_step(
+            "verify_hub_release",
+            "blocked",
+            json!({
+                "expected_channel": expected_ch,
+                "hub_channel": hub_release.channel
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "release_channel_mismatch",
+            format!(
+                "Apollo Hub release '{expected_digest}' channel '{}' does not match expected '{expected_ch}'",
+                hub_release.channel.as_deref().unwrap_or("none")
+            ),
+        ));
+    }
+
+    ctx.record_step(
+        "verify_hub_release",
+        "ok",
+        json!({
+            "route": "GET /api/v1/releases",
+            "solution": hub_release.solution,
+            "solution_version": hub_release.solution_version,
+            "kind": hub_release.kind,
+            "channel": hub_release.channel,
+            "archive_digest": hub_release.archive_digest,
+            "signed": hub_release.signed,
+        }),
+    );
+
+    // Step 2: Inspect target installation in Apollo Hub (`GET /api/v1/installations`)
+    let installations_url = apollo_url_with_segments(&hub_base, &["api", "v1", "installations"])?;
+    let mut installations_req =
+        apollo_auth_request(client.get(installations_url), token.as_deref());
+    if let Some(customer) = binding.customer.as_deref() {
+        installations_req = installations_req.query(&[("customer", customer)]);
+    }
+    let installations_response = installations_req.send().await?;
+    let (installations_status, installations_body) = apollo_json_response(
+        installations_response,
+        "Apollo Hub GET /api/v1/installations",
+    )
+    .await?;
+    if !installations_status.is_success() {
+        return Err(AppError::bad_request(format!(
+            "Apollo Hub GET /api/v1/installations failed with status {installations_status}: {}",
+            apollo_error_message(&installations_body, installations_status)
+        )));
+    }
+    let installations_array = installations_body.as_array().ok_or_else(|| AppError {
+        status: axum::http::StatusCode::BAD_GATEWAY,
+        message: "Apollo Hub GET /api/v1/installations must return a JSON array".to_string(),
+        execution_outcome_known: false,
+        execution_retry_safe: false,
+    })?;
+    let parsed_installations: Vec<ApolloHubInstallation> = installations_array
+        .iter()
+        .filter_map(parse_apollo_hub_installation)
+        .collect();
+
+    let mut installation = if let Some(target_id) = configured_installation_id.as_deref() {
+        match parsed_installations
+            .into_iter()
+            .find(|item| item.installation_id == target_id)
+        {
+            Some(found) => found,
+            None => {
+                ctx.record_step(
+                    "resolve_installation",
+                    "blocked",
+                    json!({
+                        "route": "GET /api/v1/installations",
+                        "installation_id": target_id
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "installation_not_found",
+                    format!("Apollo Hub does not have target installation '{target_id}'"),
+                ));
+            }
+        }
+    } else {
+        let filter_solution = !is_apollo_addon_kind(&hub_release.kind);
+        let mut exact_matches: Vec<ApolloHubInstallation> = parsed_installations
+            .iter()
+            .filter(|item| {
+                stage_matches_environment(item.stage.as_deref(), &release.environment, false)
+                    && (!filter_solution
+                        || item.desired_solution.as_deref() == Some(hub_release.solution.as_str()))
+            })
+            .cloned()
+            .collect();
+        if exact_matches.is_empty() {
+            exact_matches = parsed_installations
+                .into_iter()
+                .filter(|item| {
+                    stage_matches_environment(item.stage.as_deref(), &release.environment, true)
+                        && (!filter_solution
+                            || item.desired_solution.as_deref()
+                                == Some(hub_release.solution.as_str()))
+                })
+                .collect();
+        }
+        match exact_matches.len() {
+            0 => {
+                ctx.record_step(
+                    "resolve_installation",
+                    "blocked",
+                    json!({
+                        "route": "GET /api/v1/installations",
+                        "environment": release.environment
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "installation_not_found",
+                    format!(
+                        "No Apollo Hub installation matched environment '{}'; configure apollo.installation_id or MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS",
+                        release.environment
+                    ),
+                ));
+            }
+            1 => exact_matches.remove(0),
+            count => {
+                ctx.record_step(
+                    "resolve_installation",
+                    "blocked",
+                    json!({
+                        "route": "GET /api/v1/installations",
+                        "environment": release.environment,
+                        "matched_count": count
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "ambiguous_installation_target",
+                    format!(
+                        "Environment '{}' matched {count} Apollo Hub installations; specify apollo.installation_id or MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS",
+                        release.environment
+                    ),
+                ));
+            }
+        }
+    };
+
+    ctx.installation_id = Some(installation.installation_id.clone());
+    let mut artifact_readback =
+        extract_actual_artifact_readback(&installation, &hub_release.solution, &hub_release.kind);
+    ctx.actual_digest = artifact_readback.digest.clone();
+    ctx.health_status = installation.health_status.clone();
+    ctx.readback = Some(build_apollo_readback_snapshot(
+        &installation,
+        &artifact_readback,
+        requested_at,
+    ));
+    ctx.record_step(
+        "resolve_installation",
+        "ok",
+        json!({
+            "route": "GET /api/v1/installations",
+            "installation_id": installation.installation_id,
+            "stage": installation.stage,
+            "channel": installation.channel,
+            "drift": installation.drift,
+        }),
+    );
+
+    // Step 2b (optional): Bind desired target in Apollo Hub when explicitly requested (`sync_desired`)
+    if sync_desired && artifact_readback.digest.as_deref() != Some(expected_digest.as_str()) {
+        if is_apollo_addon_kind(&hub_release.kind) {
+            if installation.desired_overlay_digest.as_deref() != Some(expected_digest.as_str()) {
+                let overlay_url = apollo_url_with_segments(
+                    &hub_base,
+                    &[
+                        "api",
+                        "v1",
+                        "installations",
+                        &installation.installation_id,
+                        "overlay",
+                    ],
+                )?;
+                let overlay_resp = apollo_auth_request(client.put(overlay_url), token.as_deref())
+                    .json(&json!({ "overlayDigest": expected_digest }))
+                    .send()
+                    .await?;
+                let (overlay_status, overlay_body) = apollo_json_response(
+                    overlay_resp,
+                    "Apollo Hub PUT /api/v1/installations/:id/overlay",
+                )
+                .await?;
+                if overlay_status == reqwest::StatusCode::BAD_REQUEST {
+                    let err_msg = apollo_error_message(&overlay_body, overlay_status);
+                    ctx.record_step(
+                        "sync_desired_target",
+                        "blocked",
+                        json!({
+                            "route": "PUT /api/v1/installations/:id/overlay",
+                            "error": err_msg
+                        }),
+                    );
+                    return Ok(ctx.into_blocked("desired_target_rejected", err_msg));
+                }
+                if !overlay_status.is_success() {
+                    return Err(AppError::bad_request(format!(
+                        "Apollo Hub PUT /api/v1/installations/:id/overlay failed with status {overlay_status}: {}",
+                        apollo_error_message(&overlay_body, overlay_status)
+                    )));
+                }
+                if let Some(updated) = parse_apollo_hub_installation(&overlay_body) {
+                    installation = updated;
+                    artifact_readback = extract_actual_artifact_readback(
+                        &installation,
+                        &hub_release.solution,
+                        &hub_release.kind,
+                    );
+                    ctx.actual_digest = artifact_readback.digest.clone();
+                    ctx.health_status = installation.health_status.clone();
+                    ctx.readback = Some(build_apollo_readback_snapshot(
+                        &installation,
+                        &artifact_readback,
+                        requested_at,
+                    ));
+                }
+                ctx.record_step(
+                    "sync_desired_target",
+                    "updated",
+                    json!({
+                        "route": "PUT /api/v1/installations/:id/overlay",
+                        "installation_id": installation.installation_id,
+                        "desired_overlay_digest": expected_digest,
+                    }),
+                );
+            }
+        } else if !is_apollo_addon_kind(&hub_release.kind)
+            && installation.desired_solution.as_deref() == Some(hub_release.solution.as_str())
+        {
+            let needs_desired_update = installation.desired_archive_digest.as_deref()
+                != Some(expected_digest.as_str())
+                || installation.desired_solution_version.as_deref()
+                    != Some(hub_release.solution_version.as_str());
+            if needs_desired_update {
+                let desired_url = apollo_url_with_segments(
+                    &hub_base,
+                    &[
+                        "api",
+                        "v1",
+                        "installations",
+                        &installation.installation_id,
+                        "desired",
+                    ],
+                )?;
+                let desired_resp = apollo_auth_request(client.put(desired_url), token.as_deref())
+                    .json(&json!({
+                        "desiredSolutionVersion": hub_release.solution_version,
+                        "desiredArchiveDigest": expected_digest,
+                    }))
+                    .send()
+                    .await?;
+                let (desired_status, desired_body) = apollo_json_response(
+                    desired_resp,
+                    "Apollo Hub PUT /api/v1/installations/:id/desired",
+                )
+                .await?;
+                if desired_status == reqwest::StatusCode::BAD_REQUEST {
+                    let err_msg = apollo_error_message(&desired_body, desired_status);
+                    ctx.record_step(
+                        "sync_desired_target",
+                        "blocked",
+                        json!({
+                            "route": "PUT /api/v1/installations/:id/desired",
+                            "error": err_msg
+                        }),
+                    );
+                    return Ok(ctx.into_blocked("desired_target_rejected", err_msg));
+                }
+                if !desired_status.is_success() {
+                    return Err(AppError::bad_request(format!(
+                        "Apollo Hub PUT /api/v1/installations/:id/desired failed with status {desired_status}: {}",
+                        apollo_error_message(&desired_body, desired_status)
+                    )));
+                }
+                if let Some(updated) = parse_apollo_hub_installation(&desired_body) {
+                    installation = updated;
+                    artifact_readback = extract_actual_artifact_readback(
+                        &installation,
+                        &hub_release.solution,
+                        &hub_release.kind,
+                    );
+                    ctx.actual_digest = artifact_readback.digest.clone();
+                    ctx.health_status = installation.health_status.clone();
+                    ctx.readback = Some(build_apollo_readback_snapshot(
+                        &installation,
+                        &artifact_readback,
+                        requested_at,
+                    ));
+                }
+                ctx.record_step(
+                    "sync_desired_target",
+                    "updated",
+                    json!({
+                        "route": "PUT /api/v1/installations/:id/desired",
+                        "installation_id": installation.installation_id,
+                        "desired_solution_version": hub_release.solution_version,
+                        "desired_archive_digest": expected_digest,
+                    }),
+                );
+            }
+        } else {
+            ctx.record_step(
+                "sync_desired_target",
+                "skipped",
+                json!({ "reason": "different_base_solution" }),
+            );
+        }
+    }
+
+    // Step 3: Solve rollout plan (`POST /api/v1/solve`) and correlate waves/change requests
+    let solve_url = apollo_url_with_segments(&hub_base, &["api", "v1", "solve"])?;
+    let solve_resp = apollo_auth_request(client.post(solve_url), token.as_deref())
+        .json(&json!({
+            "installationId": installation.installation_id,
+            "targetProduct": hub_release.solution,
+            "targetVersion": hub_release.solution_version,
+            "targetDigest": expected_digest,
+        }))
+        .send()
+        .await?;
+    let (solve_status, solve_body) =
+        apollo_json_response(solve_resp, "Apollo Hub POST /api/v1/solve").await?;
+    if solve_status == reqwest::StatusCode::BAD_REQUEST {
+        let err_msg = apollo_error_message(&solve_body, solve_status);
+        ctx.record_step(
+            "solve_rollout_plan",
+            "blocked",
+            json!({ "route": "POST /api/v1/solve", "error": err_msg }),
+        );
+        return Ok(ctx.into_blocked("rollout_plan_rejected", err_msg));
+    }
+    if !solve_status.is_success() {
+        return Err(AppError::bad_request(format!(
+            "Apollo Hub POST /api/v1/solve failed with status {solve_status}: {}",
+            apollo_error_message(&solve_body, solve_status)
+        )));
+    }
+    let solved_plan_digest = solve_body
+        .get("planDigest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let solve_up_to_date = solve_body
+        .get("upToDate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let solve_step_count = solve_body
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    ctx.plan_digest = solved_plan_digest.clone();
+    if ctx.plan_id.is_none() {
+        ctx.plan_id = solved_plan_digest.clone();
+    }
+    ctx.record_step(
+        "solve_rollout_plan",
+        "ok",
+        json!({
+            "route": "POST /api/v1/solve",
+            "plan_digest": solved_plan_digest,
+            "up_to_date": solve_up_to_date,
+            "step_count": solve_step_count,
+        }),
+    );
+
+    // Inspect Apollo waves (`GET /api/v1/waves`) to bind rollout wave correlation & catch halted waves
+    let waves_url = apollo_url_with_segments(&hub_base, &["api", "v1", "waves"])?;
+    let waves_resp = apollo_auth_request(client.get(waves_url), token.as_deref())
+        .send()
+        .await?;
+    let (waves_status, waves_body) =
+        apollo_json_response(waves_resp, "Apollo Hub GET /api/v1/waves").await?;
+    let waves_list: Vec<Value> = if waves_status.is_success() {
+        waves_body
+            .as_array()
+            .ok_or_else(|| AppError {
+                status: axum::http::StatusCode::BAD_GATEWAY,
+                message: "Apollo Hub GET /api/v1/waves must return a JSON array".to_string(),
+                execution_outcome_known: false,
+                execution_retry_safe: false,
+            })?
+            .clone()
+    } else if waves_status == reqwest::StatusCode::NOT_FOUND
+        && requested_wave_id.is_none()
+        && binding.verify_wave != Some(true)
+        && !create_wave
+    {
+        Vec::new()
+    } else {
+        return Err(AppError::bad_request(format!(
+            "Apollo Hub GET /api/v1/waves failed with status {waves_status}: {}",
+            apollo_error_message(&waves_body, waves_status)
+        )));
+    };
+
+    let mut matched_wave: Option<Value> = if let Some(target_wave_id) = requested_wave_id.as_deref()
+    {
+        match waves_list
+            .iter()
+            .find(|wave| wave.get("id").and_then(Value::as_str) == Some(target_wave_id))
+            .cloned()
+        {
+            Some(wave) => Some(wave),
+            None => {
+                ctx.record_step(
+                    "correlate_wave",
+                    "blocked",
+                    json!({ "route": "GET /api/v1/waves", "wave_id": target_wave_id }),
+                );
+                return Ok(ctx.into_blocked(
+                    "wave_not_found",
+                    format!("Apollo Hub wave '{target_wave_id}' was not found"),
+                ));
+            }
+        }
+    } else if let Some(target_plan_id) = requested_plan_id.as_deref() {
+        waves_list
+            .iter()
+            .find(|wave| wave.get("id").and_then(Value::as_str) == Some(target_plan_id))
+            .cloned()
+            .or_else(|| {
+                waves_list
+                    .iter()
+                    .find(|wave| {
+                        wave_matches_target(wave, &expected_digest, &installation.installation_id)
+                    })
+                    .cloned()
+            })
+    } else {
+        waves_list
+            .iter()
+            .find(|wave| wave_matches_target(wave, &expected_digest, &installation.installation_id))
+            .cloned()
+    };
+
+    if create_wave
+        && matched_wave.is_none()
+        && artifact_readback.digest.as_deref() != Some(expected_digest.as_str())
+    {
+        let create_wave_url = apollo_url_with_segments(&hub_base, &["api", "v1", "waves"])?;
+        let mut wave_payload = json!({
+            "solution": hub_release.solution,
+            "solutionVersion": hub_release.solution_version,
+            "archiveDigest": expected_digest,
+        });
+        if let Some(obj) = wave_payload.as_object_mut() {
+            if let Some(channel) = installation.channel.as_deref() {
+                obj.insert("channel".to_string(), json!(channel));
+            }
+            if let Some(stage) = installation.stage.as_deref() {
+                obj.insert("stage".to_string(), json!(stage));
+            }
+        }
+        let create_wave_resp = apollo_auth_request(client.post(create_wave_url), token.as_deref())
+            .json(&wave_payload)
+            .send()
+            .await?;
+        let (create_wave_status, create_wave_body) =
+            apollo_json_response(create_wave_resp, "Apollo Hub POST /api/v1/waves").await?;
+        if create_wave_status == reqwest::StatusCode::BAD_REQUEST {
+            let err_msg = apollo_error_message(&create_wave_body, create_wave_status);
+            ctx.record_step(
+                "create_wave",
+                "blocked",
+                json!({ "route": "POST /api/v1/waves", "error": err_msg }),
+            );
+            return Ok(ctx.into_blocked("wave_creation_rejected", err_msg));
+        }
+        if !create_wave_status.is_success() {
+            return Err(AppError::bad_request(format!(
+                "Apollo Hub POST /api/v1/waves failed with status {create_wave_status}: {}",
+                apollo_error_message(&create_wave_body, create_wave_status)
+            )));
+        }
+        ctx.record_step(
+            "create_wave",
+            "created",
+            json!({
+                "route": "POST /api/v1/waves",
+                "wave_id": create_wave_body.get("id").and_then(Value::as_str),
+                "state": create_wave_body.get("state").and_then(Value::as_str),
+            }),
+        );
+        matched_wave = Some(create_wave_body);
+    }
+
+    let mut matched_plan_by_wave = false;
+    if let Some(wave) = matched_wave.as_ref() {
+        let wave_id = wave.get("id").and_then(Value::as_str).map(str::to_string);
+        let wave_digest = wave
+            .get("archiveDigest")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_ascii_lowercase());
+        let wave_state = wave
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let wave_halt_reason = wave
+            .get("haltReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        ctx.wave_id = wave_id.clone();
+        ctx.wave_state = wave_state.clone();
+        if let Some(id) = wave_id.as_deref()
+            && (requested_plan_id.is_none() || requested_plan_id.as_deref() == Some(id))
+        {
+            ctx.plan_id = Some(id.to_string());
+            if requested_plan_id.as_deref() == Some(id) {
+                matched_plan_by_wave = true;
+            }
+        }
+        if wave_digest.as_deref() != Some(expected_digest.as_str()) {
+            ctx.record_step(
+                "correlate_wave",
+                "blocked",
+                json!({
+                    "wave_id": wave_id,
+                    "wave_digest": wave_digest,
+                    "expected_digest": expected_digest,
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "wave_digest_mismatch",
+                format!(
+                    "Apollo wave '{}' targets digest '{}', expected '{expected_digest}'",
+                    wave_id.as_deref().unwrap_or("unknown"),
+                    wave_digest.as_deref().unwrap_or("none")
+                ),
+            ));
+        }
+        let wave_target = wave
+            .get("targets")
+            .and_then(Value::as_array)
+            .and_then(|targets| {
+                targets.iter().find(|target| {
+                    target.get("installationId").and_then(Value::as_str)
+                        == Some(installation.installation_id.as_str())
+                })
+            });
+        let Some(wave_target) = wave_target else {
+            ctx.record_step(
+                "correlate_wave",
+                "blocked",
+                json!({
+                    "wave_id": wave_id,
+                    "installation_id": installation.installation_id,
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "wave_installation_not_targeted",
+                format!(
+                    "Apollo wave '{}' does not target installation '{}'",
+                    wave_id.as_deref().unwrap_or("unknown"),
+                    installation.installation_id
+                ),
+            ));
+        };
+        if wave_state.as_deref() == Some("halted") {
+            let detail = wave_halt_reason.as_deref().unwrap_or("halted");
+            ctx.record_step(
+                "correlate_wave",
+                "blocked",
+                json!({ "wave_id": wave_id, "state": "halted", "halt_reason": detail }),
+            );
+            return Ok(ctx.into_blocked(
+                "wave_halted",
+                format!(
+                    "Apollo rollout wave '{}' is halted: {detail}",
+                    wave_id.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+        let target_state = wave_target.get("state").and_then(Value::as_str);
+        if target_state == Some("failed") {
+            let detail = wave_target
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("wave target failed");
+            ctx.record_step(
+                "correlate_wave",
+                "blocked",
+                json!({
+                    "wave_id": wave_id,
+                    "installation_id": installation.installation_id,
+                    "target_state": "failed",
+                    "detail": detail,
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "wave_target_failed",
+                format!(
+                    "Apollo wave '{}' target '{}' failed: {detail}",
+                    wave_id.as_deref().unwrap_or("unknown"),
+                    installation.installation_id
+                ),
+            ));
+        }
+        ctx.record_step(
+            "correlate_wave",
+            "ok",
+            json!({
+                "route": "GET /api/v1/waves",
+                "wave_id": wave_id,
+                "state": wave_state,
+                "target_state": target_state,
+            }),
+        );
+    } else if binding.verify_wave == Some(true) {
+        ctx.record_step(
+            "correlate_wave",
+            "blocked",
+            json!({ "route": "GET /api/v1/waves", "found": false }),
+        );
+        return Ok(ctx.into_blocked(
+            "wave_not_found",
+            format!(
+                "No Apollo rollout wave matched installation '{}' and archiveDigest '{expected_digest}'",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    // If an explicit `plan_id` was requested and did not match the wave ID or solved `planDigest`,
+    // check Apollo Change Requests (`GET /api/v1/change-requests?installationId=...`) as well.
+    if let Some(requested_plan) = requested_plan_id.as_deref() {
+        let matched_solved = solved_plan_digest.as_deref() == Some(requested_plan);
+        if !matched_plan_by_wave && !matched_solved {
+            let cr_url = apollo_url_with_segments(&hub_base, &["api", "v1", "change-requests"])?;
+            let cr_resp = apollo_auth_request(client.get(cr_url), token.as_deref())
+                .query(&[("installationId", installation.installation_id.as_str())])
+                .send()
+                .await?;
+            let (cr_status, cr_body) =
+                apollo_json_response(cr_resp, "Apollo Hub GET /api/v1/change-requests").await?;
+            let matched_cr = if cr_status.is_success() {
+                cr_body.as_array().and_then(|items| {
+                    items.iter().find(|cr| {
+                        let cr_digest = cr
+                            .get("archiveDigest")
+                            .and_then(Value::as_str)
+                            .map(|v| v.trim().to_ascii_lowercase());
+                        let cr_id = cr.get("id").and_then(Value::as_str);
+                        let cr_plan = cr.get("planDigest").and_then(Value::as_str);
+                        cr_digest.as_deref() == Some(expected_digest.as_str())
+                            && (cr_id == Some(requested_plan) || cr_plan == Some(requested_plan))
+                    })
+                })
+            } else if cr_status == reqwest::StatusCode::NOT_FOUND {
+                None
+            } else {
+                return Err(AppError::bad_request(format!(
+                    "Apollo Hub GET /api/v1/change-requests failed with status {cr_status}: {}",
+                    apollo_error_message(&cr_body, cr_status)
+                )));
+            };
+
+            let Some(matched_cr) = matched_cr else {
+                ctx.record_step(
+                    "correlate_plan",
+                    "blocked",
+                    json!({
+                        "requested_plan_id": requested_plan,
+                        "solved_plan_digest": solved_plan_digest,
+                        "wave_id": ctx.wave_id,
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "plan_not_found_or_mismatched",
+                    format!(
+                        "Apollo plan_id '{requested_plan}' did not match solved planDigest, wave, or change request for installation '{}'",
+                        installation.installation_id
+                    ),
+                ));
+            };
+
+            let cr_state = matched_cr
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if matches!(cr_state, "rejected" | "expired") {
+                ctx.record_step(
+                    "correlate_plan",
+                    "blocked",
+                    json!({
+                        "route": "GET /api/v1/change-requests",
+                        "plan_id": requested_plan,
+                        "change_request_state": cr_state,
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "change_request_not_approved",
+                    format!("Apollo change request for plan '{requested_plan}' is '{cr_state}'"),
+                ));
+            }
+            if installation.require_approval && cr_state != "approved" {
+                ctx.record_step(
+                    "correlate_plan",
+                    "blocked",
+                    json!({
+                        "route": "GET /api/v1/change-requests",
+                        "plan_id": requested_plan,
+                        "change_request_state": cr_state,
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "change_request_pending_approval",
+                    format!(
+                        "Apollo installation '{}' requires an approved change request for plan '{requested_plan}' (current state: '{cr_state}')",
+                        installation.installation_id
+                    ),
+                ));
+            }
+            ctx.record_step(
+                "correlate_plan",
+                "ok",
+                json!({
+                    "route": "GET /api/v1/change-requests",
+                    "plan_id": requested_plan,
+                    "change_request_state": cr_state,
+                }),
+            );
+        }
+    }
+
+    // Step 4: Verify actual installation readback & health
+    if installation.actual.is_none() {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({ "reason": "actual_state_missing" }),
+        );
+        return Ok(ctx.into_blocked(
+            "installation_unreported",
+            format!(
+                "Apollo installation '{}' has not reported actual deployment state yet",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    if is_partial_rollback_readback(&installation) {
+        let detail = installation
+            .blocked_reason
+            .as_deref()
+            .unwrap_or("partial_rollback reported by Apollo installation");
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({
+                "health_status": installation.health_status,
+                "blocked_reason": detail,
+                "drift": installation.drift,
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "installation_partial_rollback",
+            format!(
+                "Apollo installation '{}' reported partial_rollback: {detail}",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    if installation.desired_recalled || installation.drift.as_deref() == Some("recalled") {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({ "drift": installation.drift, "desired_recalled": installation.desired_recalled }),
+        );
+        return Ok(ctx.into_blocked(
+            "installation_recalled",
+            format!(
+                "Apollo installation '{}' is in recalled state",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    if let Some(blocked) = installation.blocked_reason.as_deref() {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({
+                "health_status": installation.health_status,
+                "blocked_reason": blocked,
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "installation_blocked",
+            format!(
+                "Apollo installation '{}' reported blockedReason: {blocked}",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    match installation
+        .health_status
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("healthy") => {}
+        None | Some("unknown") => {
+            ctx.record_step(
+                "verify_installation_readback",
+                "blocked",
+                json!({ "health_status": installation.health_status }),
+            );
+            return Ok(ctx.into_blocked(
+                "installation_health_unknown",
+                format!(
+                    "Apollo installation '{}' healthStatus is unknown",
+                    installation.installation_id
+                ),
+            ));
+        }
+        Some(other) => {
+            ctx.record_step(
+                "verify_installation_readback",
+                "blocked",
+                json!({ "health_status": other }),
+            );
+            return Ok(ctx.into_blocked(
+                "installation_unhealthy",
+                format!(
+                    "Apollo installation '{}' healthStatus is '{other}', expected 'healthy'",
+                    installation.installation_id
+                ),
+            ));
+        }
+    }
+
+    if let Some(drift) = installation.drift.as_deref() {
+        match drift.to_ascii_lowercase().as_str() {
+            "unhealthy" => {
+                ctx.record_step(
+                    "verify_installation_readback",
+                    "blocked",
+                    json!({ "drift": drift }),
+                );
+                return Ok(ctx.into_blocked(
+                    "installation_unhealthy",
+                    format!(
+                        "Apollo installation '{}' drift status is 'unhealthy'",
+                        installation.installation_id
+                    ),
+                ));
+            }
+            "blocked" => {
+                ctx.record_step(
+                    "verify_installation_readback",
+                    "blocked",
+                    json!({ "drift": drift }),
+                );
+                return Ok(ctx.into_blocked(
+                    "installation_blocked",
+                    format!(
+                        "Apollo installation '{}' drift status is 'blocked'",
+                        installation.installation_id
+                    ),
+                ));
+            }
+            "unknown" => {
+                ctx.record_step(
+                    "verify_installation_readback",
+                    "blocked",
+                    json!({ "drift": drift }),
+                );
+                return Ok(ctx.into_blocked(
+                    "installation_health_unknown",
+                    format!(
+                        "Apollo installation '{}' drift status is 'unknown' (unverified health probe)",
+                        installation.installation_id
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if installation.paused {
+        let pause_detail = installation
+            .pause_reason
+            .as_deref()
+            .unwrap_or("paused by operator or auto-pause");
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({ "paused": true, "pause_reason": pause_detail }),
+        );
+        return Ok(ctx.into_blocked(
+            "installation_paused",
+            format!(
+                "Apollo installation '{}' is paused: {pause_detail}",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    if let Some(stale_at) = installation.stale_notified_at.as_deref() {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({ "stale_notified_at": stale_at }),
+        );
+        return Ok(ctx.into_blocked(
+            "installation_heartbeat_stale",
+            format!(
+                "Apollo installation '{}' heartbeat has been stale since {stale_at}",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    if let Some(inconsistent_top) = artifact_readback.inconsistent_top_digest.as_deref() {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({
+                "actual_archive_digest": inconsistent_top,
+                "actual_component_digest": artifact_readback.component_digest,
+                "expected_digest": expected_digest,
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "actual_digest_inconsistent",
+            format!(
+                "Apollo installation '{}' reported conflicting top-level digest '{inconsistent_top}' vs component digest '{}'",
+                installation.installation_id,
+                artifact_readback.component_digest.as_deref().unwrap_or("none")
+            ),
+        ));
+    }
+
+    let Some(actual_digest) = artifact_readback.digest.as_deref() else {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({ "actual_digest": Value::Null, "expected_digest": expected_digest }),
+        );
+        return Ok(ctx.into_blocked(
+            "actual_digest_missing",
+            format!(
+                "Apollo installation '{}' readback does not include an actual archiveDigest for '{}'",
+                installation.installation_id, hub_release.solution
+            ),
+        ));
+    };
+
+    if actual_digest != expected_digest {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({
+                "actual_digest": actual_digest,
+                "expected_digest": expected_digest,
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "actual_digest_mismatch",
+            format!(
+                "Apollo installation '{}' actual archiveDigest '{actual_digest}' does not match expected '{expected_digest}'",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    if let Some(actual_ver) = artifact_readback.version.as_deref()
+        && actual_ver != hub_release.solution_version
+    {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({
+                "actual_version": actual_ver,
+                "expected_version": hub_release.solution_version,
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "actual_version_mismatch",
+            format!(
+                "Apollo installation '{}' actual version '{actual_ver}' does not match expected '{}'",
+                installation.installation_id, hub_release.solution_version
+            ),
+        ));
+    }
+
+    if solve_body.get("upToDate").and_then(Value::as_bool) == Some(false) && solve_step_count > 0 {
+        ctx.record_step(
+            "verify_installation_readback",
+            "blocked",
+            json!({
+                "solve_up_to_date": false,
+                "pending_step_count": solve_step_count,
+                "plan_digest": ctx.plan_digest,
+            }),
+        );
+        return Ok(ctx.into_blocked(
+            "rollout_plan_pending_steps",
+            format!(
+                "Apollo rollout plan for '{}' still has {solve_step_count} pending dependency/upgrade step(s)",
+                installation.installation_id
+            ),
+        ));
+    }
+
+    ctx.record_step(
+        "verify_installation_readback",
+        "ok",
+        json!({
+            "installation_id": installation.installation_id,
+            "actual_digest": actual_digest,
+            "health_status": installation.health_status,
+            "drift": installation.drift,
+        }),
+    );
+
+    let message = format!(
+        "Apollo Hub confirmed '{}@{}' ({}) is installed and healthy on '{}'",
+        hub_release.solution,
+        hub_release.solution_version,
+        &expected_digest[..12],
+        installation.installation_id
+    );
+    Ok(ctx.into_promoted(message))
+}
+
+fn wave_matches_target(wave: &Value, expected_digest: &str, installation_id: &str) -> bool {
+    let digest_matches = wave
+        .get("archiveDigest")
+        .and_then(Value::as_str)
+        .is_some_and(|digest| digest.trim().eq_ignore_ascii_case(expected_digest));
+    if !digest_matches {
+        return false;
+    }
+    wave.get("targets")
+        .and_then(Value::as_array)
+        .is_some_and(|targets| {
+            targets.iter().any(|target| {
+                target.get("installationId").and_then(Value::as_str) == Some(installation_id)
+            })
+        })
 }
 
 pub(crate) fn agent_release_deployment_controller_required<F>(lookup: &F) -> bool
@@ -1313,5 +3566,1728 @@ pub(crate) fn attention_priority(reason: &str) -> usize {
         4
     } else {
         5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use axum::extract::{Path, Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post, put};
+    use axum::{Json, Router};
+    use chrono::Utc;
+    use serde_json::{Value, json};
+    use tokio::sync::{Mutex, RwLock};
+    use uuid::Uuid;
+
+    use super::*;
+
+    const TEST_APOLLO_TOKEN: &str = "apollo-test-operator-token-0123456789";
+    const AGENT_DIGEST_V2: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const AGENT_DIGEST_V1: &str =
+        "1111111111111111111111111111111111111111111111111111111111111111";
+    const PACKS_DIGEST_V2: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const PACKS_DIGEST_V1: &str =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    const SOLVED_PLAN_DIGEST: &str =
+        "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+
+    #[derive(Clone, Default)]
+    struct MockApolloHubState {
+        expected_token: String,
+        releases: Arc<Mutex<Vec<Value>>>,
+        installations: Arc<Mutex<Vec<Value>>>,
+        waves: Arc<Mutex<Vec<Value>>>,
+        change_requests: Arc<Mutex<Vec<Value>>>,
+        solve_error: Arc<Mutex<Option<String>>>,
+        solve_plan_digest: Arc<Mutex<String>>,
+        requests: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl MockApolloHubState {
+        fn new() -> Self {
+            Self {
+                expected_token: TEST_APOLLO_TOKEN.to_string(),
+                releases: Arc::new(Mutex::new(Vec::new())),
+                installations: Arc::new(Mutex::new(Vec::new())),
+                waves: Arc::new(Mutex::new(Vec::new())),
+                change_requests: Arc::new(Mutex::new(Vec::new())),
+                solve_error: Arc::new(Mutex::new(None)),
+                solve_plan_digest: Arc::new(Mutex::new(SOLVED_PLAN_DIGEST.to_string())),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        async fn record(&self, method: &str, path: &str) {
+            self.requests
+                .lock()
+                .await
+                .push((method.to_string(), path.to_string()));
+        }
+
+        fn authorized(&self, headers: &HeaderMap) -> bool {
+            let expected = format!("Bearer {}", self.expected_token);
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                == Some(expected.as_str())
+        }
+    }
+
+    async fn mock_apollo_list_releases(
+        State(hub): State<MockApolloHubState>,
+        headers: HeaderMap,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> (StatusCode, Json<Value>) {
+        hub.record("GET", "/api/v1/releases").await;
+        if !hub.authorized(&headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid bearer token" })),
+            );
+        }
+        let releases = hub.releases.lock().await;
+        let filtered: Vec<Value> = releases
+            .iter()
+            .filter(|item| {
+                params
+                    .get("solution")
+                    .is_none_or(|sol| item.get("solution").and_then(Value::as_str) == Some(sol))
+                    && params
+                        .get("kind")
+                        .is_none_or(|kind| item.get("kind").and_then(Value::as_str) == Some(kind))
+                    && params
+                        .get("channel")
+                        .is_none_or(|ch| item.get("channel").and_then(Value::as_str) == Some(ch))
+            })
+            .cloned()
+            .collect();
+        (StatusCode::OK, Json(Value::Array(filtered)))
+    }
+
+    async fn mock_apollo_list_installations(
+        State(hub): State<MockApolloHubState>,
+        headers: HeaderMap,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> (StatusCode, Json<Value>) {
+        hub.record("GET", "/api/v1/installations").await;
+        if !hub.authorized(&headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid bearer token" })),
+            );
+        }
+        let installations = hub.installations.lock().await;
+        let filtered: Vec<Value> = installations
+            .iter()
+            .filter(|item| {
+                params
+                    .get("customer")
+                    .is_none_or(|cust| item.get("customer").and_then(Value::as_str) == Some(cust))
+                    && params
+                        .get("channel")
+                        .is_none_or(|ch| item.get("channel").and_then(Value::as_str) == Some(ch))
+            })
+            .cloned()
+            .collect();
+        (StatusCode::OK, Json(Value::Array(filtered)))
+    }
+
+    async fn mock_apollo_set_desired(
+        State(hub): State<MockApolloHubState>,
+        Path(id): Path<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        hub.record("PUT", &format!("/api/v1/installations/{id}/desired"))
+            .await;
+        if !hub.authorized(&headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid bearer token" })),
+            );
+        }
+        let mut installations = hub.installations.lock().await;
+        let Some(inst) = installations
+            .iter_mut()
+            .find(|item| item.get("installationId").and_then(Value::as_str) == Some(id.as_str()))
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Unknown installation: {id}") })),
+            );
+        };
+        if let Some(desired) = inst.get_mut("desired").and_then(Value::as_object_mut) {
+            if let Some(ver) = body.get("desiredSolutionVersion") {
+                desired.insert("solutionVersion".to_string(), ver.clone());
+            }
+            if let Some(digest) = body.get("desiredArchiveDigest") {
+                desired.insert("archiveDigest".to_string(), digest.clone());
+            }
+        }
+        (StatusCode::OK, Json(inst.clone()))
+    }
+
+    async fn mock_apollo_set_overlay(
+        State(hub): State<MockApolloHubState>,
+        Path(id): Path<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        hub.record("PUT", &format!("/api/v1/installations/{id}/overlay"))
+            .await;
+        if !hub.authorized(&headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid bearer token" })),
+            );
+        }
+        let mut installations = hub.installations.lock().await;
+        let Some(inst) = installations
+            .iter_mut()
+            .find(|item| item.get("installationId").and_then(Value::as_str) == Some(id.as_str()))
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Unknown installation: {id}") })),
+            );
+        };
+        if let Some(desired) = inst.get_mut("desired").and_then(Value::as_object_mut) {
+            if let Some(digest) = body.get("overlayDigest") {
+                desired.insert("overlayDigest".to_string(), digest.clone());
+            }
+            if let Some(cfg_digest) = body.get("overlayConfigDigest") {
+                desired.insert("overlayConfigDigest".to_string(), cfg_digest.clone());
+            }
+        }
+        (StatusCode::OK, Json(inst.clone()))
+    }
+
+    async fn mock_apollo_solve(
+        State(hub): State<MockApolloHubState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        hub.record("POST", "/api/v1/solve").await;
+        if !hub.authorized(&headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid bearer token" })),
+            );
+        }
+        if let Some(err) = hub.solve_error.lock().await.clone() {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
+        }
+        let target_product = body
+            .get("targetProduct")
+            .and_then(Value::as_str)
+            .unwrap_or("mdn-agents");
+        let target_version = body
+            .get("targetVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("0.1.1");
+        let target_digest = body
+            .get("targetDigest")
+            .and_then(Value::as_str)
+            .unwrap_or(AGENT_DIGEST_V2);
+        let plan_digest = hub.solve_plan_digest.lock().await.clone();
+        (
+            StatusCode::OK,
+            Json(json!({
+                "target": {
+                    "product": target_product,
+                    "version": target_version,
+                    "archiveDigest": target_digest,
+                    "kind": "agent",
+                },
+                "channel": "release",
+                "planDigest": plan_digest,
+                "upToDate": true,
+                "requiresMaintenanceWindow": false,
+                "steps": [],
+            })),
+        )
+    }
+
+    async fn mock_apollo_list_waves(
+        State(hub): State<MockApolloHubState>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        hub.record("GET", "/api/v1/waves").await;
+        if !hub.authorized(&headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid bearer token" })),
+            );
+        }
+        let waves = hub.waves.lock().await.clone();
+        (StatusCode::OK, Json(Value::Array(waves)))
+    }
+
+    async fn mock_apollo_list_change_requests(
+        State(hub): State<MockApolloHubState>,
+        headers: HeaderMap,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> (StatusCode, Json<Value>) {
+        hub.record("GET", "/api/v1/change-requests").await;
+        if !hub.authorized(&headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid bearer token" })),
+            );
+        }
+        let crs = hub.change_requests.lock().await;
+        let filtered: Vec<Value> = crs
+            .iter()
+            .filter(|cr| {
+                params.get("installationId").is_none_or(|id| {
+                    cr.get("installationId").and_then(Value::as_str) == Some(id.as_str())
+                })
+            })
+            .cloned()
+            .collect();
+        (StatusCode::OK, Json(Value::Array(filtered)))
+    }
+
+    async fn spawn_mock_apollo_hub(
+        hub: MockApolloHubState,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("apollo mock listener");
+        let addr = listener.local_addr().expect("apollo mock addr");
+        let router = Router::new()
+            .route("/api/v1/releases", get(mock_apollo_list_releases))
+            .route("/api/v1/installations", get(mock_apollo_list_installations))
+            .route(
+                "/api/v1/installations/{id}/desired",
+                put(mock_apollo_set_desired),
+            )
+            .route(
+                "/api/v1/installations/{id}/overlay",
+                put(mock_apollo_set_overlay),
+            )
+            .route("/api/v1/solve", post(mock_apollo_solve))
+            .route("/api/v1/waves", get(mock_apollo_list_waves))
+            .route(
+                "/api/v1/change-requests",
+                get(mock_apollo_list_change_requests),
+            )
+            .with_state(hub);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("serve mock apollo hub");
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn signed_apollo_release_json(
+        solution: &str,
+        version: &str,
+        kind: &str,
+        digest: &str,
+        signed: bool,
+        recalled: bool,
+    ) -> Value {
+        json!({
+            "archiveDigest": digest,
+            "solution": solution,
+            "solutionVersion": version,
+            "kind": kind,
+            "ociImage": if kind == "agent" {
+                Value::String(format!("ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:{digest}"))
+            } else {
+                Value::Null
+            },
+            "channel": "release",
+            "foundryVersion": Value::Null,
+            "dependencies": {},
+            "compatibility": { "foundry": ">=0.1.0" },
+            "migration": { "mode": "online", "reversible": false },
+            "signature": if signed {
+                json!({
+                    "format": "mdn-apollo-release-signature-v1",
+                    "solution": solution,
+                    "solutionVersion": version,
+                    "kind": kind,
+                    "archiveDigest": digest,
+                    "channel": "release",
+                    "signedAt": "2026-12-06T00:00:00.000Z",
+                    "signature": {
+                        "algorithm": "ed25519",
+                        "keyId": "publisher-prod-2026",
+                        "value": "ZmFrZS1lZDI1NTE5LXNpZ25hdHVyZQ=="
+                    }
+                })
+            } else {
+                Value::Null
+            },
+            "signed": signed,
+            "registeredAt": "2026-12-06T00:00:00.000Z",
+            "recalled": recalled,
+            "recallReason": if recalled { json!("canary regression detected") } else { Value::Null },
+        })
+    }
+
+    fn installation_status_json(
+        installation_id: &str,
+        stage: &str,
+        desired_solution: &str,
+        desired_version: &str,
+        desired_digest: &str,
+        actual_digest: &str,
+        health_status: &str,
+        blocked_reason: Option<&str>,
+        components: Option<Value>,
+    ) -> Value {
+        let drift = if blocked_reason.is_some() {
+            "blocked"
+        } else if health_status != "healthy" {
+            "unhealthy"
+        } else if actual_digest != desired_digest {
+            "outdated"
+        } else {
+            "in_sync"
+        };
+        json!({
+            "installationId": installation_id,
+            "customer": "acme",
+            "stage": stage,
+            "channel": "release",
+            "desired": {
+                "solution": desired_solution,
+                "solutionVersion": desired_version,
+                "archiveDigest": desired_digest,
+                "overlayDigest": Value::Null,
+                "overlayConfigDigest": Value::Null,
+                "recalled": false
+            },
+            "actual": {
+                "solution": desired_solution,
+                "solutionVersion": desired_version,
+                "archiveDigest": actual_digest,
+                "foundryVersion": "0.12.0",
+                "components": components.clone().unwrap_or_else(|| json!({})),
+            },
+            "healthStatus": health_status,
+            "lastReportedAt": "2026-12-06T12:00:00.000Z",
+            "lastHeartbeatAt": "2026-12-06T12:00:00.000Z",
+            "lastVerifiedAt": if health_status == "healthy" { json!("2026-12-06T12:00:00.000Z") } else { Value::Null },
+            "lastSuccessfulProbeAt": if health_status == "healthy" { json!("2026-12-06T12:00:00.000Z") } else { Value::Null },
+            "blockedReason": blocked_reason,
+            "signatureVerified": true,
+            "paused": false,
+            "pauseReason": Value::Null,
+            "autoPauseOnUnhealthy": true,
+            "requireApproval": false,
+            "minApprovals": 1,
+            "maintenanceWindow": Value::Null,
+            "components": components.unwrap_or_else(|| json!({})),
+            "heartbeatTimeoutSeconds": Value::Null,
+            "staleNotifiedAt": Value::Null,
+            "spokeKeyRotationInProgress": false,
+            "drift": drift,
+        })
+    }
+
+    fn test_app_state() -> AppState {
+        AppState {
+            process_role: ProcessRole::Worker,
+            store: StoreBackend::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
+            execution_queue: ExecutionQueue::default(),
+            execution_worker: Arc::new(InlineExecutionWorker),
+            authorizer: Arc::new(RoleBasedAuthorizer),
+            observability_config: ObservabilityConfig {
+                service_name: "mdn-agents-api-apollo-test".to_string(),
+                otlp_endpoint: None,
+                collector_health_endpoint: None,
+                sample_ratio: 1.0,
+            },
+            telemetry_exporter: Arc::new(ReservedTelemetryExporter),
+            mcp_gateway_config: None,
+            mcp_gateway_client: Arc::new(ReservedMcpGatewayClient),
+            codex_app_server_config: None,
+            codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
+            eval_judge_config: None,
+            eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+            cost_alert_webhook_url: None,
+            cost_alert_email_relay_url: None,
+            cost_alert_smtp_config: None,
+            approval_webhook_url: None,
+            workspace_root: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.mdn-agents/test-workspaces"),
+            tenant_id: Uuid::parse_str("00000000-0000-4000-8000-000000000001").expect("valid uuid"),
+            tenant_runtime_mode: TenantRuntimeMode::SingleRuntimeTenant,
+            policy: runtime_policy(PolicyConfig::default()),
+        }
+    }
+
+    async fn seed_auto_approvable_release(
+        state: &AppState,
+        environment: &str,
+        automation_policy: Value,
+    ) -> AgentRelease {
+        if state.list_agents().await.expect("list agents").is_empty() {
+            state.seed_demo_agent().await.expect("seed demo agent");
+        }
+        let agent = state
+            .list_agents()
+            .await
+            .expect("list agents")
+            .into_iter()
+            .next()
+            .expect("seeded agent");
+        let version = state
+            .current_agent_version(agent.id)
+            .await
+            .expect("agent version");
+        let now = Utc::now();
+        let release = AgentRelease {
+            id: Uuid::new_v4(),
+            agent_id: agent.id,
+            agent_version_id: version.id,
+            environment: environment.to_string(),
+            status: "pending_approval".to_string(),
+            eval_run_id: Some(Uuid::new_v4()),
+            eval_score: Some(1.0),
+            min_score: 0.9,
+            requested_by: Some("release-requester".to_string()),
+            requested_at: Some(now),
+            request_reason: Some("apollo bridge test".to_string()),
+            approver_subject: Some("system".to_string()),
+            decision_by: None,
+            decided_at: None,
+            decision_reason: None,
+            promoted_by: None,
+            promoted_at: None,
+            automation_policy,
+            created_at: now,
+        };
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("test requires memory store");
+        };
+        inner
+            .write()
+            .await
+            .agent_releases
+            .insert(release.id, release.clone());
+        release
+    }
+
+    fn sample_release(automation_policy: Value) -> AgentRelease {
+        let now = Utc::now();
+        AgentRelease {
+            id: Uuid::new_v4(),
+            agent_id: Uuid::new_v4(),
+            agent_version_id: Uuid::new_v4(),
+            environment: "prod".to_string(),
+            status: "promotion_in_progress".to_string(),
+            eval_run_id: Some(Uuid::new_v4()),
+            eval_score: Some(1.0),
+            min_score: 0.9,
+            requested_by: Some("release-requester".to_string()),
+            requested_at: Some(now),
+            request_reason: Some("unit test".to_string()),
+            approver_subject: Some("system".to_string()),
+            decision_by: None,
+            decided_at: None,
+            decision_reason: None,
+            promoted_by: None,
+            promoted_at: None,
+            automation_policy,
+            created_at: now,
+        }
+    }
+
+    #[test]
+    fn apollo_controller_mode_detection_preserves_generic_webhook_compat() {
+        let empty = |_: &str| None;
+        assert!(!agent_release_controller_configured(&empty));
+
+        let generic_only = |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL" => {
+                Some("http://127.0.0.1:9000/release".to_string())
+            }
+            _ => None,
+        };
+        assert!(agent_release_controller_configured(&generic_only));
+        assert_eq!(
+            resolve_agent_release_controller_mode(&generic_only, &sample_release(json!({})))
+                .expect("generic mode"),
+            AgentReleaseControllerMode::GenericWebhook
+        );
+
+        let apollo_url_only = |key: &str| match key {
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some("http://127.0.0.1:8090".to_string()),
+            _ => None,
+        };
+        assert!(agent_release_controller_configured(&apollo_url_only));
+        assert_eq!(
+            resolve_agent_release_controller_mode(&apollo_url_only, &sample_release(json!({})))
+                .expect("apollo mode"),
+            AgentReleaseControllerMode::Apollo
+        );
+
+        let apollo_mode_without_url = |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+            _ => None,
+        };
+        assert!(!agent_release_controller_configured(
+            &apollo_mode_without_url
+        ));
+
+        let webhook_mode_with_apollo_only = |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("webhook".to_string()),
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some("http://127.0.0.1:8090".to_string()),
+            _ => None,
+        };
+        assert!(!agent_release_controller_configured(
+            &webhook_mode_with_apollo_only
+        ));
+
+        let both_urls = |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL" => {
+                Some("http://127.0.0.1:9000/release".to_string())
+            }
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some("http://127.0.0.1:8090".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_agent_release_controller_mode(&both_urls, &sample_release(json!({})))
+                .expect("generic default"),
+            AgentReleaseControllerMode::GenericWebhook
+        );
+        assert_eq!(
+            resolve_agent_release_controller_mode(
+                &both_urls,
+                &sample_release(json!({ "apollo": { "rollout_scope": "behavior_only" } })),
+            )
+            .expect("apollo policy routes to apollo"),
+            AgentReleaseControllerMode::Apollo
+        );
+    }
+
+    #[test]
+    fn apollo_environment_installation_mapping_parses_json_and_kv() {
+        let json_env = |key: &str| match key {
+            "MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS" => {
+                Some(r#"{"prod":"acme-prod-01","staging":"acme-staging-01"}"#.to_string())
+            }
+            _ => None,
+        };
+        assert_eq!(
+            resolve_apollo_env_installation_mapping(&json_env, "prod").as_deref(),
+            Some("acme-prod-01")
+        );
+        assert_eq!(
+            resolve_apollo_env_installation_mapping(&json_env, "staging").as_deref(),
+            Some("acme-staging-01")
+        );
+        assert_eq!(
+            resolve_apollo_env_installation_mapping(&json_env, "dev"),
+            None
+        );
+
+        let kv_env = |key: &str| match key {
+            "MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS" => {
+                Some("prod=acme-prod-02, staging = acme-staging-02".to_string())
+            }
+            _ => None,
+        };
+        assert_eq!(
+            resolve_apollo_env_installation_mapping(&kv_env, "prod").as_deref(),
+            Some("acme-prod-02")
+        );
+        assert_eq!(
+            resolve_apollo_env_installation_mapping(&kv_env, "staging").as_deref(),
+            Some("acme-staging-02")
+        );
+    }
+
+    #[test]
+    fn apollo_rollout_scope_classification_splits_behavior_only_and_runtime() {
+        let empty = parse_apollo_policy_binding(&sample_release(json!({ "auto_approve": true })));
+        assert_eq!(
+            classify_apollo_rollout(&empty, false),
+            ApolloRolloutClassification::BehaviorOnly
+        );
+        assert_eq!(
+            classify_apollo_rollout(&empty, true),
+            ApolloRolloutClassification::RuntimeArtifact {
+                rollout_scope: "runtime_artifact".to_string()
+            }
+        );
+
+        let explicit_behavior = parse_apollo_policy_binding(&sample_release(json!({
+            "auto_approve": true,
+            "apollo": { "rollout_scope": "behavior_only" }
+        })));
+        assert_eq!(
+            classify_apollo_rollout(&explicit_behavior, false),
+            ApolloRolloutClassification::BehaviorOnly
+        );
+
+        let conflicting = parse_apollo_policy_binding(&sample_release(json!({
+            "apollo": {
+                "rollout_scope": "behavior_only",
+                "require_runtime_rollout": true
+            }
+        })));
+        assert!(matches!(
+            classify_apollo_rollout(&conflicting, false),
+            ApolloRolloutClassification::Conflict {
+                blocked_reason: "conflicting_rollout_scope",
+                ..
+            }
+        ));
+
+        let pack_binding = parse_apollo_policy_binding(&sample_release(json!({
+            "apollo": {
+                "solution": "mdn-agents-packs",
+                "kind": "agent-pack",
+                "archive_digest": PACKS_DIGEST_V2
+            }
+        })));
+        assert_eq!(
+            classify_apollo_rollout(&pack_binding, false),
+            ApolloRolloutClassification::RuntimeArtifact {
+                rollout_scope: "pack_artifact".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn behavior_only_agent_version_promotion_succeeds_without_touching_apollo_hub() {
+        let hub = MockApolloHubState::new();
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let state = test_app_state();
+        let explicit_release = seed_auto_approvable_release(
+            &state,
+            "prod",
+            json!({
+                "auto_approve": true,
+                "apollo": {
+                    "rollout_scope": "behavior_only",
+                    "require_runtime_rollout": false
+                }
+            }),
+        )
+        .await;
+        let implicit_release = seed_auto_approvable_release(
+            &state,
+            "staging",
+            json!({
+                "auto_approve": true
+            }),
+        )
+        .await;
+
+        let lookup = move |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED" => Some("true".to_string()),
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+            "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+            "MDN_AGENTS_APOLLO_SOLUTION" => Some("mdn-agents".to_string()),
+            "MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS" => {
+                Some(r#"{"prod":"acme-prod-01","staging":"acme-staging-01"}"#.to_string())
+            }
+            _ => None,
+        };
+
+        let run = execute_due_agent_release_promotions_with_lookup(&state, lookup)
+            .await
+            .expect("due release promotion run");
+
+        assert!(run.controller_required);
+        assert!(run.controller_configured);
+        assert_eq!(run.promoted_count, 2);
+        assert_eq!(run.skipped_count, 0);
+        assert_eq!(run.controller_execution_count, 2);
+        assert_eq!(run.controller_failed_count, 0);
+
+        for release_id in [explicit_release.id, implicit_release.id] {
+            let result = run
+                .results
+                .iter()
+                .find(|entry| entry["release_id"] == release_id.to_string())
+                .expect("result entry");
+            assert_eq!(result["status"], "promoted");
+            let exec = &result["controller_execution"];
+            assert_eq!(exec["controller"], "apollo");
+            assert_eq!(exec["status"], "promoted");
+            assert_eq!(exec["rollout_scope"], "behavior_only");
+            assert_eq!(exec["apollo_deployment_required"], false);
+            assert_eq!(exec["release_id"], release_id.to_string());
+            assert_eq!(
+                exec["agent_version_id"],
+                explicit_release.agent_version_id.to_string()
+            );
+        }
+
+        // Apollo Hub must NOT receive any HTTP requests for behavior-only promotions.
+        assert!(
+            hub.requests.lock().await.is_empty(),
+            "behavior-only promotion must not touch Apollo Hub"
+        );
+
+        let persisted = state
+            .list_all_agent_releases()
+            .await
+            .expect("list releases");
+        assert!(persisted.iter().all(|rel| rel.status == "promoted"));
+
+        let audit_logs = state.list_audit_logs(None).await.expect("audit logs");
+        assert!(audit_logs.iter().any(|log| {
+            log.action == "agent.release_promotion_auto_approved"
+                && log.resource_id == Some(explicit_release.id)
+                && log.details["controller_execution"]["rollout_scope"] == "behavior_only"
+                && log.details["controller_execution"]["apollo_deployment_required"] == false
+        }));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_bound_promotion_succeeds_when_hub_release_and_readback_match_healthy() {
+        let hub = MockApolloHubState::new();
+        hub.releases.lock().await.push(signed_apollo_release_json(
+            "mdn-agents",
+            "0.1.1",
+            "agent",
+            AGENT_DIGEST_V2,
+            true,
+            false,
+        ));
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "prod",
+                "mdn-agents",
+                "0.1.1",
+                AGENT_DIGEST_V2,
+                AGENT_DIGEST_V2,
+                "healthy",
+                None,
+                Some(json!({
+                    "mdn-agents": {
+                        "version": "0.1.1",
+                        "archiveDigest": AGENT_DIGEST_V2,
+                        "kind": "agent"
+                    }
+                })),
+            ));
+        hub.waves.lock().await.push(json!({
+            "id": "wave-prod-2026-01",
+            "solution": "mdn-agents",
+            "solutionVersion": "0.1.1",
+            "archiveDigest": AGENT_DIGEST_V2,
+            "channel": "release",
+            "stage": "prod",
+            "state": "completed",
+            "haltReason": Value::Null,
+            "targets": [
+                {
+                    "installationId": "acme-prod-01",
+                    "batchIndex": 0,
+                    "state": "completed",
+                    "detail": Value::Null
+                }
+            ]
+        }));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let state = test_app_state();
+        let release = seed_auto_approvable_release(
+            &state,
+            "prod",
+            json!({
+                "auto_approve": true,
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "plan_id": "wave-prod-2026-01",
+                    "require_runtime_rollout": true
+                }
+            }),
+        )
+        .await;
+
+        let lookup = move |key: &str| match key {
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+            "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+            "MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS" => {
+                Some(r#"{"prod":"acme-prod-01"}"#.to_string())
+            }
+            _ => None,
+        };
+
+        let run = execute_due_agent_release_promotions_with_lookup(&state, lookup)
+            .await
+            .expect("apollo bound promotion run");
+
+        assert_eq!(run.promoted_count, 1);
+        assert_eq!(run.skipped_count, 0);
+        assert_eq!(run.controller_execution_count, 1);
+        assert_eq!(run.controller_failed_count, 0);
+
+        let exec = &run.results[0]["controller_execution"];
+        assert_eq!(exec["status"], "promoted");
+        assert_eq!(exec["controller"], "apollo");
+        assert_eq!(exec["rollout_scope"], "runtime_artifact");
+        assert_eq!(exec["apollo_deployment_required"], true);
+        assert_eq!(exec["release_id"], release.id.to_string());
+        assert_eq!(
+            exec["agent_version_id"],
+            release.agent_version_id.to_string()
+        );
+        assert_eq!(exec["environment"], "prod");
+        assert_eq!(exec["apollo_archive_digest"], AGENT_DIGEST_V2);
+        assert_eq!(exec["apollo_release_digest"], AGENT_DIGEST_V2);
+        assert_eq!(exec["apollo_plan_id"], "wave-prod-2026-01");
+        assert_eq!(exec["apollo_plan_digest"], SOLVED_PLAN_DIGEST);
+        assert_eq!(exec["apollo_wave_id"], "wave-prod-2026-01");
+        assert_eq!(exec["apollo_installation_id"], "acme-prod-01");
+        assert_eq!(exec["apollo_actual_digest"], AGENT_DIGEST_V2);
+        assert_eq!(exec["apollo_health_status"], "healthy");
+        assert_eq!(exec["apollo_blocked_reason"], Value::Null);
+        assert_eq!(exec["apollo_readback"]["installation_id"], "acme-prod-01");
+        assert_eq!(
+            exec["apollo_readback"]["resolved_actual_digest"],
+            AGENT_DIGEST_V2
+        );
+        assert_eq!(exec["apollo_readback"]["drift"], "in_sync");
+
+        let recorded_routes = hub.requests.lock().await.clone();
+        assert_eq!(
+            recorded_routes,
+            vec![
+                ("GET".to_string(), "/api/v1/releases".to_string()),
+                ("GET".to_string(), "/api/v1/installations".to_string()),
+                ("POST".to_string(), "/api/v1/solve".to_string()),
+                ("GET".to_string(), "/api/v1/waves".to_string()),
+            ]
+        );
+
+        let audit_logs = state.list_audit_logs(None).await.expect("audit logs");
+        assert!(audit_logs.iter().any(|log| {
+            log.action == "agent.release_promotion_auto_approved"
+                && log.resource_id == Some(release.id)
+                && log.details["agent_version_id"] == release.agent_version_id.to_string()
+                && log.details["controller_execution"]["apollo_archive_digest"] == AGENT_DIGEST_V2
+                && log.details["controller_execution"]["apollo_installation_id"] == "acme-prod-01"
+                && log.details["controller_execution"]["apollo_plan_id"] == "wave-prod-2026-01"
+        }));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_bound_agent_pack_promotion_verifies_component_readback() {
+        let hub = MockApolloHubState::new();
+        hub.releases.lock().await.push(signed_apollo_release_json(
+            "mdn-agents-packs",
+            "0.2.0",
+            "agent-pack",
+            PACKS_DIGEST_V2,
+            true,
+            false,
+        ));
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "prod",
+                "mdn-agents",
+                "0.1.1",
+                AGENT_DIGEST_V2,
+                AGENT_DIGEST_V2,
+                "healthy",
+                None,
+                Some(json!({
+                    "mdn-agents": {
+                        "version": "0.1.1",
+                        "archiveDigest": AGENT_DIGEST_V2,
+                        "kind": "agent"
+                    },
+                    "mdn-agents-packs": {
+                        "version": "0.2.0",
+                        "archiveDigest": PACKS_DIGEST_V2,
+                        "kind": "agent-pack"
+                    }
+                })),
+            ));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let release = sample_release(json!({
+            "auto_approve": true,
+            "apollo": {
+                "solution": "mdn-agents-packs",
+                "solution_version": "0.2.0",
+                "kind": "agent-pack",
+                "archive_digest": PACKS_DIGEST_V2,
+                "installation_id": "acme-prod-01"
+            }
+        }));
+        let hub_url_for_ok = hub_url.clone();
+        let lookup = move |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url_for_ok.clone()),
+            "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+            _ => None,
+        };
+
+        let ok_exec = execute_agent_release_controller(&lookup, &release, Utc::now())
+            .await
+            .expect("pack promotion verified");
+        assert_eq!(ok_exec["status"], "promoted");
+        assert_eq!(ok_exec["rollout_scope"], "pack_artifact");
+        assert_eq!(ok_exec["apollo_actual_digest"], PACKS_DIGEST_V2);
+        assert_eq!(
+            ok_exec["apollo_readback"]["actual_component_digest"],
+            PACKS_DIGEST_V2
+        );
+
+        // Now downgrade only the component pack digest in readback while base mdn-agents stays v2:
+        // promotion MUST block on actual_digest_mismatch rather than matching base actual.archiveDigest!
+        {
+            let mut insts = hub.installations.lock().await;
+            insts[0]["actual"]["components"]["mdn-agents-packs"]["archiveDigest"] =
+                json!(PACKS_DIGEST_V1);
+            insts[0]["components"]["mdn-agents-packs"]["archiveDigest"] = json!(PACKS_DIGEST_V1);
+        }
+        let blocked_exec = execute_agent_release_controller(&lookup, &release, Utc::now())
+            .await
+            .expect("pack promotion blocked");
+        assert_eq!(blocked_exec["status"], "blocked");
+        assert_eq!(
+            blocked_exec["apollo_blocked_reason"],
+            "actual_digest_mismatch"
+        );
+        assert_eq!(blocked_exec["apollo_actual_digest"], PACKS_DIGEST_V1);
+        assert_eq!(blocked_exec["apollo_release_digest"], PACKS_DIGEST_V2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_bound_promotion_blocks_when_release_missing_mismatched_unsigned_or_recalled() {
+        let hub = MockApolloHubState::new();
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "prod",
+                "mdn-agents",
+                "0.1.1",
+                AGENT_DIGEST_V2,
+                AGENT_DIGEST_V2,
+                "healthy",
+                None,
+                None,
+            ));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let make_lookup = || {
+            let hub_url = hub_url.clone();
+            move |key: &str| match key {
+                "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+                "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+                "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+                _ => None,
+            }
+        };
+
+        // Case (1): Digest missing in Hub catalog -> blocked via full promotion pipeline (never promoted!)
+        let state = test_app_state();
+        let missing_release = seed_auto_approvable_release(
+            &state,
+            "prod",
+            json!({
+                "auto_approve": true,
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "installation_id": "acme-prod-01"
+                }
+            }),
+        )
+        .await;
+        let run = execute_due_agent_release_promotions_with_lookup(&state, make_lookup())
+            .await
+            .expect("due promotion with missing release");
+        assert_eq!(run.promoted_count, 0);
+        assert_eq!(run.skipped_count, 1);
+        assert_eq!(run.controller_failed_count, 1);
+        assert_eq!(run.results[0]["reason"], "controller_not_promoted");
+        assert_eq!(run.results[0]["controller_execution"]["status"], "blocked");
+        assert_eq!(
+            run.results[0]["controller_execution"]["apollo_blocked_reason"],
+            "release_not_found"
+        );
+        let stored = state
+            .list_all_agent_releases()
+            .await
+            .expect("list releases")
+            .into_iter()
+            .find(|r| r.id == missing_release.id)
+            .expect("stored release");
+        assert_eq!(stored.status, "promotion_failed");
+
+        // Case (2): Version mismatch in Hub catalog
+        hub.releases.lock().await.push(signed_apollo_release_json(
+            "mdn-agents",
+            "0.1.0",
+            "agent",
+            AGENT_DIGEST_V2,
+            true,
+            false,
+        ));
+        let version_mismatch = execute_agent_release_controller(
+            &make_lookup(),
+            &sample_release(json!({
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "installation_id": "acme-prod-01"
+                }
+            })),
+            Utc::now(),
+        )
+        .await
+        .expect("version mismatch blocked");
+        assert_eq!(version_mismatch["status"], "blocked");
+        assert_eq!(
+            version_mismatch["apollo_blocked_reason"],
+            "release_version_mismatch"
+        );
+
+        // Case (3): Unsigned release in Hub catalog
+        *hub.releases.lock().await = vec![signed_apollo_release_json(
+            "mdn-agents",
+            "0.1.1",
+            "agent",
+            AGENT_DIGEST_V2,
+            false,
+            false,
+        )];
+        let unsigned = execute_agent_release_controller(
+            &make_lookup(),
+            &sample_release(json!({
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "installation_id": "acme-prod-01"
+                }
+            })),
+            Utc::now(),
+        )
+        .await
+        .expect("unsigned release blocked");
+        assert_eq!(unsigned["status"], "blocked");
+        assert_eq!(unsigned["apollo_blocked_reason"], "release_unsigned");
+
+        // Case (4): Recalled release in Hub catalog
+        *hub.releases.lock().await = vec![signed_apollo_release_json(
+            "mdn-agents",
+            "0.1.1",
+            "agent",
+            AGENT_DIGEST_V2,
+            true,
+            true,
+        )];
+        let recalled = execute_agent_release_controller(
+            &make_lookup(),
+            &sample_release(json!({
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "installation_id": "acme-prod-01"
+                }
+            })),
+            Utc::now(),
+        )
+        .await
+        .expect("recalled release blocked");
+        assert_eq!(recalled["status"], "blocked");
+        assert_eq!(recalled["apollo_blocked_reason"], "release_recalled");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_bound_promotion_blocks_when_readback_older_digest_unhealthy_or_partial_rollback()
+     {
+        let hub = MockApolloHubState::new();
+        hub.releases.lock().await.push(signed_apollo_release_json(
+            "mdn-agents",
+            "0.1.1",
+            "agent",
+            AGENT_DIGEST_V2,
+            true,
+            false,
+        ));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let make_lookup = || {
+            let hub_url = hub_url.clone();
+            move |key: &str| match key {
+                "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+                "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+                "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+                _ => None,
+            }
+        };
+
+        let policy = json!({
+            "auto_approve": true,
+            "apollo": {
+                "solution": "mdn-agents",
+                "solution_version": "0.1.1",
+                "archive_digest": AGENT_DIGEST_V2,
+                "installation_id": "acme-prod-01"
+            }
+        });
+
+        // Case (1): Target installation is still running older digest v1
+        *hub.installations.lock().await = vec![installation_status_json(
+            "acme-prod-01",
+            "prod",
+            "mdn-agents",
+            "0.1.1",
+            AGENT_DIGEST_V2,
+            AGENT_DIGEST_V1,
+            "healthy",
+            None,
+            None,
+        )];
+        let state = test_app_state();
+        let stale_release = seed_auto_approvable_release(&state, "prod", policy.clone()).await;
+        let run = execute_due_agent_release_promotions_with_lookup(&state, make_lookup())
+            .await
+            .expect("due promotion blocked by stale digest");
+        assert_eq!(run.promoted_count, 0);
+        assert_eq!(run.skipped_count, 1);
+        assert_eq!(run.controller_failed_count, 1);
+        let stale_exec = &run.results[0]["controller_execution"];
+        assert_eq!(stale_exec["status"], "blocked");
+        assert_eq!(
+            stale_exec["apollo_blocked_reason"],
+            "actual_digest_mismatch"
+        );
+        assert_eq!(stale_exec["apollo_release_digest"], AGENT_DIGEST_V2);
+        assert_eq!(stale_exec["apollo_actual_digest"], AGENT_DIGEST_V1);
+        assert_eq!(stale_exec["apollo_installation_id"], "acme-prod-01");
+        assert_eq!(stale_exec["apollo_health_status"], "healthy");
+        let persisted = state
+            .list_all_agent_releases()
+            .await
+            .expect("list releases")
+            .into_iter()
+            .find(|r| r.id == stale_release.id)
+            .expect("stale release");
+        assert_eq!(persisted.status, "promotion_failed");
+
+        // Case (2): Target installation has new digest but healthStatus == "unhealthy"
+        *hub.installations.lock().await = vec![installation_status_json(
+            "acme-prod-01",
+            "prod",
+            "mdn-agents",
+            "0.1.1",
+            AGENT_DIGEST_V2,
+            AGENT_DIGEST_V2,
+            "unhealthy",
+            None,
+            None,
+        )];
+        let unhealthy = execute_agent_release_controller(
+            &make_lookup(),
+            &sample_release(policy.clone()),
+            Utc::now(),
+        )
+        .await
+        .expect("unhealthy blocked");
+        assert_eq!(unhealthy["status"], "blocked");
+        assert_eq!(unhealthy["apollo_blocked_reason"], "installation_unhealthy");
+        assert_eq!(unhealthy["apollo_health_status"], "unhealthy");
+        assert_eq!(unhealthy["apollo_actual_digest"], AGENT_DIGEST_V2);
+
+        // Case (3): Target installation reports `partial_rollback:` in blockedReason
+        *hub.installations.lock().await = vec![installation_status_json(
+            "acme-prod-01",
+            "prod",
+            "mdn-agents",
+            "0.1.1",
+            AGENT_DIGEST_V2,
+            AGENT_DIGEST_V1,
+            "unhealthy",
+            Some("partial_rollback: unreverted=[mdn-agents@0.1.1]; post-apply probe failed"),
+            None,
+        )];
+        let partial_rb = execute_agent_release_controller(
+            &make_lookup(),
+            &sample_release(policy.clone()),
+            Utc::now(),
+        )
+        .await
+        .expect("partial rollback blocked");
+        assert_eq!(partial_rb["status"], "blocked");
+        assert_eq!(
+            partial_rb["apollo_blocked_reason"],
+            "installation_partial_rollback"
+        );
+        assert_eq!(partial_rb["apollo_health_status"], "unhealthy");
+        assert!(
+            partial_rb["apollo_readback"]["blocked_reason"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("partial_rollback:"))
+        );
+
+        // Case (4): Rollout wave is halted
+        *hub.installations.lock().await = vec![installation_status_json(
+            "acme-prod-01",
+            "prod",
+            "mdn-agents",
+            "0.1.1",
+            AGENT_DIGEST_V2,
+            AGENT_DIGEST_V2,
+            "healthy",
+            None,
+            None,
+        )];
+        *hub.waves.lock().await = vec![json!({
+            "id": "wave-halted-1",
+            "solution": "mdn-agents",
+            "solutionVersion": "0.1.1",
+            "archiveDigest": AGENT_DIGEST_V2,
+            "state": "halted",
+            "haltReason": "batch_0_failure:acme-canary-01:unhealthy",
+            "targets": [
+                {
+                    "installationId": "acme-prod-01",
+                    "batchIndex": 1,
+                    "state": "pending",
+                    "detail": Value::Null
+                }
+            ]
+        })];
+        let halted_wave =
+            execute_agent_release_controller(&make_lookup(), &sample_release(policy), Utc::now())
+                .await
+                .expect("halted wave blocked");
+        assert_eq!(halted_wave["status"], "blocked");
+        assert_eq!(halted_wave["apollo_blocked_reason"], "wave_halted");
+        assert_eq!(halted_wave["apollo_wave_id"], "wave-halted-1");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_bound_sync_desired_updates_hub_target_and_blocks_until_readback_converges() {
+        let hub = MockApolloHubState::new();
+        hub.releases.lock().await.push(signed_apollo_release_json(
+            "mdn-agents",
+            "0.1.1",
+            "agent",
+            AGENT_DIGEST_V2,
+            true,
+            false,
+        ));
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "prod",
+                "mdn-agents",
+                "0.1.0",
+                AGENT_DIGEST_V1,
+                AGENT_DIGEST_V1,
+                "healthy",
+                None,
+                None,
+            ));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let state = test_app_state();
+        let release = seed_auto_approvable_release(
+            &state,
+            "prod",
+            json!({
+                "auto_approve": true,
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "installation_id": "acme-prod-01",
+                    "sync_desired": true
+                }
+            }),
+        )
+        .await;
+
+        let make_lookup = || {
+            let hub_url = hub_url.clone();
+            move |key: &str| match key {
+                "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+                "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+                "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+                _ => None,
+            }
+        };
+
+        // First reconciliation: binds desired target in Hub via PUT /api/v1/installations/acme-prod-01/desired
+        // and blocks promotion until spoke readback confirms convergence.
+        let first_run = execute_due_agent_release_promotions_with_lookup(&state, make_lookup())
+            .await
+            .expect("first sync_desired run");
+        assert_eq!(first_run.promoted_count, 0);
+        assert_eq!(first_run.skipped_count, 1);
+        assert_eq!(
+            first_run.results[0]["controller_execution"]["apollo_blocked_reason"],
+            "actual_digest_mismatch"
+        );
+        assert!(
+            hub.requests
+                .lock()
+                .await
+                .iter()
+                .any(|(m, p)| { m == "PUT" && p == "/api/v1/installations/acme-prod-01/desired" })
+        );
+        assert_eq!(
+            hub.installations.lock().await[0]["desired"]["archiveDigest"],
+            AGENT_DIGEST_V2
+        );
+
+        // Spoke pulls artifact, verifies health, and reports updated actual state to Hub.
+        *hub.installations.lock().await = vec![installation_status_json(
+            "acme-prod-01",
+            "prod",
+            "mdn-agents",
+            "0.1.1",
+            AGENT_DIGEST_V2,
+            AGENT_DIGEST_V2,
+            "healthy",
+            None,
+            None,
+        )];
+
+        // Retry succeeds and promotes the previously `promotion_failed` release!
+        let second_run = execute_due_agent_release_promotions_with_lookup(&state, make_lookup())
+            .await
+            .expect("second run after spoke convergence");
+        assert_eq!(second_run.promoted_count, 1);
+        assert_eq!(second_run.skipped_count, 0);
+        assert_eq!(
+            second_run.results[0]["controller_execution"]["status"],
+            "promoted"
+        );
+        let stored = state
+            .list_all_agent_releases()
+            .await
+            .expect("list releases")
+            .into_iter()
+            .find(|r| r.id == release.id)
+            .expect("promoted release");
+        assert_eq!(stored.status, "promoted");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_require_runtime_rollout_blocks_when_artifact_binding_missing() {
+        let lookup = |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some("http://127.0.0.1:8090".to_string()),
+            _ => None,
+        };
+        let release = sample_release(json!({
+            "auto_approve": true,
+            "apollo": {
+                "require_runtime_rollout": true
+            }
+        }));
+        let execution = execute_agent_release_controller(&lookup, &release, Utc::now())
+            .await
+            .expect("blocked execution");
+        assert_eq!(execution["status"], "blocked");
+        assert_eq!(execution["apollo_deployment_required"], true);
+        assert_eq!(
+            execution["apollo_blocked_reason"],
+            "missing_apollo_artifact_digest"
+        );
+    }
+
+    #[tokio::test]
+    async fn apollo_hub_auth_error_fails_controller_without_promoting() {
+        let hub = MockApolloHubState::new();
+        let (hub_url, server) = spawn_mock_apollo_hub(hub).await;
+
+        let lookup = move |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+            "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some("wrong-token-value".to_string()),
+            _ => None,
+        };
+        let release = sample_release(json!({
+            "apollo": {
+                "solution": "mdn-agents",
+                "solution_version": "0.1.1",
+                "archive_digest": AGENT_DIGEST_V2,
+                "installation_id": "acme-prod-01"
+            }
+        }));
+        let err = execute_agent_release_controller(&lookup, &release, Utc::now())
+            .await
+            .expect_err("unauthorized hub call must return error");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("401"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_bound_promotion_correlates_change_request_plan_id_and_blocks_unknown_plan_id() {
+        let hub = MockApolloHubState::new();
+        hub.releases.lock().await.push(signed_apollo_release_json(
+            "mdn-agents",
+            "0.1.1",
+            "agent",
+            AGENT_DIGEST_V2,
+            true,
+            false,
+        ));
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "production",
+                "mdn-agents",
+                "0.1.1",
+                AGENT_DIGEST_V2,
+                AGENT_DIGEST_V2,
+                "healthy",
+                None,
+                None,
+            ));
+        let pre_apply_plan_digest =
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        hub.change_requests.lock().await.push(json!({
+            "id": "cr-prod-2026-01",
+            "installationId": "acme-prod-01",
+            "solution": "mdn-agents",
+            "archiveDigest": AGENT_DIGEST_V2,
+            "planDigest": pre_apply_plan_digest,
+            "state": "approved"
+        }));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let make_lookup = || {
+            let hub_url = hub_url.clone();
+            move |key: &str| match key {
+                "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+                "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+                "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+                _ => None,
+            }
+        };
+
+        // 1. Discovers `acme-prod-01` via `prod` <-> `production` stage alias and correlates pre-apply `planDigest` via CR
+        let ok_exec = execute_agent_release_controller(
+            &make_lookup(),
+            &sample_release(json!({
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "plan_id": pre_apply_plan_digest
+                }
+            })),
+            Utc::now(),
+        )
+        .await
+        .expect("cr plan correlation");
+        assert_eq!(ok_exec["status"], "promoted");
+        assert_eq!(ok_exec["apollo_installation_id"], "acme-prod-01");
+        assert_eq!(ok_exec["apollo_plan_id"], pre_apply_plan_digest);
+
+        // 2. Unknown plan_id that matches neither wave, solve planDigest, nor CR must block
+        let blocked_exec = execute_agent_release_controller(
+            &make_lookup(),
+            &sample_release(json!({
+                "apollo": {
+                    "solution": "mdn-agents",
+                    "solution_version": "0.1.1",
+                    "archive_digest": AGENT_DIGEST_V2,
+                    "plan_id": "plan-does-not-exist"
+                }
+            })),
+            Utc::now(),
+        )
+        .await
+        .expect("unknown plan_id blocked");
+        assert_eq!(blocked_exec["status"], "blocked");
+        assert_eq!(
+            blocked_exec["apollo_blocked_reason"],
+            "plan_not_found_or_mismatched"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apollo_bound_agent_pack_sync_desired_uses_overlay_endpoint_and_blocks_until_converged()
+    {
+        let hub = MockApolloHubState::new();
+        hub.releases.lock().await.push(signed_apollo_release_json(
+            "mdn-agents-packs",
+            "0.2.0",
+            "agent-pack",
+            PACKS_DIGEST_V2,
+            true,
+            false,
+        ));
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "prod",
+                "mdn-agents",
+                "0.1.1",
+                AGENT_DIGEST_V2,
+                AGENT_DIGEST_V2,
+                "healthy",
+                None,
+                Some(json!({
+                    "mdn-agents": {
+                        "version": "0.1.1",
+                        "archiveDigest": AGENT_DIGEST_V2,
+                        "kind": "agent"
+                    },
+                    "mdn-agents-packs": {
+                        "version": "0.1.1",
+                        "archiveDigest": PACKS_DIGEST_V1,
+                        "kind": "agent-pack"
+                    }
+                })),
+            ));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let state = test_app_state();
+        let release = seed_auto_approvable_release(
+            &state,
+            "prod",
+            json!({
+                "auto_approve": true,
+                "apollo": {
+                    "solution": "mdn-agents-packs",
+                    "solution_version": "0.2.0",
+                    "kind": "agent-pack",
+                    "archive_digest": PACKS_DIGEST_V2,
+                    "installation_id": "acme-prod-01",
+                    "sync_desired": true
+                }
+            }),
+        )
+        .await;
+
+        let make_lookup = || {
+            let hub_url = hub_url.clone();
+            move |key: &str| match key {
+                "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+                "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+                "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+                _ => None,
+            }
+        };
+
+        // First run: must bind addon hot-package via PUT /api/v1/installations/acme-prod-01/overlay
+        // (preserving base mdn-agents desired digest) and block until spoke component readback converges.
+        let first_run = execute_due_agent_release_promotions_with_lookup(&state, make_lookup())
+            .await
+            .expect("first agent-pack sync_desired run");
+        assert_eq!(first_run.promoted_count, 0);
+        assert_eq!(first_run.skipped_count, 1);
+        assert_eq!(
+            first_run.results[0]["controller_execution"]["apollo_blocked_reason"],
+            "actual_digest_mismatch"
+        );
+        assert_eq!(
+            first_run.results[0]["controller_execution"]["apollo_actual_digest"],
+            PACKS_DIGEST_V1
+        );
+        let reqs = hub.requests.lock().await.clone();
+        assert!(
+            reqs.iter()
+                .any(|(m, p)| { m == "PUT" && p == "/api/v1/installations/acme-prod-01/overlay" })
+        );
+        assert!(
+            !reqs
+                .iter()
+                .any(|(m, p)| { m == "PUT" && p == "/api/v1/installations/acme-prod-01/desired" })
+        );
+        assert_eq!(
+            hub.installations.lock().await[0]["desired"]["overlayDigest"],
+            PACKS_DIGEST_V2
+        );
+        assert_eq!(
+            hub.installations.lock().await[0]["desired"]["archiveDigest"],
+            AGENT_DIGEST_V2
+        );
+
+        // Spoke hot-applies mdn-agents-packs and reports updated component readback.
+        {
+            let mut insts = hub.installations.lock().await;
+            insts[0]["actual"]["overlayDigest"] = json!(PACKS_DIGEST_V2);
+            insts[0]["actual"]["components"]["mdn-agents-packs"] = json!({
+                "version": "0.2.0",
+                "archiveDigest": PACKS_DIGEST_V2,
+                "kind": "agent-pack"
+            });
+            insts[0]["components"]["mdn-agents-packs"] = json!({
+                "version": "0.2.0",
+                "archiveDigest": PACKS_DIGEST_V2,
+                "kind": "agent-pack"
+            });
+        }
+
+        // Retry promotes cleanly with pack_artifact rollout scope.
+        let second_run = execute_due_agent_release_promotions_with_lookup(&state, make_lookup())
+            .await
+            .expect("second agent-pack run after convergence");
+        assert_eq!(second_run.promoted_count, 1);
+        assert_eq!(second_run.skipped_count, 0);
+        let exec = &second_run.results[0]["controller_execution"];
+        assert_eq!(exec["status"], "promoted");
+        assert_eq!(exec["rollout_scope"], "pack_artifact");
+        assert_eq!(exec["apollo_actual_digest"], PACKS_DIGEST_V2);
+        let stored = state
+            .list_all_agent_releases()
+            .await
+            .expect("list releases")
+            .into_iter()
+            .find(|r| r.id == release.id)
+            .expect("promoted pack release");
+        assert_eq!(stored.status, "promoted");
+
+        server.abort();
     }
 }
