@@ -318,6 +318,8 @@ pub(crate) struct ApolloReleasePolicyInput {
     pub(crate) plan_id: Option<String>,
     #[serde(default, alias = "waveId")]
     pub(crate) wave_id: Option<String>,
+    /// Optional wave solution assertion. Must match the resolved Apollo Hub release's `solution`;
+    /// cross-solution wave targeting is rejected fail-closed.
     #[serde(default, alias = "waveSolution")]
     pub(crate) wave_solution: Option<String>,
     #[serde(default, alias = "requireSignature")]
