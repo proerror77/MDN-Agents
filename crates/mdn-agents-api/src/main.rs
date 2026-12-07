@@ -338,10 +338,10 @@ pub(crate) use types::agent::{
     AgentReleaseDeploymentValidationRun, AgentReleaseLatestPromotion,
     AgentReleaseOrchestrationValidationRun, AgentReleaseProductionOpsReadiness,
     AgentReleaseProductionOrchestrationReadiness, AgentReleaseRolloutSummary, AgentRuntimeProfile,
-    AgentRuntimeProfileReleaseGate, AgentVersion, CreateAgent, CreateAgentRelease,
-    CreateAgentRuntimeProfile, CreateAgentVersion, CreateEnvironment, Environment,
-    RejectAgentReleasePromotion, RequestAgentReleasePromotion, UpdateAgentRuntimeProfile,
-    UpdateEnvironment,
+    AgentRuntimeProfileReleaseGate, AgentVersion, ApolloReleasePolicyInput, CreateAgent,
+    CreateAgentRelease, CreateAgentRuntimeProfile, CreateAgentVersion, CreateEnvironment,
+    Environment, RejectAgentReleasePromotion, RequestAgentReleasePromotion,
+    UpdateAgentRuntimeProfile, UpdateEnvironment,
 };
 pub(crate) use types::agent_handoff::{
     AgentHandoffAssignment, AgentHandoffEvent, AttachAgentHandoffRemoteComputerAssignment,
@@ -707,7 +707,7 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
     Ok(state)
 }
 
-fn build_router(state: AppState) -> Router {
+pub(crate) fn build_router(state: AppState) -> Router {
     let tenant_context_state = state.clone();
     Router::new()
         .merge(handlers::deployment::router())

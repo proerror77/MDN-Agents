@@ -273,6 +273,7 @@ pub(crate) struct AgentRelease {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateAgentRelease {
     #[serde(default)]
     pub(crate) agent_version_id: Option<Uuid>,
@@ -283,10 +284,84 @@ pub(crate) struct CreateAgentRelease {
     pub(crate) min_score: Option<f64>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApolloReleasePolicyInput {
+    #[serde(default, alias = "rolloutScope")]
+    pub(crate) rollout_scope: Option<String>,
+    #[serde(default, alias = "requireRuntimeRollout")]
+    pub(crate) require_runtime_rollout: Option<bool>,
+    #[serde(default)]
+    pub(crate) solution: Option<String>,
+    #[serde(default, alias = "solutionVersion")]
+    pub(crate) solution_version: Option<String>,
+    #[serde(default, alias = "archiveDigest")]
+    pub(crate) archive_digest: Option<String>,
+    #[serde(default, alias = "product_kind", alias = "productKind")]
+    pub(crate) kind: Option<String>,
+    #[serde(default, alias = "ociImage")]
+    pub(crate) oci_image: Option<String>,
+    #[serde(default)]
+    pub(crate) channel: Option<String>,
+    #[serde(default, alias = "installationId")]
+    pub(crate) installation_id: Option<String>,
+    #[serde(
+        default,
+        alias = "installation_map",
+        alias = "environmentInstallations",
+        alias = "installationMap"
+    )]
+    pub(crate) environment_installations: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub(crate) customer: Option<String>,
+    #[serde(default, alias = "planId", alias = "plan_digest", alias = "planDigest")]
+    pub(crate) plan_id: Option<String>,
+    #[serde(default, alias = "waveId")]
+    pub(crate) wave_id: Option<String>,
+    /// Optional wave solution assertion. Must match the resolved Apollo Hub release's `solution`;
+    /// cross-solution wave targeting is rejected fail-closed.
+    #[serde(default, alias = "waveSolution")]
+    pub(crate) wave_solution: Option<String>,
+    #[serde(default, alias = "requireSignature")]
+    pub(crate) require_signature: Option<bool>,
+    #[serde(default, alias = "verifyWave")]
+    pub(crate) verify_wave: Option<bool>,
+    #[serde(
+        default,
+        alias = "syncDesired",
+        alias = "auto_set_desired",
+        alias = "autoSetDesired",
+        alias = "bind_desired",
+        alias = "bindDesired"
+    )]
+    pub(crate) sync_desired: Option<bool>,
+    #[serde(default, alias = "createWave")]
+    pub(crate) create_wave: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentReleaseAutomationPolicyInput {
+    #[serde(default)]
+    pub(crate) auto_approve: Option<bool>,
+    #[serde(default)]
+    pub(crate) activate_after: Option<String>,
+    #[serde(default)]
+    pub(crate) expires_at: Option<String>,
+    #[serde(default)]
+    pub(crate) apollo: Option<ApolloReleasePolicyInput>,
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RequestAgentReleasePromotion {
-    #[serde(flatten)]
-    pub(crate) release: CreateAgentRelease,
+    #[serde(default)]
+    pub(crate) agent_version_id: Option<Uuid>,
+    pub(crate) eval_run_id: Uuid,
+    #[serde(default = "crate::default_release_environment")]
+    pub(crate) environment: String,
+    #[serde(default)]
+    pub(crate) min_score: Option<f64>,
     #[serde(default)]
     pub(crate) approver_subject: Option<String>,
     #[serde(default)]
@@ -297,6 +372,80 @@ pub(crate) struct RequestAgentReleasePromotion {
     pub(crate) activate_after: Option<String>,
     #[serde(default)]
     pub(crate) expires_at: Option<String>,
+    #[serde(default)]
+    pub(crate) apollo: Option<ApolloReleasePolicyInput>,
+    #[serde(default)]
+    pub(crate) automation_policy: Option<AgentReleaseAutomationPolicyInput>,
+}
+
+pub(crate) struct ResolvedAgentReleasePromotionRequest {
+    pub(crate) release: CreateAgentRelease,
+    pub(crate) approver_subject: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) auto_approve: Option<bool>,
+    pub(crate) activate_after: Option<String>,
+    pub(crate) expires_at: Option<String>,
+    pub(crate) apollo: Option<ApolloReleasePolicyInput>,
+}
+
+impl RequestAgentReleasePromotion {
+    pub(crate) fn into_parts(
+        self,
+    ) -> Result<ResolvedAgentReleasePromotionRequest, crate::AppError> {
+        let nested = self.automation_policy.unwrap_or_default();
+        let auto_approve = match (self.auto_approve, nested.auto_approve) {
+            (Some(top), Some(inner)) if top != inner => {
+                return Err(crate::AppError::bad_request(
+                    "conflicting auto_approve values in release request and automation_policy",
+                ));
+            }
+            (top, inner) => top.or(inner),
+        };
+        let activate_after = match (
+            crate::optional_trimmed(self.activate_after.as_deref()),
+            crate::optional_trimmed(nested.activate_after.as_deref()),
+        ) {
+            (Some(top), Some(inner)) if top != inner => {
+                return Err(crate::AppError::bad_request(
+                    "conflicting activate_after values in release request and automation_policy",
+                ));
+            }
+            (top, inner) => top.or(inner),
+        };
+        let expires_at = match (
+            crate::optional_trimmed(self.expires_at.as_deref()),
+            crate::optional_trimmed(nested.expires_at.as_deref()),
+        ) {
+            (Some(top), Some(inner)) if top != inner => {
+                return Err(crate::AppError::bad_request(
+                    "conflicting expires_at values in release request and automation_policy",
+                ));
+            }
+            (top, inner) => top.or(inner),
+        };
+        let apollo = match (self.apollo, nested.apollo) {
+            (Some(top), Some(inner)) if top != inner => {
+                return Err(crate::AppError::bad_request(
+                    "conflicting apollo bindings in release request and automation_policy",
+                ));
+            }
+            (top, inner) => top.or(inner),
+        };
+        Ok(ResolvedAgentReleasePromotionRequest {
+            release: CreateAgentRelease {
+                agent_version_id: self.agent_version_id,
+                eval_run_id: self.eval_run_id,
+                environment: self.environment,
+                min_score: self.min_score,
+            },
+            approver_subject: self.approver_subject,
+            reason: self.reason,
+            auto_approve,
+            activate_after,
+            expires_at,
+            apollo,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]

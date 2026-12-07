@@ -87,6 +87,165 @@ async fn native_connector_readbacks(
     Ok(outcomes)
 }
 
+pub(crate) const MAX_HARNESS_TOOL_RESULTS: usize = 10;
+pub(crate) const MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_HARNESS_FOUNDRY_CHANGES: usize = 10;
+const MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES: usize = 8 * 1024;
+
+pub(crate) fn bound_harness_tool_result_content(content: &Value, max_bytes: usize) -> Value {
+    let serialized = serde_json::to_string(content).unwrap_or_default();
+    if serialized.len() <= max_bytes {
+        return content.clone();
+    }
+    let original_bytes = serialized.len();
+    let empty_wrapper_bytes = serde_json::to_string(&json!({
+        "truncated": true,
+        "original_bytes": original_bytes,
+        "preview": "",
+    }))
+    .map(|value| value.len())
+    .unwrap_or(64);
+    let available_escaped_bytes = max_bytes.saturating_sub(empty_wrapper_bytes);
+    let mut end = 0usize;
+    let mut escaped_bytes = 0usize;
+    for (idx, ch) in serialized.char_indices() {
+        let char_escaped_len = match ch {
+            '"' | '\\' | '\u{08}' | '\u{0C}' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if escaped_bytes + char_escaped_len > available_escaped_bytes {
+            break;
+        }
+        escaped_bytes += char_escaped_len;
+        end = idx + ch.len_utf8();
+    }
+    json!({
+        "truncated": true,
+        "original_bytes": original_bytes,
+        "preview": &serialized[..end],
+    })
+}
+
+fn harness_recent_tool_results(
+    events: &[SessionEvent],
+    execution_jobs: &[execution_queue::ExecutionJob],
+    trusted: &impl Fn(&&SessionEvent) -> bool,
+    in_window: &impl Fn(&&SessionEvent) -> bool,
+    pending_event_seq_start: Option<i64>,
+    pending_event_seq_end: Option<i64>,
+) -> Vec<Value> {
+    let native_connector_tool_calls: HashSet<_> = execution_jobs
+        .iter()
+        .filter(|job| job.tool_name.eq_ignore_ascii_case("native.connector.call"))
+        .map(|job| job.tool_call_id)
+        .collect();
+    let native_connector_jobs: HashSet<_> = execution_jobs
+        .iter()
+        .filter(|job| job.tool_name.eq_ignore_ascii_case("native.connector.call"))
+        .map(|job| job.id)
+        .collect();
+    let has_window = pending_event_seq_start.is_some() && pending_event_seq_end.is_some();
+    events
+        .iter()
+        .rev()
+        .filter(|event| event.event_type == "tool.result")
+        .filter(|event| pending_event_seq_end.is_none_or(|end| event.seq <= end))
+        .filter(|event| trusted(event))
+        .filter_map(|event| {
+            let tool_name = event.payload.get("tool").and_then(Value::as_str);
+            let origin = event.payload.get("origin").and_then(Value::as_str);
+            let payload_tool_call_id = event
+                .payload
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok());
+            let payload_execution_job_id = event
+                .payload
+                .get("execution_job_id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok());
+            let tool_call_id = payload_tool_call_id.or(event.actor_id);
+            let is_native_connector = tool_name
+                .is_some_and(|name| name.eq_ignore_ascii_case("native.connector.call"))
+                || event
+                    .actor_id
+                    .is_some_and(|id| native_connector_tool_calls.contains(&id))
+                || payload_tool_call_id.is_some_and(|id| native_connector_tool_calls.contains(&id))
+                || payload_execution_job_id.is_some_and(|id| native_connector_jobs.contains(&id));
+            let is_internal_complete_task = tool_name
+                .is_some_and(|name| name.eq_ignore_ascii_case("complete_task"))
+                && origin == Some("session_loop");
+            if is_native_connector || is_internal_complete_task {
+                return None;
+            }
+            let raw_content = event.payload.get("content").unwrap_or(&event.payload);
+            let mut item = serde_json::Map::new();
+            item.insert("event_id".to_string(), json!(event.id));
+            item.insert("seq".to_string(), json!(event.seq));
+            item.insert("created_at".to_string(), json!(event.created_at));
+            if let Some(id) = tool_call_id {
+                item.insert("tool_call_id".to_string(), json!(id));
+            }
+            if let Some(tool) = tool_name {
+                item.insert("tool".to_string(), json!(tool));
+            }
+            if let Some(origin) = origin {
+                item.insert("origin".to_string(), json!(origin));
+            }
+            if let Some(job_id) = event
+                .payload
+                .get("execution_job_id")
+                .filter(|v| !v.is_null())
+            {
+                item.insert("execution_job_id".to_string(), job_id.clone());
+            }
+            item.insert(
+                "in_pending_window".to_string(),
+                json!(!has_window || in_window(&event)),
+            );
+            item.insert(
+                "content".to_string(),
+                bound_harness_tool_result_content(
+                    raw_content,
+                    MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES,
+                ),
+            );
+            Some(Value::Object(item))
+        })
+        .take(MAX_HARNESS_TOOL_RESULTS)
+        .collect()
+}
+
+fn harness_recent_foundry_changes(
+    events: &[SessionEvent],
+    in_window: &impl Fn(&&SessionEvent) -> bool,
+    pending_event_seq_start: Option<i64>,
+    pending_event_seq_end: Option<i64>,
+) -> Vec<Value> {
+    let has_window = pending_event_seq_start.is_some() && pending_event_seq_end.is_some();
+    events
+        .iter()
+        .rev()
+        .filter(|event| is_foundry_change_wake_event(&event.event_type))
+        .filter(|event| pending_event_seq_end.is_none_or(|end| event.seq <= end))
+        .map(|event| {
+            json!({
+                "event_id": event.id,
+                "seq": event.seq,
+                "event_type": event.event_type,
+                "created_at": event.created_at,
+                "in_pending_window": !has_window || in_window(&event),
+                "payload": bound_harness_tool_result_content(
+                    &event.payload,
+                    MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES,
+                ),
+            })
+        })
+        .take(MAX_HARNESS_FOUNDRY_CHANGES)
+        .collect()
+}
+
 pub(crate) async fn build_harness_context(
     state: &AppState,
     session_id: Uuid,
@@ -113,9 +272,45 @@ pub(crate) async fn build_harness_context(
         .map(|job| job.tool_call_id)
         .collect();
     let trusted = |event: &&SessionEvent| match event.event_type.as_str() {
-        "tool.result" => event
-            .actor_id
-            .is_none_or(|id| !hidden_execution_tool_calls.contains(&id)),
+        "tool.result" => {
+            let actor_allowed = event
+                .actor_id
+                .is_none_or(|id| !hidden_execution_tool_calls.contains(&id));
+            let payload_tool_call_allowed = event
+                .payload
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .is_none_or(|id| !hidden_execution_tool_calls.contains(&id));
+            let payload_job_allowed = match event.payload.get("execution_job_id") {
+                None | Some(Value::Null) => true,
+                Some(value) => value
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .filter(|job_id| completed_jobs.contains(job_id))
+                    .and_then(|job_id| jobs_by_id.get(&job_id))
+                    .is_some_and(|job| {
+                        event.actor_id.is_none_or(|id| id == job.tool_call_id)
+                            && event
+                                .payload
+                                .get("tool_call_id")
+                                .is_none_or(|id| *id == json!(job.tool_call_id))
+                            && event
+                                .payload
+                                .get("attempt_count")
+                                .is_none_or(|attempt| *attempt == json!(job.attempt_count))
+                            && event
+                                .payload
+                                .get("claim_generation")
+                                .is_none_or(|claim_gen| {
+                                    claim_gen.as_i64().is_some_and(|generation| {
+                                        generation <= job.claim_generation
+                                    })
+                                })
+                    }),
+            };
+            actor_allowed && payload_tool_call_allowed && payload_job_allowed
+        }
         "execution.completed" => event
             .actor_id
             .and_then(|id| jobs_by_id.get(&id))
@@ -231,6 +426,20 @@ pub(crate) async fn build_harness_context(
             })
         })
         .collect::<Vec<_>>();
+    let recent_tool_results = harness_recent_tool_results(
+        events,
+        &execution_jobs,
+        &trusted,
+        &in_window,
+        pending_event_seq_start,
+        pending_event_seq_end,
+    );
+    let recent_foundry_changes = harness_recent_foundry_changes(
+        events,
+        &in_window,
+        pending_event_seq_start,
+        pending_event_seq_end,
+    );
     let recent_custom_tool_results = context_events
         .iter()
         .filter(|event| event.event_type == "user.custom_tool_result")
@@ -263,10 +472,9 @@ pub(crate) async fn build_harness_context(
             "event_id": event.id, "event_type": event.event_type, "created_at": event.created_at, "payload": event.payload,
         }))
     });
-    let refresh_context = pending_events
-        .iter()
-        .any(|event| event.event_type == "user.message")
-        || context_packet_refresh_is_deferred(events);
+    let refresh_context = pending_events.iter().any(|event| {
+        event.event_type == "user.message" || is_foundry_change_wake_event(&event.event_type)
+    }) || context_packet_refresh_is_deferred(events);
     let (task_grant_id, context_packet_id, rendered_context_packet, provider_tool_names) =
         build_provider_context_packet(state, session_id, refresh_context).await?;
     let step_output = active_step_output_contract(state, session_id, task_grant_id).await?;
@@ -330,6 +538,8 @@ pub(crate) async fn build_harness_context(
             task_grant_id,
         )
         .await?,
+        recent_tool_results,
+        recent_foundry_changes,
         recent_custom_tool_results,
         recent_execution_completed: execution_completed_events,
         recent_execution_failed: execution_failed_events,

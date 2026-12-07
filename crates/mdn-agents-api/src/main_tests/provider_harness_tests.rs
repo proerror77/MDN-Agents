@@ -2980,3 +2980,2798 @@ async fn workflow_task_details_reach_both_runtime_paths_and_provider_context() {
         json!(message)
     );
 }
+
+async fn create_harness_test_team(app: Router, name: &str, slug: &str) -> Team {
+    let org: Organization = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/organizations",
+            json!({"name": format!("{name} Org"), "slug": format!("{slug}-org")}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "harness-test-admin"),
+            ],
+        ),
+    )
+    .await;
+    let team: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({"name": name, "slug": slug}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "harness-test-admin"),
+            ],
+        ),
+    )
+    .await;
+    for (user_id, role) in [
+        ("demo-operator", "operator"),
+        ("requester-alice", "operator"),
+        ("approver-bob", "approver"),
+        ("mdn-agents-test-worker", "admin"),
+    ] {
+        let (status, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/organizations/{}/memberships", org.id),
+                json!({
+                    "user_id": user_id,
+                    "team_id": team.id,
+                    "role": role
+                }),
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "harness-test-admin"),
+                ],
+            ),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "failed to add membership {user_id}: HTTP {status} {body}"
+        );
+    }
+    team
+}
+
+#[derive(Clone)]
+struct MockActionChainMcpState {
+    generated_object_id: String,
+    initial_revision: i64,
+    observed_calls: Arc<tokio::sync::Mutex<Vec<(String, Value)>>>,
+}
+
+async fn spawn_mock_action_chain_mcp_server(
+    generated_object_id: String,
+    initial_revision: i64,
+) -> (
+    std::net::SocketAddr,
+    Arc<tokio::sync::Mutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::response::IntoResponse;
+
+    let observed_calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let state = MockActionChainMcpState {
+        generated_object_id,
+        initial_revision,
+        observed_calls: observed_calls.clone(),
+    };
+    let mcp_handler = |State(state): State<MockActionChainMcpState>, Json(body): Json<Value>| async move {
+        let method = body
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let id = body.get("id").cloned().unwrap_or(json!(1));
+        match method {
+            "initialize" => {
+                let mut response = Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": { "name": "mock-foundry-action-chain", "version": "1.0.0" }
+                    }
+                }))
+                .into_response();
+                response.headers_mut().insert(
+                    axum::http::HeaderName::from_static("mcp-session-id"),
+                    axum::http::HeaderValue::from_static("mock-mcp-sess-1"),
+                );
+                response
+            }
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/call" => {
+                let tool_name = body
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let args = body
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                state
+                    .observed_calls
+                    .lock()
+                    .await
+                    .push((tool_name.clone(), args.clone()));
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let payload = match action {
+                    "CreateDraftOrder" => json!({
+                        "applied": true,
+                        "action": "CreateDraftOrder",
+                        "object_id": state.generated_object_id,
+                        "revision": state.initial_revision,
+                        "ontology": args.get("ontology").cloned().unwrap_or(Value::Null),
+                    }),
+                    "CommitDraftOrder" => {
+                        let received_id = args
+                            .pointer("/input/object_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let received_rev = args
+                            .pointer("/input/expected_revision")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(-1);
+                        if received_id != state.generated_object_id
+                            || received_rev != state.initial_revision
+                        {
+                            return Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{
+                                        "type": "text",
+                                        "text": format!(
+                                            "revision/id mismatch: expected ({}, {}), got ({received_id}, {received_rev})",
+                                            state.generated_object_id, state.initial_revision
+                                        )
+                                    }]
+                                }
+                            }))
+                            .into_response();
+                        }
+                        json!({
+                            "applied": true,
+                            "action": "CommitDraftOrder",
+                            "object_id": received_id,
+                            "revision": received_rev + 1,
+                            "status": "committed",
+                        })
+                    }
+                    other => json!({
+                        "applied": false,
+                        "error": format!("unexpected action {other}"),
+                    }),
+                };
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": payload.to_string() }]
+                    }
+                }))
+                .into_response()
+            }
+            _ => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported method {method}") }
+            }))
+            .into_response(),
+        }
+    };
+    let app = Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(mcp_handler).delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock action-chain MCP server");
+    let addr = listener.local_addr().expect("mock MCP addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, observed_calls, handle)
+}
+
+#[tokio::test]
+async fn managed_openai_provider_reads_action_a_tool_result_and_passes_runtime_ids_to_action_b() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _provider_key = EnvVarGuard::set("MDN_AGENTS_TEST_TOOL_READBACK_KEY", "local-test-only");
+    let _allowed_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let generated_object_id = format!("obj-rt-{}", Uuid::new_v4().simple());
+    let initial_revision = 7i64;
+    let (mcp_addr, mcp_calls, mcp_handle) =
+        spawn_mock_action_chain_mcp_server(generated_object_id.clone(), initial_revision).await;
+
+    let observed_contexts = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let contexts_for_srv = observed_contexts.clone();
+    let provider_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let turn_for_srv = provider_turn.clone();
+    let provider_app = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let contexts = contexts_for_srv.clone();
+            let turn_counter = turn_for_srv.clone();
+            async move {
+                let system_prompt = body["messages"][0]["content"]
+                    .as_str()
+                    .expect("system prompt");
+                assert!(
+                    system_prompt.contains("recent_tool_results"),
+                    "managed harness contract must direct the model to recent_tool_results"
+                );
+                let context: Value = serde_json::from_str(
+                    body["messages"][1]["content"]
+                        .as_str()
+                        .expect("serialized HarnessContext"),
+                )
+                .expect("valid HarnessContext JSON");
+                contexts.lock().await.push(context.clone());
+
+                let turn = turn_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let tool_call = match turn {
+                    0 => {
+                        assert_eq!(
+                            context["recent_tool_results"]
+                                .as_array()
+                                .map(Vec::len),
+                            Some(0)
+                        );
+                        json!({
+                            "id": "call-action-a",
+                            "type": "function",
+                            "function": {
+                                "name": "mcp.call",
+                                "arguments": json!({
+                                    "server": "foundry-crm",
+                                    "tool": "apply_ontology_action",
+                                    "args": {
+                                        "action": "CreateDraftOrder",
+                                        "requestId": "req-action-a",
+                                        "input": { "title": "Q4 Renewal" }
+                                    }
+                                }).to_string()
+                            }
+                        })
+                    }
+                    1 => {
+                        // Dynamically read Action A's runtime-generated object_id and revision
+                        // from the serialized HarnessContext.recent_tool_results payload.
+                        let results = context["recent_tool_results"]
+                            .as_array()
+                            .expect("recent_tool_results array on turn 2");
+                        assert_eq!(results.len(), 1);
+                        assert_eq!(results[0]["tool"], json!("mcp.call"));
+                        assert_eq!(results[0]["in_pending_window"], json!(true));
+                        assert_eq!(context["approved_tool_result_count"], json!(1));
+                        let action_a_id = results[0]["content"]["result"]["object_id"]
+                            .as_str()
+                            .expect("Action A runtime object_id in recent_tool_results");
+                        let action_a_rev = results[0]["content"]["result"]["revision"]
+                            .as_i64()
+                            .expect("Action A runtime revision in recent_tool_results");
+                        json!({
+                            "id": "call-action-b",
+                            "type": "function",
+                            "function": {
+                                "name": "mcp.call",
+                                "arguments": json!({
+                                    "server": "foundry-crm",
+                                    "tool": "apply_ontology_action",
+                                    "args": {
+                                        "action": "CommitDraftOrder",
+                                        "requestId": "req-action-b",
+                                        "input": {
+                                            "object_id": action_a_id,
+                                            "expected_revision": action_a_rev
+                                        }
+                                    }
+                                }).to_string()
+                            }
+                        })
+                    }
+                    _ => {
+                        let results = context["recent_tool_results"]
+                            .as_array()
+                            .expect("recent_tool_results array on turn 3");
+                        assert_eq!(
+                            results.len(),
+                            2,
+                            "turn 3 must retain both Action B and earlier Action A results: {results:?}"
+                        );
+                        assert_eq!(results[0]["in_pending_window"], json!(true));
+                        assert_eq!(results[0]["content"]["result"]["action"], json!("CommitDraftOrder"));
+                        assert_eq!(results[1]["in_pending_window"], json!(false));
+                        assert_eq!(results[1]["content"]["result"]["action"], json!("CreateDraftOrder"));
+                        assert_eq!(
+                            context["approved_tool_result_count"],
+                            json!(1),
+                            "pending-window counter must count only turn 3's pending window"
+                        );
+                        let committed_id = results[0]["content"]["result"]["object_id"]
+                            .as_str()
+                            .expect("committed object_id");
+                        let committed_rev = results[0]["content"]["result"]["revision"]
+                            .as_i64()
+                            .expect("committed revision");
+                        json!({
+                            "id": "call-complete",
+                            "type": "function",
+                            "function": {
+                                "name": "complete_task",
+                                "arguments": json!({
+                                    "status": "completed",
+                                    "summary": format!("Committed {committed_id} at revision {committed_rev}")
+                                }).to_string()
+                            }
+                        })
+                    }
+                };
+
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [tool_call]
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 20,
+                        "total_tokens": 70
+                    }
+                }))
+            }
+        }),
+    );
+    let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock openai provider");
+    let provider_addr = provider_listener.local_addr().expect("provider addr");
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(provider_listener, provider_app).await;
+    });
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    state
+        .create_provider(CreateProviderRecord {
+            name: "openai-action-chain".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{provider_addr}")),
+            default_model: Some("gpt-5.5-mini".into()),
+            config: json!({"api_key_env": "MDN_AGENTS_TEST_TOOL_READBACK_KEY"}),
+        })
+        .await
+        .expect("create openai_compatible provider");
+
+    let team = create_harness_test_team(
+        app.clone(),
+        "Action Chain Team",
+        &format!("action-chain-{}", Uuid::new_v4().simple()),
+    )
+    .await;
+    state
+        .create_provider_access(
+            team.id,
+            CreateProviderAccess {
+                provider_name: "openai-action-chain".to_string(),
+                model_allowlist: vec!["gpt-5.5-mini".to_string()],
+            },
+        )
+        .await
+        .expect("grant openai provider access");
+    let _: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "foundry-crm",
+                "transport": "streamable-http",
+                "config": {
+                    "endpoint": format!("http://{mcp_addr}/mcp"),
+                    "timeout_seconds": 10,
+                    "discovery_mode": "all",
+                    "pinned_ontology": "OperationFront"
+                },
+                "tool_allowlist": ["apply_ontology_action"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Action Chain Agent",
+                "team_id": team.id,
+                "kind": "worker",
+                "provider": "openai-action-chain",
+                "model": "gpt-5.5-mini",
+                "tools": ["mcp.call"],
+                "system_prompt": "Create a draft order and commit it using the returned object_id and revision."
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Action Chain Workflow",
+                "entrypoint": format!("action-chain-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "default_agent_id": agent.id,
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "tool_scope": {
+                            "read": [],
+                            "write": [],
+                            "external_write": ["mcp.call"]
+                        },
+                        "connector_scope": {
+                            "mode": "commit_write",
+                            "allowed_connector_ids": ["foundry-crm"],
+                            "allowed_tool_names": ["apply_ontology_action"],
+                            "tenant_scope": {},
+                            "side_effect_classes": ["account_mutation"]
+                        },
+                        "external_effects": {
+                            "publish": false,
+                            "payment": false,
+                            "external_message": false,
+                            "account_mutation": true,
+                            "ad_spend_mutation": false
+                        }
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({ "workflow_definition_id": definition["id"] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("x-mdn-agents-subject", "requester-alice"),
+            ],
+        ),
+    )
+    .await;
+    let session_id = run.primary_session_id;
+
+    // Turn 1: enqueue user message -> model calls Action A -> approval required
+    let user_event = append_user_message_event(
+        &state,
+        session_id,
+        "Create draft order and commit it using the runtime ID and revision.".to_string(),
+    )
+    .await
+    .expect("append user message");
+    project_session_event_to_loop(&state, &user_event)
+        .await
+        .expect("project turn 1");
+    let turn1_job = run_next_session_loop_job(app.clone(), session_id, "readback-worker-1").await;
+    assert_eq!(turn1_job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(
+        state.get_session(session_id).await.unwrap().status,
+        SessionStatus::RequiresAction
+    );
+
+    // Approve Action A -> executes against mock MCP server & enqueues Turn 2
+    let approval_a = state
+        .list_approvals()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.session_id == session_id && a.status == "pending")
+        .expect("pending approval for Action A");
+    let (approve_a_status, approve_a_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/approvals/{}/approve", approval_a.id))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "approver-bob")
+            .body(Body::empty())
+            .expect("approve Action A request"),
+    )
+    .await;
+    assert_eq!(
+        approve_a_status,
+        StatusCode::OK,
+        "approve Action A failed: {approve_a_body}"
+    );
+
+    // Turn 2: model receives Action A's runtime ID/revision in recent_tool_results -> calls Action B
+    let turn2_job = run_next_session_loop_job(app.clone(), session_id, "readback-worker-2").await;
+    assert_eq!(turn2_job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(
+        state.get_session(session_id).await.unwrap().status,
+        SessionStatus::RequiresAction
+    );
+
+    // Approve Action B -> mock MCP server verifies exact runtime object_id & revision & enqueues Turn 3
+    let approval_b = state
+        .list_approvals()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.session_id == session_id && a.status == "pending")
+        .expect("pending approval for Action B");
+    let (approve_b_status, approve_b_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/approvals/{}/approve", approval_b.id))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "approver-bob")
+            .body(Body::empty())
+            .expect("approve Action B request"),
+    )
+    .await;
+    assert_eq!(
+        approve_b_status,
+        StatusCode::OK,
+        "approve Action B failed: {approve_b_body}"
+    );
+
+    // Turn 3: model sees both Action B and Action A -> completes task
+    let turn3_job = run_next_session_loop_job(app.clone(), session_id, "readback-worker-3").await;
+    assert_eq!(turn3_job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(
+        state.get_session(session_id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+
+    // Verify mock MCP server received Action B with the EXACT runtime-generated object_id & revision
+    let calls = mcp_calls.lock().await;
+    assert_eq!(calls.len(), 2, "expected Action A and Action B MCP calls");
+    assert_eq!(calls[0].1["action"], json!("CreateDraftOrder"));
+    assert_eq!(calls[1].1["action"], json!("CommitDraftOrder"));
+    assert_eq!(calls[1].1["input"]["object_id"], json!(generated_object_id));
+    assert_eq!(
+        calls[1].1["input"]["expected_revision"],
+        json!(initial_revision)
+    );
+
+    // Verify internal complete_task (origin == "session_loop") is recorded in durable events
+    // yet excluded from HarnessContext.recent_tool_results.
+    let durable_events = state.list_events(session_id).await.unwrap();
+    assert!(durable_events.iter().any(|event| {
+        event.event_type == "tool.result"
+            && event.payload["tool"] == json!("complete_task")
+            && event.payload["origin"] == json!("session_loop")
+    }));
+    let post_completion_context = build_harness_context(&state, session_id, None, None)
+        .await
+        .expect("post-completion context");
+    assert_eq!(post_completion_context.recent_tool_results.len(), 2);
+    assert!(
+        post_completion_context
+            .recent_tool_results
+            .iter()
+            .all(|item| item.get("tool").and_then(Value::as_str) != Some("complete_task"))
+    );
+
+    // Verify all 3 provider turns were observed
+    assert_eq!(observed_contexts.lock().await.len(), 3);
+
+    provider_handle.abort();
+    mcp_handle.abort();
+}
+
+#[tokio::test]
+async fn delegated_runtime_resume_delivers_tool_result_content_parity() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allowed_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let generated_object_id = format!("obj-delegated-{}", Uuid::new_v4().simple());
+    let initial_revision = 19i64;
+    let (mcp_addr, _, mcp_handle) =
+        spawn_mock_action_chain_mcp_server(generated_object_id.clone(), initial_revision).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bridge api server");
+    let api_addr = api_listener.local_addr().expect("bridge api addr");
+    let server_state = state.clone();
+    let api_handle = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(server_state)).await;
+    });
+
+    let dir = test_workspace_root().join(format!("delegated-readback-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let resume_capture_file = dir.join("delegated_resume_capture.json");
+    let shim_path = dir.join("mock-delegated-claude.sh");
+    std::fs::write(
+        &shim_path,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -z "${{MDN_AGENTS_RESUME_DELTA_EVENTS:-}}" ]; then
+  printf '{{"type":"system","subtype":"init","session_id":"delegated-readback-1"}}\n'
+  resp=$(curl -sS -X POST "${{MDN_AGENTS_BRIDGE_MCP_URL}}" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${{MDN_AGENTS_BRIDGE_TOKEN}}" \
+    -d '{{"jsonrpc":"2.0","id":"m1","method":"tools/call","params":{{"name":"forge_tool_mcp_call","arguments":{{"server":"foundry-crm","tool":"apply_ontology_action","args":{{"action":"CreateDraftOrder","requestId":"req-delegated-a","input":{{"title":"Delegated"}}}}}}}}}}')
+  echo "$resp" | grep -q '"suspend_and_await_resume"'
+  printf '{{"type":"assistant","message":"suspended_for_approval"}}\n'
+  exit 0
+else
+  printf '{{"external_ref":"%s","delta":%s}}\n' "${{MDN_AGENTS_RESUME_EXTERNAL_REF:-}}" "${{MDN_AGENTS_RESUME_DELTA_EVENTS}}" > '{}'
+  printf '{{"type":"result","subtype":"success","session_id":"delegated-readback-1","result":"Resumed with tool result content."}}\n'
+  exit 0
+fi
+"#,
+            resume_capture_file.display()
+        ),
+    )
+    .expect("write mock delegated shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock delegated shim");
+    }
+
+    let _bridge_base =
+        EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &format!("http://{api_addr}"));
+    let _allow = EnvVarGuard::set("MDN_AGENTS_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+    let _profiles = EnvVarGuard::set("MDN_AGENTS_AGENT_CLI_ALLOWED_PROFILES", "claude_code");
+    let _cmd = EnvVarGuard::set(
+        "MDN_AGENTS_AGENT_CLI_CLAUDE_CODE_COMMAND",
+        shim_path.to_str().expect("utf8 path"),
+    );
+    let _args = EnvVarGuard::remove("MDN_AGENTS_AGENT_CLI_CLAUDE_CODE_ARGS");
+
+    let app = build_router(state.clone());
+    let team = create_harness_test_team(
+        app.clone(),
+        "Delegated Parity Team",
+        &format!("delegated-parity-{}", Uuid::new_v4().simple()),
+    )
+    .await;
+    state
+        .create_provider_access(
+            team.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider access");
+    let _: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "foundry-crm",
+                "transport": "streamable-http",
+                "config": {
+                    "endpoint": format!("http://{mcp_addr}/mcp"),
+                    "timeout_seconds": 10,
+                    "discovery_mode": "all",
+                    "pinned_ontology": "OperationFront"
+                },
+                "tool_allowlist": ["apply_ontology_action"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Delegated Readback Agent",
+                "team_id": team.id,
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["mcp.call"],
+                "system_prompt": "Delegated parity agent"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Delegated ToolResult Parity Workflow",
+                "entrypoint": format!("delegated-parity-{}", Uuid::new_v4()),
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "claude_code",
+                "runtime_capability_contract": {
+                    "require_streaming_events": true,
+                    "require_pre_action_interception": true,
+                    "min_interception_mode": "mcp_bridge",
+                    "require_native_resume": true,
+                    "require_active_cancel": true
+                },
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "tool_scope": {
+                            "read": [],
+                            "write": [],
+                            "external_write": ["mcp.call"]
+                        },
+                        "connector_scope": {
+                            "mode": "commit_write",
+                            "allowed_connector_ids": ["foundry-crm"],
+                            "allowed_tool_names": ["apply_ontology_action"],
+                            "tenant_scope": {},
+                            "side_effect_classes": ["account_mutation"]
+                        },
+                        "external_effects": {
+                            "publish": false,
+                            "payment": false,
+                            "external_message": false,
+                            "account_mutation": true,
+                            "ad_spend_mutation": false
+                        }
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({
+                "workflow_definition_id": definition["id"],
+                "input_payload": {"goal": "Verify delegated ToolResult content parity"}
+            }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("x-mdn-agents-subject", "requester-alice"),
+            ],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).expect("uuid");
+    let session_id =
+        Uuid::parse_str(run["primary_session_id"].as_str().expect("session id")).expect("uuid");
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .expect("steps request"),
+    )
+    .await;
+    let step_id = steps[0]["id"].as_str().expect("step id");
+
+    // 1. Initial delegated step run suspends waiting for approval on mcp.call
+    let first_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/run"),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "delegated-parity-worker-1",
+                "lease_seconds": 600
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(first_run["step"]["status"], json!("waiting_approval"));
+
+    // 2. Approve mcp.call -> returns runtime object_id & revision and re-arms delegated step
+    let approval = state
+        .list_approvals()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.session_id == session_id && a.status == "pending")
+        .expect("pending approval");
+    let (approve_status, approve_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/approvals/{}/approve", approval.id))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "approver-bob")
+            .body(Body::empty())
+            .expect("approve request"),
+    )
+    .await;
+    assert_eq!(
+        approve_status,
+        StatusCode::OK,
+        "delegated approval failed: {approve_body}"
+    );
+
+    // 3. Resume delegated step -> verify InboundRuntimeEvent::ToolResult carries full content
+    let resumed: Value = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/run"),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "delegated-parity-worker-2",
+                "lease_seconds": 600
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(resumed["step"]["status"], json!("completed"));
+
+    let captured: Value = serde_json::from_str(
+        &std::fs::read_to_string(&resume_capture_file).expect("read delegated capture"),
+    )
+    .expect("parse delegated capture");
+    let delta = captured["delta"].as_array().expect("delta array");
+    let tool_result_delta = delta
+        .iter()
+        .find(|item| item["kind"] == json!("tool_result") && item["tool_name"] == json!("mcp.call"))
+        .unwrap_or_else(|| panic!("expected mcp.call tool_result in delegated delta: {delta:?}"));
+    assert_eq!(tool_result_delta["succeeded"], json!(true));
+    assert_eq!(
+        tool_result_delta["content"]["result"]["object_id"],
+        json!(generated_object_id)
+    );
+    assert_eq!(
+        tool_result_delta["content"]["result"]["revision"],
+        json!(initial_revision)
+    );
+
+    api_handle.abort();
+    mcp_handle.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn uncompleted_execution_job_tool_result_stays_hidden_from_recent_tool_results() {
+    let (state, session) = harness_test_session().await;
+    let tool_call_id = Uuid::new_v4();
+    let job = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: session.id,
+            environment_id: None,
+            approval_id: Uuid::new_v4(),
+            tool_call_id,
+            tool_name: "mcp.call".to_string(),
+            max_attempts: None,
+        })
+        .await
+        .expect("enqueue execution job");
+    let running = state
+        .execution_queue
+        .start(job.id, "visibility-worker")
+        .await
+        .expect("start execution job");
+    let executing = state
+        .execution_queue
+        .begin_executing_started(job.id, "visibility-worker", running.claim_generation)
+        .await
+        .expect("begin executing");
+
+    let tool_result = state
+        .append_event_once_for_execution_claim(
+            &executing,
+            ExecutionJobStatus::Executing,
+            Uuid::new_v4(),
+            "tool",
+            Some(tool_call_id),
+            session.id,
+            "tool.result",
+            json!({
+                "execution_job_id": executing.id,
+                "tool_call_id": tool_call_id,
+                "tool": "mcp.call",
+                "content": {
+                    "approval": "approved",
+                    "result": { "object_id": "secret-uncompleted-id", "revision": 99 }
+                },
+                "execution_outcome_known": true,
+                "attempt_count": executing.attempt_count,
+                "claim_generation": executing.claim_generation
+            }),
+        )
+        .await
+        .expect("append executing tool.result");
+
+    // Also append spoofed events with actor_id = None pointing to the uncompleted job or a bogus job id.
+    let spoofed_by_payload_call = state
+        .append_event(
+            "tool",
+            None,
+            session.id,
+            "tool.result",
+            json!({
+                "tool_call_id": tool_call_id,
+                "tool": "mcp.call",
+                "content": { "leak": "spoofed-by-tool-call-id" }
+            }),
+        )
+        .await
+        .expect("append spoofed tool_call_id result");
+    let spoofed_by_unknown_job = state
+        .append_event(
+            "tool",
+            None,
+            session.id,
+            "tool.result",
+            json!({
+                "execution_job_id": Uuid::new_v4(),
+                "tool": "mcp.call",
+                "content": { "leak": "spoofed-by-unknown-job-id" }
+            }),
+        )
+        .await
+        .expect("append spoofed unknown job result");
+
+    // 1. While job is Executing, all uncompleted/spoofed results must be hidden (windowed and unwindowed).
+    for (start, end) in [
+        (Some(tool_result.seq), Some(spoofed_by_unknown_job.seq)),
+        (None, None),
+    ] {
+        let hidden = build_harness_context(&state, session.id, start, end)
+            .await
+            .expect("build hidden context");
+        assert!(
+            hidden.recent_tool_results.is_empty(),
+            "uncompleted execution tool.result leaked into recent_tool_results: {:?}",
+            hidden.recent_tool_results
+        );
+        assert_eq!(hidden.approved_tool_result_count, 0);
+        assert!(
+            !serde_json::to_string(&hidden)
+                .unwrap()
+                .contains("secret-uncompleted-id")
+        );
+    }
+
+    // 2. Even after job.status == Completed WITHOUT a matching execution.completed witness,
+    //    or with a stale claim_generation witness, the tool.result must stay hidden.
+    let finalizing = state
+        .execution_queue
+        .begin_finalizing_started(
+            job.id,
+            "visibility-worker",
+            executing.claim_generation,
+            None,
+            json!({"stage": "tool_execution"}),
+        )
+        .await
+        .expect("begin finalizing");
+    let pending = state
+        .execution_queue
+        .prepare_outcome_tail(job.id, "visibility-worker", finalizing.claim_generation)
+        .await
+        .expect("prepare outcome tail");
+    let completed = state
+        .execution_queue
+        .finish_finalizing_started(job.id, "visibility-worker", pending.claim_generation, false)
+        .await
+        .expect("finish finalizing");
+    state
+        .append_event(
+            "worker",
+            Some(completed.id),
+            session.id,
+            "execution.completed",
+            json!({
+                "execution_job_id": completed.id,
+                "approval_id": completed.approval_id,
+                "tool_call_id": completed.tool_call_id,
+                "tool": completed.tool_name,
+                "status": "completed",
+                "attempt_count": completed.attempt_count,
+                "claim_generation": completed.claim_generation - 1
+            }),
+        )
+        .await
+        .expect("append stale claim_generation completion");
+    let still_hidden = build_harness_context(
+        &state,
+        session.id,
+        Some(tool_result.seq),
+        Some(spoofed_by_payload_call.seq),
+    )
+    .await
+    .expect("build context without matching completion witness");
+    assert!(still_hidden.recent_tool_results.is_empty());
+    assert_eq!(still_hidden.pending_event_count, 0);
+
+    // 3. Once the matching durable execution.completed witness exists, the legitimate result is visible
+    //    while the spoofed unknown-job result remains hidden.
+    let completion = state
+        .append_event(
+            "worker",
+            Some(completed.id),
+            session.id,
+            "execution.completed",
+            json!({
+                "execution_job_id": completed.id,
+                "approval_id": completed.approval_id,
+                "tool_call_id": completed.tool_call_id,
+                "tool": completed.tool_name,
+                "status": "completed",
+                "attempt_count": completed.attempt_count,
+                "claim_generation": completed.claim_generation
+            }),
+        )
+        .await
+        .expect("append valid execution.completed");
+    let released = build_harness_context(
+        &state,
+        session.id,
+        Some(tool_result.seq),
+        Some(completion.seq),
+    )
+    .await
+    .expect("build released context");
+    assert_eq!(released.approved_tool_result_count, 1);
+    assert!(
+        released
+            .recent_tool_results
+            .iter()
+            .any(|item| item["content"]["result"]["object_id"] == json!("secret-uncompleted-id")),
+        "completed execution result must be visible in recent_tool_results"
+    );
+    assert!(
+        released
+            .recent_tool_results
+            .iter()
+            .all(|item| item["content"]["leak"] != json!("spoofed-by-unknown-job-id")),
+        "spoofed unknown execution_job_id must remain excluded"
+    );
+}
+
+#[tokio::test]
+async fn native_connector_raw_payload_stays_excluded_from_recent_tool_results_and_provider_request()
+{
+    let (state, session) = harness_test_session().await;
+
+    // 1. Insert a completed native.connector.call tool_call + execution job + tool.result containing raw secret body.
+    let raw_secret = "secret-raw-connector-body-token-xyz";
+    let mut connector_call = waiting_approval_tool_call(session.id);
+    connector_call.tool_name = "native.connector.call".to_string();
+    connector_call.status = "completed".to_string();
+    connector_call.result = Some(json!({
+        "status": "provider_responded",
+        "approval": "approved",
+        "adapter_result": {
+            "status": "live_called",
+            "response": {
+                "http_status": 200,
+                "body_preview": format!("{{\"provider_payload\":\"{raw_secret}\"}}")
+            }
+        }
+    }));
+    let connector_call = state
+        .insert_tool_call(connector_call)
+        .await
+        .expect("insert native connector tool call");
+    let connector_job = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: session.id,
+            environment_id: None,
+            approval_id: Uuid::new_v4(),
+            tool_call_id: connector_call.id,
+            tool_name: "native.connector.call".to_string(),
+            max_attempts: None,
+        })
+        .await
+        .expect("enqueue connector job");
+    let running = state
+        .execution_queue
+        .start(connector_job.id, "connector-worker")
+        .await
+        .expect("start connector job");
+    let executing = state
+        .execution_queue
+        .begin_executing_started(
+            connector_job.id,
+            "connector-worker",
+            running.claim_generation,
+        )
+        .await
+        .expect("execute connector job");
+    let connector_result_event = state
+        .append_event_once_for_execution_claim(
+            &executing,
+            ExecutionJobStatus::Executing,
+            Uuid::new_v4(),
+            "tool",
+            Some(connector_call.id),
+            session.id,
+            "tool.result",
+            json!({
+                "execution_job_id": executing.id,
+                "tool_call_id": connector_call.id,
+                "tool": "native.connector.call",
+                "content": connector_call.result.clone().unwrap(),
+                "execution_outcome_known": true,
+                "attempt_count": executing.attempt_count,
+                "claim_generation": executing.claim_generation
+            }),
+        )
+        .await
+        .expect("append native connector tool.result");
+    let finalizing = state
+        .execution_queue
+        .begin_finalizing_started(
+            connector_job.id,
+            "connector-worker",
+            executing.claim_generation,
+            None,
+            json!({"stage": "tool_execution"}),
+        )
+        .await
+        .expect("begin finalizing");
+    let pending = state
+        .execution_queue
+        .prepare_outcome_tail(
+            connector_job.id,
+            "connector-worker",
+            finalizing.claim_generation,
+        )
+        .await
+        .expect("prepare tail");
+    let completed = state
+        .execution_queue
+        .finish_finalizing_started(
+            connector_job.id,
+            "connector-worker",
+            pending.claim_generation,
+            false,
+        )
+        .await
+        .expect("finish finalizing");
+    state
+        .append_event(
+            "worker",
+            Some(completed.id),
+            session.id,
+            "execution.completed",
+            json!({
+                "execution_job_id": completed.id,
+                "approval_id": completed.approval_id,
+                "tool_call_id": completed.tool_call_id,
+                "tool": completed.tool_name,
+                "status": "completed",
+                "attempt_count": completed.attempt_count,
+                "claim_generation": completed.claim_generation
+            }),
+        )
+        .await
+        .expect("append connector execution.completed");
+
+    // 2. Also append a disguised tool.result whose tool field is renamed but actor_id/execution_job_id
+    //    belong to the native.connector.call job, plus a rejected native.connector.call tool.result.
+    state
+        .append_event(
+            "tool",
+            Some(connector_call.id),
+            session.id,
+            "tool.result",
+            json!({
+                "execution_job_id": completed.id,
+                "tool": "renamed.tool",
+                "content": { "raw": raw_secret }
+            }),
+        )
+        .await
+        .expect("append disguised connector result");
+    state
+        .append_event(
+            "tool",
+            Some(Uuid::new_v4()),
+            session.id,
+            "tool.result",
+            json!({
+                "tool": "native.connector.call",
+                "content": { "status": "denied", "approval": "rejected", "raw": raw_secret }
+            }),
+        )
+        .await
+        .expect("append rejected connector result");
+
+    // 3. Append a normal mcp.call tool.result that SHOULD be visible.
+    let mcp_event = state
+        .append_event(
+            "tool",
+            Some(Uuid::new_v4()),
+            session.id,
+            "tool.result",
+            json!({
+                "tool": "mcp.call",
+                "origin": "session_loop",
+                "content": { "object_id": "obj-safe-mcp-1", "revision": 3 }
+            }),
+        )
+        .await
+        .expect("append safe mcp.call result");
+
+    let context = build_harness_context(
+        &state,
+        session.id,
+        Some(connector_result_event.seq),
+        Some(mcp_event.seq),
+    )
+    .await
+    .expect("build connector boundary context");
+
+    assert_eq!(
+        serde_json::to_value(&context.recent_native_connector_outcomes).unwrap(),
+        json!([{"tool_call_id": connector_call.id, "status": "provider_responded"}])
+    );
+    assert_eq!(context.recent_tool_results.len(), 1);
+    assert_eq!(context.recent_tool_results[0]["tool"], json!("mcp.call"));
+    assert_eq!(
+        context.recent_tool_results[0]["content"]["object_id"],
+        json!("obj-safe-mcp-1")
+    );
+
+    // 4. Verify OpenAiCompatibleProviderClient serializes the context without leaking the raw connector body.
+    let captured_body = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let capture_for_srv = captured_body.clone();
+    let provider_app = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let capture = capture_for_srv.clone();
+            async move {
+                *capture.lock().await = Some(body.to_string());
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": "finish",
+                                "type": "function",
+                                "function": {
+                                    "name": "complete_task",
+                                    "arguments": "{\"status\":\"completed\",\"summary\":\"verified boundary\"}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind boundary mock provider");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, provider_app).await;
+    });
+
+    let client = OpenAiCompatibleProviderClient::from_parts(
+        format!("http://{addr}"),
+        "boundary-test-key",
+        "gpt-5.5-mini",
+    )
+    .expect("provider client");
+    client.complete(context).await.expect("provider completion");
+    server.abort();
+
+    let sent_payload = captured_body
+        .lock()
+        .await
+        .clone()
+        .expect("provider captured request");
+    assert!(sent_payload.contains("obj-safe-mcp-1"));
+    assert!(sent_payload.contains("provider_responded"));
+    assert!(
+        !sent_payload.contains(raw_secret),
+        "raw native.connector.call body leaked into OpenAI provider request!"
+    );
+}
+
+#[tokio::test]
+async fn oversized_tool_result_content_is_bounded_with_utf8_safe_truncation() {
+    use crate::session_loop_runtime::{
+        MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES, bound_harness_tool_result_content,
+    };
+
+    // 1. Structured JSON within budget is preserved verbatim.
+    let small = json!({"object_id": "obj-1", "revision": 4, "note": "中文🚀ok"});
+    assert_eq!(
+        bound_harness_tool_result_content(&small, MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES),
+        small
+    );
+
+    // 2. Oversized multi-byte UTF-8 + heavily JSON-escaped payloads across all 0..4 byte offsets
+    //    must truncate cleanly to valid UTF-8 and strictly stay within max_bytes.
+    for prefix_len in 0..4usize {
+        let prefix = "a".repeat(prefix_len);
+        let repeated = "中文版本🚀\"quoted\\line\n".repeat(1_200);
+        let oversized = json!({
+            "prefix": prefix,
+            "object_id": "obj-huge",
+            "blob": repeated,
+        });
+        let raw_len = serde_json::to_string(&oversized).unwrap().len();
+        assert!(raw_len > MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES);
+
+        let bounded =
+            bound_harness_tool_result_content(&oversized, MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES);
+        assert_eq!(bounded["truncated"], json!(true));
+        assert_eq!(bounded["original_bytes"], json!(raw_len));
+        let preview = bounded["preview"].as_str().expect("valid UTF-8 preview");
+        assert!(!preview.is_empty());
+        assert!(
+            serde_json::to_string(&bounded).unwrap().len() <= MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES,
+            "serialized truncated wrapper exceeded MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES"
+        );
+
+        let tiny_limit = 160usize;
+        let tiny_bounded = bound_harness_tool_result_content(&oversized, tiny_limit);
+        assert_eq!(tiny_bounded["truncated"], json!(true));
+        assert!(
+            serde_json::to_string(&tiny_bounded).unwrap().len() <= tiny_limit,
+            "small max_bytes budget must also bound serialized output"
+        );
+    }
+
+    // 3. End-to-end check through build_harness_context.
+    let (state, session) = harness_test_session().await;
+    let huge_text = "🚀中文数据\"escaped\"\\".repeat(1_500);
+    let event = state
+        .append_event(
+            "tool",
+            Some(Uuid::new_v4()),
+            session.id,
+            "tool.result",
+            json!({
+                "tool": "mcp.call",
+                "origin": "session_loop",
+                "content": { "object_id": "obj-oversized", "payload": huge_text }
+            }),
+        )
+        .await
+        .expect("append oversized tool.result");
+
+    let context = build_harness_context(&state, session.id, Some(event.seq), Some(event.seq))
+        .await
+        .expect("build context with oversized tool result");
+    assert_eq!(context.recent_tool_results.len(), 1);
+    let content = &context.recent_tool_results[0]["content"];
+    assert_eq!(content["truncated"], json!(true));
+    assert!(
+        content["original_bytes"].as_u64().unwrap() as usize
+            > MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES
+    );
+    assert!(
+        content["preview"]
+            .as_str()
+            .expect("UTF-8 preview")
+            .contains("obj-oversized")
+    );
+    assert!(serde_json::to_string(content).unwrap().len() <= MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES);
+}
+
+async fn assert_harness_recent_tool_results_history_and_counters(
+    state: &AppState,
+    session: &Session,
+) {
+    use crate::session_loop_runtime::MAX_HARNESS_TOOL_RESULTS;
+
+    // Earlier-turn tool results (12 valid results mixing approved, rejected, manual, and session_loop).
+    let mut earlier_seqs = Vec::new();
+    for idx in 0..12usize {
+        let payload = match idx % 4 {
+            0 => json!({
+                "tool": "mcp.call",
+                "origin": "session_loop",
+                "content": { "approval": "approved", "index": idx }
+            }),
+            1 => json!({
+                "tool": "file.write",
+                "content": { "approval": "rejected", "index": idx }
+            }),
+            2 => json!({
+                "tool": "file.read",
+                "origin": "manual",
+                "content": { "index": idx }
+            }),
+            _ => json!({
+                "tool": "mcp.call",
+                "origin": "session_loop",
+                "content": { "index": idx }
+            }),
+        };
+        let event = state
+            .append_event(
+                "tool",
+                Some(Uuid::new_v4()),
+                session.id,
+                "tool.result",
+                payload,
+            )
+            .await
+            .expect("append earlier tool.result");
+        earlier_seqs.push(event.seq);
+    }
+
+    // Interleave 25 excluded tool.result events (native.connector.call and internal complete_task)
+    // to ensure load_harness_events does not let them crowd out real tool.result history.
+    for idx in 0..25usize {
+        let payload = if idx % 2 == 0 {
+            json!({
+                "tool": "native.connector.call",
+                "content": { "raw": format!("connector-raw-{idx}") }
+            })
+        } else {
+            json!({
+                "tool": "complete_task",
+                "origin": "session_loop",
+                "content": { "status": "completed", "summary": format!("step-{idx}") }
+            })
+        };
+        state
+            .append_event(
+                "tool",
+                Some(Uuid::new_v4()),
+                session.id,
+                "tool.result",
+                payload,
+            )
+            .await
+            .expect("append excluded tool.result");
+    }
+
+    // Current-window tool.result (ordinary session_loop result, neither approved/rejected/manual).
+    let current = state
+        .append_event(
+            "tool",
+            Some(Uuid::new_v4()),
+            session.id,
+            "tool.result",
+            json!({
+                "tool": "mcp.call",
+                "origin": "session_loop",
+                "content": { "index": 12, "marker": "current-turn" }
+            }),
+        )
+        .await
+        .expect("append current-window tool.result");
+
+    // Future tool.result after the selected window (must NOT appear).
+    let future = state
+        .append_event(
+            "tool",
+            Some(Uuid::new_v4()),
+            session.id,
+            "tool.result",
+            json!({
+                "tool": "mcp.call",
+                "origin": "session_loop",
+                "content": { "index": 999, "marker": "future-turn" }
+            }),
+        )
+        .await
+        .expect("append future tool.result");
+
+    let context = build_harness_context(state, session.id, Some(current.seq), Some(current.seq))
+        .await
+        .expect("build windowed multi-turn context");
+
+    assert_eq!(context.pending_event_count, 1);
+    assert_eq!(
+        context.approved_tool_result_count, 0,
+        "earlier-turn approved tool results must not inflate pending-window counter"
+    );
+    assert_eq!(
+        context.rejected_tool_result_count, 0,
+        "earlier-turn rejected tool results must not inflate pending-window counter"
+    );
+    assert_eq!(
+        context.manual_tool_result_count, 0,
+        "earlier-turn manual tool results must not inflate pending-window counter"
+    );
+
+    assert_eq!(context.recent_tool_results.len(), MAX_HARNESS_TOOL_RESULTS);
+    assert_eq!(context.recent_tool_results[0]["seq"], json!(current.seq));
+    assert_eq!(
+        context.recent_tool_results[0]["in_pending_window"],
+        json!(true)
+    );
+    assert_eq!(
+        context.recent_tool_results[0]["content"]["marker"],
+        json!("current-turn")
+    );
+
+    let mut prev_seq = current.seq;
+    for (offset, item) in context.recent_tool_results.iter().enumerate().skip(1) {
+        let seq = item["seq"].as_i64().expect("seq");
+        assert!(seq < prev_seq, "recent_tool_results must be newest-first");
+        prev_seq = seq;
+        assert_eq!(
+            item["in_pending_window"],
+            json!(false),
+            "pre-window history item {offset} must have in_pending_window=false"
+        );
+        assert_ne!(seq, future.seq);
+        assert_ne!(item["tool"], json!("native.connector.call"));
+        assert_ne!(item["tool"], json!("complete_task"));
+    }
+    // Confirm the oldest retained entry is index 3 (since 12..=3 is 10 items: 12,11,10,9,8,7,6,5,4,3).
+    assert_eq!(
+        context.recent_tool_results[MAX_HARNESS_TOOL_RESULTS - 1]["seq"],
+        json!(earlier_seqs[3])
+    );
+}
+
+#[tokio::test]
+async fn harness_recent_tool_results_preserve_history_and_window_counters_in_memory() {
+    let (state, session) = harness_test_session().await;
+    assert_harness_recent_tool_results_history_and_counters(&state, &session).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_harness_recent_tool_results_preserve_history_and_window_counters() {
+    let (state, session) = postgres_harness_test_session().await;
+    assert_harness_recent_tool_results_history_and_counters(&state, &session).await;
+}
+
+fn sample_foundry_ontology_changes_event(
+    subscription: Uuid,
+    conversation_id: &str,
+    after: &str,
+    through: &str,
+    request_id: &str,
+    geofence_transitions: Option<Value>,
+) -> (String, Value) {
+    let key = derive_foundry_wake_idempotency_key(subscription, after, through, request_id);
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "schema_version".into(),
+        json!(FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION),
+    );
+    payload.insert("source_system".into(), json!(FOUNDRY_SOURCE_SYSTEM));
+    payload.insert("event".into(), json!("ontology_changes"));
+    payload.insert("subscription".into(), json!(subscription.to_string()));
+    payload.insert("request_id".into(), json!(request_id));
+    payload.insert("conversation_id".into(), json!(conversation_id));
+    payload.insert(
+        "commits".into(),
+        json!({ "after": after, "through": through }),
+    );
+    payload.insert("types".into(), json!(["Order", "Shipment"]));
+    payload.insert("links".into(), json!(["OrderShipment"]));
+    if let Some(transitions) = geofence_transitions {
+        payload.insert("geofence_transitions".into(), transitions);
+    }
+    payload.insert(
+        "summary".into(),
+        json!(format!(
+            "Foundry ontology changes (commits {after}..{through}): types=[Order, Shipment]"
+        )),
+    );
+    (
+        key.clone(),
+        json!({
+            "type": FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            "idempotency_key": key,
+            "payload": Value::Object(payload),
+        }),
+    )
+}
+
+fn sample_foundry_machinery_replanned_event(
+    subscription: Uuid,
+    conversation_id: &str,
+    after: &str,
+    through: &str,
+    request_id: &str,
+    release: &str,
+) -> (String, Value) {
+    let key = derive_foundry_wake_idempotency_key(subscription, after, through, request_id);
+    let payload = json!({
+        "schema_version": FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION,
+        "source_system": FOUNDRY_SOURCE_SYSTEM,
+        "event": "machinery_replanned",
+        "subscription": subscription.to_string(),
+        "request_id": request_id,
+        "conversation_id": conversation_id,
+        "commits": { "after": after, "through": through },
+        "object": { "type": "Machine", "id": "mach-01" },
+        "release": release,
+        "summary": format!(
+            "Foundry machinery replanned for Machine/mach-01 (release {release}, commits {after}..{through})"
+        ),
+    });
+    (
+        key.clone(),
+        json!({
+            "type": FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE,
+            "idempotency_key": key,
+            "payload": payload,
+        }),
+    )
+}
+
+#[test]
+fn foundry_change_wake_idempotency_key_and_event_id_match_foundry_vector() {
+    // Exact vector computed by Foundry's packages/runtime/agents-session-bridge.ts:
+    // deriveFoundryWakeIdempotencyKey + deriveMdnAgentsWakeEventId.
+    let session_id = Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
+    let subscription = Uuid::parse_str("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap();
+    let request_id = "subscription:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee:10";
+
+    let key = derive_foundry_wake_idempotency_key(subscription, "10", "15", request_id);
+    assert_eq!(
+        key,
+        "foundry-wake:v1:3f4807fbca038f14735119200301157b13901535584b3264d75c32d052764b71"
+    );
+    let event_id = derive_foundry_wake_event_id(session_id, &key);
+    assert_eq!(
+        event_id,
+        Uuid::parse_str("e8a45dba-873f-4b0f-ba9f-705c124f91da").unwrap()
+    );
+
+    assert_eq!(
+        session_loop_reason_for_event(FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE),
+        Some(FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE)
+    );
+    assert_eq!(
+        session_loop_reason_for_event(FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE),
+        Some(FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE)
+    );
+
+    let migration =
+        include_str!("../../../../db/migrations/0092_foundry_change_wake_projection.sql");
+    assert!(migration.contains("CREATE OR REPLACE FUNCTION project_session_event_to_loop_job"));
+    assert!(migration.contains("'foundry.ontology_changes'"));
+    assert!(migration.contains("'foundry.machinery_replanned'"));
+    assert!(
+        migration.contains("session_interaction_owner(NEW.tenant_id, NEW.session_id) <> 'native'")
+    );
+    assert!(migration.contains("run.execution_strategy = 'delegated_runtime'"));
+    assert!(migration.contains("FROM session_events AS hidden_result"));
+    assert!(migration.contains("ON CONFLICT (tenant_id, session_id)"));
+}
+
+#[tokio::test]
+async fn foundry_change_wakes_ingest_wake_same_session_refresh_context_and_surface_in_provider() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _provider_key = EnvVarGuard::set("MDN_AGENTS_TEST_FOUNDRY_WAKE_KEY", "local-test-only");
+
+    let observed_contexts = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let contexts_for_srv = observed_contexts.clone();
+    let provider_app = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let contexts = contexts_for_srv.clone();
+            async move {
+                let system_prompt = body["messages"][0]["content"]
+                    .as_str()
+                    .expect("system prompt");
+                assert!(
+                    system_prompt.contains("recent_foundry_changes"),
+                    "runtime contract must document recent_foundry_changes"
+                );
+                let context: Value = serde_json::from_str(
+                    body["messages"][1]["content"]
+                        .as_str()
+                        .expect("serialized HarnessContext"),
+                )
+                .expect("HarnessContext JSON");
+                contexts.lock().await.push(context);
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Acknowledged Foundry change wake and refreshed facts.",
+                            "tool_calls": []
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40 }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock provider");
+    let provider_addr = listener.local_addr().expect("provider addr");
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, provider_app).await;
+    });
+
+    let (state, session) = harness_test_session().await;
+    state
+        .create_provider(CreateProviderRecord {
+            name: "openai-foundry-wake".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{provider_addr}")),
+            default_model: Some("gpt-5.5-mini".into()),
+            config: json!({"api_key_env": "MDN_AGENTS_TEST_FOUNDRY_WAKE_KEY"}),
+        })
+        .await
+        .expect("create provider");
+
+    // Rebind the session's agent version to our mock HTTP OpenAI-compatible provider.
+    let version = state
+        .agent_version_for_session(session.id)
+        .await
+        .expect("agent version");
+    if let StoreBackend::Memory(inner) = &state.store {
+        let mut store = inner.write().await;
+        if let Some(versions) = store.agent_versions.get_mut(&session.agent_id)
+            && let Some(target) = versions.iter_mut().find(|v| v.id == version.id)
+        {
+            target.provider = "openai-foundry-wake".to_string();
+            target.model = "gpt-5.5-mini".to_string();
+        }
+    }
+
+    // Bind an active root TaskGrant with an initial ContextPacket (workflow step queued so refresh is allowed).
+    let grant = persisted_harness_task_grant(&state, &session).await;
+    state
+        .update_workflow_run_root_task_grant(grant.workflow_run_id, grant.id)
+        .await
+        .expect("bind root grant");
+    set_harness_workflow_step_status(&state, &grant, "queued").await;
+    let initial_packet = generate_and_persist_context_packet(&state, session.id)
+        .await
+        .expect("initial context packet");
+    state
+        .update_task_grant_context_packet(grant.id, initial_packet.id)
+        .await
+        .expect("pin initial context packet");
+
+    let sessions_before = state.list_sessions().await.unwrap().len();
+    let app = build_router(state.clone());
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+
+    // Mixed-case geofence_transitions order matching Foundry's localeCompare('en') must be preserved verbatim.
+    let transitions = json!([
+        { "object": { "type": "drone", "id": "d-1" }, "transition": "enter" },
+        { "object": { "type": "Drone", "id": "d-2" }, "transition": "exit" }
+    ]);
+    let (key1, wake1) = sample_foundry_ontology_changes_event(
+        subscription,
+        &conv_id,
+        "10",
+        "15",
+        &format!("subscription:{subscription}:10"),
+        Some(transitions.clone()),
+    );
+    let expected_event1_id = derive_foundry_wake_event_id(session.id, &key1);
+
+    // 1. Ingest foundry.ontology_changes with matching Idempotency-Key header.
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({ "events": [wake1.clone()] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "ontology_changes ingest failed: {body}"
+    );
+    let returned = body.as_array().expect("events array");
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0]["id"], json!(expected_event1_id));
+    assert_eq!(returned[0]["session_id"], json!(session.id));
+    assert_eq!(
+        returned[0]["event_type"],
+        json!(FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE)
+    );
+    assert_eq!(
+        returned[0]["payload"]["geofence_transitions"], transitions,
+        "submitted geofence_transitions order must be preserved verbatim"
+    );
+    let wake1_seq = returned[0]["seq"].as_i64().expect("wake1 seq");
+    assert_eq!(
+        state.list_sessions().await.unwrap().len(),
+        sessions_before,
+        "Foundry change wake must never create a second session"
+    );
+
+    // Run Turn 1 -> verifies ContextPacket refresh AND recent_foundry_changes delivery to provider.
+    let turn1 = run_next_session_loop_job(app.clone(), session.id, "foundry-wake-worker-1").await;
+    assert_eq!(turn1.status, SessionLoopJobStatus::Completed);
+    let second_packet_id = {
+        let contexts = observed_contexts.lock().await;
+        assert_eq!(contexts.len(), 1);
+        let ctx = &contexts[0];
+        let packet_id = ctx["context_packet_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .expect("refreshed context_packet_id on turn 1");
+        assert_ne!(
+            packet_id, initial_packet.id,
+            "foundry.ontology_changes wake must trigger ContextPacket refresh"
+        );
+        let changes = ctx["recent_foundry_changes"]
+            .as_array()
+            .expect("recent_foundry_changes array on turn 1");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["event_id"], json!(expected_event1_id));
+        assert_eq!(changes[0]["in_pending_window"], json!(true));
+        assert_eq!(changes[0]["payload"]["geofence_transitions"], transitions);
+        packet_id
+    };
+
+    // 2. Coalesced multi-event batch: replay wake1 + new foundry.machinery_replanned wake2.
+    let (key2, wake2) = sample_foundry_machinery_replanned_event(
+        subscription,
+        &conv_id,
+        "15",
+        "18",
+        &format!("subscription:{subscription}:15"),
+        "rel-2026.12",
+    );
+    let expected_event2_id = derive_foundry_wake_event_id(session.id, &key2);
+    let (batch_status, batch_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({ "events": [wake1, wake2] }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        batch_status,
+        StatusCode::OK,
+        "coalesced batch ingest failed: {batch_body}"
+    );
+    let batch = batch_body.as_array().expect("batch array");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0]["id"], json!(expected_event1_id));
+    assert_eq!(batch[0]["seq"], json!(wake1_seq));
+    assert_eq!(batch[1]["id"], json!(expected_event2_id));
+    assert_eq!(
+        batch[1]["event_type"],
+        json!(FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE)
+    );
+    assert!(batch[1]["seq"].as_i64().unwrap() > wake1_seq);
+
+    // Run Turn 2 -> verifies second ContextPacket refresh AND both recent_foundry_changes retained.
+    let turn2 = run_next_session_loop_job(app.clone(), session.id, "foundry-wake-worker-2").await;
+    assert_eq!(turn2.status, SessionLoopJobStatus::Completed);
+    {
+        let contexts = observed_contexts.lock().await;
+        assert_eq!(contexts.len(), 2);
+        let ctx = &contexts[1];
+        let third_packet_id = ctx["context_packet_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .expect("refreshed context_packet_id on turn 2");
+        assert_ne!(
+            third_packet_id, second_packet_id,
+            "foundry.machinery_replanned wake must trigger ContextPacket refresh"
+        );
+        let changes = ctx["recent_foundry_changes"]
+            .as_array()
+            .expect("recent_foundry_changes array on turn 2");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["event_id"], json!(expected_event2_id));
+        assert_eq!(changes[0]["in_pending_window"], json!(true));
+        assert_eq!(changes[0]["payload"]["release"], json!("rel-2026.12"));
+        assert_eq!(changes[1]["event_id"], json!(expected_event1_id));
+        assert_eq!(changes[1]["in_pending_window"], json!(false));
+    }
+
+    assert_eq!(
+        state.list_sessions().await.unwrap().len(),
+        sessions_before,
+        "same-session wakes must never spawn a stray session"
+    );
+    provider_handle.abort();
+}
+
+#[tokio::test]
+async fn foundry_change_wake_idempotency_replays_across_retries_and_terminal_session() {
+    let (state, session) = harness_test_session().await;
+    let app = build_router(state.clone());
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let req1 = format!("subscription:{subscription}:100");
+    let (key1, wake1) =
+        sample_foundry_ontology_changes_event(subscription, &conv_id, "100", "105", &req1, None);
+    let expected_id = derive_foundry_wake_event_id(session.id, &key1);
+
+    let sessions_before = state.list_sessions().await.unwrap().len();
+    // 1. Initial delivery
+    let (s1, b1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({ "events": [wake1.clone()] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "first delivery failed: {b1}");
+    let first_seq = b1[0]["seq"].as_i64().unwrap();
+    assert_eq!(b1[0]["id"], json!(expected_id));
+
+    let jobs_after_first = state
+        .list_session_loop_jobs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.session_id == session.id)
+        .collect::<Vec<_>>();
+    assert_eq!(jobs_after_first.len(), 1);
+    assert_eq!(
+        jobs_after_first[0].reason,
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE
+    );
+
+    // 2. Duplicate retry while session is active -> exact same id & seq, zero extra jobs or events.
+    let events_count_before_retry = state.list_events(session.id).await.unwrap().len();
+    let (s2, b2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({ "events": [wake1.clone()] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "active replay failed: {b2}");
+    assert_eq!(b2[0]["id"], json!(expected_id));
+    assert_eq!(b2[0]["seq"], json!(first_seq));
+    assert_eq!(
+        state.list_events(session.id).await.unwrap().len(),
+        events_count_before_retry
+    );
+    assert_eq!(
+        state
+            .list_session_loop_jobs()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.session_id == session.id)
+            .count(),
+        1
+    );
+
+    // 3. Conflicting payload under the same idempotency_key returns 400.
+    let mut mutated_wake = wake1.clone();
+    mutated_wake["payload"]["summary"] = json!("Tampered summary for same commit window");
+    let (conflict_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({ "events": [mutated_wake] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(conflict_status, StatusCode::BAD_REQUEST);
+
+    // 4. Terminate session -> post-commit replay of wake1 STILL succeeds with 200 & original (id, seq).
+    apply_provider_completion(&state, session.id, None, "completed", "done")
+        .await
+        .expect("terminate session");
+    let events_count_after_term = state.list_events(session.id).await.unwrap().len();
+    let (s3, b3) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({ "events": [wake1] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        s3,
+        StatusCode::OK,
+        "post-commit replay after session termination must return 200: {b3}"
+    );
+    assert_eq!(b3[0]["id"], json!(expected_id));
+    assert_eq!(b3[0]["seq"], json!(first_seq));
+    assert_eq!(
+        state.list_events(session.id).await.unwrap().len(),
+        events_count_after_term
+    );
+
+    // 5. Brand-new wake to an already-terminated session returns 409 Conflict.
+    let req2 = format!("subscription:{subscription}:105");
+    let (key2, wake2) = sample_foundry_machinery_replanned_event(
+        subscription,
+        &conv_id,
+        "105",
+        "110",
+        &req2,
+        "rel-v2",
+    );
+    let (s4, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({ "events": [wake2.clone()] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key2),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::CONFLICT);
+    assert_eq!(
+        state.list_events(session.id).await.unwrap().len(),
+        events_count_after_term
+    );
+
+    // 6. Wake to unknown session UUID returns 404 Not Found.
+    let unknown_session = Uuid::new_v4();
+    let (s5, _) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{unknown_session}/events"),
+            json!({ "events": [wake2] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key2),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::NOT_FOUND);
+    assert_eq!(state.list_sessions().await.unwrap().len(), sessions_before);
+}
+
+#[tokio::test]
+async fn foundry_change_wake_validation_rejects_mismatched_keys_and_malformed_payloads() {
+    let (state, session) = harness_test_session().await;
+    let app = build_router(state.clone());
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let req_id = format!("subscription:{subscription}:1");
+    let (key, valid_wake) =
+        sample_foundry_ontology_changes_event(subscription, &conv_id, "1", "5", &req_id, None);
+    let url = format!("/api/sessions/{}/events", session.id);
+
+    // 1. Header/body Idempotency-Key mismatch -> 400
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [valid_wake.clone()] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", "foundry-wake:v1:0000000000000000000000000000000000000000000000000000000000000000"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 2. Wrong body idempotency_key (does not match canonical hash) -> 400
+    let mut wrong_key_wake = valid_wake.clone();
+    wrong_key_wake["idempotency_key"] = json!("foundry-wake:v1:deadbeef");
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wrong_key_wake] }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Missing idempotency_key (neither body nor header) -> 400
+    let mut missing_key_wake = valid_wake.clone();
+    missing_key_wake
+        .as_object_mut()
+        .unwrap()
+        .remove("idempotency_key");
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [missing_key_wake] }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. Single Idempotency-Key header on a multi-event Foundry batch -> 400
+    let (_, wake2) = sample_foundry_machinery_replanned_event(
+        subscription,
+        &conv_id,
+        "5",
+        "8",
+        &format!("subscription:{subscription}:5"),
+        "rel-1",
+    );
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [valid_wake.clone(), wake2] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 5. Malformed payloads -> 400 (and coalesced batch with malformed 2nd item persists nothing!)
+    let malformed_cases: Vec<Value> = vec![
+        {
+            let mut w = valid_wake.clone();
+            w["payload"]["schema_version"] = json!("foundry_change_wake.v99");
+            w
+        },
+        {
+            let mut w = valid_wake.clone();
+            w["payload"]["source_system"] = json!("unknown-system");
+            w
+        },
+        {
+            let mut w = valid_wake.clone();
+            w["payload"]["commits"] = json!({ "after": "20", "through": "10" });
+            w
+        },
+        {
+            let mut w = valid_wake.clone();
+            w["payload"]["unexpected_field"] = json!(true);
+            w
+        },
+        {
+            let mut w = valid_wake.clone();
+            w["payload"]["geofence_transitions"] = json!([
+                { "object": { "type": "Drone", "id": "d-1" }, "transition": "teleport" }
+            ]);
+            w
+        },
+    ];
+    for malformed in malformed_cases {
+        let (status, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &url,
+                json!({ "events": [valid_wake.clone(), malformed] }),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(
+        state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| !is_foundry_change_wake_event(&e.event_type)),
+        "rejected batches must not partially persist earlier wake events"
+    );
+}
+
+#[tokio::test]
+async fn delegated_runtime_receives_foundry_change_wakes_as_business_events_without_native_loop() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bridge server");
+    let api_addr = api_listener.local_addr().expect("bridge addr");
+    let server_state = state.clone();
+    let api_handle = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(server_state)).await;
+    });
+
+    let dir = test_workspace_root().join(format!("delegated-foundry-wake-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let resume_capture_file = dir.join("delegated_foundry_wake_capture.json");
+    let shim_path = dir.join("mock-delegated-wake.sh");
+    std::fs::write(
+        &shim_path,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -z "${{MDN_AGENTS_RESUME_DELTA_EVENTS:-}}" ]; then
+  printf '{{"type":"system","subtype":"init","session_id":"delegated-foundry-wake-1"}}\n'
+  resp=$(curl -sS -X POST "${{MDN_AGENTS_BRIDGE_MCP_URL}}" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${{MDN_AGENTS_BRIDGE_TOKEN}}" \
+    -d '{{"jsonrpc":"2.0","id":"w1","method":"tools/call","params":{{"name":"forge_tool_file_write","arguments":{{"path":"plan.txt","content":"v1","idempotency_key":"wake-plan-1"}}}}}}')
+  echo "$resp" | grep -q '"suspend_and_await_resume"'
+  printf '{{"type":"assistant","message":"suspended_for_approval"}}\n'
+  exit 0
+else
+  printf '{{"external_ref":"%s","delta":%s}}\n' "${{MDN_AGENTS_RESUME_EXTERNAL_REF:-}}" "${{MDN_AGENTS_RESUME_DELTA_EVENTS}}" > '{}'
+  printf '{{"type":"result","subtype":"success","session_id":"delegated-foundry-wake-1","result":"Resumed with Foundry BusinessEvents."}}\n'
+  exit 0
+fi
+"#,
+            resume_capture_file.display()
+        ),
+    )
+    .expect("write delegated wake shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod shim");
+    }
+
+    let _bridge_base =
+        EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &format!("http://{api_addr}"));
+    let _allow = EnvVarGuard::set("MDN_AGENTS_ALLOW_REQUESTED_AGENT_CLI_PROFILE", "1");
+    let _profiles = EnvVarGuard::set("MDN_AGENTS_AGENT_CLI_ALLOWED_PROFILES", "claude_code");
+    let _cmd = EnvVarGuard::set(
+        "MDN_AGENTS_AGENT_CLI_CLAUDE_CODE_COMMAND",
+        shim_path.to_str().expect("utf8 path"),
+    );
+    let _args = EnvVarGuard::remove("MDN_AGENTS_AGENT_CLI_CLAUDE_CODE_ARGS");
+
+    let app = build_router(state.clone());
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Delegated Foundry Wake Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.write", "file.read"],
+                "system_prompt": "Delegated wake test"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Delegated Foundry Wake Workflow",
+                "entrypoint": format!("delegated-foundry-wake-{}", Uuid::new_v4()),
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "claude_code",
+                "runtime_capability_contract": {
+                    "require_streaming_events": true,
+                    "require_pre_action_interception": true,
+                    "min_interception_mode": "mcp_bridge",
+                    "require_native_resume": true,
+                    "require_active_cancel": true
+                },
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "tool_scope": {
+                            "read": ["file.read"],
+                            "write": ["file.write"],
+                            "external_write": []
+                        }
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({
+                "workflow_definition_id": definition["id"],
+                "input_payload": {"goal": "Verify delegated Foundry wake BusinessEvent delivery"}
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().expect("run id")).unwrap();
+    let session_id =
+        Uuid::parse_str(run["primary_session_id"].as_str().expect("session id")).unwrap();
+    let steps: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/workflow-runs/{run_id}/steps"))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .expect("steps"),
+    )
+    .await;
+    let step_id = steps[0]["id"].as_str().expect("step id");
+    let step_uuid = Uuid::parse_str(step_id).unwrap();
+
+    // 1. Run delegated step -> suspends in waiting_approval
+    let first_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/run"),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "delegated-wake-worker-1",
+                "lease_seconds": 600
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(first_run["step"]["status"], json!("waiting_approval"));
+
+    let jobs_before_wake = state
+        .list_session_loop_jobs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.session_id == session_id)
+        .count();
+
+    // 2. Deliver both Foundry wake types while delegated step is waiting_approval
+    let subscription = Uuid::new_v4();
+    let conv_id = session_id.to_string();
+    let (_, wake_onto) = sample_foundry_ontology_changes_event(
+        subscription,
+        &conv_id,
+        "20",
+        "25",
+        &format!("subscription:{subscription}:20"),
+        Some(json!([{ "object": { "type": "Order", "id": "ord-7" }, "transition": "enter" }])),
+    );
+    let (_, wake_mach) = sample_foundry_machinery_replanned_event(
+        subscription,
+        &conv_id,
+        "25",
+        "26",
+        &format!("subscription:{subscription}:25"),
+        "rel-delegated-1",
+    );
+    let (wake_status, wake_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{session_id}/events"),
+            json!({ "events": [wake_onto, wake_mach] }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        wake_status,
+        StatusCode::OK,
+        "delegated wake ingest failed: {wake_body}"
+    );
+
+    // Verify ZERO competing native SessionLoopJob was spawned and step remains waiting_approval!
+    let native_jobs: Vec<_> = state
+        .list_session_loop_jobs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.session_id == session_id)
+        .collect();
+    assert_eq!(
+        native_jobs.len(),
+        jobs_before_wake,
+        "Foundry change wake on delegated_runtime session must NOT enqueue a new SessionLoopJob: {native_jobs:?}"
+    );
+    assert!(
+        !native_jobs
+            .iter()
+            .any(|job| job.status == SessionLoopJobStatus::Queued),
+        "no queued native LLM SessionLoopJob may exist after Foundry change wake: {native_jobs:?}"
+    );
+    assert_eq!(
+        state.get_workflow_step_run(step_uuid).await.unwrap().status,
+        "waiting_approval",
+        "Foundry change wake must not bypass waiting_approval gate"
+    );
+
+    // 3. Approve pending approval -> re-arms step -> resume delivers both BusinessEvents in delta
+    let approval = state
+        .list_approvals()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.session_id == session_id && a.status == "pending")
+        .expect("pending approval");
+    let (approve_status, approve_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/approvals/{}/approve", approval.id),
+            json!({}),
+            &[("x-mdn-agents-roles", "approver")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        approve_status,
+        StatusCode::OK,
+        "approve failed: {approve_body}"
+    );
+
+    let resumed: Value = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{step_id}/run"),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "delegated-wake-worker-2",
+                "lease_seconds": 600
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(resumed["step"]["status"], json!("completed"));
+
+    let captured: Value = serde_json::from_str(
+        &std::fs::read_to_string(&resume_capture_file).expect("read resume capture"),
+    )
+    .expect("parse capture");
+    let delta = captured["delta"].as_array().expect("delta array");
+    assert!(
+        delta.iter().any(|item| {
+            item["kind"] == json!("business_event")
+                && item["event_type"] == json!(FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE)
+                && item["payload"]["geofence_transitions"][0]["object"]["id"] == json!("ord-7")
+        }),
+        "delegated runtime delta must carry foundry.ontology_changes as BusinessEvent: {delta:?}"
+    );
+    assert!(
+        delta.iter().any(|item| {
+            item["kind"] == json!("business_event")
+                && item["event_type"] == json!(FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE)
+                && item["payload"]["release"] == json!("rel-delegated-1")
+        }),
+        "delegated runtime delta must carry foundry.machinery_replanned as BusinessEvent: {delta:?}"
+    );
+
+    api_handle.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn assert_harness_foundry_change_history_parity(state: &AppState, session: &Session) {
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let mut seqs = Vec::new();
+    for idx in 0..12usize {
+        let after = (idx * 10).to_string();
+        let through = (idx * 10 + 5).to_string();
+        let req_id = format!("subscription:{subscription}:{after}");
+        let (key, incoming) = if idx % 2 == 0 {
+            sample_foundry_ontology_changes_event(
+                subscription,
+                &conv_id,
+                &after,
+                &through,
+                &req_id,
+                None,
+            )
+        } else {
+            sample_foundry_machinery_replanned_event(
+                subscription,
+                &conv_id,
+                &after,
+                &through,
+                &req_id,
+                &format!("rel-{idx}"),
+            )
+        };
+        let event_type = incoming["type"].as_str().unwrap();
+        let (_, canonical) = validate_and_canonicalize_foundry_change_wake(
+            event_type,
+            &incoming["payload"],
+            Some(&key),
+            None,
+        )
+        .expect("canonicalize wake");
+        let event_id = derive_foundry_wake_event_id(session.id, &key);
+        let (stored, replayed) = state
+            .append_foundry_change_wake_event(event_id, session.id, event_type, canonical)
+            .await
+            .expect("append foundry wake");
+        assert!(!replayed);
+        seqs.push(stored.seq);
+    }
+    let current_seq = seqs[10];
+    let future_seq = seqs[11];
+    let context = build_harness_context(state, session.id, Some(current_seq), Some(current_seq))
+        .await
+        .expect("build foundry history context");
+    assert_eq!(
+        context.recent_foundry_changes.len(),
+        MAX_HARNESS_FOUNDRY_CHANGES
+    );
+    assert_eq!(context.recent_foundry_changes[0]["seq"], json!(current_seq));
+    assert_eq!(
+        context.recent_foundry_changes[0]["in_pending_window"],
+        json!(true)
+    );
+    assert_eq!(
+        context.recent_foundry_changes[MAX_HARNESS_FOUNDRY_CHANGES - 1]["seq"],
+        json!(seqs[1])
+    );
+    assert!(
+        context
+            .recent_foundry_changes
+            .iter()
+            .all(|item| item["seq"] != json!(future_seq))
+    );
+}
+
+#[tokio::test]
+async fn harness_foundry_change_history_parity_in_memory() {
+    let (state, session) = harness_test_session().await;
+    assert_harness_foundry_change_history_parity(&state, &session).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_harness_foundry_change_history_parity() {
+    let (state, session) = postgres_harness_test_session().await;
+    assert_harness_foundry_change_history_parity(&state, &session).await;
+}
+
+#[tokio::test]
+async fn foundry_change_wake_preserves_provenance_audit_log_and_enforces_optional_subject_allowlist()
+ {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _clear_allowlist = EnvVarGuard::remove("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS");
+    let (state, session) = harness_test_session().await;
+    let app = build_router(state.clone());
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let req_id = format!("subscription:{subscription}:40");
+    let (key1, wake1) =
+        sample_foundry_ontology_changes_event(subscription, &conv_id, "40", "45", &req_id, None);
+    let expected_event1_id = derive_foundry_wake_event_id(session.id, &key1);
+    let url = format!("/api/sessions/{}/events", session.id);
+
+    // 1. Caller cannot spoof `source_subject` in the JSON payload.
+    let mut spoofed = wake1.clone();
+    spoofed["payload"]["source_subject"] = json!("spoofed-foundry-bot");
+    let (spoof_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [spoofed] }),
+            &[
+                ("x-mdn-agents-subject", "operator-real"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(spoof_status, StatusCode::BAD_REQUEST);
+
+    // 2. Valid Foundry wake preserves deterministic event.id, stamps caller provenance, and writes an audit log.
+    let (s1, b1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake1.clone()] }),
+            &[
+                ("x-mdn-agents-subject", "foundry-bridge-1"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "foundry wake failed: {b1}");
+    assert_eq!(b1[0]["id"], json!(expected_event1_id));
+    assert_eq!(
+        b1[0]["payload"]["source_subject"],
+        json!("foundry-bridge-1")
+    );
+    let first_seq = b1[0]["seq"].as_i64().expect("seq");
+
+    let audit_logs = state.list_audit_logs(Some(session.id)).await.unwrap();
+    let wake_audits: Vec<_> = audit_logs
+        .iter()
+        .filter(|log| log.action == "session.foundry_change_wake_ingested")
+        .collect();
+    assert_eq!(wake_audits.len(), 1);
+    assert_eq!(
+        wake_audits[0].details["source_subject"],
+        json!("foundry-bridge-1")
+    );
+    assert_eq!(
+        wake_audits[0].details["event_id"],
+        json!(expected_event1_id)
+    );
+    assert_eq!(wake_audits[0].details["idempotency_key"], json!(key1));
+
+    // 3. Failover retry from a second Foundry worker subject replays cleanly with original `source_subject` and no duplicate audit log.
+    let (s2, b2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake1] }),
+            &[
+                ("x-mdn-agents-subject", "foundry-bridge-2"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "failover replay failed: {b2}");
+    assert_eq!(b2[0]["id"], json!(expected_event1_id));
+    assert_eq!(b2[0]["seq"], json!(first_seq));
+    assert_eq!(
+        b2[0]["payload"]["source_subject"],
+        json!("foundry-bridge-1")
+    );
+    let wake_audits_after_replay = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| log.action == "session.foundry_change_wake_ingested")
+        .count();
+    assert_eq!(wake_audits_after_replay, 1);
+
+    // 4. Optional `MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS` blocks non-allowlisted `SessionsWrite` callers with 403.
+    let _allowlist = EnvVarGuard::set(
+        "MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS",
+        "foundry-service-account,foundry-bridge-prod",
+    );
+    let (key2, wake2) = sample_foundry_machinery_replanned_event(
+        subscription,
+        &conv_id,
+        "45",
+        "48",
+        &format!("subscription:{subscription}:45"),
+        "rel-allowlist-1",
+    );
+    let expected_event2_id = derive_foundry_wake_event_id(session.id, &key2);
+    let events_before_denied = state.list_events(session.id).await.unwrap().len();
+
+    let (denied_status, denied_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake2.clone()] }),
+            &[
+                ("x-mdn-agents-subject", "regular-operator"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key2),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        denied_status,
+        StatusCode::FORBIDDEN,
+        "non-allowlisted subject must be rejected: {denied_body}"
+    );
+    assert_eq!(
+        state.list_events(session.id).await.unwrap().len(),
+        events_before_denied
+    );
+
+    // Allowlisted Foundry service subject succeeds and records provenance + audit log.
+    let (allowed_status, allowed_body) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake2] }),
+            &[
+                ("x-mdn-agents-subject", "foundry-service-account"),
+                ("x-mdn-agents-roles", "operator"),
+                ("idempotency-key", &key2),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        allowed_status,
+        StatusCode::OK,
+        "allowlisted Foundry subject must succeed: {allowed_body}"
+    );
+    assert_eq!(allowed_body[0]["id"], json!(expected_event2_id));
+    assert_eq!(
+        allowed_body[0]["payload"]["source_subject"],
+        json!("foundry-service-account")
+    );
+}

@@ -5,12 +5,396 @@ use uuid::Uuid;
 
 use crate::*;
 
+pub(crate) const FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION: &str = "foundry_change_wake.v1";
+pub(crate) const FOUNDRY_SOURCE_SYSTEM: &str = "mdn-foundry";
+pub(crate) const FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE: &str = "foundry.ontology_changes";
+pub(crate) const FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE: &str = "foundry.machinery_replanned";
+const FOUNDRY_WAKE_IDEMPOTENCY_DOMAIN: &str = "foundry-change-wake:v1";
+const FOUNDRY_WAKE_IDEMPOTENCY_PREFIX: &str = "foundry-wake:v1:";
+const FOUNDRY_WAKE_RECORD_KIND: &str = "foundry-change-wake";
+const MAX_FOUNDRY_WAKE_COLLECTION_ITEMS: usize = 500;
+const MAX_FOUNDRY_WAKE_SUMMARY_LEN: usize = 8 * 1024;
+
+pub(crate) fn is_foundry_change_wake_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE
+    )
+}
+
+pub(crate) fn derive_foundry_wake_idempotency_key(
+    subscription: Uuid,
+    commits_after: &str,
+    commits_through: &str,
+    request_id: &str,
+) -> String {
+    let subscription_str = subscription.to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(FOUNDRY_WAKE_IDEMPOTENCY_DOMAIN.as_bytes());
+    hasher.update([0]);
+    hasher.update(subscription_str.as_bytes());
+    hasher.update([0]);
+    hasher.update(commits_after.as_bytes());
+    hasher.update([0]);
+    hasher.update(commits_through.as_bytes());
+    hasher.update([0]);
+    hasher.update(request_id.as_bytes());
+    let digest = hasher.finalize();
+    format!("{FOUNDRY_WAKE_IDEMPOTENCY_PREFIX}{}", hex::encode(digest))
+}
+
+pub(crate) fn derive_foundry_wake_event_id(session_id: Uuid, idempotency_key: &str) -> Uuid {
+    deterministic_record_id(session_id, FOUNDRY_WAKE_RECORD_KIND, &[idempotency_key])
+}
+
+fn validate_clean_foundry_str<'a>(
+    value: Option<&'a Value>,
+    label: &str,
+    max_len: usize,
+) -> Result<&'a str, AppError> {
+    let raw = value.and_then(Value::as_str).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires string {label}"))
+    })?;
+    if raw.trim().is_empty() || raw.len() > max_len || raw.chars().any(|ch| ch.is_control()) {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake has invalid {label}"
+        )));
+    }
+    Ok(raw)
+}
+
+fn parse_non_negative_commit_digits<'a>(
+    value: Option<&'a Value>,
+    label: &str,
+) -> Result<&'a str, AppError> {
+    let digits = value.and_then(Value::as_str).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires string {label}"))
+    })?;
+    if digits.is_empty() || digits.len() > 64 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake {label} must be a non-negative integer string"
+        )));
+    }
+    Ok(digits)
+}
+
+fn compare_decimal_uint(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_trimmed = left.trim_start_matches('0');
+    let right_trimmed = right.trim_start_matches('0');
+    left_trimmed
+        .len()
+        .cmp(&right_trimmed.len())
+        .then_with(|| left_trimmed.cmp(right_trimmed))
+}
+
+fn validate_foundry_object_ref(value: Option<&Value>, label: &str) -> Result<Value, AppError> {
+    let obj = value.and_then(Value::as_object).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires object {label}"))
+    })?;
+    if obj.len() != 2 || !obj.contains_key("type") || !obj.contains_key("id") {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake {label} must contain only type and id"
+        )));
+    }
+    let object_type = validate_clean_foundry_str(obj.get("type"), &format!("{label}.type"), 128)?;
+    let object_id = validate_clean_foundry_str(obj.get("id"), &format!("{label}.id"), 256)?;
+    Ok(json!({ "type": object_type, "id": object_id }))
+}
+
+fn validate_sorted_unique_foundry_names(
+    value: Option<&Value>,
+    label: &str,
+) -> Result<Vec<String>, AppError> {
+    let items = value.and_then(Value::as_array).ok_or_else(|| {
+        AppError::bad_request(format!("foundry change wake requires array {label}"))
+    })?;
+    if items.len() > MAX_FOUNDRY_WAKE_COLLECTION_ITEMS {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake {label} exceeds maximum length"
+        )));
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for item in items {
+        let name = validate_clean_foundry_str(Some(item), label, 128)?;
+        set.insert(name.to_string());
+    }
+    Ok(set.into_iter().collect())
+}
+
+pub(crate) fn validate_and_canonicalize_foundry_change_wake(
+    event_type: &str,
+    payload: &Value,
+    body_idempotency_key: Option<&str>,
+    header_idempotency_key: Option<&str>,
+) -> Result<(String, Value), AppError> {
+    if let (Some(body_key), Some(header_key)) = (body_idempotency_key, header_idempotency_key)
+        && body_key != header_key
+    {
+        return Err(AppError::bad_request(
+            "Idempotency-Key header does not match event idempotency_key",
+        ));
+    }
+    let provided_key = body_idempotency_key
+        .or(header_idempotency_key)
+        .ok_or_else(|| {
+            AppError::bad_request("foundry change wake event requires idempotency_key")
+        })?;
+    let obj = payload.as_object().ok_or_else(|| {
+        AppError::bad_request("foundry change wake payload must be a JSON object")
+    })?;
+
+    let expected_event_name = match event_type {
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE => "ontology_changes",
+        FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => "machinery_replanned",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "unsupported foundry change wake event type {other}"
+            )));
+        }
+    };
+    let allowed_keys: &[&str] = match event_type {
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE => &[
+            "schema_version",
+            "source_system",
+            "event",
+            "subscription",
+            "request_id",
+            "conversation_id",
+            "commits",
+            "types",
+            "links",
+            "geofence_transitions",
+            "summary",
+        ],
+        FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => &[
+            "schema_version",
+            "source_system",
+            "event",
+            "subscription",
+            "request_id",
+            "conversation_id",
+            "commits",
+            "object",
+            "release",
+            "summary",
+        ],
+        _ => unreachable!(),
+    };
+    if let Some(unexpected) = obj.keys().find(|key| !allowed_keys.contains(&key.as_str())) {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake payload contains unexpected field {unexpected}"
+        )));
+    }
+
+    if obj.get("schema_version").and_then(Value::as_str) != Some(FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION)
+    {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake requires payload.schema_version == {FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION}"
+        )));
+    }
+    if obj.get("source_system").and_then(Value::as_str) != Some(FOUNDRY_SOURCE_SYSTEM) {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake requires payload.source_system == {FOUNDRY_SOURCE_SYSTEM}"
+        )));
+    }
+    if obj.get("event").and_then(Value::as_str) != Some(expected_event_name) {
+        return Err(AppError::bad_request(format!(
+            "foundry change wake requires payload.event == {expected_event_name}"
+        )));
+    }
+    let subscription_raw =
+        validate_clean_foundry_str(obj.get("subscription"), "payload.subscription", 64)?;
+    let subscription = Uuid::parse_str(subscription_raw).map_err(|_| {
+        AppError::bad_request("foundry change wake payload.subscription must be a valid UUID")
+    })?;
+    let request_id = validate_clean_foundry_str(obj.get("request_id"), "payload.request_id", 128)?;
+    let conversation_id =
+        validate_clean_foundry_str(obj.get("conversation_id"), "payload.conversation_id", 256)?;
+    let summary = validate_clean_foundry_str(
+        obj.get("summary"),
+        "payload.summary",
+        MAX_FOUNDRY_WAKE_SUMMARY_LEN,
+    )?;
+
+    let commits = obj
+        .get("commits")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            AppError::bad_request("foundry change wake requires payload.commits object")
+        })?;
+    if commits.len() != 2 || !commits.contains_key("after") || !commits.contains_key("through") {
+        return Err(AppError::bad_request(
+            "foundry change wake payload.commits must contain only after and through",
+        ));
+    }
+    let after = parse_non_negative_commit_digits(commits.get("after"), "payload.commits.after")?;
+    let through =
+        parse_non_negative_commit_digits(commits.get("through"), "payload.commits.through")?;
+    if compare_decimal_uint(through, after) == std::cmp::Ordering::Less {
+        return Err(AppError::bad_request(
+            "foundry change wake payload.commits.through must be >= payload.commits.after",
+        ));
+    }
+
+    let canonical_key =
+        derive_foundry_wake_idempotency_key(subscription, after, through, request_id);
+    if provided_key != canonical_key {
+        return Err(AppError::bad_request(
+            "foundry change wake idempotency_key does not match canonical commit window identity",
+        ));
+    }
+
+    let mut canonical = serde_json::Map::new();
+    canonical.insert(
+        "schema_version".to_string(),
+        json!(FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION),
+    );
+    canonical.insert("source_system".to_string(), json!(FOUNDRY_SOURCE_SYSTEM));
+    canonical.insert("event".to_string(), json!(expected_event_name));
+    canonical.insert("subscription".to_string(), json!(subscription.to_string()));
+    canonical.insert("request_id".to_string(), json!(request_id));
+    canonical.insert("conversation_id".to_string(), json!(conversation_id));
+    canonical.insert(
+        "commits".to_string(),
+        json!({ "after": after, "through": through }),
+    );
+    canonical.insert("idempotency_key".to_string(), json!(&canonical_key));
+
+    if event_type == FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE {
+        let types = validate_sorted_unique_foundry_names(obj.get("types"), "payload.types")?;
+        let links = validate_sorted_unique_foundry_names(obj.get("links"), "payload.links")?;
+        canonical.insert("types".to_string(), json!(types));
+        canonical.insert("links".to_string(), json!(links));
+        if let Some(raw_transitions) = obj.get("geofence_transitions").filter(|v| !v.is_null()) {
+            let transitions = raw_transitions.as_array().ok_or_else(|| {
+                AppError::bad_request(
+                    "foundry change wake payload.geofence_transitions must be an array",
+                )
+            })?;
+            if transitions.len() > MAX_FOUNDRY_WAKE_COLLECTION_ITEMS {
+                return Err(AppError::bad_request(
+                    "foundry change wake payload.geofence_transitions exceeds maximum length",
+                ));
+            }
+            // Preserve validated submitted order to stay byte-for-byte compatible
+            // with Foundry's localeCompare('en') ordering across idempotent replays.
+            let mut validated_transitions = Vec::with_capacity(transitions.len());
+            for entry in transitions {
+                let entry_obj = entry.as_object().ok_or_else(|| {
+                    AppError::bad_request(
+                        "foundry change wake geofence_transitions entry must be an object",
+                    )
+                })?;
+                if entry_obj.len() != 2
+                    || !entry_obj.contains_key("object")
+                    || !entry_obj.contains_key("transition")
+                {
+                    return Err(AppError::bad_request(
+                        "foundry change wake geofence_transitions entry must contain only object and transition",
+                    ));
+                }
+                let object_ref = validate_foundry_object_ref(
+                    entry_obj.get("object"),
+                    "payload.geofence_transitions[].object",
+                )?;
+                let transition = entry_obj
+                    .get("transition")
+                    .and_then(Value::as_str)
+                    .filter(|value| matches!(*value, "enter" | "exit"))
+                    .ok_or_else(|| {
+                        AppError::bad_request(
+                            "foundry change wake geofence_transitions[].transition must be enter or exit",
+                        )
+                    })?;
+                validated_transitions.push(json!({
+                    "object": object_ref,
+                    "transition": transition,
+                }));
+            }
+            if !validated_transitions.is_empty() {
+                canonical.insert(
+                    "geofence_transitions".to_string(),
+                    Value::Array(validated_transitions),
+                );
+            }
+        }
+    } else {
+        let object_ref = validate_foundry_object_ref(obj.get("object"), "payload.object")?;
+        let release = validate_clean_foundry_str(obj.get("release"), "payload.release", 256)?;
+        canonical.insert("object".to_string(), object_ref);
+        canonical.insert("release".to_string(), json!(release));
+    }
+
+    canonical.insert("summary".to_string(), json!(summary));
+    Ok((canonical_key, Value::Object(canonical)))
+}
+
+pub(crate) fn authorize_foundry_change_wake_ingress(principal: &Principal) -> Result<(), AppError> {
+    let Ok(raw) = std::env::var("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS") else {
+        return Ok(());
+    };
+    let allowed: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    if allowed.is_empty() {
+        return Ok(());
+    }
+    let subject = principal.subject_id.trim();
+    if allowed.contains(&subject) {
+        return Ok(());
+    }
+    Err(AppError::forbidden(format!(
+        "principal '{}' is not authorized by MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS to inject Foundry change wake events",
+        principal.subject_id
+    )))
+}
+
+#[cfg(test)]
 pub(crate) async fn append_incoming_session_event(
     state: &AppState,
     session_id: Uuid,
     event: IncomingSessionEvent,
 ) -> Result<SessionEvent, AppError> {
+    let (stored, _) =
+        append_incoming_session_event_with_idempotency(state, session_id, event, None, None, None)
+            .await?;
+    Ok(stored)
+}
+
+pub(crate) async fn append_incoming_session_event_with_idempotency(
+    state: &AppState,
+    session_id: Uuid,
+    event: IncomingSessionEvent,
+    body_idempotency_key: Option<&str>,
+    header_idempotency_key: Option<&str>,
+    source_subject: Option<&str>,
+) -> Result<(SessionEvent, bool), AppError> {
     match event.event_type.as_str() {
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => {
+            let (canonical_key, mut canonical_payload) =
+                validate_and_canonicalize_foundry_change_wake(
+                    &event.event_type,
+                    &event.payload,
+                    body_idempotency_key,
+                    header_idempotency_key,
+                )?;
+            if let Some(subject) = source_subject.map(str::trim).filter(|s| !s.is_empty())
+                && let Some(obj) = canonical_payload.as_object_mut()
+            {
+                obj.insert("source_subject".to_string(), json!(subject));
+            }
+            let event_id = derive_foundry_wake_event_id(session_id, &canonical_key);
+            state
+                .append_foundry_change_wake_event(
+                    event_id,
+                    session_id,
+                    &event.event_type,
+                    canonical_payload,
+                )
+                .await
+        }
         "user.message" => {
             let message = event
                 .payload
@@ -20,7 +404,10 @@ pub(crate) async fn append_incoming_session_event(
                     AppError::bad_request("user.message event requires payload.message")
                 })?
                 .to_string();
-            append_user_message_event(state, session_id, message).await
+            Ok((
+                append_user_message_event(state, session_id, message).await?,
+                false,
+            ))
         }
         "user.custom_tool_result" => {
             let stored = state
@@ -38,16 +425,19 @@ pub(crate) async fn append_incoming_session_event(
                     }),
                 )
                 .await?;
-            Ok(stored)
+            Ok((stored, false))
         }
         "session.goal.created"
         | "session.goal.updated"
         | "session.goal.completed"
         | "session.goal.blocked" => {
             validate_session_goal_event_payload(&event.event_type, &event.payload)?;
-            state
-                .append_event("user", None, session_id, &event.event_type, event.payload)
-                .await
+            Ok((
+                state
+                    .append_event("user", None, session_id, &event.event_type, event.payload)
+                    .await?,
+                false,
+            ))
         }
         "user.interrupt" => {
             let stored = state
@@ -72,7 +462,7 @@ pub(crate) async fn append_incoming_session_event(
                     }),
                 )
                 .await?;
-            Ok(stored)
+            Ok((stored, false))
         }
         other => Err(AppError::bad_request(format!(
             "unsupported session event type {other}"
@@ -85,7 +475,11 @@ pub(crate) fn session_loop_reason_for_event(event_type: &str) -> Option<&str> {
         return Some(event_type);
     }
     match event_type {
-        "user.message" | "user.custom_tool_result" | "tool.result" => Some(event_type),
+        "user.message"
+        | "user.custom_tool_result"
+        | "tool.result"
+        | FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE
+        | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => Some(event_type),
         "approval.approved" => Some("approval approved"),
         "approval.rejected" => Some("approval rejected"),
         "execution.completed" => Some("approved execution completed"),

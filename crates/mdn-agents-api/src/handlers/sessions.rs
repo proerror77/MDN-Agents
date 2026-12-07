@@ -17,10 +17,13 @@ use crate::{
     AddMessage, AppError, AppState, Artifact, AuditLog, AuthorizationRequest, ContextPacket,
     CreateSession, Permission, RenderContextPacketRequest, RenderedExecutionContext,
     SendSessionEvents, Session, SessionEvent, SessionThread, StreamEventsQuery, ToolCall,
-    append_incoming_session_event, append_user_message_event, authorize_collection_request,
-    authorize_request, authorize_session_run, enqueue_session_loop, ensure_primary_session_thread,
-    generate_and_persist_context_packet, principal_from_request, project_session_event_to_loop,
-    render_execution_context_for_packet, store_events, visible_session_ids_for_principal,
+    append_incoming_session_event_with_idempotency, append_user_message_event,
+    authorize_collection_request, authorize_foundry_change_wake_ingress, authorize_request,
+    authorize_session_run, enqueue_session_loop, ensure_primary_session_thread,
+    generate_and_persist_context_packet, is_foundry_change_wake_event, new_audit_log,
+    principal_from_request, project_session_event_to_loop, render_execution_context_for_packet,
+    session_accepts_worker_execution, store_events, validate_and_canonicalize_foundry_change_wake,
+    visible_session_ids_for_principal,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -414,11 +417,35 @@ async fn get_session_interaction(
     ))
 }
 
+fn extract_idempotency_key_header(headers: &HeaderMap) -> Result<Option<String>, AppError> {
+    let mut resolved: Option<String> = None;
+    for value in headers.get_all("idempotency-key") {
+        let raw = value
+            .to_str()
+            .map_err(|_| AppError::bad_request("Idempotency-Key header must be valid UTF-8"))?
+            .trim();
+        if raw.is_empty() {
+            return Err(AppError::bad_request(
+                "Idempotency-Key header must not be empty",
+            ));
+        }
+        if let Some(existing) = &resolved
+            && existing != raw
+        {
+            return Err(AppError::bad_request(
+                "conflicting Idempotency-Key headers are not allowed",
+            ));
+        }
+        resolved = Some(raw.to_string());
+    }
+    Ok(resolved)
+}
+
 async fn send_session_events(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(input): Json<SendSessionEvents>,
+    Json(raw_body): Json<Value>,
 ) -> Result<Json<Vec<SessionEvent>>, AppError> {
     let principal = crate::request_auth::authorized_resource_principal(
         &state,
@@ -428,8 +455,75 @@ async fn send_session_events(
         Some(id),
     )
     .await?;
+    let header_idempotency_key = extract_idempotency_key_header(&headers)?;
+    let body_obj = raw_body
+        .as_object()
+        .ok_or_else(|| AppError::bad_request("session events body must be a JSON object"))?;
+    let body_idempotency_keys = match body_obj.get("events") {
+        None => Vec::new(),
+        Some(events_value) => {
+            let items = events_value
+                .as_array()
+                .ok_or_else(|| AppError::bad_request("events must be a JSON array"))?;
+            let mut keys = Vec::with_capacity(items.len());
+            for item in items {
+                let item_obj = item.as_object().ok_or_else(|| {
+                    AppError::bad_request("each session event must be a JSON object")
+                })?;
+                let key = match item_obj.get("idempotency_key") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err(AppError::bad_request(
+                                "event idempotency_key must not be empty",
+                            ));
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    Some(_) => {
+                        return Err(AppError::bad_request(
+                            "event idempotency_key must be a string",
+                        ));
+                    }
+                };
+                keys.push(key);
+            }
+            keys
+        }
+    };
+    let input: SendSessionEvents = serde_json::from_value(raw_body)?;
+    let has_foundry_wake = input
+        .events
+        .iter()
+        .any(|event| is_foundry_change_wake_event(&event.event_type));
+    if has_foundry_wake {
+        authorize_foundry_change_wake_ingress(&principal)?;
+    }
+    if input.events.len() > 1 && header_idempotency_key.is_some() && has_foundry_wake {
+        return Err(AppError::bad_request(
+            "Idempotency-Key header is only supported on single-event requests; use per-event idempotency_key for batches",
+        ));
+    }
+    let single_event = input.events.len() == 1;
+    // Validate every Foundry change-wake item upfront so a malformed item in a
+    // coalesced batch rejects cleanly with 400 before persisting earlier items.
+    for (event, body_key) in input.events.iter().zip(body_idempotency_keys.iter()) {
+        if is_foundry_change_wake_event(&event.event_type) {
+            validate_and_canonicalize_foundry_change_wake(
+                &event.event_type,
+                &event.payload,
+                body_key.as_deref(),
+                if single_event {
+                    header_idempotency_key.as_deref()
+                } else {
+                    None
+                },
+            )?;
+        }
+    }
     let mut stored_events = Vec::new();
-    for event in input.events {
+    for (event, body_key) in input.events.into_iter().zip(body_idempotency_keys) {
         if event.event_type == "user.interaction" {
             let input: SubmitInteraction = serde_json::from_value(event.payload)?;
             let session = state.get_session(id).await?;
@@ -454,8 +548,45 @@ async fn send_session_events(
             stored_events.push(stored);
             continue;
         }
-        let stored = append_incoming_session_event(&state, id, event).await?;
-        project_session_event_to_loop(&state, &stored).await?;
+        let (stored, replayed) = append_incoming_session_event_with_idempotency(
+            &state,
+            id,
+            event,
+            body_key.as_deref(),
+            if single_event {
+                header_idempotency_key.as_deref()
+            } else {
+                None
+            },
+            Some(principal.subject_id.as_str()),
+        )
+        .await?;
+        if is_foundry_change_wake_event(&stored.event_type) && !replayed {
+            state
+                .append_audit_log(new_audit_log(
+                    Some(id),
+                    "user",
+                    None,
+                    "session.foundry_change_wake_ingested",
+                    "session_event",
+                    Some(stored.id),
+                    json!({
+                        "source_subject": principal.subject_id,
+                        "source_roles": principal.roles,
+                        "session_id": id,
+                        "event_id": stored.id,
+                        "event_type": stored.event_type,
+                        "idempotency_key": stored.payload.get("idempotency_key"),
+                        "subscription": stored.payload.get("subscription"),
+                        "request_id": stored.payload.get("request_id"),
+                        "commits": stored.payload.get("commits"),
+                    }),
+                ))
+                .await?;
+        }
+        if !replayed || session_accepts_worker_execution(&state, id).await? {
+            project_session_event_to_loop(&state, &stored).await?;
+        }
         stored_events.push(stored);
     }
     Ok(Json(stored_events))
