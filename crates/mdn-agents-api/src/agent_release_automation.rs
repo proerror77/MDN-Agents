@@ -838,6 +838,7 @@ fn classify_apollo_rollout(
         || binding.wave_solution.is_some()
         || binding.installation_id.is_some()
         || binding.has_environment_installations
+        || binding.require_signature.is_some()
         || binding.verify_wave == Some(true)
         || binding.sync_desired == Some(true)
         || binding.create_wave == Some(true);
@@ -913,7 +914,7 @@ fn classify_apollo_rollout(
 fn is_apollo_addon_kind(kind: &str) -> bool {
     matches!(
         kind.trim().to_ascii_lowercase().as_str(),
-        "agent-pack" | "overlay" | "function"
+        "pack" | "pack_artifact" | "agent-pack" | "agent_pack" | "overlay" | "function"
     )
 }
 
@@ -1642,23 +1643,24 @@ where
         }),
     );
 
-    if create_wave && is_apollo_addon_kind(&hub_release.kind) {
+    if create_wave
+        && (is_apollo_addon_kind(&hub_release.kind) || ctx.rollout_scope == "pack_artifact")
+    {
         ctx.record_step(
             "validate_wave_policy",
             "blocked",
             json!({
                 "kind": hub_release.kind,
+                "rollout_scope": ctx.rollout_scope,
                 "solution": hub_release.solution,
                 "create_wave": true,
             }),
         );
-        return Ok(ctx.into_blocked(
-            "addon_wave_not_supported",
-            format!(
-                "Apollo Hub waves do not support addon kind '{}' for solution '{}'; use sync_desired: true (PUT /api/v1/installations/:id/overlay) instead of create_wave: true",
-                hub_release.kind, hub_release.solution
-            ),
-        ));
+        let reason = format!(
+            "Apollo Hub waves do not support addon kind '{}' (rollout_scope '{}') for solution '{}'; use sync_desired: true (PUT /api/v1/installations/:id/overlay) instead of create_wave: true",
+            hub_release.kind, ctx.rollout_scope, hub_release.solution
+        );
+        return Ok(ctx.into_blocked("addon_wave_not_supported", reason));
     }
     if let Some(requested_wave_solution) = binding.wave_solution.as_deref()
         && requested_wave_solution != hub_release.solution
@@ -2096,23 +2098,22 @@ where
         && matched_wave.is_none()
         && artifact_readback.digest.as_deref() != Some(expected_digest.as_str())
     {
-        if is_apollo_addon_kind(&hub_release.kind) {
+        if is_apollo_addon_kind(&hub_release.kind) || ctx.rollout_scope == "pack_artifact" {
             ctx.record_step(
                 "create_wave",
                 "blocked",
                 json!({
                     "route": "POST /api/v1/waves",
                     "kind": hub_release.kind,
+                    "rollout_scope": ctx.rollout_scope,
                     "solution": hub_release.solution,
                 }),
             );
-            return Ok(ctx.into_blocked(
-                "addon_wave_not_supported",
-                format!(
-                    "Apollo Hub waves do not support addon kind '{}' for solution '{}'; use sync_desired: true (PUT /api/v1/installations/:id/overlay) instead of create_wave: true",
-                    hub_release.kind, hub_release.solution
-                ),
-            ));
+            let reason = format!(
+                "Apollo Hub waves do not support addon kind '{}' (rollout_scope '{}') for solution '{}'; use sync_desired: true (PUT /api/v1/installations/:id/overlay) instead of create_wave: true",
+                hub_release.kind, ctx.rollout_scope, hub_release.solution
+            );
+            return Ok(ctx.into_blocked("addon_wave_not_supported", reason));
         }
         let create_wave_url = apollo_url_with_segments(&hub_base, &["api", "v1", "waves"])?;
         let wave_solution = hub_release.solution.as_str();
@@ -4606,25 +4607,41 @@ mod tests {
             }
         ));
 
-        let pack_binding = parse_apollo_policy_binding(&sample_release(json!({
-            "apollo": {
-                "solution": "mdn-agents-packs",
-                "kind": "agent-pack",
-                "archive_digest": PACKS_DIGEST_V2
-            }
-        })));
-        assert_eq!(
-            classify_apollo_rollout(&pack_binding, false),
-            ApolloRolloutClassification::RuntimeArtifact {
-                rollout_scope: "pack_artifact".to_string()
-            }
-        );
+        for addon_kind in [
+            "pack",
+            "pack_artifact",
+            "agent-pack",
+            "agent_pack",
+            "overlay",
+            "function",
+        ] {
+            assert!(
+                is_apollo_addon_kind(addon_kind),
+                "expected is_apollo_addon_kind({addon_kind}) to be true"
+            );
+            let addon_binding = parse_apollo_policy_binding(&sample_release(json!({
+                "apollo": {
+                    "solution": "mdn-agents-packs",
+                    "kind": addon_kind,
+                    "archive_digest": PACKS_DIGEST_V2
+                }
+            })));
+            assert_eq!(
+                classify_apollo_rollout(&addon_binding, false),
+                ApolloRolloutClassification::RuntimeArtifact {
+                    rollout_scope: "pack_artifact".to_string()
+                },
+                "addon kind '{addon_kind}' must classify as pack_artifact"
+            );
+        }
 
         // Partial flag-only or unmapped target payloads MUST classify as RuntimeArtifact (never silently BehaviorOnly)
         // and MUST conflict with `rollout_scope: "behavior_only"`.
         for partial_apollo in [
             json!({ "channel": "release" }),
             json!({ "customer": "acme" }),
+            json!({ "require_signature": true }),
+            json!({ "require_signature": false }),
             json!({ "verify_wave": true }),
             json!({ "sync_desired": true }),
             json!({ "create_wave": true }),
@@ -6147,6 +6164,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apollo_pack_aliases_and_pack_rollout_scope_reject_create_wave_fail_closed() {
+        let pack_alias_digest = "5555555555555555555555555555555555555555555555555555555555555555";
+        let agent_pack_alias_digest =
+            "6666666666666666666666666666666666666666666666666666666666666666";
+        let omitted_kind_digest =
+            "7777777777777777777777777777777777777777777777777777777777777777";
+
+        let hub = MockApolloHubState::new();
+        {
+            let mut releases = hub.releases.lock().await;
+            releases.push(signed_apollo_release_json(
+                "mdn-agents-packs",
+                "0.3.0",
+                "pack",
+                pack_alias_digest,
+                true,
+                false,
+            ));
+            releases.push(signed_apollo_release_json(
+                "mdn-agents-packs",
+                "0.3.1",
+                "agent_pack",
+                agent_pack_alias_digest,
+                true,
+                false,
+            ));
+            let mut omitted_kind_release = signed_apollo_release_json(
+                "mdn-agents-packs",
+                "0.3.2",
+                "solution",
+                omitted_kind_digest,
+                true,
+                false,
+            );
+            omitted_kind_release
+                .as_object_mut()
+                .expect("release object")
+                .remove("kind");
+            releases.push(omitted_kind_release);
+        }
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "prod",
+                "mdn-agents",
+                "0.1.1",
+                AGENT_DIGEST_V2,
+                AGENT_DIGEST_V2,
+                "healthy",
+                None,
+                None,
+            ));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        let lookup = move |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+            "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+            _ => None,
+        };
+
+        for apollo_payload in [
+            json!({
+                "solution": "mdn-agents-packs",
+                "solution_version": "0.3.0",
+                "kind": "pack",
+                "archive_digest": pack_alias_digest,
+                "installation_id": "acme-prod-01",
+                "create_wave": true
+            }),
+            json!({
+                "solution": "mdn-agents-packs",
+                "solution_version": "0.3.1",
+                "kind": "agent_pack",
+                "archive_digest": agent_pack_alias_digest,
+                "installation_id": "acme-prod-01",
+                "create_wave": true
+            }),
+            json!({
+                "rollout_scope": "pack",
+                "solution": "mdn-agents-packs",
+                "solution_version": "0.3.2",
+                "archive_digest": omitted_kind_digest,
+                "installation_id": "acme-prod-01",
+                "create_wave": true
+            }),
+            json!({
+                "rollout_scope": "pack_artifact",
+                "solution": "mdn-agents-packs",
+                "solution_version": "0.3.2",
+                "archive_digest": omitted_kind_digest,
+                "installation_id": "acme-prod-01",
+                "create_wave": true
+            }),
+        ] {
+            let exec = execute_agent_release_controller(
+                &lookup,
+                &sample_release(json!({ "apollo": apollo_payload.clone() })),
+                Utc::now(),
+            )
+            .await
+            .expect("pack alias / rollout_scope create_wave fail-closed execution");
+            assert_eq!(exec["status"], "blocked", "payload: {apollo_payload}");
+            assert_eq!(
+                exec["apollo_blocked_reason"], "addon_wave_not_supported",
+                "payload: {apollo_payload}, exec: {exec}"
+            );
+            assert!(
+                exec["apollo_wave_id"].is_null(),
+                "no wave id should be recorded when blocked: {exec}"
+            );
+        }
+
+        assert!(
+            hub.wave_create_payloads.lock().await.is_empty(),
+            "Apollo Hub POST /api/v1/waves must never be invoked for pack aliases or pack_artifact scope"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn apollo_cross_solution_wave_solution_is_rejected_fail_closed() {
         let hub = MockApolloHubState::new();
         hub.releases.lock().await.push(signed_apollo_release_json(
@@ -6952,5 +7093,347 @@ mod tests {
                 .contains("conflicting_rollout_scope"),
             "expected conflicting_rollout_scope, got: {conflict_approve_err}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn http_release_router_enforces_require_signature_and_addon_wave_fail_closed() {
+        let pack_alias_digest = "8888888888888888888888888888888888888888888888888888888888888888";
+        let agent_pack_alias_digest =
+            "9999999999999999999999999999999999999999999999999999999999999999";
+        let omitted_kind_digest =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        let hub = MockApolloHubState::new();
+        {
+            let mut releases = hub.releases.lock().await;
+            releases.push(signed_apollo_release_json(
+                "mdn-agents-packs",
+                "0.4.0",
+                "pack",
+                pack_alias_digest,
+                true,
+                false,
+            ));
+            releases.push(signed_apollo_release_json(
+                "mdn-agents-packs",
+                "0.4.1",
+                "agent_pack",
+                agent_pack_alias_digest,
+                true,
+                false,
+            ));
+            let mut omitted_kind_release = signed_apollo_release_json(
+                "mdn-agents-packs",
+                "0.4.2",
+                "solution",
+                omitted_kind_digest,
+                true,
+                false,
+            );
+            omitted_kind_release
+                .as_object_mut()
+                .expect("release object")
+                .remove("kind");
+            releases.push(omitted_kind_release);
+        }
+        hub.installations
+            .lock()
+            .await
+            .push(installation_status_json(
+                "acme-prod-01",
+                "prod",
+                "mdn-agents",
+                "0.1.1",
+                AGENT_DIGEST_V2,
+                AGENT_DIGEST_V2,
+                "healthy",
+                None,
+                None,
+            ));
+        let (hub_url, server) = spawn_mock_apollo_hub(hub.clone()).await;
+
+        {
+            let _lock = crate::tests::env_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _dev_auth = crate::tests::EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+            let _g1 = crate::tests::EnvVarGuard::set(
+                "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE",
+                "apollo",
+            );
+            let _g2 = crate::tests::EnvVarGuard::set(
+                "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED",
+                "true",
+            );
+            let _g3 = crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_HUB_URL", &hub_url);
+            let _g4 =
+                crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_HUB_TOKEN", TEST_APOLLO_TOKEN);
+            let _g5 =
+                crate::tests::EnvVarGuard::remove("MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT");
+            let _g6 = crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE", "true");
+
+            let state = test_app_state();
+            let (agent_id, eval_run_id) = seed_agent_with_passing_eval(&state).await;
+            let app = crate::build_router(state.clone());
+
+            // 1. Standalone `require_signature: true` under default REQUIRE_RUNTIME_ROLLOUT=false
+            //    MUST classify as RuntimeArtifact and fail closed with `missing_apollo_artifact_digest` (NOT HTTP 200).
+            let (req_status, req_body) = http_json_call(
+                app.clone(),
+                "POST",
+                &format!("/api/agents/{agent_id}/release-requests"),
+                "release-requester",
+                Some(json!({
+                    "eval_run_id": eval_run_id,
+                    "environment": "prod",
+                    "min_score": 0.0,
+                    "approver_subject": "release-approver",
+                    "apollo": { "require_signature": true }
+                })),
+            )
+            .await;
+            assert_eq!(req_status, StatusCode::OK);
+            let req_id = req_body["id"].as_str().expect("release id");
+            let (approve_status, approve_err) = http_json_call(
+                app.clone(),
+                "POST",
+                &format!("/api/agents/{agent_id}/releases/{req_id}/approve"),
+                "release-approver",
+                None,
+            )
+            .await;
+            assert_eq!(
+                approve_status,
+                StatusCode::BAD_REQUEST,
+                "standalone require_signature:true must fail closed: {approve_err}"
+            );
+            assert!(
+                approve_err["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("missing_apollo_artifact_digest"),
+                "expected missing_apollo_artifact_digest, got: {approve_err}"
+            );
+
+            // 2. Standalone `require_signature: false` under REQUIRE_SIGNATURE=true
+            //    MUST fail closed with `conflicting_signature_policy`.
+            let (sig_false_status, sig_false_req) = http_json_call(
+                app.clone(),
+                "POST",
+                &format!("/api/agents/{agent_id}/release-requests"),
+                "release-requester",
+                Some(json!({
+                    "eval_run_id": eval_run_id,
+                    "environment": "prod",
+                    "min_score": 0.0,
+                    "approver_subject": "release-approver",
+                    "apollo": { "require_signature": false }
+                })),
+            )
+            .await;
+            assert_eq!(sig_false_status, StatusCode::OK);
+            let sig_false_id = sig_false_req["id"].as_str().expect("sig false id");
+            let (sig_false_approve_status, sig_false_approve_err) = http_json_call(
+                app.clone(),
+                "POST",
+                &format!("/api/agents/{agent_id}/releases/{sig_false_id}/approve"),
+                "release-approver",
+                None,
+            )
+            .await;
+            assert_eq!(sig_false_approve_status, StatusCode::BAD_REQUEST);
+            assert!(
+                sig_false_approve_err["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("conflicting_signature_policy"),
+                "expected conflicting_signature_policy, got: {sig_false_approve_err}"
+            );
+
+            // 3. Standalone `require_signature: false` under REQUIRE_SIGNATURE=false
+            //    MUST still classify as RuntimeArtifact and fail closed with `missing_apollo_artifact_digest`.
+            {
+                let _g_sig_off =
+                    crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE", "false");
+                let (sig_off_approve_status, sig_off_approve_err) = http_json_call(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/agents/{agent_id}/releases/{sig_false_id}/approve"),
+                    "release-approver",
+                    None,
+                )
+                .await;
+                assert_eq!(sig_off_approve_status, StatusCode::BAD_REQUEST);
+                assert!(
+                    sig_off_approve_err["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("missing_apollo_artifact_digest"),
+                    "expected missing_apollo_artifact_digest under REQUIRE_SIGNATURE=false, got: {sig_off_approve_err}"
+                );
+            }
+
+            // 4. `rollout_scope: "behavior_only"` combined with `require_signature: true|false`
+            //    MUST fail closed with `conflicting_rollout_scope`.
+            for flag in [true, false] {
+                let (conflict_status, conflict_req) = http_json_call(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/agents/{agent_id}/release-requests"),
+                    "release-requester",
+                    Some(json!({
+                        "eval_run_id": eval_run_id,
+                        "environment": "prod",
+                        "min_score": 0.0,
+                        "approver_subject": "release-approver",
+                        "apollo": {
+                            "rollout_scope": "behavior_only",
+                            "require_signature": flag
+                        }
+                    })),
+                )
+                .await;
+                assert_eq!(conflict_status, StatusCode::OK);
+                let conflict_id = conflict_req["id"].as_str().expect("conflict id");
+                let (conflict_approve_status, conflict_approve_err) = http_json_call(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/agents/{agent_id}/releases/{conflict_id}/approve"),
+                    "release-approver",
+                    None,
+                )
+                .await;
+                assert_eq!(conflict_approve_status, StatusCode::BAD_REQUEST);
+                assert!(
+                    conflict_approve_err["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("conflicting_rollout_scope"),
+                    "behavior_only + require_signature={flag} must conflict: {conflict_approve_err}"
+                );
+            }
+
+            // 5. Pure behavior-only releases (`apollo` omitted or `{"rollout_scope": "behavior_only"}`) still promote cleanly.
+            for (label, maybe_apollo) in [
+                ("omitted", None),
+                (
+                    "explicit_behavior_only",
+                    Some(json!({ "rollout_scope": "behavior_only" })),
+                ),
+            ] {
+                let mut body = json!({
+                    "eval_run_id": eval_run_id,
+                    "environment": "prod",
+                    "min_score": 0.0,
+                    "approver_subject": "release-approver"
+                });
+                if let Some(apollo_val) = maybe_apollo {
+                    body.as_object_mut()
+                        .expect("object")
+                        .insert("apollo".to_string(), apollo_val);
+                }
+                let (beh_status, beh_req) = http_json_call(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/agents/{agent_id}/release-requests"),
+                    "release-requester",
+                    Some(body),
+                )
+                .await;
+                assert_eq!(beh_status, StatusCode::OK, "{label}: {beh_req}");
+                let beh_id = beh_req["id"].as_str().expect("behavior id");
+                let (beh_approve_status, beh_approved) = http_json_call(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/agents/{agent_id}/releases/{beh_id}/approve"),
+                    "release-approver",
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    beh_approve_status,
+                    StatusCode::OK,
+                    "{label} should promote cleanly: {beh_approved}"
+                );
+                assert_eq!(
+                    beh_approved["status"], "promoted",
+                    "{label}: {beh_approved}"
+                );
+            }
+
+            // 6. `kind: "pack"`, `kind: "agent_pack"`, and `rollout_scope: "pack"` (with omitted Hub `kind`)
+            //    plus `create_wave: true` MUST fail closed via HTTP `/approve` with `addon_wave_not_supported`.
+            for apollo_payload in [
+                json!({
+                    "solution": "mdn-agents-packs",
+                    "solution_version": "0.4.0",
+                    "kind": "pack",
+                    "archive_digest": pack_alias_digest,
+                    "installation_id": "acme-prod-01",
+                    "create_wave": true
+                }),
+                json!({
+                    "solution": "mdn-agents-packs",
+                    "solution_version": "0.4.1",
+                    "kind": "agent_pack",
+                    "archive_digest": agent_pack_alias_digest,
+                    "installation_id": "acme-prod-01",
+                    "create_wave": true
+                }),
+                json!({
+                    "rollout_scope": "pack",
+                    "solution": "mdn-agents-packs",
+                    "solution_version": "0.4.2",
+                    "archive_digest": omitted_kind_digest,
+                    "installation_id": "acme-prod-01",
+                    "create_wave": true
+                }),
+            ] {
+                let (wave_req_status, wave_req) = http_json_call(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/agents/{agent_id}/release-requests"),
+                    "release-requester",
+                    Some(json!({
+                        "eval_run_id": eval_run_id,
+                        "environment": "prod",
+                        "min_score": 0.0,
+                        "approver_subject": "release-approver",
+                        "apollo": apollo_payload.clone()
+                    })),
+                )
+                .await;
+                assert_eq!(wave_req_status, StatusCode::OK);
+                let wave_id = wave_req["id"].as_str().expect("wave release id");
+                let (wave_approve_status, wave_approve_err) = http_json_call(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/agents/{agent_id}/releases/{wave_id}/approve"),
+                    "release-approver",
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    wave_approve_status,
+                    StatusCode::BAD_REQUEST,
+                    "pack/addon create_wave must fail closed: {apollo_payload} -> {wave_approve_err}"
+                );
+                assert!(
+                    wave_approve_err["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("addon_wave_not_supported"),
+                    "expected addon_wave_not_supported for {apollo_payload}, got: {wave_approve_err}"
+                );
+            }
+        }
+
+        assert!(
+            hub.wave_create_payloads.lock().await.is_empty(),
+            "Apollo Hub POST /api/v1/waves must never be invoked for pack/addon releases"
+        );
+
+        server.abort();
     }
 }
