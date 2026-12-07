@@ -69,6 +69,8 @@ jobs:
         run: |
           node --check scripts/stage2-mock-controller.js
           node --test scripts/pack-apollo-release.test.mjs
+          node --check scripts/verify-three-repo-live-gate.mjs
+          node --check scripts/lib/three-repo-live-gate-foundry-runtime.mjs
           node --check scripts/lib/mdn-foundry-e2e-harness.mjs
           node --check scripts/lib/live-replay-mock-server.mjs
           node --check scripts/lib/oidc-ingress-drill-proxy.mjs

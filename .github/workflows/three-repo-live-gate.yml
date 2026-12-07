@@ -1,0 +1,170 @@
+name: Three-Repo Live Integration Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/three-repo-live-gate.yml"
+      - "release/three-repo-manifest.json"
+      - "scripts/verify-three-repo-live-gate.mjs"
+      - "scripts/lib/three-repo-live-gate-foundry-runtime.mjs"
+      - "scripts/pack-apollo-release.mjs"
+      - "scripts/pack-apollo-release.test.mjs"
+      - "deploy/apollo/**"
+      - "deploy/k8s/**"
+      - "packs/**"
+      - "schemas/**"
+      - "crates/mdn-agents-api/**"
+      - "crates/mdn-agents-types/**"
+      - "db/migrations/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+concurrency:
+  group: three-repo-live-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  three-repo-live-gate:
+    name: Three-repo live integration gate (zero-skip)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic-only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+      vault:
+        image: hashicorp/vault:1.17
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: ci-three-repo-gate-vault-token-0123456789
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+        ports:
+          - 8200:8200
+        options: >-
+          --health-cmd="wget -qO- http://127.0.0.1:8200/v1/sys/health >/dev/null 2>&1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - name: Checkout MDN-Agents
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Read pinned sibling SHAs from release/three-repo-manifest.json
+        id: manifest
+        run: |
+          FOUNDRY_REPO="$(node -e 'const m=JSON.parse(require("fs").readFileSync("release/three-repo-manifest.json","utf8")); console.log(m.repos.mdnFoundry.repository)')"
+          FOUNDRY_SHA="$(node -e 'const m=JSON.parse(require("fs").readFileSync("release/three-repo-manifest.json","utf8")); console.log(m.repos.mdnFoundry.sha)')"
+          APOLLO_REPO="$(node -e 'const m=JSON.parse(require("fs").readFileSync("release/three-repo-manifest.json","utf8")); console.log(m.repos.mdnApollo.repository)')"
+          APOLLO_SHA="$(node -e 'const m=JSON.parse(require("fs").readFileSync("release/three-repo-manifest.json","utf8")); console.log(m.repos.mdnApollo.sha)')"
+          echo "foundry_repo=${FOUNDRY_REPO}" >> "$GITHUB_OUTPUT"
+          echo "foundry_sha=${FOUNDRY_SHA}" >> "$GITHUB_OUTPUT"
+          echo "apollo_repo=${APOLLO_REPO}" >> "$GITHUB_OUTPUT"
+          echo "apollo_sha=${APOLLO_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned MDN-Foundry
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ steps.manifest.outputs.foundry_repo }}
+          ref: ${{ steps.manifest.outputs.foundry_sha }}
+          path: _siblings/MDN-Foundry
+
+      - name: Checkout pinned MDN-Apollo
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ steps.manifest.outputs.apollo_repo }}
+          ref: ${{ steps.manifest.outputs.apollo_sha }}
+          path: _siblings/MDN-Apollo
+
+      - name: Install and build MDN-Foundry
+        working-directory: _siblings/MDN-Foundry
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install MDN-Apollo dependencies
+        working-directory: _siblings/MDN-Apollo
+        run: npm ci
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.0
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-3repo-live-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/mdn-agents-types/Cargo.toml', 'crates/mdn-agents-api/Cargo.toml') }}
+          restore-keys: |
+            cargo-3repo-live-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-backend-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Build Rust mdn-agents-api and mdn-agents-worker
+        run: cargo build -p mdn-agents-api --bin mdn-agents-api --bin mdn-agents-worker --locked
+
+      - name: Run zero-skip 3-repo live integration gate
+        env:
+          MDN_FOUNDRY_DIR: ${{ github.workspace }}/_siblings/MDN-Foundry
+          MDN_APOLLO_DIR: ${{ github.workspace }}/_siblings/MDN-Apollo
+          THREE_REPO_GATE_POSTGRES_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
+          THREE_REPO_GATE_VAULT_ADDR: http://127.0.0.1:8200
+          THREE_REPO_GATE_VAULT_TOKEN: ci-three-repo-gate-vault-token-0123456789
+          THREE_REPO_GATE_REPORT_PATH: ${{ github.workspace }}/three-repo-live-gate-report.json
+        run: node scripts/verify-three-repo-live-gate.mjs
+
+      - name: Verify acceptance report has zero failures and zero skips
+        if: always()
+        run: |
+          test -f three-repo-live-gate-report.json
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync("three-repo-live-gate-report.json", "utf8"));
+            console.log(JSON.stringify({
+              status: r.status,
+              repos: r.repos,
+              totalScenarios: r.totalScenarios,
+              passedScenarios: r.passedScenarios,
+              failedScenarios: r.failedScenarios,
+              skippedScenarios: r.skippedScenarios,
+              durationMs: r.durationMs,
+              scenarios: r.scenarios.map(s => ({ name: s.name, status: s.status, durationMs: s.durationMs })),
+            }, null, 2));
+            if (r.status !== "passed" || r.failedScenarios !== 0 || r.skippedScenarios !== 0 || r.passedScenarios < 8) {
+              process.exit(1);
+            }
+          '
+
+      - name: Upload 3-repo live gate acceptance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: three-repo-live-gate-report
+          path: three-repo-live-gate-report.json
+          retention-days: 14

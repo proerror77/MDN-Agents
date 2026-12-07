@@ -1,0 +1,99 @@
+{
+  "schemaVersion": "three-repo-live-gate-manifest.v1",
+  "repos": {
+    "mdnFoundry": {
+      "repository": "proerror77/MDN-Foundry",
+      "sha": "d3c6bcd0cd5983bbd6b24a97f6be64a689bb6dd6",
+      "engineEntrypoints": [
+        "dist/engine/apps/gateway/host.js",
+        "dist/engine/apps/worker/start.js",
+        "dist/engine/apps/worker/worker.js",
+        "dist/engine/packages/runtime/agents-session-bridge.js",
+        "dist/engine/packages/runtime/change-subscriptions.js",
+        "dist/engine/packages/runtime/database.js",
+        "dist/engine/packages/runtime/metadata.js",
+        "dist/engine/packages/runtime/objects.js",
+        "dist/engine/packages/runtime/tasks.js"
+      ]
+    },
+    "mdnAgents": {
+      "repository": "proerror77/MDN-Agents",
+      "baseSha": "a5054c2275dcc3a6665783b15fd8fed7478b2051",
+      "binaries": [
+        "mdn-agents-api",
+        "mdn-agents-worker"
+      ],
+      "packerScript": "scripts/pack-apollo-release.mjs",
+      "packerTestScript": "scripts/pack-apollo-release.test.mjs"
+    },
+    "mdnApollo": {
+      "repository": "proerror77/MDN-Apollo",
+      "sha": "966701de33eb86f0b57f8988dfa72f55477ba020",
+      "entrypoints": [
+        "hub.mjs",
+        "spoke.mjs",
+        "solver.mjs",
+        "adapters/vm/mdn-rollout",
+        "kubernetes/mdn-kubernetes",
+        "adapters/agents-descriptor.mjs",
+        "tests/apollo-v08-real-agents-artifacts.test.mjs",
+        "tests/apollo-v08-step1-correctness.test.mjs"
+      ]
+    }
+  },
+  "contracts": {
+    "foundryWake": {
+      "schemaVersion": "foundry_change_wake.v1",
+      "sourceSystem": "mdn-foundry",
+      "eventTypes": [
+        "foundry.ontology_changes",
+        "foundry.machinery_replanned"
+      ],
+      "auditAction": "session.foundry_change_wake_ingested",
+      "allowedSubjectsEnv": "MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS",
+      "bridgeServiceSubject": "foundry-change-bridge"
+    },
+    "apolloArtifacts": {
+      "signatureFormat": "mdn-apollo-release-signature-v1",
+      "channels": [
+        "dev",
+        "rc",
+        "release"
+      ],
+      "solutions": {
+        "agent": {
+          "name": "mdn-agents",
+          "kind": "agent",
+          "requiredTarEntries": [
+            "release-descriptor.json",
+            "deploy/apollo/rollout-descriptor.yaml",
+            "deploy/k8s/kustomization.yaml"
+          ]
+        },
+        "agentPack": {
+          "name": "mdn-agents-packs",
+          "kind": "agent-pack",
+          "requiredTarEntries": [
+            "pack-catalog.json"
+          ],
+          "minPackCount": 10
+        }
+      },
+      "schemas": [
+        "schemas/workflow-pack-manifest.schema.json"
+      ],
+      "requiredPacks": [
+        "ai-governance",
+        "ecommerce-amazon",
+        "ecommerce-core",
+        "ecommerce-taobao",
+        "ecommerce-tiktok-shop",
+        "ecommerce-tmall",
+        "ecommerce-xianyu",
+        "ecommerce-xiaohongshu",
+        "legal",
+        "swe-review"
+      ]
+    }
+  }
+}
