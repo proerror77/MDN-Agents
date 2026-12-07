@@ -593,6 +593,7 @@ async fn main() -> Result<()> {
         .init();
 
     trusted_ingress_token().map_err(|err| anyhow::anyhow!(err.message))?;
+    validate_foundry_change_wake_ingress_startup().map_err(|err| anyhow::anyhow!(err.message))?;
     let process_role = ProcessRole::from_env()?;
     let state = build_state(process_role).await?;
     if process_role == ProcessRole::Worker {

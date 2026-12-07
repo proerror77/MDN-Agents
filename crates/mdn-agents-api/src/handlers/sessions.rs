@@ -20,8 +20,8 @@ use crate::{
     append_incoming_session_event_with_idempotency, append_user_message_event,
     authorize_collection_request, authorize_foundry_change_wake_ingress, authorize_request,
     authorize_session_run, enqueue_session_loop, ensure_primary_session_thread,
-    generate_and_persist_context_packet, is_foundry_change_wake_event, new_audit_log,
-    principal_from_request, project_session_event_to_loop, render_execution_context_for_packet,
+    generate_and_persist_context_packet, is_foundry_change_wake_event, principal_from_request,
+    project_session_event_to_loop, render_execution_context_for_packet,
     session_accepts_worker_execution, store_events, validate_and_canonicalize_foundry_change_wake,
     visible_session_ids_for_principal,
 };
@@ -558,32 +558,9 @@ async fn send_session_events(
             } else {
                 None
             },
-            Some(principal.subject_id.as_str()),
+            Some(&principal),
         )
         .await?;
-        if is_foundry_change_wake_event(&stored.event_type) && !replayed {
-            state
-                .append_audit_log(new_audit_log(
-                    Some(id),
-                    "user",
-                    None,
-                    "session.foundry_change_wake_ingested",
-                    "session_event",
-                    Some(stored.id),
-                    json!({
-                        "source_subject": principal.subject_id,
-                        "source_roles": principal.roles,
-                        "session_id": id,
-                        "event_id": stored.id,
-                        "event_type": stored.event_type,
-                        "idempotency_key": stored.payload.get("idempotency_key"),
-                        "subscription": stored.payload.get("subscription"),
-                        "request_id": stored.payload.get("request_id"),
-                        "commits": stored.payload.get("commits"),
-                    }),
-                ))
-                .await?;
-        }
         if !replayed || session_accepts_worker_execution(&state, id).await? {
             project_session_event_to_loop(&state, &stored).await?;
         }

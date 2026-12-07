@@ -15,7 +15,10 @@ use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
 use crate::store_rows::event_from_row;
-use crate::{AppError, AppState, SessionEvent};
+use crate::{
+    AppError, AppState, AuditLog, FOUNDRY_WAKE_INGESTED_AUDIT_ACTION, SessionEvent,
+    derive_foundry_wake_audit_id,
+};
 
 const SESSION_EVENT_BROADCAST_CAPACITY: usize = 1024;
 const SESSION_EVENT_CATCH_UP_INTERVAL: Duration = Duration::from_secs(15);
@@ -666,18 +669,22 @@ impl AppState {
         Ok(event)
     }
 
-    /// Atomically appends a deterministic Foundry change-wake event or replays
-    /// an already-committed event by `event_id`. Replay is checked BEFORE
-    /// rejecting terminal sessions so post-commit retries succeed cleanly even
-    /// after the session later terminates; brand-new wakes to terminal sessions
-    /// fail with `409 Conflict`.
+    /// Atomically appends a deterministic Foundry change-wake event and its
+    /// dedicated ingestion audit row inside the same transaction, or replays an
+    /// already-committed event by `event_id` while self-healing any missing
+    /// dedicated audit row. Replay is checked BEFORE rejecting terminal
+    /// sessions so post-commit retries succeed cleanly even after the session
+    /// later terminates; brand-new wakes to terminal sessions fail with
+    /// `409 Conflict`.
     pub(crate) async fn append_foundry_change_wake_event(
         &self,
         event_id: Uuid,
         session_id: Uuid,
         event_type: &str,
         payload: Value,
+        audit_log: AuditLog,
     ) -> Result<(SessionEvent, bool), AppError> {
+        validate_foundry_wake_audit_log(&audit_log, session_id, event_id)?;
         let (event, replayed) = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -691,11 +698,24 @@ impl AppState {
                     .values()
                     .flatten()
                     .find(|event| event.id == event_id)
+                    .cloned()
                 {
                     validate_idempotent_foundry_wake_identity(
-                        existing, session_id, event_type, &payload,
+                        &existing, session_id, event_type, &payload,
                     )?;
-                    return Ok((existing.clone(), true));
+                    let has_audit = store.audit_logs.contains_key(&audit_log.id)
+                        || store.audit_logs.values().any(|log| {
+                            log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION
+                                && log.resource_type == "session_event"
+                                && log.resource_id == Some(event_id)
+                        });
+                    if !has_audit {
+                        let backfill = backfill_foundry_wake_audit_log(&existing, &audit_log);
+                        #[cfg(test)]
+                        maybe_fail_foundry_wake_audit_write(event_id)?;
+                        store.audit_logs.entry(backfill.id).or_insert(backfill);
+                    }
+                    return Ok((existing, true));
                 }
                 if matches!(
                     session_status,
@@ -705,6 +725,8 @@ impl AppState {
                         "session is terminal and cannot accept new Foundry change wake events",
                     ));
                 }
+                #[cfg(test)]
+                maybe_fail_foundry_wake_audit_write(event_id)?;
                 let seq = store
                     .events
                     .get(&session_id)
@@ -725,6 +747,7 @@ impl AppState {
                     .entry(session_id)
                     .or_default()
                     .push(event.clone());
+                store.audit_logs.entry(audit_log.id).or_insert(audit_log);
                 (event, false)
             }
             StoreBackend::Postgres(pool) => {
@@ -759,6 +782,47 @@ impl AppState {
                     validate_idempotent_foundry_wake_identity(
                         &event, session_id, event_type, &payload,
                     )?;
+                    let existing_audit = sqlx::query_scalar::<_, i32>(
+                        "SELECT 1
+                         FROM audit_logs
+                         WHERE tenant_id = $1
+                           AND (
+                               id = $2
+                               OR (
+                                   action = $3
+                                   AND resource_type = 'session_event'
+                                   AND resource_id = $4
+                               )
+                           )
+                         LIMIT 1",
+                    )
+                    .bind(tenant_id)
+                    .bind(audit_log.id)
+                    .bind(FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
+                    .bind(event_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if existing_audit.is_none() {
+                        let backfill = backfill_foundry_wake_audit_log(&event, &audit_log);
+                        sqlx::query(
+                            "INSERT INTO audit_logs
+                                (id, tenant_id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                             ON CONFLICT (id) DO NOTHING",
+                        )
+                        .bind(backfill.id)
+                        .bind(tenant_id)
+                        .bind(backfill.session_id)
+                        .bind(&backfill.actor_type)
+                        .bind(backfill.actor_id)
+                        .bind(&backfill.action)
+                        .bind(&backfill.resource_type)
+                        .bind(backfill.resource_id)
+                        .bind(&backfill.details)
+                        .bind(backfill.created_at)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     tx.commit().await?;
                     return Ok((event, true));
                 }
@@ -788,6 +852,24 @@ impl AppState {
                 .fetch_one(&mut *tx)
                 .await?;
                 let event = event_from_row(row)?;
+                sqlx::query(
+                    "INSERT INTO audit_logs
+                        (id, tenant_id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                     ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(audit_log.id)
+                .bind(tenant_id)
+                .bind(audit_log.session_id)
+                .bind(&audit_log.actor_type)
+                .bind(audit_log.actor_id)
+                .bind(&audit_log.action)
+                .bind(&audit_log.resource_type)
+                .bind(audit_log.resource_id)
+                .bind(&audit_log.details)
+                .bind(audit_log.created_at)
+                .execute(&mut *tx)
+                .await?;
                 sqlx::query("SELECT pg_notify($1, $2)")
                     .bind(POSTGRES_SESSION_EVENT_CHANNEL)
                     .bind(session_event_notify_payload(tenant_id, &event))
@@ -812,6 +894,99 @@ impl AppState {
             }
         }
     }
+}
+
+fn validate_foundry_wake_audit_log(
+    audit_log: &AuditLog,
+    session_id: Uuid,
+    event_id: Uuid,
+) -> Result<(), AppError> {
+    let expected_audit_id = derive_foundry_wake_audit_id(event_id);
+    if audit_log.id != expected_audit_id
+        || audit_log.session_id != Some(session_id)
+        || audit_log.action != FOUNDRY_WAKE_INGESTED_AUDIT_ACTION
+        || audit_log.resource_type != "session_event"
+        || audit_log.resource_id != Some(event_id)
+    {
+        return Err(AppError::bad_request(
+            "foundry change wake audit log does not match deterministic event identity",
+        ));
+    }
+    Ok(())
+}
+
+fn backfill_foundry_wake_audit_log(existing: &SessionEvent, incoming_audit: &AuditLog) -> AuditLog {
+    let mut backfill = incoming_audit.clone();
+    backfill.id = derive_foundry_wake_audit_id(existing.id);
+    backfill.session_id = Some(existing.session_id);
+    backfill.action = FOUNDRY_WAKE_INGESTED_AUDIT_ACTION.to_string();
+    backfill.resource_type = "session_event".to_string();
+    backfill.resource_id = Some(existing.id);
+    if let Some(details) = backfill.details.as_object_mut() {
+        if let Some(original_subject) = existing
+            .payload
+            .get("source_subject")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let incoming_subject = details
+                .get("source_subject")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if incoming_subject != Some(original_subject) {
+                if let Some(replayed_by) = incoming_subject.filter(|s| !s.is_empty()) {
+                    details.insert(
+                        "audit_backfilled_by_subject".to_string(),
+                        serde_json::json!(replayed_by),
+                    );
+                }
+                details.insert(
+                    "source_subject".to_string(),
+                    serde_json::json!(original_subject),
+                );
+            }
+        }
+        details.insert(
+            "session_id".to_string(),
+            serde_json::json!(existing.session_id),
+        );
+        details.insert("event_id".to_string(), serde_json::json!(existing.id));
+        details.insert(
+            "event_type".to_string(),
+            serde_json::json!(existing.event_type),
+        );
+    }
+    backfill
+}
+
+#[cfg(test)]
+static FOUNDRY_WAKE_AUDIT_FAIL_EVENT_IDS: OnceLock<
+    std::sync::Mutex<std::collections::HashSet<Uuid>>,
+> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn arm_foundry_wake_audit_write_failure_once(event_id: Uuid) {
+    let set = FOUNDRY_WAKE_AUDIT_FAIL_EVENT_IDS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    set.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(event_id);
+}
+
+#[cfg(test)]
+fn maybe_fail_foundry_wake_audit_write(event_id: Uuid) -> Result<(), AppError> {
+    if let Some(set) = FOUNDRY_WAKE_AUDIT_FAIL_EVENT_IDS.get()
+        && set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&event_id)
+    {
+        return Err(AppError::internal(
+            "injected foundry wake audit write failure",
+        ));
+    }
+    Ok(())
 }
 
 fn strip_foundry_wake_provenance(payload: &Value) -> Value {
