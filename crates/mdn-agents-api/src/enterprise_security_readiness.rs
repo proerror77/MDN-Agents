@@ -6,7 +6,7 @@ use crate::{
     approval_email_relay_url_from_env, approval_slack_webhook_url_from_env,
     build_approval_notification_delivery_run_summary, build_approval_notification_routing_summary,
     build_tenant_isolation_readiness, build_vault_readiness_report, env_bool,
-    secret_provider_health_from_lookup,
+    foundry_change_wake_ingress_policy_from_env, secret_provider_health_from_lookup,
 };
 
 pub(crate) async fn build_enterprise_security_admin_readiness(
@@ -64,10 +64,14 @@ pub(crate) async fn build_enterprise_security_admin_readiness(
         vec!["SSO and SCIM are not configured with customer production identity evidence"],
         vec!["configure OIDC or SAML plus SCIM directory provisioning for the customer tenant"],
     ));
+    let foundry_wake_policy = foundry_change_wake_ingress_policy_from_env();
     checks.push(enterprise_security_admin_check(
         "tenant-rls-abac",
         "Tenant isolation and scoped authorization",
-        tenant.status == "ready" && !tenant.production_routing.production_blocked,
+        tenant.status == "ready"
+            && !tenant.production_routing.production_blocked
+            && foundry_wake_policy.fail_closed
+            && !foundry_wake_policy.misconfigured,
         if tenant.production_routing.latest_controller_validated {
             "production_like_pilot"
         } else {
@@ -84,6 +88,11 @@ pub(crate) async fn build_enterprise_security_admin_readiness(
             "tenant_context_configured": tenant.rls.tenant_context_configured,
             "production_routing_status": tenant.production_routing.status,
             "production_routing_blocking_reasons": tenant.production_routing.blocking_reasons,
+            "foundry_wake_ingress_status": foundry_wake_policy.status,
+            "foundry_wake_ingress_fail_closed": foundry_wake_policy.fail_closed,
+            "foundry_wake_ingress_misconfigured": foundry_wake_policy.misconfigured,
+            "foundry_wake_allowed_subject_count": foundry_wake_policy.allowed_subjects.len(),
+            "foundry_wake_ingress_warning": foundry_wake_policy.warning,
         }),
         vec!["tenant routing, RLS, or scoped authorization is not customer-grade ready"],
         vec![

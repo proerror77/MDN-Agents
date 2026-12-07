@@ -5559,13 +5559,29 @@ async fn assert_harness_foundry_change_history_parity(state: &AppState, session:
         )
         .expect("canonicalize wake");
         let event_id = derive_foundry_wake_event_id(session.id, &key);
+        let audit_log = build_foundry_wake_ingested_audit_log(
+            session.id, event_id, event_type, &canonical, None,
+        );
         let (stored, replayed) = state
-            .append_foundry_change_wake_event(event_id, session.id, event_type, canonical)
+            .append_foundry_change_wake_event(
+                event_id, session.id, event_type, canonical, audit_log,
+            )
             .await
             .expect("append foundry wake");
         assert!(!replayed);
         seqs.push(stored.seq);
     }
+    let wake_audits = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .expect("list wake audit logs")
+        .into_iter()
+        .filter(|log| log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
+        .count();
+    assert_eq!(
+        wake_audits, 12,
+        "every Foundry wake must atomically persist its dedicated audit row"
+    );
     let current_seq = seqs[10];
     let future_seq = seqs[11];
     let context = build_harness_context(state, session.id, Some(current_seq), Some(current_seq))
@@ -5609,6 +5625,10 @@ async fn postgres_harness_foundry_change_history_parity() {
 async fn foundry_change_wake_preserves_provenance_audit_log_and_enforces_optional_subject_allowlist()
  {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _clear_provider_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
+    let _clear_release_env = EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_ENVIRONMENT");
+    let _clear_agents_env = EnvVarGuard::remove("MDN_AGENTS_ENV");
     let _clear_allowlist = EnvVarGuard::remove("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS");
     let (state, session) = harness_test_session().await;
     let app = build_router(state.clone());
@@ -5774,4 +5794,902 @@ async fn foundry_change_wake_preserves_provenance_audit_log_and_enforces_optiona
         allowed_body[0]["payload"]["source_subject"],
         json!("foundry-service-account")
     );
+    let audit2 = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|log| log.id == derive_foundry_wake_audit_id(expected_event2_id))
+        .expect("deterministic dedicated audit row for wake2");
+    assert_eq!(
+        audit2.details["source_subject"],
+        json!("foundry-service-account")
+    );
+}
+
+#[tokio::test]
+async fn foundry_change_wake_atomic_audit_commit_rollback_and_replay_backfill_in_memory() {
+    let (state, session) = harness_test_session().await;
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let principal1 = Principal {
+        tenant_id: state.tenant_id,
+        subject_id: "svc:foundry-bridge-1".to_string(),
+        roles: vec![Role::Operator],
+    };
+    let principal2 = Principal {
+        tenant_id: state.tenant_id,
+        subject_id: "svc:foundry-bridge-2".to_string(),
+        roles: vec![Role::Operator],
+    };
+
+    // 1. If the dedicated audit write fails, the wake event is NOT committed.
+    let req1 = format!("subscription:{subscription}:10");
+    let (key1, wake1) =
+        sample_foundry_ontology_changes_event(subscription, &conv_id, "10", "12", &req1, None);
+    let event1_id = derive_foundry_wake_event_id(session.id, &key1);
+    let (_, mut canonical1) = validate_and_canonicalize_foundry_change_wake(
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+        &wake1["payload"],
+        Some(&key1),
+        None,
+    )
+    .expect("canonicalize wake1");
+    canonical1["source_subject"] = json!(principal1.subject_id);
+    let audit1 = build_foundry_wake_ingested_audit_log(
+        session.id,
+        event1_id,
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+        &canonical1,
+        Some(&principal1),
+    );
+
+    store_events::arm_foundry_wake_audit_write_failure_once(event1_id);
+    let err = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            canonical1.clone(),
+            audit1.clone(),
+        )
+        .await
+        .expect_err("audit failure must abort atomic wake commit");
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.id != event1_id),
+        "event must not be committed when dedicated audit write fails"
+    );
+    assert!(
+        state
+            .list_audit_logs(Some(session.id))
+            .await
+            .unwrap()
+            .iter()
+            .all(|log| log.resource_id != Some(event1_id)),
+        "audit row must not be committed when atomic write fails"
+    );
+
+    // Also prove mismatched audit identity fails atomically without committing event.
+    let mut bad_audit = audit1.clone();
+    bad_audit.id = Uuid::new_v4();
+    let bad_err = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            canonical1.clone(),
+            bad_audit,
+        )
+        .await
+        .expect_err("mismatched audit id must be rejected");
+    assert_eq!(bad_err.status, StatusCode::BAD_REQUEST);
+    assert!(
+        state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.id != event1_id)
+    );
+
+    // 2. Retry succeeds and commits BOTH event and deterministic audit row atomically.
+    let (stored1, replayed1) = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            canonical1.clone(),
+            audit1.clone(),
+        )
+        .await
+        .expect("atomic commit must succeed");
+    assert!(!replayed1);
+    assert_eq!(stored1.id, event1_id);
+    let audits_after_commit: Vec<_> = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION && log.resource_id == Some(event1_id)
+        })
+        .collect();
+    assert_eq!(audits_after_commit.len(), 1);
+    assert_eq!(
+        audits_after_commit[0].id,
+        derive_foundry_wake_audit_id(event1_id)
+    );
+    assert_eq!(
+        audits_after_commit[0].details["source_subject"],
+        json!("svc:foundry-bridge-1")
+    );
+
+    // 3. Simulate legacy pre-fix crash gap (event committed, dedicated audit missing) ->
+    //    idempotent replay self-heals exactly one audit row without duplicating the event.
+    if let StoreBackend::Memory(inner) = &state.store {
+        inner
+            .write()
+            .await
+            .audit_logs
+            .remove(&derive_foundry_wake_audit_id(event1_id));
+    }
+    assert_eq!(
+        state
+            .list_audit_logs(Some(session.id))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|log| log.resource_id == Some(event1_id))
+            .count(),
+        0
+    );
+
+    let mut replay_payload = canonical1.clone();
+    replay_payload["source_subject"] = json!(principal2.subject_id);
+    let replay_audit = build_foundry_wake_ingested_audit_log(
+        session.id,
+        event1_id,
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+        &replay_payload,
+        Some(&principal2),
+    );
+    let (replayed_event, replayed) = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            replay_payload.clone(),
+            replay_audit.clone(),
+        )
+        .await
+        .expect("replay must self-heal missing audit");
+    assert!(replayed);
+    assert_eq!(replayed_event.id, event1_id);
+    assert_eq!(replayed_event.seq, stored1.seq);
+    assert_eq!(
+        state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.id == event1_id)
+            .count(),
+        1
+    );
+    let backfilled_audits: Vec<_> = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION && log.resource_id == Some(event1_id)
+        })
+        .collect();
+    assert_eq!(backfilled_audits.len(), 1);
+    assert_eq!(
+        backfilled_audits[0].id,
+        derive_foundry_wake_audit_id(event1_id)
+    );
+    assert_eq!(
+        backfilled_audits[0].details["source_subject"],
+        json!("svc:foundry-bridge-1")
+    );
+    assert_eq!(
+        backfilled_audits[0].details["audit_backfilled_by_subject"],
+        json!("svc:foundry-bridge-2")
+    );
+
+    // 4. Subsequent replay leaves still exactly one event and one audit row.
+    let (_, replayed_again) = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            replay_payload,
+            replay_audit,
+        )
+        .await
+        .expect("second replay must remain idempotent");
+    assert!(replayed_again);
+    assert_eq!(
+        state
+            .list_audit_logs(Some(session.id))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|log| {
+                log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION
+                    && log.resource_id == Some(event1_id)
+            })
+            .count(),
+        1
+    );
+
+    // 5. Pre-fix legacy random-UUID audit row is recognized and NOT duplicated on replay.
+    let req2 = format!("subscription:{subscription}:20");
+    let (key2, wake2) = sample_foundry_machinery_replanned_event(
+        subscription,
+        &conv_id,
+        "20",
+        "25",
+        &req2,
+        "rel-legacy-audit",
+    );
+    let event2_id = derive_foundry_wake_event_id(session.id, &key2);
+    let (_, mut canonical2) = validate_and_canonicalize_foundry_change_wake(
+        FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE,
+        &wake2["payload"],
+        Some(&key2),
+        None,
+    )
+    .expect("canonicalize wake2");
+    canonical2["source_subject"] = json!(principal1.subject_id);
+    let audit2 = build_foundry_wake_ingested_audit_log(
+        session.id,
+        event2_id,
+        FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE,
+        &canonical2,
+        Some(&principal1),
+    );
+    let (_, _) = state
+        .append_foundry_change_wake_event(
+            event2_id,
+            session.id,
+            FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE,
+            canonical2.clone(),
+            audit2.clone(),
+        )
+        .await
+        .expect("commit wake2");
+    let legacy_random_id = Uuid::new_v4();
+    if let StoreBackend::Memory(inner) = &state.store {
+        let mut store = inner.write().await;
+        let mut legacy = store
+            .audit_logs
+            .remove(&derive_foundry_wake_audit_id(event2_id))
+            .expect("remove deterministic audit");
+        legacy.id = legacy_random_id;
+        store.audit_logs.insert(legacy.id, legacy);
+    }
+    let (_, replayed2) = state
+        .append_foundry_change_wake_event(
+            event2_id,
+            session.id,
+            FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE,
+            canonical2,
+            audit2,
+        )
+        .await
+        .expect("replay with legacy random-UUID audit row");
+    assert!(replayed2);
+    let legacy_audits: Vec<_> = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION && log.resource_id == Some(event2_id)
+        })
+        .collect();
+    assert_eq!(legacy_audits.len(), 1);
+    assert_eq!(legacy_audits[0].id, legacy_random_id);
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_foundry_change_wake_atomic_audit_commit_rollback_and_replay_backfill() {
+    let (state, session) = postgres_harness_test_session().await;
+    let pool = match &state.store {
+        StoreBackend::Postgres(pool) => pool.clone(),
+        _ => panic!("expected Postgres store"),
+    };
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let principal1 = Principal {
+        tenant_id: state.tenant_id,
+        subject_id: "svc:foundry-pg-bridge-1".to_string(),
+        roles: vec![Role::Operator],
+    };
+    let principal2 = Principal {
+        tenant_id: state.tenant_id,
+        subject_id: "svc:foundry-pg-bridge-2".to_string(),
+        roles: vec![Role::Operator],
+    };
+
+    let req1 = format!("subscription:{subscription}:100");
+    let (key1, wake1) =
+        sample_foundry_ontology_changes_event(subscription, &conv_id, "100", "104", &req1, None);
+    let event1_id = derive_foundry_wake_event_id(session.id, &key1);
+    let (_, mut canonical1) = validate_and_canonicalize_foundry_change_wake(
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+        &wake1["payload"],
+        Some(&key1),
+        None,
+    )
+    .expect("canonicalize wake1");
+    canonical1["source_subject"] = json!(principal1.subject_id);
+    let audit1 = build_foundry_wake_ingested_audit_log(
+        session.id,
+        event1_id,
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+        &canonical1,
+        Some(&principal1),
+    );
+
+    // 1. Real Postgres transaction rollback proof: fail the audit_logs INSERT via a
+    //    scoped BEFORE INSERT trigger and assert the session_events INSERT rolled back too.
+    let suffix = Uuid::new_v4().simple().to_string();
+    let fn_name = format!("test_fail_wake_audit_{suffix}");
+    let trig_name = format!("trg_test_fail_wake_audit_{suffix}");
+    let create_fn_sql = format!(
+        "CREATE OR REPLACE FUNCTION {fn_name}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.resource_id = '{event1_id}'::uuid THEN
+                 RAISE EXCEPTION 'simulated postgres audit insert failure';
+             END IF;
+             RETURN NEW;
+         END;
+         $$"
+    );
+    let create_trig_sql = format!(
+        "CREATE TRIGGER {trig_name}
+         BEFORE INSERT ON audit_logs
+         FOR EACH ROW
+         EXECUTE FUNCTION {fn_name}()"
+    );
+    sqlx::query(&create_fn_sql)
+        .execute(&pool)
+        .await
+        .expect("create fail trigger function");
+    sqlx::query(&create_trig_sql)
+        .execute(&pool)
+        .await
+        .expect("create fail trigger");
+
+    let rollback_result = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            canonical1.clone(),
+            audit1.clone(),
+        )
+        .await;
+
+    let _ = sqlx::query(&format!("DROP TRIGGER IF EXISTS {trig_name} ON audit_logs"))
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query(&format!("DROP FUNCTION IF EXISTS {fn_name}()"))
+        .execute(&pool)
+        .await;
+
+    assert!(
+        rollback_result.is_err(),
+        "audit insert failure must fail the Postgres transaction"
+    );
+    let events_after_rollback: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE tenant_id = $1 AND id = $2")
+            .bind(state.tenant_id)
+            .bind(event1_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count events after rollback");
+    assert_eq!(
+        events_after_rollback, 0,
+        "session_events insert must roll back when audit_logs insert fails in Postgres"
+    );
+    let audits_after_rollback: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE tenant_id = $1 AND resource_id = $2",
+    )
+    .bind(state.tenant_id)
+    .bind(event1_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count audits after rollback");
+    assert_eq!(audits_after_rollback, 0);
+
+    // 2. Normal atomic commit persists BOTH event and dedicated audit row in Postgres.
+    let (stored1, replayed1) = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            canonical1.clone(),
+            audit1.clone(),
+        )
+        .await
+        .expect("postgres atomic commit must succeed");
+    assert!(!replayed1);
+    assert_eq!(stored1.id, event1_id);
+    let audits_after_commit: Vec<_> = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION && log.resource_id == Some(event1_id)
+        })
+        .collect();
+    assert_eq!(audits_after_commit.len(), 1);
+    assert_eq!(
+        audits_after_commit[0].id,
+        derive_foundry_wake_audit_id(event1_id)
+    );
+    assert_eq!(
+        audits_after_commit[0].details["source_subject"],
+        json!("svc:foundry-pg-bridge-1")
+    );
+
+    // 3. Simulate pre-fix partial crash (delete dedicated audit row while keeping event) ->
+    //    idempotent replay self-heals exactly one dedicated audit row in Postgres.
+    sqlx::query("DELETE FROM audit_logs WHERE tenant_id = $1 AND resource_id = $2")
+        .bind(state.tenant_id)
+        .bind(event1_id)
+        .execute(&pool)
+        .await
+        .expect("delete audit row to simulate pre-fix partial state");
+
+    let mut replay_payload = canonical1.clone();
+    replay_payload["source_subject"] = json!(principal2.subject_id);
+    let replay_audit = build_foundry_wake_ingested_audit_log(
+        session.id,
+        event1_id,
+        FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+        &replay_payload,
+        Some(&principal2),
+    );
+    let (replayed_event, replayed) = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            replay_payload.clone(),
+            replay_audit.clone(),
+        )
+        .await
+        .expect("postgres replay must backfill missing audit");
+    assert!(replayed);
+    assert_eq!(replayed_event.id, event1_id);
+    assert_eq!(replayed_event.seq, stored1.seq);
+
+    let backfilled_audits: Vec<_> = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION && log.resource_id == Some(event1_id)
+        })
+        .collect();
+    assert_eq!(backfilled_audits.len(), 1);
+    assert_eq!(
+        backfilled_audits[0].id,
+        derive_foundry_wake_audit_id(event1_id)
+    );
+    assert_eq!(
+        backfilled_audits[0].details["source_subject"],
+        json!("svc:foundry-pg-bridge-1")
+    );
+    assert_eq!(
+        backfilled_audits[0].details["audit_backfilled_by_subject"],
+        json!("svc:foundry-pg-bridge-2")
+    );
+
+    // 4. Replaying again leaves still exactly one event and one audit row.
+    let (_, replayed_again) = state
+        .append_foundry_change_wake_event(
+            event1_id,
+            session.id,
+            FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            replay_payload,
+            replay_audit,
+        )
+        .await
+        .expect("second postgres replay must be idempotent");
+    assert!(replayed_again);
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE tenant_id = $1 AND id = $2")
+            .bind(state.tenant_id)
+            .bind(event1_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count events");
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE tenant_id = $1 AND resource_id = $2 AND action = $3",
+    )
+    .bind(state.tenant_id)
+    .bind(event1_id)
+    .bind(FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
+    .fetch_one(&pool)
+    .await
+    .expect("count audits");
+    assert_eq!(event_count, 1);
+    assert_eq!(audit_count, 1);
+}
+
+#[test]
+fn foundry_wake_service_identity_policy_fails_closed_in_strict_and_production_modes() {
+    let operator = Principal {
+        tenant_id: Uuid::new_v4(),
+        subject_id: "regular-operator".to_string(),
+        roles: vec![Role::Operator],
+    };
+    let service = Principal {
+        tenant_id: operator.tenant_id,
+        subject_id: "svc:foundry-bridge".to_string(),
+        roles: vec![Role::Operator],
+    };
+
+    // 1. Default strict mode (MDN_AGENTS_INSECURE_DEV_AUTH unset) with unset allowlist fails closed.
+    let strict_unset = |_k: &str| -> Option<String> { None };
+    let policy = foundry_change_wake_ingress_policy_from_lookup(&strict_unset);
+    assert!(policy.strict_mode);
+    assert!(policy.fail_closed);
+    assert!(!policy.misconfigured);
+    assert_eq!(policy.status, "fail_closed_unconfigured");
+    assert!(validate_foundry_change_wake_ingress_startup_from_lookup(&strict_unset).is_ok());
+    let err = authorize_foundry_change_wake_ingress_from_lookup(&operator, &strict_unset)
+        .expect_err("strict mode with unset allowlist must fail closed");
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    assert!(err.message.contains("foundry_wake_allowlist_unconfigured"));
+
+    // 2. Explicit empty/whitespace allowlist fails closed AND fails startup validation.
+    let empty_allowlist = |k: &str| -> Option<String> {
+        match k {
+            "MDN_AGENTS_INSECURE_DEV_AUTH" => Some("1".to_string()),
+            "MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS" => Some(" ,  , ".to_string()),
+            _ => None,
+        }
+    };
+    let empty_policy = foundry_change_wake_ingress_policy_from_lookup(&empty_allowlist);
+    assert!(empty_policy.fail_closed);
+    assert!(empty_policy.misconfigured);
+    assert_eq!(empty_policy.status, "misconfigured_empty_allowlist");
+    assert!(validate_foundry_change_wake_ingress_startup_from_lookup(&empty_allowlist).is_err());
+    let empty_err = authorize_foundry_change_wake_ingress_from_lookup(&operator, &empty_allowlist)
+        .expect_err("explicit empty allowlist must fail closed");
+    assert_eq!(empty_err.status, StatusCode::FORBIDDEN);
+
+    // 3. Production runtime env fails closed even if MDN_AGENTS_INSECURE_DEV_AUTH=1.
+    let prod_unset = |k: &str| -> Option<String> {
+        match k {
+            "MDN_AGENTS_INSECURE_DEV_AUTH" => Some("1".to_string()),
+            "MDN_AGENTS_PROVIDER_RUNTIME_ENV" => Some("production".to_string()),
+            _ => None,
+        }
+    };
+    let prod_policy = foundry_change_wake_ingress_policy_from_lookup(&prod_unset);
+    assert!(prod_policy.strict_mode);
+    assert!(prod_policy.fail_closed);
+    assert_eq!(
+        authorize_foundry_change_wake_ingress_from_lookup(&operator, &prod_unset)
+            .expect_err("production mode without allowlist must fail closed")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Explicitly enabling Foundry wake ingress without allowlist fails startup validation.
+    let enabled_without_allowlist = |k: &str| -> Option<String> {
+        match k {
+            "MDN_AGENTS_FOUNDRY_WAKE_INGRESS_ENABLED" => Some("true".to_string()),
+            _ => None,
+        }
+    };
+    let enabled_policy = foundry_change_wake_ingress_policy_from_lookup(&enabled_without_allowlist);
+    assert!(enabled_policy.misconfigured);
+    assert_eq!(enabled_policy.status, "misconfigured_missing_allowlist");
+    assert!(
+        validate_foundry_change_wake_ingress_startup_from_lookup(&enabled_without_allowlist)
+            .is_err()
+    );
+
+    // 5. Explicit allowlist accepts ONLY the listed service subject and rejects normal users.
+    let configured = |k: &str| -> Option<String> {
+        match k {
+            "MDN_AGENTS_PROVIDER_RUNTIME_ENV" => Some("production".to_string()),
+            "MDN_AGENTS_FOUNDRY_WAKE_INGRESS_ENABLED" => Some("true".to_string()),
+            "MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS" => {
+                Some(" svc:foundry-bridge , svc:foundry-bridge-dr ".to_string())
+            }
+            _ => None,
+        }
+    };
+    let configured_policy = foundry_change_wake_ingress_policy_from_lookup(&configured);
+    assert!(configured_policy.fail_closed);
+    assert!(!configured_policy.misconfigured);
+    assert_eq!(configured_policy.status, "configured");
+    assert!(validate_foundry_change_wake_ingress_startup_from_lookup(&configured).is_ok());
+    assert!(authorize_foundry_change_wake_ingress_from_lookup(&service, &configured).is_ok());
+    let denied_err = authorize_foundry_change_wake_ingress_from_lookup(&operator, &configured)
+        .expect_err("non-allowlisted user must be rejected");
+    assert_eq!(denied_err.status, StatusCode::FORBIDDEN);
+    assert!(
+        denied_err
+            .message
+            .contains("foundry_wake_subject_forbidden")
+    );
+}
+
+#[tokio::test]
+async fn foundry_change_wake_http_router_fails_closed_in_strict_mode_while_preserving_user_messages()
+ {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _dev_admin = EnvVarGuard::remove("MDN_AGENTS_DEV_ADMIN_TOKEN");
+    let _trust_subject = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "true");
+    let ingress_secret = "strict-foundry-wake-ingress-secret-at-least-32b";
+    let _ingress_token = EnvVarGuard::set("MDN_AGENTS_TRUSTED_INGRESS_TOKEN", ingress_secret);
+    let _clear_provider_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
+    let _clear_allowlist = EnvVarGuard::remove("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS");
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let org = state
+        .create_organization(
+            CreateOrganization {
+                name: "Strict Wake Org".into(),
+                slug: "strict-wake-org".into(),
+            },
+            None,
+        )
+        .await
+        .expect("create org");
+    for subject in ["normal-session-writer", "svc:foundry-bridge"] {
+        state
+            .create_membership(
+                org.id,
+                CreateMembership {
+                    user_id: subject.into(),
+                    team_id: None,
+                    project_id: None,
+                    role: "operator".into(),
+                },
+            )
+            .await
+            .expect("create operator membership");
+    }
+    let agent = state
+        .list_agents()
+        .await
+        .expect("list agents")
+        .into_iter()
+        .next()
+        .expect("seeded agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "strict foundry wake test".into(),
+            message: None,
+        })
+        .await
+        .expect("create session");
+    let _provider_env = EnvVarGuard::set("MDN_AGENTS_PROVIDER_RUNTIME_ENV", "production");
+
+    let app = build_router(state.clone());
+    let url = format!("/api/sessions/{}/events", session.id);
+    let auth_header = format!("Bearer {ingress_secret}");
+    let subscription = Uuid::new_v4();
+    let conv_id = session.id.to_string();
+    let (key1, wake1) = sample_foundry_ontology_changes_event(
+        subscription,
+        &conv_id,
+        "1",
+        "4",
+        &format!("subscription:{subscription}:1"),
+        None,
+    );
+    let expected_event1_id = derive_foundry_wake_event_id(session.id, &key1);
+
+    // 1. Strict/production mode with unset allowlist rejects normal SessionsWrite user on wake (403).
+    let (unset_status, unset_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake1.clone()] }),
+            &[
+                ("authorization", &auth_header),
+                ("x-mdn-agents-subject", "normal-session-writer"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        unset_status,
+        StatusCode::FORBIDDEN,
+        "unset allowlist must fail closed in strict mode: {unset_body}"
+    );
+    assert!(
+        unset_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("foundry_wake_allowlist_unconfigured")
+    );
+    assert!(state.list_events(session.id).await.unwrap().is_empty());
+    assert!(
+        state
+            .list_audit_logs(Some(session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Empty/whitespace allowlist also fails closed with 403.
+    {
+        let _empty = EnvVarGuard::set("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS", " , ");
+        let (empty_status, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &url,
+                json!({ "events": [wake1.clone()] }),
+                &[
+                    ("authorization", &auth_header),
+                    ("x-mdn-agents-subject", "normal-session-writer"),
+                    ("idempotency-key", &key1),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(empty_status, StatusCode::FORBIDDEN);
+    }
+
+    // 3. Normal non-wake user.message works unaffected even while wake ingress is fail-closed.
+    let (msg_status, msg_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({
+                "events": [{
+                    "type": "user.message",
+                    "payload": { "message": "ordinary user message still works" }
+                }]
+            }),
+            &[
+                ("authorization", &auth_header),
+                ("x-mdn-agents-subject", "normal-session-writer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        msg_status,
+        StatusCode::OK,
+        "ordinary user.message must succeed: {msg_body}"
+    );
+    assert_eq!(msg_body[0]["event_type"], json!("user.message"));
+    let events_after_user_msg = state.list_events(session.id).await.unwrap().len();
+
+    // 4. With explicit dedicated service subject allowlist, ONLY svc:foundry-bridge is accepted;
+    //    normal session writers remain rejected (403), including mixed batches.
+    let _allowlist = EnvVarGuard::set(
+        "MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS",
+        "svc:foundry-bridge",
+    );
+    let (mixed_status, mixed_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({
+                "events": [
+                    { "type": "user.message", "payload": { "message": "smuggled batch" } },
+                    wake1.clone()
+                ]
+            }),
+            &[
+                ("authorization", &auth_header),
+                ("x-mdn-agents-subject", "normal-session-writer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        mixed_status,
+        StatusCode::FORBIDDEN,
+        "mixed batch with wake from normal user must be rejected: {mixed_body}"
+    );
+    assert!(
+        mixed_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("foundry_wake_subject_forbidden")
+    );
+    assert_eq!(
+        state.list_events(session.id).await.unwrap().len(),
+        events_after_user_msg,
+        "rejected mixed batch must persist zero events"
+    );
+
+    // Dedicated service subject succeeds and atomically writes event + dedicated audit row.
+    let (svc_status, svc_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({ "events": [wake1] }),
+            &[
+                ("authorization", &auth_header),
+                ("x-mdn-agents-subject", "svc:foundry-bridge"),
+                ("idempotency-key", &key1),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        svc_status,
+        StatusCode::OK,
+        "allowlisted dedicated service subject must succeed: {svc_body}"
+    );
+    assert_eq!(svc_body[0]["id"], json!(expected_event1_id));
+    assert_eq!(
+        svc_body[0]["payload"]["source_subject"],
+        json!("svc:foundry-bridge")
+    );
+    let wake_audits: Vec<_> = state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
+        .collect();
+    assert_eq!(wake_audits.len(), 1);
+    assert_eq!(
+        wake_audits[0].id,
+        derive_foundry_wake_audit_id(expected_event1_id)
+    );
+    assert_eq!(
+        wake_audits[0].details["source_subject"],
+        json!("svc:foundry-bridge")
+    );
+
+    // Normal non-wake user.message continues to work unaffected when allowlist is configured.
+    let (msg2_status, _) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &url,
+            json!({
+                "events": [{
+                    "type": "user.message",
+                    "payload": { "message": "follow-up user message" }
+                }]
+            }),
+            &[
+                ("authorization", &auth_header),
+                ("x-mdn-agents-subject", "normal-session-writer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(msg2_status, StatusCode::OK);
 }

@@ -9,6 +9,10 @@ pub(crate) const FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION: &str = "foundry_change_wake
 pub(crate) const FOUNDRY_SOURCE_SYSTEM: &str = "mdn-foundry";
 pub(crate) const FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE: &str = "foundry.ontology_changes";
 pub(crate) const FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE: &str = "foundry.machinery_replanned";
+pub(crate) const FOUNDRY_WAKE_INGESTED_AUDIT_ACTION: &str = "session.foundry_change_wake_ingested";
+pub(crate) const FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV: &str =
+    "MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS";
+pub(crate) const FOUNDRY_WAKE_INGRESS_ENABLED_ENV: &str = "MDN_AGENTS_FOUNDRY_WAKE_INGRESS_ENABLED";
 const FOUNDRY_WAKE_IDEMPOTENCY_DOMAIN: &str = "foundry-change-wake:v1";
 const FOUNDRY_WAKE_IDEMPOTENCY_PREFIX: &str = "foundry-wake:v1:";
 const FOUNDRY_WAKE_RECORD_KIND: &str = "foundry-change-wake";
@@ -45,6 +49,55 @@ pub(crate) fn derive_foundry_wake_idempotency_key(
 
 pub(crate) fn derive_foundry_wake_event_id(session_id: Uuid, idempotency_key: &str) -> Uuid {
     deterministic_record_id(session_id, FOUNDRY_WAKE_RECORD_KIND, &[idempotency_key])
+}
+
+pub(crate) fn derive_foundry_wake_audit_id(event_id: Uuid) -> Uuid {
+    deterministic_record_id(event_id, "audit", &[FOUNDRY_WAKE_INGESTED_AUDIT_ACTION])
+}
+
+pub(crate) fn build_foundry_wake_ingested_audit_log(
+    session_id: Uuid,
+    event_id: Uuid,
+    event_type: &str,
+    payload: &Value,
+    source_principal: Option<&Principal>,
+) -> AuditLog {
+    let source_subject = payload
+        .get("source_subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            source_principal
+                .map(|principal| principal.subject_id.trim())
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+        });
+    let source_roles: Vec<Role> = source_principal
+        .map(|principal| principal.roles.clone())
+        .unwrap_or_default();
+    let mut audit = new_audit_log(
+        Some(session_id),
+        "user",
+        None,
+        FOUNDRY_WAKE_INGESTED_AUDIT_ACTION,
+        "session_event",
+        Some(event_id),
+        json!({
+            "source_subject": source_subject,
+            "source_roles": source_roles,
+            "session_id": session_id,
+            "event_id": event_id,
+            "event_type": event_type,
+            "idempotency_key": payload.get("idempotency_key"),
+            "subscription": payload.get("subscription"),
+            "request_id": payload.get("request_id"),
+            "commits": payload.get("commits"),
+        }),
+    );
+    audit.id = derive_foundry_wake_audit_id(event_id);
+    audit
 }
 
 fn validate_clean_foundry_str<'a>(
@@ -329,26 +382,213 @@ pub(crate) fn validate_and_canonicalize_foundry_change_wake(
     Ok((canonical_key, Value::Object(canonical)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FoundryWakeIngressPolicy {
+    pub(crate) strict_mode: bool,
+    pub(crate) ingress_explicitly_enabled: bool,
+    pub(crate) allowlist_env_present: bool,
+    pub(crate) allowed_subjects: Vec<String>,
+    pub(crate) fail_closed: bool,
+    pub(crate) misconfigured: bool,
+    pub(crate) status: &'static str,
+    pub(crate) warning: Option<String>,
+}
+
+fn env_is_truthy_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn env_is_production_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "production" | "prod"
+    )
+}
+
+pub(crate) fn foundry_change_wake_ingress_policy_from_lookup<F>(
+    lookup: &F,
+) -> FoundryWakeIngressPolicy
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let insecure_dev_auth = lookup("MDN_AGENTS_INSECURE_DEV_AUTH")
+        .as_deref()
+        .is_some_and(env_is_truthy_value);
+    let production_env = lookup("MDN_AGENTS_PROVIDER_RUNTIME_ENV")
+        .as_deref()
+        .is_some_and(env_is_production_value)
+        || lookup("MDN_AGENTS_AGENT_RELEASE_ENVIRONMENT")
+            .as_deref()
+            .is_some_and(env_is_production_value)
+        || lookup("MDN_AGENTS_ENV")
+            .as_deref()
+            .is_some_and(env_is_production_value);
+    let strict_mode = !insecure_dev_auth || production_env;
+    let ingress_explicitly_enabled = lookup(FOUNDRY_WAKE_INGRESS_ENABLED_ENV)
+        .as_deref()
+        .is_some_and(env_is_truthy_value);
+
+    let raw_allowlist = lookup(FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV);
+    let allowlist_env_present = raw_allowlist.is_some();
+    let allowed_subjects: Vec<String> = raw_allowlist
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !allowed_subjects.is_empty() {
+        return FoundryWakeIngressPolicy {
+            strict_mode,
+            ingress_explicitly_enabled,
+            allowlist_env_present,
+            allowed_subjects,
+            fail_closed: true,
+            misconfigured: false,
+            status: "configured",
+            warning: None,
+        };
+    }
+
+    if allowlist_env_present {
+        return FoundryWakeIngressPolicy {
+            strict_mode,
+            ingress_explicitly_enabled,
+            allowlist_env_present,
+            allowed_subjects,
+            fail_closed: true,
+            misconfigured: true,
+            status: "misconfigured_empty_allowlist",
+            warning: Some(format!(
+                "{FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV} is set but contains no valid service subjects; authoritative Foundry change wake ingress is fail-closed (403 Forbidden)"
+            )),
+        };
+    }
+
+    if strict_mode {
+        let misconfigured = ingress_explicitly_enabled;
+        let status = if misconfigured {
+            "misconfigured_missing_allowlist"
+        } else {
+            "fail_closed_unconfigured"
+        };
+        let warning = Some(if misconfigured {
+            format!(
+                "{FOUNDRY_WAKE_INGRESS_ENABLED_ENV}=true requires non-empty {FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV} in strict/production mode; authoritative Foundry change wake ingress is fail-closed (403 Forbidden)"
+            )
+        } else {
+            format!(
+                "{FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV} is unset in strict/production mode; authoritative Foundry change wake ingress is fail-closed (403 Forbidden) until dedicated service subjects are configured"
+            )
+        });
+        return FoundryWakeIngressPolicy {
+            strict_mode,
+            ingress_explicitly_enabled,
+            allowlist_env_present,
+            allowed_subjects,
+            fail_closed: true,
+            misconfigured,
+            status,
+            warning,
+        };
+    }
+
+    FoundryWakeIngressPolicy {
+        strict_mode,
+        ingress_explicitly_enabled,
+        allowlist_env_present,
+        allowed_subjects,
+        fail_closed: false,
+        misconfigured: false,
+        status: "dev_open",
+        warning: Some(format!(
+            "{FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV} is unset under explicit MDN_AGENTS_INSECURE_DEV_AUTH local development mode; any SessionsWrite caller may inject Foundry change wakes"
+        )),
+    }
+}
+
+pub(crate) fn foundry_change_wake_ingress_policy_from_env() -> FoundryWakeIngressPolicy {
+    foundry_change_wake_ingress_policy_from_lookup(&|key| std::env::var(key).ok())
+}
+
+pub(crate) fn validate_foundry_change_wake_ingress_startup_from_lookup<F>(
+    lookup: &F,
+) -> Result<FoundryWakeIngressPolicy, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let policy = foundry_change_wake_ingress_policy_from_lookup(lookup);
+    if policy.misconfigured {
+        let detail = policy.warning.clone().unwrap_or_else(|| {
+            format!("{FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV} is misconfigured for Foundry wake ingress")
+        });
+        return Err(AppError::bad_request(detail));
+    }
+    Ok(policy)
+}
+
+pub(crate) fn validate_foundry_change_wake_ingress_startup()
+-> Result<FoundryWakeIngressPolicy, AppError> {
+    let policy =
+        validate_foundry_change_wake_ingress_startup_from_lookup(&|key| std::env::var(key).ok())?;
+    if let Some(warning) = policy.warning.as_deref() {
+        tracing::warn!(
+            status = policy.status,
+            strict_mode = policy.strict_mode,
+            fail_closed = policy.fail_closed,
+            "{warning}"
+        );
+    } else {
+        tracing::info!(
+            status = policy.status,
+            strict_mode = policy.strict_mode,
+            allowed_subject_count = policy.allowed_subjects.len(),
+            "Foundry change wake ingress service-subject allowlist configured"
+        );
+    }
+    Ok(policy)
+}
+
+pub(crate) fn authorize_foundry_change_wake_ingress_from_lookup<F>(
+    principal: &Principal,
+    lookup: &F,
+) -> Result<(), AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let policy = foundry_change_wake_ingress_policy_from_lookup(lookup);
+    if !policy.allowed_subjects.is_empty() {
+        let subject = principal.subject_id.trim();
+        if !subject.is_empty()
+            && policy
+                .allowed_subjects
+                .iter()
+                .any(|allowed| allowed == subject)
+        {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(format!(
+            "foundry_wake_subject_forbidden: principal '{}' is not authorized by {FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV} to inject Foundry change wake events",
+            principal.subject_id
+        )));
+    }
+    if policy.fail_closed {
+        return Err(AppError::forbidden(format!(
+            "foundry_wake_allowlist_unconfigured: authoritative Foundry change wake ingress is fail-closed until {FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV} configures dedicated service subjects"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn authorize_foundry_change_wake_ingress(principal: &Principal) -> Result<(), AppError> {
-    let Ok(raw) = std::env::var("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS") else {
-        return Ok(());
-    };
-    let allowed: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect();
-    if allowed.is_empty() {
-        return Ok(());
-    }
-    let subject = principal.subject_id.trim();
-    if allowed.contains(&subject) {
-        return Ok(());
-    }
-    Err(AppError::forbidden(format!(
-        "principal '{}' is not authorized by MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS to inject Foundry change wake events",
-        principal.subject_id
-    )))
+    authorize_foundry_change_wake_ingress_from_lookup(principal, &|key| std::env::var(key).ok())
 }
 
 #[cfg(test)]
@@ -369,7 +609,7 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
     event: IncomingSessionEvent,
     body_idempotency_key: Option<&str>,
     header_idempotency_key: Option<&str>,
-    source_subject: Option<&str>,
+    source_principal: Option<&Principal>,
 ) -> Result<(SessionEvent, bool), AppError> {
     match event.event_type.as_str() {
         FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => {
@@ -380,18 +620,28 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
                     body_idempotency_key,
                     header_idempotency_key,
                 )?;
-            if let Some(subject) = source_subject.map(str::trim).filter(|s| !s.is_empty())
+            if let Some(subject) = source_principal
+                .map(|principal| principal.subject_id.trim())
+                .filter(|s| !s.is_empty())
                 && let Some(obj) = canonical_payload.as_object_mut()
             {
                 obj.insert("source_subject".to_string(), json!(subject));
             }
             let event_id = derive_foundry_wake_event_id(session_id, &canonical_key);
+            let audit_log = build_foundry_wake_ingested_audit_log(
+                session_id,
+                event_id,
+                &event.event_type,
+                &canonical_payload,
+                source_principal,
+            );
             state
                 .append_foundry_change_wake_event(
                     event_id,
                     session_id,
                     &event.event_type,
                     canonical_payload,
+                    audit_log,
                 )
                 .await
         }
