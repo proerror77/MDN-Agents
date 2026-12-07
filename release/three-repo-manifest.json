@@ -3,7 +3,20 @@
   "repos": {
     "mdnFoundry": {
       "repository": "proerror77/MDN-Foundry",
-      "sha": "d3c6bcd0cd5983bbd6b24a97f6be64a689bb6dd6",
+      "version": "0.17.0",
+      "tag": "v0.17.0",
+      "sha": "52371323f719c527148549ccd99abccf7b0a6aa3",
+      "releaseUrl": "https://github.com/proerror77/MDN-Foundry/releases/tag/v0.17.0",
+      "verifiedRuns": {
+        "check": "47783237728",
+        "release": "47783796767"
+      },
+      "assetSha256": {
+        "mdn-foundry-engine-0.17.0.tgz": "39433c7f9b7786f58d7944d5b9a88c468a227bc841763f98aa8330d823dc8ad5",
+        "mdn-foundry-sdk-0.17.0.tgz": "18c7075214e5f2493a9e13898a3290f58ee86830a7eedf33b573c817322d426c",
+        "mdn-foundry-native-src-0.17.0.tar.gz": "17774c1c11924798873f60006852baa3b9a2df91f8189aad54be50c01176b8c0",
+        "manifest.json": "696c2530a96bf155bfd0fefa260d179623011c40ced50ba309522105527f319e"
+      },
       "engineEntrypoints": [
         "dist/engine/apps/gateway/host.js",
         "dist/engine/apps/worker/start.js",
@@ -18,7 +31,9 @@
     },
     "mdnAgents": {
       "repository": "proerror77/MDN-Agents",
-      "baseSha": "a5054c2275dcc3a6665783b15fd8fed7478b2051",
+      "version": "0.2.0",
+      "tag": "v0.2.0",
+      "baseSha": "fa50b0b2a19ea9d0337db28f96a6caaa669bfdd2",
       "binaries": [
         "mdn-agents-api",
         "mdn-agents-worker"
@@ -28,7 +43,18 @@
     },
     "mdnApollo": {
       "repository": "proerror77/MDN-Apollo",
-      "sha": "966701de33eb86f0b57f8988dfa72f55477ba020",
+      "version": "0.8.0",
+      "tag": "v0.8.0",
+      "sha": "6a5f41b7faea6cfca191706212c9ca662edc229a",
+      "releaseUrl": "https://github.com/proerror77/MDN-Apollo/releases/tag/v0.8.0",
+      "verifiedRuns": {
+        "check": "47784848743",
+        "release": "47785324729"
+      },
+      "assetSha256": {
+        "mdn-apollo-0.8.0.tgz": "c04aa6a5afdbc272947cc4b5e2fa0de0be93f69aaeb0a528dbe7cdff179b2b50",
+        "manifest.json": "32feccb4be7ea5892a2a2ce515b7febe3dfc2f036e9366ba427da34a2654de3a"
+      },
       "entrypoints": [
         "hub.mjs",
         "spoke.mjs",
