@@ -4614,6 +4614,18 @@ pub(crate) struct RecordFdeProposalApplyReceiptRequest {
     #[serde(default)]
     pub(crate) base_release_digest: Option<String>,
     #[serde(default)]
+    pub(crate) release_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) function_name: Option<String>,
+    #[serde(default)]
+    pub(crate) function_id: Option<String>,
+    #[serde(default)]
+    pub(crate) view_id: Option<String>,
+    #[serde(default)]
+    pub(crate) installation_id: Option<String>,
+    #[serde(default)]
+    pub(crate) sandbox_tests_passed: Option<Value>,
+    #[serde(default)]
     pub(crate) result: Option<Value>,
     #[serde(default)]
     pub(crate) error: Option<String>,
@@ -4637,6 +4649,33 @@ fn extract_json_nonempty_str(value: Option<&Value>, keys: &[&str]) -> Option<Str
         }
     }
     None
+}
+
+fn extract_artifact_nonempty_str(artifact: Option<&Value>, keys: &[&str]) -> Option<String> {
+    extract_json_nonempty_str(artifact, keys)
+        .or_else(|| extract_json_nonempty_str(artifact.and_then(|v| v.get("spec")), keys))
+}
+
+fn validate_optional_sandbox_tests_passed(
+    top_level: Option<&Value>,
+    result: Option<&Value>,
+) -> Result<Option<Value>, AppError> {
+    let candidate = top_level.filter(|v| !v.is_null()).or_else(|| {
+        let obj = result?.as_object()?;
+        obj.get("sandbox_tests_passed")
+            .or_else(|| obj.get("sandboxTestsPassed"))
+            .filter(|v| !v.is_null())
+    });
+    let Some(val) = candidate else {
+        return Ok(None);
+    };
+    if val.is_boolean() || val.as_u64().is_some() {
+        Ok(Some(val.clone()))
+    } else {
+        Err(AppError::bad_request(
+            "sandbox_tests_passed must be a boolean or non-negative integer",
+        ))
+    }
 }
 
 pub(crate) async fn synthesize_fde_change_proposal(
@@ -5646,6 +5685,35 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         .as_deref()
         .map(|raw| validate_foundry_bounded_text(raw, "base_release_digest", 256))
         .transpose()?;
+    let input_release_digest = input
+        .release_digest
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "release_digest", 256))
+        .transpose()?;
+    let input_function_name = input
+        .function_name
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "function_name", 128))
+        .transpose()?;
+    let input_function_id = input
+        .function_id
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "function_id", 128))
+        .transpose()?;
+    let input_view_id = input
+        .view_id
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "view_id", 128))
+        .transpose()?;
+    let input_installation_id = input
+        .installation_id
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "installation_id", 128))
+        .transpose()?;
+    let sandbox_tests_passed = validate_optional_sandbox_tests_passed(
+        input.sandbox_tests_passed.as_ref(),
+        input.result.as_ref(),
+    )?;
     let validated_error = input
         .error
         .as_deref()
@@ -5745,15 +5813,17 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
             &["base_release_digest", "baseReleaseDigest"],
         )
     });
-    let release_digest = extract_json_nonempty_str(
-        input.result.as_ref(),
-        &[
-            "release_digest",
-            "releaseDigest",
-            "new_release_digest",
-            "ontology_release_digest",
-        ],
-    );
+    let release_digest = input_release_digest.or_else(|| {
+        extract_json_nonempty_str(
+            input.result.as_ref(),
+            &[
+                "release_digest",
+                "releaseDigest",
+                "new_release_digest",
+                "ontology_release_digest",
+            ],
+        )
+    });
     let pipeline_id = extract_json_nonempty_str(
         input.result.as_ref(),
         &["pipeline_id", "pipelineId"],
@@ -5776,6 +5846,54 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         )
     });
     let artifact_kind = extract_json_nonempty_str(proposal.artifact.as_ref(), &["kind"]);
+    let is_wasm_function = artifact_kind.as_deref() == Some("wasm_function");
+    let function_name = input_function_name
+        .or_else(|| {
+            extract_json_nonempty_str(input.result.as_ref(), &["function_name", "functionName"])
+        })
+        .or_else(|| {
+            if is_wasm_function {
+                extract_json_nonempty_str(input.result.as_ref(), &["name"]).or_else(|| {
+                    extract_artifact_nonempty_str(
+                        proposal.artifact.as_ref(),
+                        &["function_name", "functionName", "name"],
+                    )
+                })
+            } else {
+                extract_artifact_nonempty_str(
+                    proposal.artifact.as_ref(),
+                    &["function_name", "functionName"],
+                )
+            }
+        });
+    let function_id = input_function_id
+        .or_else(|| {
+            extract_json_nonempty_str(input.result.as_ref(), &["function_id", "functionId"])
+        })
+        .or_else(|| {
+            extract_artifact_nonempty_str(
+                proposal.artifact.as_ref(),
+                &["function_id", "functionId"],
+            )
+        });
+    let view_id = input_view_id
+        .or_else(|| extract_json_nonempty_str(input.result.as_ref(), &["view_id", "viewId"]))
+        .or_else(|| {
+            extract_artifact_nonempty_str(proposal.artifact.as_ref(), &["view_id", "viewId"])
+        });
+    let installation_id = input_installation_id
+        .or_else(|| {
+            extract_json_nonempty_str(
+                input.result.as_ref(),
+                &["installation_id", "installationId"],
+            )
+        })
+        .or_else(|| {
+            extract_artifact_nonempty_str(
+                proposal.artifact.as_ref(),
+                &["installation_id", "installationId"],
+            )
+        });
 
     let now = Utc::now();
     let applied_by_owned = applied_by.to_string();
@@ -5788,6 +5906,11 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         "release_digest": release_digest,
         "pipeline_id": pipeline_id,
         "branch_id": branch_id,
+        "function_name": function_name,
+        "function_id": function_id,
+        "view_id": view_id,
+        "installation_id": installation_id,
+        "sandbox_tests_passed": sandbox_tests_passed,
         "target_ontology": target_ontology,
         "artifact_kind": artifact_kind,
         "created_by": proposal.created_by,
@@ -5836,6 +5959,11 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
                 "release_digest": release_digest,
                 "pipeline_id": pipeline_id,
                 "branch_id": branch_id,
+                "function_name": function_name,
+                "function_id": function_id,
+                "view_id": view_id,
+                "installation_id": installation_id,
+                "sandbox_tests_passed": sandbox_tests_passed,
                 "created_by": updated.created_by,
                 "approved_by": updated.approved_by,
                 "applied_by": updated.applied_by,

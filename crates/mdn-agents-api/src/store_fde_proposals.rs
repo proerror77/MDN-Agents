@@ -223,6 +223,13 @@ impl AppState {
         proposal.proposal_id = proposal.id;
         proposal.status = validate_fde_proposal_status(&proposal.status)?;
         proposal.mode = crate::validate_optional_fde_mode(proposal.mode.as_deref())?.map(|m| m.id);
+        if let Some(raw_artifact) = proposal.artifact.as_ref() {
+            let (normalized, digest) = crate::validate_fde_proposal_artifact(raw_artifact)?;
+            proposal.artifact = Some(normalized);
+            if proposal.artifact_digest.is_none() {
+                proposal.artifact_digest = Some(digest);
+            }
+        }
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut guard = inner.write().await;

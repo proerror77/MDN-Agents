@@ -8090,3 +8090,713 @@ async fn fde_proposals_apply_receipt_anti_toctou_four_eyes_and_single_apply_guar
 
     foundry_handle.abort();
 }
+
+#[tokio::test]
+async fn fde_p2_modes_registry_and_session_contracts_for_functions_editing_and_workshop_builder() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    // 1. GET /api/fde/modes returns enriched P2 metadata for all 6 modes
+    let (st, body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/modes")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let modes = body["modes"].as_array().expect("modes array");
+    assert_eq!(modes.len(), 6);
+    for mode in modes {
+        assert_eq!(mode["status"], json!("active"), "mode={mode}");
+        assert_eq!(mode["sandbox_only"], json!(true), "mode={mode}");
+        assert!(
+            !mode["supported_artifact_kinds"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "mode={mode}"
+        );
+        assert!(
+            !mode["output_schema_summary"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty(),
+            "mode={mode}"
+        );
+        assert!(
+            !mode["blocked_tools"].as_array().unwrap().is_empty(),
+            "mode={mode}"
+        );
+    }
+
+    let fn_mode = modes
+        .iter()
+        .find(|m| m["id"] == json!("functions_editing"))
+        .expect("functions_editing mode");
+    assert_eq!(
+        fn_mode["supported_artifact_kinds"],
+        json!(["wasm_function", "read_only_analysis"])
+    );
+    let fn_prompt = fn_mode["system_prompt_overlay"].as_str().unwrap();
+    for needle in [
+        "wasm_function",
+        "row_transform",
+        "query_function",
+        "javascript",
+        "typescript",
+        "test_cases",
+        "process",
+        "fs",
+        "fetch",
+        "eval",
+        "Self-repair",
+    ] {
+        assert!(
+            fn_prompt.contains(needle),
+            "functions_editing prompt missing '{needle}': {fn_prompt}"
+        );
+    }
+    assert_eq!(
+        fn_mode["output_contract"]["properties"]["artifact"]["properties"]["spec"]["properties"]["artifact_kind"]
+            ["const"],
+        json!("wasm_function")
+    );
+    assert_eq!(
+        fn_mode["output_contract"]["sandbox_rules"]["pure_function_only"],
+        json!(true)
+    );
+
+    let ws_mode = modes
+        .iter()
+        .find(|m| m["id"] == json!("workshop_builder"))
+        .expect("workshop_builder mode");
+    assert_eq!(
+        ws_mode["supported_artifact_kinds"],
+        json!(["workshop_view", "read_only_analysis"])
+    );
+    let ws_prompt = ws_mode["system_prompt_overlay"].as_str().unwrap();
+    for needle in [
+        "workshop_view",
+        "view_id",
+        "object_type",
+        "kpis",
+        "columns",
+        "filters",
+        "actions",
+        "describe_ontology",
+        "Self-repair",
+    ] {
+        assert!(
+            ws_prompt.contains(needle),
+            "workshop_builder prompt missing '{needle}': {ws_prompt}"
+        );
+    }
+    assert_eq!(
+        ws_mode["output_contract"]["properties"]["artifact"]["properties"]["spec"]["properties"]["artifact_kind"]
+            ["const"],
+        json!("workshop_view")
+    );
+    assert_eq!(
+        ws_mode["output_contract"]["grounding_rules"]["require_observed_ontology_schema"],
+        json!(true)
+    );
+
+    // 2. POST /api/sessions with functions_editing & workshop_builder injects exact contracts into HarnessContext
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "P2 FDE Engineer",
+                "provider": "mock",
+                "model": "mock-1",
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let (fn_sess_st, fn_sess) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "Functions Editing Session",
+                "mode": "functions_editing",
+                "message": "Write a row_transform to normalize Shipment ETA"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(fn_sess_st, StatusCode::OK, "{fn_sess}");
+    assert_eq!(fn_sess["mode"], json!("functions_editing"));
+    let fn_sess_id = Uuid::parse_str(fn_sess["id"].as_str().unwrap()).unwrap();
+    let fn_ctx = build_harness_context(&state, fn_sess_id, None, None)
+        .await
+        .expect("functions_editing harness context");
+    assert!(
+        fn_ctx
+            .system_prompt
+            .contains("Active AI FDE Mode: functions_editing")
+    );
+    assert!(
+        fn_ctx
+            .system_prompt
+            .contains("\"artifact_kind\": \"wasm_function\"")
+    );
+    assert!(fn_ctx.system_prompt.contains("\"const\":\"wasm_function\""));
+    assert!(fn_ctx.system_prompt.contains("Sandbox only: true"));
+    let fn_fde_ctx = fn_ctx.fde_mode.expect("functions_editing fde_mode");
+    assert_eq!(fn_fde_ctx.mode, "functions_editing");
+    assert_eq!(fn_fde_ctx.default_artifact_kind, "wasm_function");
+    assert!(fn_fde_ctx.sandbox_only);
+    assert!(
+        fn_fde_ctx
+            .blocked_tools
+            .contains(&"ontology_merge_branch".to_string())
+    );
+
+    let (ws_sess_st, ws_sess) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "Workshop Builder Session",
+                "mode": "workshop_builder",
+                "message": "Build Shipment Control Tower view"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ws_sess_st, StatusCode::OK, "{ws_sess}");
+    assert_eq!(ws_sess["mode"], json!("workshop_builder"));
+    let ws_sess_id = Uuid::parse_str(ws_sess["id"].as_str().unwrap()).unwrap();
+    let ws_ctx = build_harness_context(&state, ws_sess_id, None, None)
+        .await
+        .expect("workshop_builder harness context");
+    assert!(
+        ws_ctx
+            .system_prompt
+            .contains("Active AI FDE Mode: workshop_builder")
+    );
+    assert!(
+        ws_ctx
+            .system_prompt
+            .contains("\"artifact_kind\": \"workshop_view\"")
+    );
+    assert!(ws_ctx.system_prompt.contains("\"const\":\"workshop_view\""));
+    assert!(ws_ctx.system_prompt.contains("Sandbox only: true"));
+    let ws_fde_ctx = ws_ctx.fde_mode.expect("workshop_builder fde_mode");
+    assert_eq!(ws_fde_ctx.mode, "workshop_builder");
+    assert_eq!(ws_fde_ctx.default_artifact_kind, "workshop_view");
+    assert!(ws_fde_ctx.sandbox_only);
+    assert!(
+        ws_fde_ctx
+            .blocked_tools
+            .contains(&"ontology_save_object_view".to_string())
+    );
+}
+
+#[tokio::test]
+async fn fde_p2_wasm_function_and_workshop_view_proposals_validation_digest_four_eyes_and_apply_receipt()
+ {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(None, Vec::new()).await;
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    *foundry_state.impact_response.lock().await = Some(json!({
+        "ontology": "SupplyOps",
+        "ontologyRelease": "rel-supply-2026-12",
+        "affectedProperties": [{ "objectType": "Shipment", "property": "eta" }],
+        "affectedObjectTypes": ["Shipment"],
+        "affectedDataSources": [],
+        "affectedDerivedProperties": [],
+        "affectedInterfaces": [],
+        "affectedFunctions": [],
+        "affectedActions": [],
+        "affectedAgentProfiles": [],
+        "affectedProcesses": [],
+        "affectedDecisionPolicies": [],
+        "affectedAutomationRules": []
+    }));
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_bridge_test_team(app.clone(), None, "P2 FDE Team", "p2-fde-team").await;
+    let server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "P2 SupplyOps Foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "pinned_ontology": "SupplyOps"
+                },
+                "tool_allowlist": [
+                    "ontology_analyze_change_impact",
+                    "ontology_list_resources"
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Malformed wasm_function & workshop_view artifacts fail closed with 400
+    for (label, expected_err, mode, bad_artifact) in [
+        (
+            "wasm_function missing name",
+            "requires a non-empty string 'name'",
+            "functions_editing",
+            json!({ "kind": "wasm_function", "source": "return 1;" }),
+        ),
+        (
+            "wasm_function blank source",
+            "source must be a non-empty string",
+            "functions_editing",
+            json!({ "kind": "wasm_function", "name": "normalize_eta", "source": "   " }),
+        ),
+        (
+            "wasm_function bad language",
+            "unsupported wasm_function language",
+            "functions_editing",
+            json!({
+                "kind": "wasm_function",
+                "spec": { "name": "normalize_eta", "language": "ruby", "source": "return 1;" }
+            }),
+        ),
+        (
+            "wasm_function bad function kind",
+            "unsupported wasm_function kind",
+            "functions_editing",
+            json!({
+                "kind": "wasm_function",
+                "spec": { "name": "normalize_eta", "kind": "shell_exec", "source": "return 1;" }
+            }),
+        ),
+        (
+            "wasm_function bad test_cases",
+            "test_cases must be a JSON array",
+            "functions_editing",
+            json!({
+                "kind": "wasm_function",
+                "spec": { "name": "normalize_eta", "source": "return 1;", "test_cases": {} }
+            }),
+        ),
+        (
+            "workshop_view missing view_id and title",
+            "requires a non-empty string 'view_id' or 'title'",
+            "workshop_builder",
+            json!({ "kind": "workshop_view", "object_type": "Shipment" }),
+        ),
+        (
+            "workshop_view missing object_type",
+            "requires a non-empty string 'object_type'",
+            "workshop_builder",
+            json!({ "kind": "workshop_view", "view_id": "tower-1", "title": "Tower" }),
+        ),
+        (
+            "workshop_view non-array kpis",
+            "kpis must be a JSON array",
+            "workshop_builder",
+            json!({
+                "kind": "workshop_view",
+                "spec": {
+                    "view_id": "tower-1",
+                    "title": "Tower",
+                    "object_type": "Shipment",
+                    "kpis": "bad"
+                }
+            }),
+        ),
+    ] {
+        let (bad_st, bad_body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/fde/proposals",
+                json!({
+                    "mcp_server_id": server.id,
+                    "title": format!("Bad {label}"),
+                    "goal": "Should reject malformed artifact",
+                    "ontology_release": "rel-supply-2026-12",
+                    "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                    "run_impact_evolve": false,
+                    "mode": mode,
+                    "artifact": bad_artifact
+                }),
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "author-alice"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{label}: {bad_body}");
+        assert!(
+            bad_body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected_err),
+            "{label}: expected '{expected_err}', got {bad_body}"
+        );
+    }
+
+    // 2. Valid wasm_function proposal lifecycle: deterministic digest -> reload -> four-eyes -> apply-receipt (mismatch 409, valid 200, replay 409)
+    let fn_artifact = json!({
+        "kind": "wasm_function",
+        "target_ontology": "SupplyOps",
+        "base_release_digest": "base-rel-supply-v1",
+        "spec": {
+            "artifact_kind": "wasm_function",
+            "name": "normalize_eta_utc",
+            "kind": "row_transform",
+            "language": "typescript",
+            "source": "export function transform(row: { eta: string }) {\n  return { ...row, eta: row.eta.trim() };\n}",
+            "test_cases": [
+                { "name": "trims eta", "input": { "eta": " 2026-12-08Z " }, "expected": { "eta": "2026-12-08Z" } },
+                { "name": "preserves clean eta", "input": { "eta": "2026-12-09Z" }, "expected": { "eta": "2026-12-09Z" } }
+            ]
+        }
+    });
+    let fn_expected_digest = compute_artifact_digest(&fn_artifact);
+    let (fn_create_st, fn_created) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Normalize Shipment ETA WASM Function",
+                "goal": "Author deterministic ETA normalization transform",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "functions_editing",
+                "artifact": fn_artifact,
+                "diff_summary": {
+                    "summary": "Add pure normalize_eta_utc row_transform",
+                    "added": [{ "name": "normalize_eta_utc", "type": "wasm_function" }],
+                    "modified": [],
+                    "removed": []
+                },
+                "verification_receipt": {
+                    "status": "passed",
+                    "iterations": 2,
+                    "preview_metrics": { "sandbox_tests_passed": 2 },
+                    "validation_errors": []
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_create_st, StatusCode::OK, "{fn_created}");
+    let fn_prop_id = fn_created["id"].as_str().unwrap().to_string();
+    assert_eq!(fn_created["mode"], json!("functions_editing"));
+    assert_eq!(fn_created["status"], json!("awaiting_human_approval"));
+    assert_eq!(fn_created["artifact_digest"], json!(fn_expected_digest));
+
+    // Creator self-approve -> 403; distinct reviewer -> 200
+    let (fn_self_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fn_prop_id}/approve"),
+            json!({ "comment": "self approve blocked" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_self_st, StatusCode::FORBIDDEN);
+
+    let (fn_approve_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fn_prop_id}/approve"),
+            json!({ "comment": "Sandbox tests verified" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_approve_st, StatusCode::OK);
+
+    // Digest mismatch -> 409
+    let (fn_mismatch_st, fn_mismatch_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fn_prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": "0".repeat(64),
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_mismatch_st, StatusCode::CONFLICT, "{fn_mismatch_body}");
+
+    // Matching digest -> 200 applied with wasm_function receipt fields
+    let (fn_apply_st, fn_applied) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fn_prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": fn_expected_digest,
+                "outcome": "applied",
+                "result": {
+                    "function_name": "normalize_eta_utc",
+                    "function_id": "fn-supply-eta-001",
+                    "sandbox_tests_passed": 2,
+                    "release_digest": "rel-fn-digest-778899"
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_apply_st, StatusCode::OK, "{fn_applied}");
+    assert_eq!(fn_applied["status"], json!("applied"));
+    assert_eq!(
+        fn_applied["execution_receipt"]["function_name"],
+        json!("normalize_eta_utc")
+    );
+    assert_eq!(
+        fn_applied["execution_receipt"]["function_id"],
+        json!("fn-supply-eta-001")
+    );
+    assert_eq!(
+        fn_applied["execution_receipt"]["sandbox_tests_passed"],
+        json!(2)
+    );
+    assert_eq!(
+        fn_applied["execution_receipt"]["release_digest"],
+        json!("rel-fn-digest-778899")
+    );
+
+    // Replay -> 409
+    let (fn_replay_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fn_prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": fn_expected_digest,
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_replay_st, StatusCode::CONFLICT);
+
+    // 3. Valid workshop_view proposal lifecycle
+    let ws_artifact = json!({
+        "kind": "workshop_view",
+        "target_ontology": "SupplyOps",
+        "base_release_digest": "base-rel-supply-v1",
+        "spec": {
+            "artifact_kind": "workshop_view",
+            "view_id": "shipment-control-tower",
+            "title": "Shipment Control Tower",
+            "object_type": "Shipment",
+            "kpis": [
+                { "id": "late_shipments", "label": "Late Shipments", "property": "eta" }
+            ],
+            "columns": [
+                { "property": "shipment_id" },
+                { "property": "eta" },
+                { "property": "status" }
+            ],
+            "filters": [{ "property": "status" }],
+            "actions": [{ "action_type": "ExpediteShipment" }]
+        }
+    });
+    let ws_expected_digest = compute_artifact_digest(&ws_artifact);
+    let (ws_create_st, ws_created) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Shipment Control Tower View",
+                "goal": "Build grounded operational Workshop view for Shipment",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "workshop_builder",
+                "artifact": ws_artifact,
+                "diff_summary": {
+                    "summary": "Create Shipment Control Tower Workshop view",
+                    "added": [{ "name": "shipment-control-tower", "type": "workshop_view" }],
+                    "modified": [],
+                    "removed": []
+                },
+                "verification_receipt": {
+                    "status": "passed",
+                    "iterations": 1,
+                    "validation_errors": []
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(ws_create_st, StatusCode::OK, "{ws_created}");
+    let ws_prop_id = ws_created["id"].as_str().unwrap().to_string();
+    assert_eq!(ws_created["mode"], json!("workshop_builder"));
+    assert_eq!(ws_created["artifact_digest"], json!(ws_expected_digest));
+
+    // Reload via GET /api/fde/proposals?mode=workshop_builder and GET /api/fde/proposals/:id
+    let (ws_list_st, ws_list) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/proposals?mode=workshop_builder")
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ws_list_st, StatusCode::OK, "{ws_list}");
+    assert_eq!(ws_list.as_array().unwrap().len(), 1);
+    assert_eq!(ws_list[0]["id"], json!(ws_prop_id));
+
+    let (ws_approve_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{ws_prop_id}/approve"),
+            json!({ "comment": "Ontology grounding verified" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(ws_approve_st, StatusCode::OK);
+
+    // Invalid sandbox_tests_passed type -> 400
+    let (bad_rcpt_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{ws_prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": ws_expected_digest,
+                "outcome": "applied",
+                "sandbox_tests_passed": "not-a-bool-or-int"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(bad_rcpt_st, StatusCode::BAD_REQUEST);
+
+    // Apply workshop_view -> 200
+    let (ws_apply_st, ws_applied) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{ws_prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": ws_expected_digest,
+                "outcome": "applied",
+                "result": {
+                    "view_id": "shipment-control-tower",
+                    "installation_id": "inst-workshop-204",
+                    "release_digest": "rel-ws-digest-112233"
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(ws_apply_st, StatusCode::OK, "{ws_applied}");
+    assert_eq!(ws_applied["status"], json!("applied"));
+    assert_eq!(
+        ws_applied["execution_receipt"]["view_id"],
+        json!("shipment-control-tower")
+    );
+    assert_eq!(
+        ws_applied["execution_receipt"]["installation_id"],
+        json!("inst-workshop-204")
+    );
+    assert_eq!(
+        ws_applied["execution_receipt"]["release_digest"],
+        json!("rel-ws-digest-112233")
+    );
+
+    // Replay -> 409
+    let (ws_replay_st, _) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{ws_prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": ws_expected_digest,
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(ws_replay_st, StatusCode::CONFLICT);
+
+    foundry_handle.abort();
+}

@@ -988,7 +988,15 @@ pub struct FdeModeProfileInfo {
     #[serde(default)]
     pub allowed_artifact_kinds: Vec<String>,
     #[serde(default)]
+    pub supported_artifact_kinds: Vec<String>,
+    #[serde(default)]
+    pub output_schema_summary: String,
+    #[serde(default)]
+    pub sandbox_only: bool,
+    #[serde(default)]
     pub allowed_tool_scopes: Vec<String>,
+    #[serde(default)]
+    pub blocked_tools: Vec<String>,
     #[serde(default)]
     pub safety_boundaries: FdeModeSafetyBoundariesInfo,
 }
@@ -1019,6 +1027,194 @@ pub struct FdeProposalArtifactInfo {
     pub pipeline_id: Option<String>,
     #[serde(default)]
     pub target_ontology: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub function_name: Option<String>,
+    #[serde(default)]
+    pub function_id: Option<String>,
+    #[serde(default)]
+    pub function_kind: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub test_cases: Option<Vec<Value>>,
+    #[serde(default)]
+    pub view_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub object_type: Option<String>,
+    #[serde(default)]
+    pub kpis: Option<Vec<Value>>,
+    #[serde(default)]
+    pub columns: Option<Vec<Value>>,
+    #[serde(default)]
+    pub filters: Option<Vec<Value>>,
+    #[serde(default)]
+    pub actions: Option<Vec<Value>>,
+    #[serde(default)]
+    pub installation_id: Option<String>,
+}
+
+impl FdeProposalArtifactInfo {
+    fn spec_str(&self, keys: &[&str]) -> Option<&str> {
+        let obj = self.spec.as_ref()?.as_object()?;
+        for key in keys {
+            if let Some(val) = obj
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    fn spec_raw_str(&self, keys: &[&str]) -> Option<&str> {
+        let obj = self.spec.as_ref()?.as_object()?;
+        for key in keys {
+            if let Some(val) = obj
+                .get(*key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    fn spec_array_len(&self, key: &str) -> Option<usize> {
+        self.spec
+            .as_ref()?
+            .as_object()?
+            .get(key)?
+            .as_array()
+            .map(Vec::len)
+    }
+
+    pub fn effective_function_name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .or(self.function_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["name", "function_name", "functionName"]))
+    }
+
+    pub fn effective_function_id(&self) -> Option<&str> {
+        self.function_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["function_id", "functionId"]))
+    }
+
+    pub fn effective_function_kind(&self) -> Option<&str> {
+        self.function_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["kind", "function_kind"]))
+    }
+
+    pub fn effective_language(&self) -> Option<&str> {
+        self.language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["language"]))
+    }
+
+    pub fn effective_source(&self) -> Option<&str> {
+        self.source
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.spec_raw_str(&["source"]))
+    }
+
+    pub fn source_line_count(&self) -> usize {
+        self.effective_source()
+            .map(|src| src.lines().count())
+            .unwrap_or(0)
+    }
+
+    pub fn test_case_count(&self) -> usize {
+        self.test_cases
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| self.spec_array_len("test_cases"))
+            .unwrap_or(0)
+    }
+
+    pub fn effective_view_id(&self) -> Option<&str> {
+        self.view_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["view_id", "viewId"]))
+    }
+
+    pub fn effective_view_title(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["title"]))
+    }
+
+    pub fn effective_object_type(&self) -> Option<&str> {
+        self.object_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["object_type", "objectType"]))
+    }
+
+    pub fn effective_installation_id(&self) -> Option<&str> {
+        self.installation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.spec_str(&["installation_id", "installationId"]))
+    }
+
+    pub fn kpi_count(&self) -> usize {
+        self.kpis
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| self.spec_array_len("kpis"))
+            .unwrap_or(0)
+    }
+
+    pub fn column_count(&self) -> usize {
+        self.columns
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| self.spec_array_len("columns"))
+            .unwrap_or(0)
+    }
+
+    pub fn filter_count(&self) -> usize {
+        self.filters
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| self.spec_array_len("filters"))
+            .unwrap_or(0)
+    }
+
+    pub fn action_count(&self) -> usize {
+        self.actions
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| self.spec_array_len("actions"))
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1065,6 +1261,16 @@ pub struct FdeProposalExecutionReceiptInfo {
     pub pipeline_id: Option<String>,
     #[serde(default)]
     pub branch_id: Option<String>,
+    #[serde(default)]
+    pub function_name: Option<String>,
+    #[serde(default)]
+    pub function_id: Option<String>,
+    #[serde(default)]
+    pub view_id: Option<String>,
+    #[serde(default)]
+    pub installation_id: Option<String>,
+    #[serde(default)]
+    pub sandbox_tests_passed: Option<Value>,
     #[serde(default)]
     pub target_ontology: Option<String>,
     #[serde(default)]
@@ -1153,6 +1359,55 @@ impl FdeProposalExecutionReceiptInfo {
             .filter(|s| !s.is_empty())
             .or_else(|| self.result_str(&["base_release_digest", "baseReleaseDigest"]))
             .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_function_name<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.function_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["function_name", "functionName"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_function_id<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.function_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["function_id", "functionId"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_view_id<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.view_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["view_id", "viewId"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_installation_id<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.installation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["installation_id", "installationId"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_sandbox_tests_passed(&self) -> Option<String> {
+        let val = self.sandbox_tests_passed.as_ref().or_else(|| {
+            let obj = self.result.as_ref()?.as_object()?;
+            obj.get("sandbox_tests_passed")
+                .or_else(|| obj.get("sandboxTestsPassed"))
+        })?;
+        if let Some(n) = val.as_u64() {
+            Some(n.to_string())
+        } else {
+            val.as_bool().map(|b| b.to_string())
+        }
     }
 }
 
@@ -3652,6 +3907,141 @@ mod task_flow_tests {
                 true
             )
             .contains("防 TOCTOU")
+        );
+
+        // P2: enriched mode metadata + wasm_function & workshop_view artifact/receipt helpers
+        let p2_registry: FdeModesRegistryInfo = serde_json::from_value(json!({
+            "version": "fde-modes-v1",
+            "default_mode": "exploration",
+            "modes": [{
+                "id": "functions_editing",
+                "label": "Functions Editing",
+                "status": "active",
+                "default_artifact_kind": "wasm_function",
+                "allowed_artifact_kinds": ["wasm_function", "read_only_analysis"],
+                "supported_artifact_kinds": ["wasm_function", "read_only_analysis"],
+                "output_schema_summary": "{ \"artifact_kind\": \"wasm_function\", \"name\": string }",
+                "sandbox_only": true,
+                "allowed_tool_scopes": ["read", "dry_run", "branch_write"],
+                "blocked_tools": ["ontology_merge_branch", "apply_ontology_action"],
+                "safety_boundaries": {
+                    "mutates_production": false,
+                    "branch_or_draft_only": true,
+                    "requires_four_eyes_approval": true,
+                    "allow_auto_apply": false
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(p2_registry.modes[0].sandbox_only);
+        assert_eq!(
+            p2_registry.modes[0].supported_artifact_kinds,
+            vec!["wasm_function", "read_only_analysis"]
+        );
+        assert!(
+            p2_registry.modes[0]
+                .blocked_tools
+                .contains(&"ontology_merge_branch".to_string())
+        );
+
+        let fn_proposal: FdeChangeProposalReceiptInfo = serde_json::from_value(json!({
+            "id": "prop-fn-1",
+            "proposal_id": "prop-fn-1",
+            "title": "Normalize ETA Transform",
+            "goal": "Author sandbox-safe ETA transform",
+            "mode": "functions_editing",
+            "status": "applied",
+            "created_by": "author-alice",
+            "approved_by": "reviewer-bob",
+            "applied_by": "executor-carol",
+            "artifact": {
+                "kind": "wasm_function",
+                "spec": {
+                    "artifact_kind": "wasm_function",
+                    "name": "normalize_eta_utc",
+                    "kind": "row_transform",
+                    "language": "typescript",
+                    "source": "export function run(row: any) {\n  return row;\n}",
+                    "test_cases": [
+                        { "name": "tc1", "input": {}, "expected": {} },
+                        { "name": "tc2", "input": {}, "expected": {} }
+                    ]
+                }
+            },
+            "artifact_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "execution_receipt": {
+                "outcome": "applied",
+                "function_name": "normalize_eta_utc",
+                "function_id": "fn-eta-01",
+                "sandbox_tests_passed": 2,
+                "release_digest": "rel-fn-1234567890"
+            }
+        }))
+        .unwrap();
+        let fn_art = fn_proposal.artifact.as_ref().unwrap();
+        assert_eq!(fn_art.effective_function_name(), Some("normalize_eta_utc"));
+        assert_eq!(fn_art.effective_function_kind(), Some("row_transform"));
+        assert_eq!(fn_art.effective_language(), Some("typescript"));
+        assert_eq!(fn_art.source_line_count(), 3);
+        assert_eq!(fn_art.test_case_count(), 2);
+        let fn_rcpt = fn_proposal.execution_receipt.as_ref().unwrap();
+        assert_eq!(
+            fn_rcpt.effective_function_name(None),
+            Some("normalize_eta_utc")
+        );
+        assert_eq!(fn_rcpt.effective_function_id(None), Some("fn-eta-01"));
+        assert_eq!(
+            fn_rcpt.effective_sandbox_tests_passed().as_deref(),
+            Some("2")
+        );
+
+        let ws_proposal: FdeChangeProposalReceiptInfo = serde_json::from_value(json!({
+            "id": "prop-ws-1",
+            "proposal_id": "prop-ws-1",
+            "title": "Shipment Control Tower",
+            "goal": "Build Workshop view for Shipment triage",
+            "mode": "workshop_builder",
+            "status": "applied",
+            "created_by": "author-alice",
+            "approved_by": "reviewer-bob",
+            "applied_by": "executor-carol",
+            "artifact": {
+                "kind": "workshop_view",
+                "spec": {
+                    "artifact_kind": "workshop_view",
+                    "view_id": "shipment-tower",
+                    "title": "Shipment Control Tower",
+                    "object_type": "Shipment",
+                    "kpis": [{ "id": "k1" }, { "id": "k2" }],
+                    "columns": [{ "property": "id" }, { "property": "eta" }, { "property": "status" }],
+                    "filters": [{ "property": "status" }],
+                    "actions": [{ "action_type": "ExpediteShipment" }]
+                }
+            },
+            "execution_receipt": {
+                "outcome": "applied",
+                "view_id": "shipment-tower",
+                "installation_id": "inst-tower-07",
+                "release_digest": "rel-ws-abcdef1234"
+            }
+        }))
+        .unwrap();
+        let ws_art = ws_proposal.artifact.as_ref().unwrap();
+        assert_eq!(ws_art.effective_view_id(), Some("shipment-tower"));
+        assert_eq!(
+            ws_art.effective_view_title(),
+            Some("Shipment Control Tower")
+        );
+        assert_eq!(ws_art.effective_object_type(), Some("Shipment"));
+        assert_eq!(ws_art.kpi_count(), 2);
+        assert_eq!(ws_art.column_count(), 3);
+        assert_eq!(ws_art.filter_count(), 1);
+        assert_eq!(ws_art.action_count(), 1);
+        let ws_rcpt = ws_proposal.execution_receipt.as_ref().unwrap();
+        assert_eq!(ws_rcpt.effective_view_id(None), Some("shipment-tower"));
+        assert_eq!(
+            ws_rcpt.effective_installation_id(None),
+            Some("inst-tower-07")
         );
     }
 }

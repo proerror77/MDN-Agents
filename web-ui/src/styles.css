@@ -1997,6 +1997,83 @@ h2 {
   color: var(--ink);
 }
 
+.fde-mode-pill {
+  font-weight: 600;
+}
+
+.fde-mode-pill.fn {
+  border-color: #b7c8ee;
+  background: #edf3ff;
+  color: #1c4496;
+}
+
+.fde-mode-pill.workshop {
+  border-color: #d2bce9;
+  background: #f5effc;
+  color: #5b2c91;
+}
+
+.fde-artifact-card {
+  display: grid;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle, rgba(248, 250, 252, 0.7));
+}
+
+.fde-artifact-card.wasm-function {
+  border-color: #bfd0f2;
+  background: #f4f8ff;
+}
+
+.fde-artifact-card.workshop-view {
+  border-color: #d8c6ee;
+  background: #faf6ff;
+}
+
+.fde-artifact-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.fde-artifact-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.fde-artifact-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--ink);
+}
+
+.fde-code-preview {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre;
+}
+
 .semantic-section-head {
   display: flex;
   justify-content: space-between;
