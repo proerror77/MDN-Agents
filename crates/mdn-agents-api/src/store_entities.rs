@@ -225,8 +225,9 @@ impl AppState {
     pub(crate) async fn prepare_agent_with_id(
         &self,
         agent_id: Uuid,
-        input: CreateAgent,
+        mut input: CreateAgent,
     ) -> Result<(Agent, AgentVersion), AppError> {
+        crate::apply_fde_agent_profile(&mut input)?;
         crate::session_interaction::InteractionContract::from_config(&input.runtime_config)?;
         let release_state = normalize_agent_release_state(&input.release_state)?;
         if release_state == "active" && agent_release_enforcement_required() {
@@ -787,7 +788,7 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1
                      ORDER BY created_at DESC",
@@ -833,10 +834,20 @@ impl AppState {
     }
 
     pub(crate) async fn create_session(&self, input: CreateSession) -> Result<Session, AppError> {
+        self.create_session_with_mode(input, None).await
+    }
+
+    pub(crate) async fn create_session_with_mode(
+        &self,
+        input: CreateSession,
+        mode: Option<String>,
+    ) -> Result<Session, AppError> {
+        let validated_mode = crate::validate_optional_fde_mode(mode.as_deref())?.map(|m| m.id);
         let agent_version = self
             .runnable_agent_version(input.agent_id, input.environment_id)
             .await?;
-        self.persist_session(input, agent_version).await
+        self.persist_session(input, agent_version, validated_mode)
+            .await
     }
 
     pub(crate) async fn create_session_for_agent_version(
@@ -847,7 +858,44 @@ impl AppState {
         let agent_version = self
             .runnable_pinned_agent_version(input.agent_id, agent_version_id, input.environment_id)
             .await?;
-        self.persist_session(input, agent_version).await
+        self.persist_session(input, agent_version, None).await
+    }
+
+    pub(crate) async fn update_session_mode(
+        &self,
+        session_id: Uuid,
+        mode: &str,
+    ) -> Result<Session, AppError> {
+        let profile = crate::validate_fde_mode(mode)?;
+        let updated_at = Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut guard = inner.write().await;
+                let session = guard
+                    .sessions
+                    .get_mut(&session_id)
+                    .ok_or_else(|| AppError::not_found("session not found"))?;
+                session.mode = Some(profile.id);
+                session.updated_at = updated_at;
+                Ok(session.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "UPDATE sessions
+                     SET fde_mode = $1, updated_at = $2
+                     WHERE tenant_id = $3 AND id = $4
+                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at",
+                )
+                .bind(&profile.id)
+                .bind(updated_at)
+                .bind(self.current_tenant_id())
+                .bind(session_id)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| AppError::not_found("session not found"))?;
+                session_from_row(row)
+            }
+        }
     }
 
     async fn runnable_pinned_agent_version(
@@ -891,6 +939,7 @@ impl AppState {
         &self,
         input: CreateSession,
         agent_version: AgentVersion,
+        mode: Option<String>,
     ) -> Result<Session, AppError> {
         let now = Utc::now();
         let session = Session {
@@ -900,6 +949,7 @@ impl AppState {
             environment_id: input.environment_id,
             title: input.title,
             status: SessionStatus::Idle,
+            mode: mode.clone(),
             created_at: now,
             updated_at: now,
         };
@@ -913,8 +963,8 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 sqlx::query(
-                    "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                 )
                 .bind(session.id)
                 .bind(self.current_tenant_id())
@@ -923,6 +973,7 @@ impl AppState {
                 .bind(session.environment_id)
                 .bind(&session.title)
                 .bind(session.status.as_str())
+                .bind(&session.mode)
                 .bind(session.created_at)
                 .bind(session.updated_at)
                 .execute(pool)
@@ -940,14 +991,13 @@ impl AppState {
             .await?;
         }
         if let Some(message) = input.message {
-            self.append_event(
-                "user",
-                None,
-                session.id,
-                "user.message",
-                json!({ "message": message }),
-            )
-            .await?;
+            let payload = if let Some(ref active_mode) = session.mode {
+                json!({ "message": message, "mode": active_mode })
+            } else {
+                json!({ "message": message })
+            };
+            self.append_event("user", None, session.id, "user.message", payload)
+                .await?;
         }
         Ok(session)
     }
@@ -1114,7 +1164,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("session not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1 AND id = $2",
                 )

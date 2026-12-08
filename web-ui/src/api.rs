@@ -960,6 +960,94 @@ pub struct FoundryUnifiedBundleReceiptInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeModeSafetyBoundariesInfo {
+    #[serde(default)]
+    pub mutates_production: bool,
+    #[serde(default)]
+    pub branch_or_draft_only: bool,
+    #[serde(default)]
+    pub requires_four_eyes_approval: bool,
+    #[serde(default)]
+    pub allow_auto_apply: bool,
+    #[serde(default)]
+    pub forbidden_operations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeModeProfileInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub default_artifact_kind: String,
+    #[serde(default)]
+    pub allowed_artifact_kinds: Vec<String>,
+    #[serde(default)]
+    pub allowed_tool_scopes: Vec<String>,
+    #[serde(default)]
+    pub safety_boundaries: FdeModeSafetyBoundariesInfo,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeModesRegistryInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub default_mode: String,
+    #[serde(default)]
+    pub modes: Vec<FdeModeProfileInfo>,
+    #[serde(default)]
+    pub artifact_kinds: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeProposalArtifactInfo {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub spec: Option<Value>,
+    #[serde(default)]
+    pub base_release_digest: Option<String>,
+    #[serde(default)]
+    pub branch_id: Option<String>,
+    #[serde(default)]
+    pub pipeline_id: Option<String>,
+    #[serde(default)]
+    pub target_ontology: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeProposalDiffSummaryInfo {
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub added: Vec<Value>,
+    #[serde(default)]
+    pub modified: Vec<Value>,
+    #[serde(default)]
+    pub removed: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeProposalVerificationReceiptInfo {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub iterations: Option<u64>,
+    #[serde(default)]
+    pub preview_metrics: Option<Value>,
+    #[serde(default)]
+    pub validation_errors: Vec<Value>,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct FdeProposalAuditEntryInfo {
     #[serde(default)]
     pub id: String,
@@ -985,6 +1073,16 @@ pub struct FdeChangeProposalReceiptInfo {
     pub title: String,
     #[serde(default)]
     pub goal: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub artifact: Option<FdeProposalArtifactInfo>,
+    #[serde(default)]
+    pub artifact_digest: Option<String>,
+    #[serde(default)]
+    pub diff_summary: Option<FdeProposalDiffSummaryInfo>,
+    #[serde(default)]
+    pub verification_receipt: Option<FdeProposalVerificationReceiptInfo>,
     #[serde(default)]
     pub approval_required: bool,
     #[serde(default)]
@@ -3281,5 +3379,89 @@ mod task_flow_tests {
             )
             .contains("cannot self-approve")
         );
+
+        let structured_proposal: FdeChangeProposalReceiptInfo = serde_json::from_value(json!({
+            "id": "prop-fde-structured-1",
+            "proposal_id": "prop-fde-structured-1",
+            "title": "Pipeline normalize",
+            "goal": "Normalize order timestamps",
+            "status": "awaiting_human_approval",
+            "created_by": "author-alice",
+            "mode": "data_integration",
+            "artifact": {
+                "kind": "pipeline_draft",
+                "pipeline_id": "pipe-42",
+                "target_ontology": "Orders",
+                "base_release_digest": "deadbeef",
+                "spec": {"steps": ["normalize_ts"]}
+            },
+            "artifact_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "diff_summary": {
+                "summary": "Added normalize_ts transform",
+                "added": [{"name": "normalize_ts"}],
+                "modified": ["orders_clean"],
+                "removed": []
+            },
+            "verification_receipt": {
+                "status": "passed",
+                "iterations": 2,
+                "preview_metrics": {"rows": 100},
+                "validation_errors": [],
+                "checked_at": "2026-12-08T12:00:00Z"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            structured_proposal.mode.as_deref(),
+            Some("data_integration")
+        );
+        assert_eq!(
+            structured_proposal
+                .artifact
+                .as_ref()
+                .map(|a| a.kind.as_str()),
+            Some("pipeline_draft")
+        );
+        assert_eq!(
+            structured_proposal.artifact_digest.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            structured_proposal
+                .diff_summary
+                .as_ref()
+                .map(|d| d.added.len()),
+            Some(1)
+        );
+        assert_eq!(
+            structured_proposal
+                .verification_receipt
+                .as_ref()
+                .and_then(|r| r.iterations),
+            Some(2)
+        );
+
+        let registry: FdeModesRegistryInfo = serde_json::from_value(json!({
+            "version": "fde-modes-v1",
+            "default_mode": "exploration",
+            "artifact_kinds": ["pipeline_draft", "ontology_branch", "wasm_function", "workshop_view", "read_only_analysis"],
+            "modes": [{
+                "id": "data_integration",
+                "label": "Data Integration",
+                "status": "active",
+                "default_artifact_kind": "pipeline_draft",
+                "allowed_tool_scopes": ["read", "dry_run", "branch_write"],
+                "safety_boundaries": {
+                    "mutates_production": false,
+                    "branch_or_draft_only": true,
+                    "requires_four_eyes_approval": true,
+                    "allow_auto_apply": false
+                }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(registry.modes.len(), 1);
+        assert_eq!(registry.modes[0].id, "data_integration");
+        assert!(!registry.modes[0].safety_boundaries.mutates_production);
     }
 }

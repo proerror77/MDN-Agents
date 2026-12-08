@@ -4882,6 +4882,7 @@ async fn production_handoff_uses_promoted_target_version_runtime_snapshot() {
             remote_computer_profile: json!({"required": true, "revision": "v1"}),
             semantic_scopes: json!({"workflow_scope": "pinned-v1"}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("specialist agent");
@@ -4919,6 +4920,7 @@ async fn production_handoff_uses_promoted_target_version_runtime_snapshot() {
             remote_computer_profile: json!({}),
             semantic_scopes: json!({"workflow_scope": "pinned-v1"}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("manager agent");
@@ -5173,6 +5175,7 @@ async fn agent_registry_state_tracks_configured_release_environment() {
             remote_computer_profile: json!({}),
             semantic_scopes: json!({}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("create draft agent");
@@ -23675,6 +23678,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         environment_id: None,
         title: "visible session".to_string(),
         status: SessionStatus::Idle,
+        mode: None,
         created_at: now,
         updated_at: now,
     };
@@ -23685,6 +23689,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         environment_id: None,
         title: "hidden session".to_string(),
         status: SessionStatus::Idle,
+        mode: None,
         created_at: now,
         updated_at: now,
     };
@@ -30852,6 +30857,7 @@ async fn mcp_call_executes_through_tool_router_and_gateway_policy() {
             remote_computer_profile: json!({}),
             semantic_scopes: json!({}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("create scoped agent");
@@ -31679,6 +31685,7 @@ async fn mcp_commit_write_uses_approval_commit_token_exact_binding() {
             remote_computer_profile: json!({}),
             semantic_scopes: json!({}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("create agent");
@@ -32260,6 +32267,7 @@ async fn native_connector_commit_write_enforces_side_effect_scope_and_exact_bind
             remote_computer_profile: json!({}),
             semantic_scopes: json!({}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("create agent");
@@ -32915,6 +32923,7 @@ async fn approve_tmall_refund(
             remote_computer_profile: json!({}),
             semantic_scopes: json!({"domain_scope": "ecommerce", "workflow_scope": "tmall"}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("create agent");

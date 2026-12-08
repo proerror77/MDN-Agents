@@ -2,17 +2,19 @@ use crate::api::{
     EvalComparisonMatrix, EvalDatasetInfo, EvalEvolvePolicyRevisionDraftResponse,
     EvalEvolveProposalInfo, EvalEvolveReleaseRequestResponse, EvalJudgeProfileInfo, EvalRunInfo,
     FOUNDRY_DEPENDENCY_RESOURCE_KINDS, FOUNDRY_DEPENDENCY_TARGET_KINDS,
-    FdeChangeProposalReceiptInfo, FoundryBundleEvaluationReceiptInfo,
-    FoundryCrossRepoImpactReportInfo, FoundryImpactEvolvePlanInfo, FoundryImpactEvolveResultInfo,
-    FoundryOntologyDependencyInfo, FoundryTraceCorrelationReceiptInfo,
-    FoundryUnifiedBundleReceiptInfo, McpServerInfo, OrganizationInfo, RuntimeAdapterInfo, TeamInfo,
-    WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_delete, api_get, api_post,
-    build_eval_compare_body, build_fde_approve_body, build_fde_cancel_body,
-    build_fde_continue_body, build_fde_proposal_body, build_fde_reject_body,
-    build_foundry_bundle_evaluation_body, build_foundry_dependency_body,
-    build_foundry_impact_analysis_body, build_foundry_impact_evolve_body,
-    build_foundry_impact_plan_body, build_foundry_trace_correlation_body,
-    build_foundry_unified_bundle_body, create_workflow_task_body, format_fde_action_error,
+    FdeChangeProposalReceiptInfo, FdeModesRegistryInfo, FdeProposalArtifactInfo,
+    FdeProposalDiffSummaryInfo, FdeProposalVerificationReceiptInfo,
+    FoundryBundleEvaluationReceiptInfo, FoundryCrossRepoImpactReportInfo,
+    FoundryImpactEvolvePlanInfo, FoundryImpactEvolveResultInfo, FoundryOntologyDependencyInfo,
+    FoundryTraceCorrelationReceiptInfo, FoundryUnifiedBundleReceiptInfo, McpServerInfo,
+    OrganizationInfo, RuntimeAdapterInfo, TeamInfo, WorkflowDefinition, WorkflowRun,
+    WorkflowRunDelegationReadback, api_delete, api_get, api_post, build_eval_compare_body,
+    build_fde_approve_body, build_fde_cancel_body, build_fde_continue_body,
+    build_fde_proposal_body, build_fde_reject_body, build_foundry_bundle_evaluation_body,
+    build_foundry_dependency_body, build_foundry_impact_analysis_body,
+    build_foundry_impact_evolve_body, build_foundry_impact_plan_body,
+    build_foundry_trace_correlation_body, build_foundry_unified_bundle_body,
+    create_workflow_task_body, format_fde_action_error,
 };
 use crate::components::{
     ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, StatusLogo,
@@ -4365,8 +4367,11 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
         15_000,
         *polling_enabled,
     );
+    let modes_poll =
+        crate::use_polling::<FdeModesRegistryInfo>("/api/fde/modes", 60_000, *polling_enabled);
     let proposals_override = use_state(|| None::<(f64, Vec<FdeChangeProposalReceiptInfo>)>);
     let status_filter = use_state(|| "all".to_string());
+    let mode_filter = use_state(|| "all".to_string());
     let selected_id = use_state(String::new);
     let selected_detail = use_state(|| None::<FdeChangeProposalReceiptInfo>);
     let detail_loading = use_state(|| false);
@@ -4475,6 +4480,7 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
     let filtered_proposals: Vec<FdeChangeProposalReceiptInfo> = effective_proposals
         .iter()
         .filter(|item| *status_filter == "all" || item.status == *status_filter)
+        .filter(|item| *mode_filter == "all" || item.mode.as_deref() == Some(mode_filter.as_str()))
         .cloned()
         .collect();
 
@@ -4658,6 +4664,40 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                     <option value="rejected">{ "rejected" }</option>
                     <option value="cancelled">{ "cancelled" }</option>
                 </select>
+                <select
+                    aria-label={lang.text("Filter FDE proposals by mode", "按模式筛选 FDE 提案")}
+                    value={(*mode_filter).clone()}
+                    onchange={{
+                        let mode_filter = mode_filter.clone();
+                        Callback::from(move |e: Event| {
+                            mode_filter.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                        })
+                    }}
+                >
+                    <option value="all">{ lang.text("All modes", "全部模式") }</option>
+                    { if !modes_poll.data.modes.is_empty() {
+                        html! {
+                            <>
+                                { for modes_poll.data.modes.iter().map(|m| html! {
+                                    <option value={m.id.clone()} key={m.id.clone()}>
+                                        { format!("{} ({})", m.label, m.id) }
+                                    </option>
+                                }) }
+                            </>
+                        }
+                    } else {
+                        html! {
+                            <>
+                                <option value="data_integration">{ "data_integration" }</option>
+                                <option value="ontology_editing">{ "ontology_editing" }</option>
+                                <option value="governance_triage">{ "governance_triage" }</option>
+                                <option value="exploration">{ "exploration" }</option>
+                                <option value="functions_editing">{ "functions_editing" }</option>
+                                <option value="workshop_builder">{ "workshop_builder" }</option>
+                            </>
+                        }
+                    } }
+                </select>
                 <button class="secondary" onclick={on_refresh_list}>
                     { lang.text("Refresh Proposals", "刷新提案列表") }
                 </button>
@@ -4712,6 +4752,14 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                     })
                                 };
                                 let tone = status_tone(&proposal.status);
+                                let mode_badge = format_fde_mode_badge(proposal.mode.as_deref());
+                                let artifact_badge = format_fde_artifact_badge(
+                                    proposal.artifact.as_ref(),
+                                    proposal.artifact_digest.as_deref(),
+                                );
+                                let verification_badge = format_fde_verification_badge(
+                                    proposal.verification_receipt.as_ref(),
+                                );
                                 html! {
                                     <article
                                         class={classes!("row", is_selected.then_some("selected"))}
@@ -4719,10 +4767,41 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                         onclick={on_select.clone()}
                                     >
                                         <StatusLogo status={proposal.status.clone()} />
-                                        <div>
+                                        <div class="form-stack">
                                             <strong>{ label_or(&proposal.title, &pid) }</strong>
                                             <span>{ impact_summary }</span>
                                             <span>{ &proposal.goal }</span>
+                                            if mode_badge.is_some()
+                                                || artifact_badge.is_some()
+                                                || verification_badge.is_some()
+                                            {
+                                                <div class="row-actions">
+                                                    if let Some(mode_text) = mode_badge {
+                                                        <span class="metric" data-fde-mode={proposal.mode.clone().unwrap_or_default()}>
+                                                            { mode_text }
+                                                        </span>
+                                                    }
+                                                    if let Some(artifact_text) = artifact_badge {
+                                                        <span
+                                                            class="metric"
+                                                            data-fde-artifact-digest={short_fde_digest(proposal.artifact_digest.as_deref()).unwrap_or_default()}
+                                                        >
+                                                            { artifact_text }
+                                                        </span>
+                                                    }
+                                                    if let Some((verify_text, verify_tone)) = verification_badge {
+                                                        <span
+                                                            class={classes!("metric", verify_tone)}
+                                                            data-fde-verification={proposal.verification_receipt.as_ref().map(|r| r.status.clone()).unwrap_or_default()}
+                                                        >
+                                                            { verify_text }
+                                                        </span>
+                                                    }
+                                                </div>
+                                            }
+                                            if let Some(diff) = proposal.diff_summary.as_ref() {
+                                                { render_fde_diff_summary_details(diff, lang, false) }
+                                            }
                                         </div>
                                         <div class="row-actions">
                                             <span class={classes!("metric", tone)}>{ &proposal.status }</span>
@@ -4777,6 +4856,162 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                 </div>
             </div>
         </Panel>
+    }
+}
+
+fn format_fde_mode_badge(mode: Option<&str>) -> Option<String> {
+    let trimmed = mode.map(str::trim).filter(|value| !value.is_empty())?;
+    Some(format!("mode: {trimmed}"))
+}
+
+fn short_fde_digest(digest: Option<&str>) -> Option<String> {
+    let trimmed = digest.map(str::trim).filter(|value| !value.is_empty())?;
+    let prefix: String = trimmed.chars().take(12).collect();
+    Some(prefix)
+}
+
+fn format_fde_artifact_badge(
+    artifact: Option<&FdeProposalArtifactInfo>,
+    digest: Option<&str>,
+) -> Option<String> {
+    let kind = artifact
+        .map(|item| item.kind.trim())
+        .filter(|value| !value.is_empty());
+    let short_digest = short_fde_digest(digest);
+    match (kind, short_digest) {
+        (Some(kind), Some(short)) => Some(format!("{kind} · {short}")),
+        (Some(kind), None) => Some(kind.to_string()),
+        (None, Some(short)) => Some(format!("digest: {short}")),
+        (None, None) => None,
+    }
+}
+
+fn format_fde_verification_badge(
+    receipt: Option<&FdeProposalVerificationReceiptInfo>,
+) -> Option<(String, &'static str)> {
+    let receipt = receipt?;
+    let status = receipt.status.trim();
+    if status.is_empty() {
+        return None;
+    }
+    let normalized = status.to_ascii_lowercase();
+    let tone = match normalized.as_str() {
+        "passed" => "good",
+        "failed" => "bad",
+        _ => "neutral",
+    };
+    let label = match receipt.iterations {
+        Some(iters) => format!("verified: {normalized} ({iters} iters)"),
+        None => format!("verified: {normalized}"),
+    };
+    Some((label, tone))
+}
+
+fn format_fde_diff_summary_counts(diff: &FdeProposalDiffSummaryInfo) -> String {
+    format!(
+        "+{} / ~{} / -{}",
+        diff.added.len(),
+        diff.modified.len(),
+        diff.removed.len()
+    )
+}
+
+fn format_fde_diff_item(item: &Value) -> String {
+    match item {
+        Value::String(text) => text.clone(),
+        Value::Object(map) => {
+            if let Some(label) = map
+                .get("path")
+                .or_else(|| map.get("name"))
+                .or_else(|| map.get("id"))
+                .or_else(|| map.get("resource"))
+                .and_then(Value::as_str)
+            {
+                let detail = map
+                    .get("detail")
+                    .or_else(|| map.get("description"))
+                    .or_else(|| map.get("change"))
+                    .or_else(|| map.get("type"))
+                    .and_then(Value::as_str);
+                match detail {
+                    Some(detail) if !detail.trim().is_empty() => format!("{label}: {detail}"),
+                    _ => label.to_string(),
+                }
+            } else {
+                serde_json::to_string(item).unwrap_or_else(|_| "{}".to_string())
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn render_fde_diff_summary_details(
+    diff: &FdeProposalDiffSummaryInfo,
+    lang: UiLang,
+    open_by_default: bool,
+) -> Html {
+    let counts = format_fde_diff_summary_counts(diff);
+    let summary_text = match diff
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(summary) => format!(
+            "{} ({counts}) — {summary}",
+            lang.text("Diff summary", "差异摘要")
+        ),
+        None => format!("{} ({counts})", lang.text("Diff summary", "差异摘要")),
+    };
+    let stop_bubble = Callback::from(|e: MouseEvent| {
+        e.stop_propagation();
+    });
+    html! {
+        <details
+            class="semantic-inline-details"
+            open={open_by_default}
+            onclick={stop_bubble}
+        >
+            <summary>{ summary_text }</summary>
+            if diff.added.is_empty() && diff.modified.is_empty() && diff.removed.is_empty() {
+                <p class="empty">
+                    { lang.text("No structured diff entries recorded.", "未记录结构化差异条目。") }
+                </p>
+            } else {
+                <div class="form-stack">
+                    if !diff.added.is_empty() {
+                        <div>
+                            <strong>{ format!("{} ({})", lang.text("Added", "新增"), diff.added.len()) }</strong>
+                            <ul>
+                                { for diff.added.iter().enumerate().map(|(idx, item)| html! {
+                                    <li key={format!("add-{idx}")}>{ format!("+ {}", format_fde_diff_item(item)) }</li>
+                                }) }
+                            </ul>
+                        </div>
+                    }
+                    if !diff.modified.is_empty() {
+                        <div>
+                            <strong>{ format!("{} ({})", lang.text("Modified", "修改"), diff.modified.len()) }</strong>
+                            <ul>
+                                { for diff.modified.iter().enumerate().map(|(idx, item)| html! {
+                                    <li key={format!("mod-{idx}")}>{ format!("~ {}", format_fde_diff_item(item)) }</li>
+                                }) }
+                            </ul>
+                        </div>
+                    }
+                    if !diff.removed.is_empty() {
+                        <div>
+                            <strong>{ format!("{} ({})", lang.text("Removed", "删除"), diff.removed.len()) }</strong>
+                            <ul>
+                                { for diff.removed.iter().enumerate().map(|(idx, item)| html! {
+                                    <li key={format!("rem-{idx}")}>{ format!("- {}", format_fde_diff_item(item)) }</li>
+                                }) }
+                            </ul>
+                        </div>
+                    }
+                </div>
+            }
+        </details>
     }
 }
 
@@ -4844,6 +5079,18 @@ fn render_fde_proposal_detail(
 
             <KeyMetrics values={vec![
                 (lang.text("Status", "状态").to_string(), detail.status.clone()),
+                (lang.text("FDE Mode", "FDE 模式").to_string(), detail.mode.clone().unwrap_or_else(|| "—".to_string())),
+                (
+                    lang.text("Artifact / Digest", "产物 / 摘要").to_string(),
+                    format_fde_artifact_badge(detail.artifact.as_ref(), detail.artifact_digest.as_deref())
+                        .unwrap_or_else(|| "—".to_string()),
+                ),
+                (
+                    lang.text("Verification", "验证回执").to_string(),
+                    format_fde_verification_badge(detail.verification_receipt.as_ref())
+                        .map(|(text, _)| text)
+                        .unwrap_or_else(|| "—".to_string()),
+                ),
                 (lang.text("Created By", "创建人").to_string(), label_or(&detail.created_by, "—").to_string()),
                 (lang.text("Four-Eyes State", "四眼审批状态").to_string(), four_eyes_summary),
                 (lang.text("Ontology / Release", "本体 / 发布版本").to_string(), ontology_label),
@@ -5066,6 +5313,71 @@ fn render_fde_proposal_detail(
                         }
                     }) }
                 </div>
+            }
+
+            if let Some(diff) = detail.diff_summary.as_ref() {
+                <h3>{ lang.text("Structured Diff Summary", "结构化差异摘要") }</h3>
+                { render_fde_diff_summary_details(diff, lang, true) }
+            }
+
+            if let Some(artifact) = detail.artifact.as_ref() {
+                <h3>{ lang.text("Structured Proposal Artifact", "结构化提案产物") }</h3>
+                <p class="row-action-note">
+                    { format!(
+                        "kind={} · digest={}{}{}{}",
+                        artifact.kind,
+                        detail.artifact_digest.as_deref().unwrap_or("—"),
+                        artifact
+                            .target_ontology
+                            .as_deref()
+                            .map(|o| format!(" · ontology={o}"))
+                            .unwrap_or_default(),
+                        artifact
+                            .branch_id
+                            .as_deref()
+                            .map(|b| format!(" · branch={b}"))
+                            .unwrap_or_default(),
+                        artifact
+                            .pipeline_id
+                            .as_deref()
+                            .map(|p| format!(" · pipeline={p}"))
+                            .unwrap_or_default(),
+                    ) }
+                </p>
+                if let Some(spec) = artifact.spec.as_ref() {
+                    <JsonPreview value={spec.clone()} />
+                }
+            }
+
+            if let Some(receipt) = detail.verification_receipt.as_ref() {
+                <h3>{ lang.text("Verification Receipt", "验证回执") }</h3>
+                <p class="row-action-note">
+                    { format!(
+                        "status={}{}{}",
+                        receipt.status,
+                        receipt
+                            .iterations
+                            .map(|n| format!(" · iterations={n}"))
+                            .unwrap_or_default(),
+                        receipt
+                            .checked_at
+                            .as_deref()
+                            .map(|ts| format!(" · checked_at={ts}"))
+                            .unwrap_or_default(),
+                    ) }
+                </p>
+                if !receipt.validation_errors.is_empty() {
+                    <div class="rows">
+                        { for receipt.validation_errors.iter().enumerate().map(|(idx, err)| html! {
+                            <article class="row" key={format!("verr-{idx}")}>
+                                <span role="alert">{ format_fde_diff_item(err) }</span>
+                            </article>
+                        }) }
+                    </div>
+                }
+                if let Some(metrics) = receipt.preview_metrics.as_ref() {
+                    <JsonPreview value={metrics.clone()} />
+                }
             }
 
             if !detail.generated_changes.is_null() {
@@ -5413,5 +5725,103 @@ mod workflow_view_tests {
             ..verified_proposal
         };
         assert!(!proposal_can_publish_foundry_bundle_eval(&manual_rejected));
+    }
+
+    #[test]
+    fn fde_proposal_artifact_badges_and_diff_summary_render_safely_without_raw_html() {
+        fn assert_no_raw_vnode_and_collect_text(
+            node: &yew::virtual_dom::VNode,
+            out: &mut Vec<String>,
+        ) {
+            match node {
+                yew::virtual_dom::VNode::VRaw(_) => {
+                    panic!("unsafe VRaw / innerHTML node detected in FDE proposal rendering");
+                }
+                yew::virtual_dom::VNode::VText(text) => {
+                    out.push(text.text.to_string());
+                }
+                yew::virtual_dom::VNode::VTag(tag) => {
+                    if let Some(children) = tag.children() {
+                        assert_no_raw_vnode_and_collect_text(children, out);
+                    }
+                }
+                yew::virtual_dom::VNode::VList(list) => {
+                    for child in list.iter() {
+                        assert_no_raw_vnode_and_collect_text(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let xss_payload = "<script>alert('xss')</script><img src=x onerror=alert(1)>";
+        assert_eq!(
+            format_fde_mode_badge(Some("data_integration")).as_deref(),
+            Some("mode: data_integration")
+        );
+        assert_eq!(format_fde_mode_badge(None), None);
+        assert_eq!(format_fde_mode_badge(Some("   ")), None);
+
+        let artifact = FdeProposalArtifactInfo {
+            kind: "pipeline_draft".to_string(),
+            spec: Some(json!({"nodes": 3})),
+            base_release_digest: Some("base123".to_string()),
+            branch_id: None,
+            pipeline_id: Some("pipe-9".to_string()),
+            target_ontology: Some("SupplyChain".to_string()),
+        };
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            format_fde_artifact_badge(Some(&artifact), Some(digest)).as_deref(),
+            Some("pipeline_draft · 0123456789ab")
+        );
+        assert_eq!(format_fde_artifact_badge(None, None), None);
+
+        let passed = FdeProposalVerificationReceiptInfo {
+            status: "passed".to_string(),
+            iterations: Some(3),
+            preview_metrics: Some(json!({"rows_out": 42})),
+            validation_errors: vec![],
+            checked_at: Some("2026-12-08T10:00:00Z".to_string()),
+        };
+        assert_eq!(
+            format_fde_verification_badge(Some(&passed)),
+            Some(("verified: passed (3 iters)".to_string(), "good"))
+        );
+        let failed = FdeProposalVerificationReceiptInfo {
+            status: "failed".to_string(),
+            iterations: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_fde_verification_badge(Some(&failed)),
+            Some(("verified: failed (1 iters)".to_string(), "bad"))
+        );
+        let skipped = FdeProposalVerificationReceiptInfo {
+            status: "skipped".to_string(),
+            iterations: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_fde_verification_badge(Some(&skipped)),
+            Some(("verified: skipped".to_string(), "neutral"))
+        );
+
+        let diff = FdeProposalDiffSummaryInfo {
+            summary: Some(format!("Transform update {xss_payload}")),
+            added: vec![json!({"name": "clean_orders", "detail": xss_payload})],
+            modified: vec![json!("pipeline.join_keys")],
+            removed: vec![json!({"path": "legacy_drop"})],
+        };
+        assert_eq!(format_fde_diff_summary_counts(&diff), "+1 / ~1 / -1");
+        let rendered = render_fde_diff_summary_details(&diff, UiLang::En, false);
+        let mut texts = Vec::new();
+        assert_no_raw_vnode_and_collect_text(&rendered, &mut texts);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Diff summary (+1 / ~1 / -1)"));
+        assert!(joined.contains(xss_payload));
+        assert!(joined.contains("+ clean_orders:"));
+        assert!(joined.contains("~ pipeline.join_keys"));
+        assert!(joined.contains("- legacy_drop"));
     }
 }

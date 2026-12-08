@@ -13,6 +13,8 @@ pub(crate) struct Session {
     pub(crate) environment_id: Option<Uuid>,
     pub(crate) title: String,
     pub(crate) status: SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
 }
@@ -70,8 +72,18 @@ pub(crate) struct CreateSession {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct CreateSessionRequest {
+    #[serde(flatten)]
+    pub(crate) session: CreateSession,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct AddMessage {
     pub(crate) message: String,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -15,14 +15,15 @@ use uuid::Uuid;
 
 use crate::{
     AddMessage, AppError, AppState, Artifact, AuditLog, AuthorizationRequest, ContextPacket,
-    CreateSession, Permission, RenderContextPacketRequest, RenderedExecutionContext,
+    CreateSessionRequest, Permission, RenderContextPacketRequest, RenderedExecutionContext,
     SendSessionEvents, Session, SessionEvent, SessionThread, StreamEventsQuery, ToolCall,
     append_incoming_session_event_with_idempotency, append_user_message_event,
-    authorize_collection_request, authorize_foundry_change_wake_ingress, authorize_request,
-    authorize_session_run, enqueue_session_loop, ensure_primary_session_thread,
-    generate_and_persist_context_packet, is_foundry_change_wake_event, principal_from_request,
-    project_session_event_to_loop, render_execution_context_for_packet,
-    session_accepts_worker_execution, store_events, validate_and_canonicalize_foundry_change_wake,
+    append_user_message_event_with_mode, authorize_collection_request,
+    authorize_foundry_change_wake_ingress, authorize_request, authorize_session_run,
+    enqueue_session_loop, ensure_primary_session_thread, generate_and_persist_context_packet,
+    is_foundry_change_wake_event, principal_from_request, project_session_event_to_loop,
+    render_execution_context_for_packet, session_accepts_worker_execution, store_events,
+    validate_and_canonicalize_foundry_change_wake, validate_fde_mode,
     visible_session_ids_for_principal,
 };
 
@@ -246,7 +247,7 @@ async fn list_sessions(
 async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<CreateSession>,
+    Json(input): Json<CreateSessionRequest>,
 ) -> Result<Json<Session>, AppError> {
     authorize_request(
         &state,
@@ -262,10 +263,13 @@ async fn create_session(
         ));
     }
     let has_initial_message = input
+        .session
         .message
         .as_ref()
         .is_some_and(|message| !message.trim().is_empty());
-    let session = state.create_session(input).await?;
+    let session = state
+        .create_session_with_mode(input.session, input.mode)
+        .await?;
     ensure_primary_session_thread(&state, session.id).await?;
     if has_initial_message {
         let trigger_event_id = state
@@ -326,7 +330,17 @@ async fn add_message(
         Some(id),
     )
     .await?;
-    let event = append_user_message_event(&state, id, input.message).await?;
+    let active_mode = match input.mode.as_deref() {
+        Some(raw_mode) => {
+            let profile = validate_fde_mode(raw_mode)?;
+            state.update_session_mode(id, &profile.id).await?;
+            Some(profile.id)
+        }
+        None => None,
+    };
+    let event =
+        append_user_message_event_with_mode(&state, id, input.message, active_mode.as_deref())
+            .await?;
     project_session_event_to_loop(&state, &event).await?;
     Ok(Json(event))
 }

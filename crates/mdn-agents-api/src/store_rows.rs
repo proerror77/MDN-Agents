@@ -69,6 +69,7 @@ pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
         environment_id: row.try_get("environment_id").unwrap_or(None),
         title: row.try_get("title")?,
         status: SessionStatus::try_from(status.as_str())?,
+        mode: row.try_get("fde_mode").unwrap_or(None),
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

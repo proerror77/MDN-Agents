@@ -89,6 +89,8 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0089_foundry_ontology_dependencies.sql"));
     assert!(names.contains(&"0090_fde_proposals.sql"));
     assert!(names.contains(&"0091_session_interaction_events.sql"));
+    assert!(names.contains(&"0092_foundry_change_wake_projection.sql"));
+    assert!(names.contains(&"0093_fde_modes_and_proposal_artifacts.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1464,4 +1466,353 @@ async fn postgres_serializes_session_interaction_revisions_and_retries() {
     state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
     state.store = StoreBackend::Postgres(pool);
     check_session_interaction_commit(&state).await;
+}
+
+#[test]
+fn fde_modes_and_proposal_artifacts_migration_is_additive_and_idempotent() {
+    let migration =
+        include_str!("../../../../db/migrations/0093_fde_modes_and_proposal_artifacts.sql");
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS fde_mode TEXT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS mode TEXT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS artifact JSONB NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS artifact_digest TEXT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS diff_summary JSONB NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS verification_receipt JSONB NULL"));
+    for mode in CANONICAL_FDE_MODE_IDS {
+        assert!(
+            migration.contains(&format!("'{mode}'")),
+            "migration 0093 must allow canonical FDE mode {mode}"
+        );
+    }
+    assert!(!migration.contains("DROP TABLE"));
+    assert!(!migration.contains("DROP COLUMN"));
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_persists_fde_session_modes_and_structured_proposal_artifacts_with_four_eyes() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    // Re-running migrations must be strictly idempotent.
+    run_migrations(&pool).await.unwrap();
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    seed_demo_tenant(&pool, state.tenant_id).await.unwrap();
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state.store = StoreBackend::Postgres(pool.clone());
+    let app = build_router(state.clone());
+
+    // 1. Provision Foundry AI FDE Engineer agent via fde_profile preset
+    let (ag_st, ag_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("Postgres FDE Engineer {}", Uuid::new_v4()),
+                "provider": "mock",
+                "model": "mock-1",
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ag_st, StatusCode::OK, "{ag_val}");
+    let agent_id = Uuid::parse_str(ag_val["id"].as_str().unwrap()).unwrap();
+    assert!(
+        ag_val["system_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Foundry AI Forward-Deployed Engineer")
+    );
+
+    // 2. Mode-aware session persistence + mode switch + backward-compatible legacy session
+    let (s_st, s_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent_id,
+                "title": "PG Mode Session",
+                "mode": "data_integration",
+                "message": "Draft pipeline"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(s_st, StatusCode::OK, "{s_val}");
+    assert_eq!(s_val["mode"], json!("data_integration"));
+    let session_id = Uuid::parse_str(s_val["id"].as_str().unwrap()).unwrap();
+
+    let reloaded = state.get_session(session_id).await.unwrap();
+    assert_eq!(reloaded.mode.as_deref(), Some("data_integration"));
+
+    let (msg_st, msg_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({
+                "message": "Switch to ontology branch review",
+                "mode": "ontology_editing"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(msg_st, StatusCode::OK, "{msg_val}");
+    assert_eq!(msg_val["payload"]["mode"], json!("ontology_editing"));
+    assert_eq!(
+        state.get_session(session_id).await.unwrap().mode.as_deref(),
+        Some("ontology_editing")
+    );
+
+    let (legacy_st, legacy_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent_id,
+                "title": "PG Legacy Session"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(legacy_st, StatusCode::OK, "{legacy_val}");
+    assert!(legacy_val.get("mode").is_none());
+
+    // 3. Structured + legacy FDE proposal persistence in Postgres + four-eyes enforcement
+    let org = state
+        .create_organization(
+            CreateOrganization {
+                name: format!("PG FDE Org {}", Uuid::new_v4()),
+                slug: format!("pg-fde-org-{}", Uuid::new_v4().simple()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let team = state
+        .create_team(
+            org.id,
+            CreateTeam {
+                name: "PG FDE Team".to_string(),
+                slug: format!("pg-fde-team-{}", Uuid::new_v4().simple()),
+            },
+        )
+        .await
+        .unwrap();
+    let server = state
+        .create_mcp_server(
+            team.id,
+            CreateMcpServerRecord {
+                name: format!("pg-fde-foundry-{}", Uuid::new_v4().simple()),
+                transport: "streamable_http".to_string(),
+                config: json!({
+                    "endpoint": "http://127.0.0.1:1/mcp",
+                    "pinned_ontology": "Orders"
+                }),
+                tool_allowlist: vec!["ontology_analyze_change_impact".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let artifact = json!({
+        "kind": "pipeline_draft",
+        "pipeline_id": "pipe-pg-1",
+        "target_ontology": "Orders",
+        "base_release_digest": "deadbeef",
+        "spec": { "b": 2, "a": 1 }
+    });
+    let expected_digest = compute_artifact_digest(&artifact);
+    let diff_summary = json!({
+        "summary": "Normalize order currency",
+        "added": [{"name": "normalize_currency"}],
+        "modified": ["orders_stage"],
+        "removed": []
+    });
+    let verification_receipt = json!({
+        "status": "passed",
+        "iterations": 3,
+        "preview_metrics": {"rows": 250},
+        "validation_errors": [],
+        "checked_at": "2026-12-08T12:00:00Z"
+    });
+    let now = Utc::now();
+    let structured_id = Uuid::new_v4();
+    let persisted = state
+        .create_fde_proposal(FdeProposalRecord {
+            id: structured_id,
+            proposal_id: structured_id,
+            tenant_id: state.current_tenant_id(),
+            team_id: team.id,
+            project_id: None,
+            mcp_server_id: server.id,
+            work_item_id: None,
+            approval_id: None,
+            agent_release_id: None,
+            title: "PG Structured Pipeline Draft".to_string(),
+            goal: "Verify structured proposal persistence in Postgres".to_string(),
+            status: "awaiting_human_approval".to_string(),
+            approval_required: true,
+            blocking_reasons: vec![],
+            input_samples: json!({}),
+            generated_changes: json!({}),
+            catalog_resource_count: 1,
+            impact_plan: json!({"impact_digest": "a".repeat(64), "matched_targets": []}),
+            sample_diff_digest: None,
+            sample_diff_response: None,
+            unified_bundle: None,
+            evolve_result: None,
+            approved_by: None,
+            approved_at: None,
+            approval_comment: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+            cancelled_by: None,
+            cancelled_at: None,
+            cancel_reason: None,
+            delivery_readback: None,
+            created_by: "pg-author-alice".to_string(),
+            created_at: now,
+            updated_at: now,
+            mode: Some("data_integration".to_string()),
+            artifact: Some(artifact.clone()),
+            artifact_digest: Some(expected_digest.clone()),
+            diff_summary: Some(diff_summary.clone()),
+            verification_receipt: Some(verification_receipt.clone()),
+            viewer_subject_id: None,
+            viewer_can_approve: None,
+            viewer_approval_block_reason: None,
+            audit_history: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(persisted.mode.as_deref(), Some("data_integration"));
+    assert_eq!(
+        persisted.artifact_digest.as_deref(),
+        Some(expected_digest.as_str())
+    );
+
+    // Legacy proposal with NULL structured fields remains valid
+    let legacy_prop_id = Uuid::new_v4();
+    let legacy_prop = state
+        .create_fde_proposal(FdeProposalRecord {
+            id: legacy_prop_id,
+            proposal_id: legacy_prop_id,
+            tenant_id: state.current_tenant_id(),
+            team_id: team.id,
+            project_id: None,
+            mcp_server_id: server.id,
+            work_item_id: None,
+            approval_id: None,
+            agent_release_id: None,
+            title: "PG Legacy Proposal".to_string(),
+            goal: "Legacy proposal without P0 artifact fields".to_string(),
+            status: "awaiting_human_approval".to_string(),
+            approval_required: true,
+            blocking_reasons: vec![],
+            input_samples: json!({}),
+            generated_changes: json!({}),
+            catalog_resource_count: 0,
+            impact_plan: json!({"impact_digest": "b".repeat(64), "matched_targets": []}),
+            sample_diff_digest: None,
+            sample_diff_response: None,
+            unified_bundle: None,
+            evolve_result: None,
+            approved_by: None,
+            approved_at: None,
+            approval_comment: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+            cancelled_by: None,
+            cancelled_at: None,
+            cancel_reason: None,
+            delivery_readback: None,
+            created_by: "pg-author-alice".to_string(),
+            created_at: now,
+            updated_at: now,
+            mode: None,
+            artifact: None,
+            artifact_digest: None,
+            diff_summary: None,
+            verification_receipt: None,
+            viewer_subject_id: None,
+            viewer_can_approve: None,
+            viewer_approval_block_reason: None,
+            audit_history: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(legacy_prop.mode.is_none());
+    assert!(legacy_prop.artifact_digest.is_none());
+
+    // Reload via GET /api/fde/proposals?mode=data_integration and GET /api/fde/proposals/{id}
+    let (list_st, list_val) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/fde/proposals?team_id={}&mode=data_integration",
+                team.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "pg-reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK, "{list_val}");
+    let items = list_val.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], json!(structured_id));
+    assert_eq!(items[0]["artifact_digest"], json!(expected_digest));
+    assert_eq!(items[0]["diff_summary"], diff_summary);
+    assert_eq!(items[0]["verification_receipt"], verification_receipt);
+
+    // Four-eyes enforcement against Postgres: creator self-approve -> 403, distinct reviewer -> 200
+    let (self_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{structured_id}/approve"),
+            json!({ "comment": "self approve attempt" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(self_st, StatusCode::FORBIDDEN);
+
+    let (rev_st, rev_val) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{structured_id}/approve"),
+            json!({ "comment": "verified digest and diff summary" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rev_st, StatusCode::OK, "{rev_val}");
+    assert_eq!(rev_val["status"], json!("approved"));
+    assert_eq!(rev_val["artifact_digest"], json!(expected_digest));
 }

@@ -223,7 +223,7 @@ impl AppState {
                     "UPDATE sessions
                      SET status = $1, updated_at = $2
                      WHERE tenant_id = $3 AND id = $4
-                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, created_at, updated_at",
+                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at",
                 )
                 .bind(session_status.as_str())
                 .bind(updated_at)
@@ -473,7 +473,7 @@ impl AppState {
                     "UPDATE sessions
                      SET status = $1, updated_at = $2
                      WHERE tenant_id = $3 AND id = $4
-                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, created_at, updated_at",
+                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at",
                 )
                 .bind(session_status.as_str())
                 .bind(updated_at)

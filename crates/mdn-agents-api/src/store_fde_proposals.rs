@@ -16,7 +16,7 @@ pub(crate) const FDE_PROPOSAL_STATUSES: &[&str] = &[
     "rejected",
 ];
 
-const FDE_PROPOSAL_COLUMNS: &str = "id, tenant_id, team_id, project_id, mcp_server_id, work_item_id, approval_id, agent_release_id, title, goal, status, approval_required, blocking_reasons, input_samples, generated_changes, catalog_resource_count, impact_plan, sample_diff_digest, sample_diff_response, unified_bundle, evolve_result, approved_by, approved_at, approval_comment, rejected_by, rejected_at, rejection_reason, cancelled_by, cancelled_at, cancel_reason, delivery_readback, created_by, created_at, updated_at";
+const FDE_PROPOSAL_COLUMNS: &str = "id, tenant_id, team_id, project_id, mcp_server_id, work_item_id, approval_id, agent_release_id, title, goal, status, approval_required, blocking_reasons, input_samples, generated_changes, catalog_resource_count, impact_plan, sample_diff_digest, sample_diff_response, unified_bundle, evolve_result, approved_by, approved_at, approval_comment, rejected_by, rejected_at, rejection_reason, cancelled_by, cancelled_at, cancel_reason, delivery_readback, created_by, created_at, updated_at, mode, artifact, artifact_digest, diff_summary, verification_receipt";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FdeProposalAuditEntry {
@@ -65,6 +65,16 @@ pub(crate) struct FdeProposalRecord {
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) artifact: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) artifact_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) diff_summary: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verification_receipt: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) viewer_subject_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) viewer_can_approve: Option<bool>,
@@ -104,6 +114,8 @@ pub(crate) struct FdeProposalFilter {
     pub(crate) mcp_server_id: Option<Uuid>,
     #[serde(default)]
     pub(crate) status: Option<String>,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,6 +177,11 @@ fn fde_proposal_from_row(row: PgRow) -> Result<FdeProposalRecord, AppError> {
         created_by: row.try_get("created_by")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        mode: row.try_get("mode").unwrap_or(None),
+        artifact: row.try_get("artifact").unwrap_or(None),
+        artifact_digest: row.try_get("artifact_digest").unwrap_or(None),
+        diff_summary: row.try_get("diff_summary").unwrap_or(None),
+        verification_receipt: row.try_get("verification_receipt").unwrap_or(None),
         viewer_subject_id: None,
         viewer_can_approve: None,
         viewer_approval_block_reason: None,
@@ -191,6 +208,7 @@ impl AppState {
     ) -> Result<FdeProposalRecord, AppError> {
         proposal.proposal_id = proposal.id;
         proposal.status = validate_fde_proposal_status(&proposal.status)?;
+        proposal.mode = crate::validate_optional_fde_mode(proposal.mode.as_deref())?.map(|m| m.id);
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut guard = inner.write().await;
@@ -206,7 +224,7 @@ impl AppState {
                         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
                         $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                        $31, $32, $33, $34
+                        $31, $32, $33, $34, $35, $36, $37, $38, $39
                      )
                      RETURNING {FDE_PROPOSAL_COLUMNS}"
                 );
@@ -245,6 +263,11 @@ impl AppState {
                     .bind(&proposal.created_by)
                     .bind(proposal.created_at)
                     .bind(proposal.updated_at)
+                    .bind(&proposal.mode)
+                    .bind(&proposal.artifact)
+                    .bind(&proposal.artifact_digest)
+                    .bind(&proposal.diff_summary)
+                    .bind(&proposal.verification_receipt)
                     .fetch_one(pool)
                     .await?;
                 fde_proposal_from_row(row)
@@ -262,6 +285,7 @@ impl AppState {
             .as_deref()
             .map(validate_fde_proposal_status)
             .transpose()?;
+        let mode_filter = crate::validate_optional_fde_mode(filter.mode.as_deref())?.map(|m| m.id);
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut rows: Vec<FdeProposalRecord> = inner
@@ -277,6 +301,11 @@ impl AppState {
                             .is_none_or(|sid| p.mcp_server_id == sid)
                     })
                     .filter(|p| status_filter.as_deref().is_none_or(|st| p.status == st))
+                    .filter(|p| {
+                        mode_filter
+                            .as_deref()
+                            .is_none_or(|m| p.mode.as_deref() == Some(m))
+                    })
                     .cloned()
                     .collect();
                 rows.sort_by(|left, right| {
@@ -295,6 +324,7 @@ impl AppState {
                        AND ($2::uuid IS NULL OR team_id = $2)
                        AND ($3::uuid IS NULL OR mcp_server_id = $3)
                        AND ($4::text IS NULL OR status = $4)
+                       AND ($5::text IS NULL OR mode = $5)
                      ORDER BY created_at DESC, id ASC"
                 );
                 let rows = sqlx::query(&sql)
@@ -302,6 +332,7 @@ impl AppState {
                     .bind(filter.team_id)
                     .bind(filter.mcp_server_id)
                     .bind(status_filter)
+                    .bind(mode_filter)
                     .fetch_all(pool)
                     .await?;
                 rows.into_iter().map(fde_proposal_from_row).collect()

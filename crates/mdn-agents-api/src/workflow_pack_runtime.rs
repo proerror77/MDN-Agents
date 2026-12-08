@@ -480,6 +480,7 @@ pub(crate) async fn workflow_pack_materialize_agents(
                     remote_computer_profile: base_version.remote_computer_profile.clone(),
                     semantic_scopes: semantic_scopes.clone(),
                     release_state: "draft".to_string(),
+                    fde_profile: None,
                 },
             )
             .await?;

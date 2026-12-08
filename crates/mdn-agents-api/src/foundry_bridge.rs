@@ -4573,6 +4573,14 @@ pub(crate) struct CreateFdeChangeProposalRequest {
     pub(crate) policy: Option<String>,
     #[serde(default)]
     pub(crate) min_score: Option<f64>,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) artifact: Option<Value>,
+    #[serde(default)]
+    pub(crate) diff_summary: Option<Value>,
+    #[serde(default)]
+    pub(crate) verification_receipt: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -4620,6 +4628,28 @@ pub(crate) async fn synthesize_fde_change_proposal(
             "generated_changes must be a JSON object",
         ));
     }
+    let validated_mode = crate::validate_optional_fde_mode(input.mode.as_deref())?.map(|m| m.id);
+    let (validated_artifact, artifact_digest) = match input.artifact.as_ref() {
+        Some(raw_artifact) => {
+            let (normalized, digest) = crate::validate_fde_proposal_artifact(raw_artifact)?;
+            (Some(normalized), Some(digest))
+        }
+        None => (None, None),
+    };
+    let validated_diff_summary = input
+        .diff_summary
+        .as_ref()
+        .map(crate::validate_fde_proposal_diff_summary)
+        .transpose()?;
+    let (validated_verification_receipt, verification_status) =
+        match input.verification_receipt.as_ref() {
+            Some(raw_receipt) => {
+                let (normalized, status) =
+                    crate::validate_fde_proposal_verification_receipt(raw_receipt)?;
+                (Some(normalized), Some(status))
+            }
+            None => (None, None),
+        };
 
     let team = state.get_team(server.team_id).await?;
     if let Some(proj_id) = input.project_id {
@@ -4675,6 +4705,9 @@ pub(crate) async fn synthesize_fde_change_proposal(
     let create_bundle = input.create_candidate_bundle.unwrap_or(false);
     let run_evolve = input.run_impact_evolve.unwrap_or(true);
     let mut blocking_reasons = Vec::new();
+    if verification_status.as_deref() == Some("failed") {
+        blocking_reasons.push("proposal verification_receipt reported failed status".to_string());
+    }
 
     let validated_ontology_release = input
         .query
@@ -4946,6 +4979,11 @@ pub(crate) async fn synthesize_fde_change_proposal(
         effective_work_item_id = Some(wi.id);
     }
 
+    let artifact_kind = validated_artifact
+        .as_ref()
+        .and_then(|value| value.get("kind"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let mut generated_changes = input.generated_changes;
     if let Some(sess_id) = input.session_id {
         let artifact = state
@@ -4960,6 +4998,10 @@ pub(crate) async fn synthesize_fde_change_proposal(
                     "title": title,
                     "goal": goal,
                     "status": status,
+                    "mode": validated_mode,
+                    "artifact_kind": artifact_kind,
+                    "artifact_digest": artifact_digest,
+                    "verification_status": verification_status,
                     "impact_digest": impact_plan.impact_digest,
                     "bundle_digest": unified_bundle.as_ref().map(|b| b.bundle_digest.as_str()),
                 }),
@@ -5018,6 +5060,11 @@ pub(crate) async fn synthesize_fde_change_proposal(
             created_by: principal.subject_id.clone(),
             created_at,
             updated_at: created_at,
+            mode: validated_mode.clone(),
+            artifact: validated_artifact,
+            artifact_digest: artifact_digest.clone(),
+            diff_summary: validated_diff_summary,
+            verification_receipt: validated_verification_receipt,
             viewer_subject_id: None,
             viewer_can_approve: None,
             viewer_approval_block_reason: None,
@@ -5042,6 +5089,10 @@ pub(crate) async fn synthesize_fde_change_proposal(
                 "work_item_id": persisted.work_item_id,
                 "title": title,
                 "status": status,
+                "mode": validated_mode,
+                "artifact_kind": artifact_kind,
+                "artifact_digest": artifact_digest,
+                "verification_status": verification_status,
                 "approval_required": true,
                 "impact_digest": impact_plan.impact_digest,
                 "sample_diff_digest": sample_diff_digest,
@@ -5109,6 +5160,8 @@ pub(crate) async fn approve_fde_proposal(
             Some(updated.id),
             json!({
                 "proposal_id": updated.id,
+                "mode": updated.mode,
+                "artifact_digest": updated.artifact_digest,
                 "created_by": updated.created_by,
                 "approved_by": updated.approved_by,
                 "approval_comment": updated.approval_comment,
