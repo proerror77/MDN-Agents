@@ -133,13 +133,13 @@ test("explicit foundryCompat binds compatibility.foundry on the agent artifact",
   await packApolloRelease({
     repoRoot: root,
     outDir,
-    version: "0.2.1",
+    version: "0.3.0",
     channel: "release",
-    foundryCompat: ">=0.17.1",
+    foundryCompat: ">=0.19.0",
   });
   const catalog = JSON.parse(readFileSync(join(outDir, "release-catalog.json"), "utf8"));
   const agent = catalog.releases.find((r) => r.solution === "mdn-agents");
-  assert.deepEqual(agent.compatibility, { foundry: ">=0.17.1" });
-  assert.deepEqual(agent.hubRegistration.compatibility, { foundry: ">=0.17.1" });
-  assert.deepEqual(agent.signatureEnvelope.compatibility, { foundry: ">=0.17.1" });
+  assert.deepEqual(agent.compatibility, { foundry: ">=0.19.0" });
+  assert.deepEqual(agent.hubRegistration.compatibility, { foundry: ">=0.19.0" });
+  assert.deepEqual(agent.signatureEnvelope.compatibility, { foundry: ">=0.19.0" });
 });

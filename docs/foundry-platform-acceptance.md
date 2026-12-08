@@ -51,15 +51,18 @@ and evaluation gates passed. The evidence class is `local_live_three_repo_e2e`
 with synthetic inputs and `customer_grade: false`. See the [Engine release](https://github.com/proerror77/MDN-Foundry/releases/tag/v0.16.0)
 and [Engine CI](https://github.com/proerror77/MDN-Foundry/actions/runs/47047615525).
 
-On 2026-12-08, the pinned three-repo platform manifest
+On 2026-12-09, the pinned three-repo platform manifest
 ([release/three-repo-manifest.json](../release/three-repo-manifest.json)) advanced
-to **`MDN-Foundry v0.17.1`** (`21fe269b`, zero-patch + Rust `eigos-kernel`),
-**`MDN-Apollo v0.8.1`** (`5f3e3d4d`, with `main` PR `#10` adding native
-Foundry/Ontology & launchd adapters, WAL/Console v0.8, and airgap hardening), and
-**`MDN-Agents v0.2.1`** (post-PR `#110` `5376d3bc`, adding unified
-`foundry_ontology_dependencies` blast-radius resolution inside
-`plan_foundry_impact_evolve` and `POST /api/fde/proposals`, the persisted AI FDE
-Proposals Lifecycle UI with four-eyes approval guards, native dependency-aware
-`GET /readyz`, and in-process Vault token reload / AppRole renewal on `403`).
-Foundry Workbench right-side AI FDE drawer integration (Item 25) and
-customer-grade enterprise OIDC / multi-tenant drills remain open.
+to **`MDN-Foundry v0.19.0`** (`24f7c254`, Palantir-aligned multi-mode AI FDE
+Workbench P0–P2, Rust `eigos-kernel`, commercial sealed-bundle / Ed25519 license
+gate, and batched graph/UI optimizations), **`MDN-Apollo v0.10.0`** (`c7f37dc6`,
+adding offline Ed25519 licensing, per-customer envelope encryption, commercial
+packaging, Foundry/Ontology & launchd adapters, and Console v0.8), and
+**`MDN-Agents v0.3.0`** (base `2a4063af`, covering PRs `#112`–`#114` Palantir AI
+FDE P0–P2: 6 canonical FDE modes, `foundry_fde` profile, migrations `0093` and
+`0094`, server-side canonical SHA-256 `artifact_digest`, constant-time
+anti-TOCTOU `POST /api/fde/proposals/{id}/apply-receipt`, four-eyes audit chain,
+active `functions_editing` and `workshop_builder` mode contracts with fail-closed
+`wasm_function` / `workshop_view` validation, and XSS-safe Yew UI mode pills,
+structured diff viewer, artifact cards, and applied receipt chips). Customer-grade
+enterprise OIDC / multi-tenant target drills remain open.
