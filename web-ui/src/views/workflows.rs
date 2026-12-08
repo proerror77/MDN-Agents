@@ -4754,7 +4754,7 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                     })
                                 };
                                 let tone = status_tone(&proposal.status);
-                                let mode_badge = format_fde_mode_badge(proposal.mode.as_deref());
+                                let mode_pill = format_fde_mode_pill(proposal.mode.as_deref(), lang);
                                 let artifact_badge = format_fde_artifact_badge(
                                     proposal.artifact.as_ref(),
                                     proposal.artifact_digest.as_deref(),
@@ -4774,13 +4774,16 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                             <span>{ impact_summary }</span>
                                             <span>{ &proposal.goal }</span>
                                             { render_fde_four_eyes_actor_chain(proposal, lang) }
-                                            if mode_badge.is_some()
+                                            if mode_pill.is_some()
                                                 || artifact_badge.is_some()
                                                 || verification_badge.is_some()
                                             {
                                                 <div class="row-actions">
-                                                    if let Some(mode_text) = mode_badge {
-                                                        <span class="metric" data-fde-mode={proposal.mode.clone().unwrap_or_default()}>
+                                                    if let Some((mode_text, mode_variant)) = mode_pill {
+                                                        <span
+                                                            class={classes!("metric", "fde-mode-pill", mode_variant)}
+                                                            data-fde-mode={proposal.mode.clone().unwrap_or_default()}
+                                                        >
                                                             { mode_text }
                                                         </span>
                                                     }
@@ -4801,6 +4804,9 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                                         </span>
                                                     }
                                                 </div>
+                                            }
+                                            if let Some(artifact_card) = render_fde_artifact_card(proposal, lang, true) {
+                                                { artifact_card }
                                             }
                                             if let Some(receipt_panel) = render_fde_execution_receipt_panel(proposal, lang, true) {
                                                 { receipt_panel }
@@ -4865,9 +4871,253 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
     }
 }
 
+#[cfg(test)]
 fn format_fde_mode_badge(mode: Option<&str>) -> Option<String> {
     let trimmed = mode.map(str::trim).filter(|value| !value.is_empty())?;
     Some(format!("mode: {trimmed}"))
+}
+
+fn format_fde_mode_pill(mode: Option<&str>, lang: UiLang) -> Option<(String, &'static str)> {
+    let trimmed = mode.map(str::trim).filter(|value| !value.is_empty())?;
+    let normalized = trimmed.to_ascii_lowercase();
+    let (label, variant) = match normalized.as_str() {
+        "functions_editing" => (
+            lang.text(
+                "Functions Editing (wasm_function)",
+                "函数编写 (wasm_function)",
+            )
+            .to_string(),
+            "fn",
+        ),
+        "workshop_builder" => (
+            lang.text(
+                "Workshop Builder (workshop_view)",
+                "应用构建 (workshop_view)",
+            )
+            .to_string(),
+            "workshop",
+        ),
+        "data_integration" => (
+            lang.text(
+                "Data Integration (pipeline_draft)",
+                "数据集成 (pipeline_draft)",
+            )
+            .to_string(),
+            "pipeline",
+        ),
+        "ontology_editing" => (
+            lang.text(
+                "Ontology Editing (ontology_branch)",
+                "本体建模 (ontology_branch)",
+            )
+            .to_string(),
+            "ontology",
+        ),
+        "governance_triage" => (
+            lang.text("Governance Triage", "治理分诊").to_string(),
+            "governance",
+        ),
+        "exploration" => (
+            lang.text("Exploration", "只读探索").to_string(),
+            "exploration",
+        ),
+        _ => (format!("mode: {trimmed}"), "default"),
+    };
+    Some((label, variant))
+}
+
+fn resolve_wasm_sandbox_tests_passed(proposal: &FdeChangeProposalReceiptInfo) -> Option<String> {
+    if let Some(passed) = proposal
+        .execution_receipt
+        .as_ref()
+        .and_then(FdeProposalExecutionReceiptInfo::effective_sandbox_tests_passed)
+    {
+        return Some(passed);
+    }
+    let metrics = proposal
+        .verification_receipt
+        .as_ref()?
+        .preview_metrics
+        .as_ref()?
+        .as_object()?;
+    for key in [
+        "sandbox_tests_passed",
+        "sandboxTestsPassed",
+        "tests_passed",
+        "testsPassed",
+    ] {
+        if let Some(val) = metrics.get(key) {
+            if let Some(n) = val.as_u64() {
+                return Some(n.to_string());
+            }
+            if let Some(b) = val.as_bool() {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn render_fde_artifact_card(
+    proposal: &FdeChangeProposalReceiptInfo,
+    lang: UiLang,
+    compact: bool,
+) -> Option<Html> {
+    let artifact = proposal.artifact.as_ref()?;
+    let kind = artifact.kind.trim().to_ascii_lowercase();
+    let stop_bubble = Callback::from(|e: MouseEvent| {
+        e.stop_propagation();
+    });
+    match kind.as_str() {
+        "wasm_function" => {
+            let fn_name = artifact
+                .effective_function_name()
+                .or_else(|| {
+                    proposal
+                        .execution_receipt
+                        .as_ref()
+                        .and_then(|r| r.effective_function_name(None))
+                })
+                .unwrap_or("—");
+            let fn_meta = match (
+                artifact.effective_language(),
+                artifact.effective_function_kind(),
+            ) {
+                (Some(language), Some(fn_kind)) => Some(format!("{language} · {fn_kind}")),
+                (Some(language), None) => Some(language.to_string()),
+                (None, Some(fn_kind)) => Some(fn_kind.to_string()),
+                (None, None) => None,
+            };
+            let line_count = artifact.source_line_count();
+            let total_tests = artifact.test_case_count();
+            let passed_raw = resolve_wasm_sandbox_tests_passed(proposal);
+            let test_summary = match (passed_raw.as_deref(), total_tests) {
+                (Some(passed), total)
+                    if total > 0 && passed.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    format!(
+                        "{}: {passed}/{total}",
+                        lang.text("Sandbox tests passed", "沙箱测试通过")
+                    )
+                }
+                (Some(passed), _) => format!(
+                    "{}: {passed}",
+                    lang.text("Sandbox tests passed", "沙箱测试通过")
+                ),
+                (None, total) => format!(
+                    "{}: {total}",
+                    lang.text("Sandbox test cases", "沙箱测试用例")
+                ),
+            };
+            let heading = lang.text(
+                "Functions Editing (wasm_function)",
+                "函数编写 (wasm_function)",
+            );
+            Some(html! {
+                <section
+                    class="fde-artifact-card wasm-function"
+                    data-fde-artifact-kind="wasm_function"
+                    aria-label={heading}
+                >
+                    <div class="fde-artifact-card-header">
+                        <strong>{ heading }</strong>
+                        if let Some(meta) = fn_meta {
+                            <small>{ meta }</small>
+                        }
+                    </div>
+                    <div class="fde-artifact-card-meta">
+                        <span class="fde-artifact-chip" data-fde-artifact-field="function_name">
+                            { format!("{}: {fn_name}", lang.text("Function", "函数")) }
+                        </span>
+                        <span class="fde-artifact-chip" data-fde-artifact-field="sandbox_tests_passed">
+                            { test_summary }
+                        </span>
+                        <span class="fde-artifact-chip" data-fde-artifact-field="code_lines">
+                            { format!(
+                                "{}: {line_count}{}",
+                                lang.text("Code lines", "代码行数"),
+                                lang.text("", " 行")
+                            ) }
+                        </span>
+                    </div>
+                    if !compact {
+                        if let Some(source) = artifact.effective_source() {
+                            <details class="semantic-inline-details" onclick={stop_bubble}>
+                                <summary>
+                                    { format!(
+                                        "{} ({line_count}{})",
+                                        lang.text("Function source", "函数源码"),
+                                        lang.text(" lines", " 行")
+                                    ) }
+                                </summary>
+                                <pre class="fde-code-preview">{ source }</pre>
+                            </details>
+                        }
+                    }
+                </section>
+            })
+        }
+        "workshop_view" => {
+            let view_title = artifact
+                .effective_view_title()
+                .or_else(|| artifact.effective_view_id())
+                .unwrap_or("—");
+            let view_id = artifact.effective_view_id().or_else(|| {
+                proposal
+                    .execution_receipt
+                    .as_ref()
+                    .and_then(|r| r.effective_view_id(None))
+            });
+            let object_type = artifact.effective_object_type().unwrap_or("—");
+            let kpis = artifact.kpi_count();
+            let columns = artifact.column_count();
+            let filters = artifact.filter_count();
+            let actions = artifact.action_count();
+            let heading = lang.text(
+                "Workshop Builder (workshop_view)",
+                "应用构建 (workshop_view)",
+            );
+            Some(html! {
+                <section
+                    class="fde-artifact-card workshop-view"
+                    data-fde-artifact-kind="workshop_view"
+                    aria-label={heading}
+                >
+                    <div class="fde-artifact-card-header">
+                        <strong>{ heading }</strong>
+                        if let Some(vid) = view_id {
+                            <small data-fde-artifact-field="view_id">{ format!("view_id: {vid}") }</small>
+                        }
+                    </div>
+                    <div class="fde-artifact-card-meta">
+                        <span class="fde-artifact-chip" data-fde-artifact-field="view_title">
+                            { format!("{}: {view_title}", lang.text("View title", "视图标题")) }
+                        </span>
+                        <span class="fde-artifact-chip" data-fde-artifact-field="object_type">
+                            { format!("{}: {object_type}", lang.text("Object type", "绑定对象类型")) }
+                        </span>
+                        <span class="fde-artifact-chip" data-fde-artifact-field="kpi_count">
+                            { format!("KPI: {kpis}") }
+                        </span>
+                        <span class="fde-artifact-chip" data-fde-artifact-field="column_count">
+                            { format!("{}: {columns}", lang.text("Columns", "列数")) }
+                        </span>
+                        if filters > 0 {
+                            <span class="fde-artifact-chip" data-fde-artifact-field="filter_count">
+                                { format!("{}: {filters}", lang.text("Filters", "筛选")) }
+                            </span>
+                        }
+                        if actions > 0 {
+                            <span class="fde-artifact-chip" data-fde-artifact-field="action_count">
+                                { format!("{}: {actions}", lang.text("Actions", "操作")) }
+                            </span>
+                        }
+                    </div>
+                </section>
+            })
+        }
+        _ => None,
+    }
 }
 
 fn short_fde_digest(digest: Option<&str>) -> Option<String> {
@@ -5094,6 +5344,41 @@ fn render_fde_execution_receipt_panel(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
+    let function_name = receipt_opt.and_then(|r| {
+        r.effective_function_name(
+            proposal
+                .artifact
+                .as_ref()
+                .filter(|a| a.kind.eq_ignore_ascii_case("wasm_function"))
+                .and_then(FdeProposalArtifactInfo::effective_function_name),
+        )
+    });
+    let function_id = receipt_opt.and_then(|r| {
+        r.effective_function_id(
+            proposal
+                .artifact
+                .as_ref()
+                .and_then(FdeProposalArtifactInfo::effective_function_id),
+        )
+    });
+    let view_id = receipt_opt.and_then(|r| {
+        r.effective_view_id(
+            proposal
+                .artifact
+                .as_ref()
+                .and_then(FdeProposalArtifactInfo::effective_view_id),
+        )
+    });
+    let installation_id = receipt_opt.and_then(|r| {
+        r.effective_installation_id(
+            proposal
+                .artifact
+                .as_ref()
+                .and_then(FdeProposalArtifactInfo::effective_installation_id),
+        )
+    });
+    let sandbox_tests_passed =
+        receipt_opt.and_then(FdeProposalExecutionReceiptInfo::effective_sandbox_tests_passed);
     let release_digest =
         receipt_opt.and_then(FdeProposalExecutionReceiptInfo::effective_release_digest);
     let base_release_digest = receipt_opt.and_then(|r| {
@@ -5183,6 +5468,31 @@ fn render_fde_execution_receipt_panel(
                 if let Some(bid) = branch_id {
                     <span class="fde-receipt-chip" data-fde-receipt-field="branch_id">
                         { format!("branch_id: {bid}") }
+                    </span>
+                }
+                if let Some(fname) = function_name {
+                    <span class="fde-receipt-chip" data-fde-receipt-field="function_name">
+                        { format!("function_name: {fname}") }
+                    </span>
+                }
+                if let Some(fid) = function_id {
+                    <span class="fde-receipt-chip" data-fde-receipt-field="function_id">
+                        { format!("function_id: {fid}") }
+                    </span>
+                }
+                if let Some(vid) = view_id {
+                    <span class="fde-receipt-chip" data-fde-receipt-field="view_id">
+                        { format!("view_id: {vid}") }
+                    </span>
+                }
+                if let Some(inst_id) = installation_id {
+                    <span class="fde-receipt-chip" data-fde-receipt-field="installation_id">
+                        { format!("installation_id: {inst_id}") }
+                    </span>
+                }
+                if let Some(passed) = sandbox_tests_passed {
+                    <span class="fde-receipt-chip" data-fde-receipt-field="sandbox_tests_passed">
+                        { format!("sandbox_tests_passed: {passed}") }
                     </span>
                 }
                 if let Some(rel) = display_release_digest {
@@ -5370,10 +5680,21 @@ fn render_fde_proposal_detail(
             <div class="row-actions">
                 <StatusLogo status={detail.status.clone()} />
                 <strong>{ label_or(&detail.title, detail.effective_id()) }</strong>
+                if let Some((mode_text, mode_variant)) = format_fde_mode_pill(detail.mode.as_deref(), lang) {
+                    <span
+                        class={classes!("metric", "fde-mode-pill", mode_variant)}
+                        data-fde-mode={detail.mode.clone().unwrap_or_default()}
+                    >
+                        { mode_text }
+                    </span>
+                }
                 <small>{ detail.effective_id() }</small>
             </div>
             <p class="row-action-note">{ &detail.goal }</p>
             { render_fde_four_eyes_actor_chain(detail, lang) }
+            if let Some(artifact_card) = render_fde_artifact_card(detail, lang, false) {
+                { artifact_card }
+            }
             if let Some(receipt_panel) = render_fde_execution_receipt_panel(detail, lang, false) {
                 { receipt_panel }
             }
@@ -6078,6 +6399,7 @@ mod workflow_view_tests {
             branch_id: None,
             pipeline_id: Some("pipe-9".to_string()),
             target_ontology: Some("SupplyChain".to_string()),
+            ..Default::default()
         };
         let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert_eq!(
@@ -6273,5 +6595,171 @@ mod workflow_view_tests {
         assert!(fail_joined.contains("branch_id: br-fail-1"));
         assert!(fail_joined.contains(&format!("merge conflict {xss_payload}")));
         assert!(fail_classes.join(" ").contains("fde-execution-receipt bad"));
+
+        // P2: Verify mode pills, artifact cards, diff, and applied receipts for wasm_function & workshop_view
+        assert_eq!(
+            format_fde_mode_pill(Some("functions_editing"), UiLang::Zh),
+            Some(("函数编写 (wasm_function)".to_string(), "fn"))
+        );
+        assert_eq!(
+            format_fde_mode_pill(Some("workshop_builder"), UiLang::Zh),
+            Some(("应用构建 (workshop_view)".to_string(), "workshop"))
+        );
+        assert_eq!(
+            format_fde_mode_pill(Some("functions_editing"), UiLang::En),
+            Some(("Functions Editing (wasm_function)".to_string(), "fn"))
+        );
+        assert_eq!(
+            format_fde_mode_pill(Some("workshop_builder"), UiLang::En),
+            Some(("Workshop Builder (workshop_view)".to_string(), "workshop"))
+        );
+
+        let fn_artifact = FdeProposalArtifactInfo {
+            kind: "wasm_function".to_string(),
+            spec: Some(json!({
+                "artifact_kind": "wasm_function",
+                "name": format!("normalize_eta_{xss_payload}"),
+                "kind": "row_transform",
+                "language": "typescript",
+                "source": "export function transform(row: { eta: string }) {\n  const clean = row.eta.trim();\n  return { ...row, eta: clean };\n}",
+                "test_cases": [
+                    { "name": "t1", "input": { "eta": " 1 " }, "expected": { "eta": "1" } },
+                    { "name": "t2", "input": { "eta": "2" }, "expected": { "eta": "2" } },
+                    { "name": "t3", "input": { "eta": " 3" }, "expected": { "eta": "3" } }
+                ]
+            })),
+            ..Default::default()
+        };
+        let fn_proposal = FdeChangeProposalReceiptInfo {
+            id: "prop-wasm-fn-1".to_string(),
+            proposal_id: "prop-wasm-fn-1".to_string(),
+            title: "Normalize Shipment ETA Function".to_string(),
+            goal: "Author pure sandbox transform function".to_string(),
+            mode: Some("functions_editing".to_string()),
+            status: "applied".to_string(),
+            created_by: "author-alice".to_string(),
+            approved_by: Some("reviewer-bob".to_string()),
+            applied_by: Some("executor-carol".to_string()),
+            artifact: Some(fn_artifact),
+            artifact_digest: Some(digest.to_string()),
+            verification_receipt: Some(FdeProposalVerificationReceiptInfo {
+                status: "passed".to_string(),
+                iterations: Some(2),
+                preview_metrics: Some(json!({ "sandbox_tests_passed": 3 })),
+                ..Default::default()
+            }),
+            execution_receipt: Some(FdeProposalExecutionReceiptInfo {
+                outcome: "applied".to_string(),
+                artifact_digest: Some(digest.to_string()),
+                digest_verified: Some(true),
+                function_name: Some("normalize_eta".to_string()),
+                function_id: Some("fn-eta-42".to_string()),
+                sandbox_tests_passed: Some(json!(3)),
+                release_digest: Some("rel-fn-556677889900".to_string()),
+                applied_by: Some("executor-carol".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let fn_card = render_fde_artifact_card(&fn_proposal, UiLang::Zh, false)
+            .expect("wasm_function artifact card");
+        let (mut fn_texts, mut fn_classes) = (Vec::new(), Vec::new());
+        assert_no_raw_and_collect_classes_and_text(&fn_card, &mut fn_texts, &mut fn_classes);
+        let fn_joined = fn_texts.join("\n");
+        assert!(fn_joined.contains("函数编写 (wasm_function)"));
+        assert!(fn_joined.contains("typescript · row_transform"));
+        assert!(fn_joined.contains(&format!("函数: normalize_eta_{xss_payload}")));
+        assert!(fn_joined.contains("沙箱测试通过: 3/3"));
+        assert!(fn_joined.contains("代码行数: 4 行"));
+        assert!(fn_joined.contains("export function transform"));
+        assert!(
+            fn_classes
+                .join(" ")
+                .contains("fde-artifact-card wasm-function")
+        );
+
+        let fn_receipt_panel = render_fde_execution_receipt_panel(&fn_proposal, UiLang::Zh, false)
+            .expect("wasm_function applied receipt panel");
+        let mut fn_rcpt_texts = Vec::new();
+        assert_no_raw_and_collect_classes_and_text(
+            &fn_receipt_panel,
+            &mut fn_rcpt_texts,
+            &mut Vec::new(),
+        );
+        let fn_rcpt_joined = fn_rcpt_texts.join("\n");
+        assert!(fn_rcpt_joined.contains("function_name: normalize_eta"));
+        assert!(fn_rcpt_joined.contains("function_id: fn-eta-42"));
+        assert!(fn_rcpt_joined.contains("sandbox_tests_passed: 3"));
+        assert!(fn_rcpt_joined.contains("release_digest: rel-fn-556677889900"));
+
+        let ws_artifact = FdeProposalArtifactInfo {
+            kind: "workshop_view".to_string(),
+            spec: Some(json!({
+                "artifact_kind": "workshop_view",
+                "view_id": "shipment-control-tower",
+                "title": format!("Control Tower {xss_payload}"),
+                "object_type": "Shipment",
+                "kpis": [{ "id": "k1" }, { "id": "k2" }],
+                "columns": [{ "property": "id" }, { "property": "eta" }, { "property": "status" }, { "property": "carrier" }],
+                "filters": [{ "property": "status" }],
+                "actions": [{ "action_type": "ExpediteShipment" }]
+            })),
+            ..Default::default()
+        };
+        let ws_proposal = FdeChangeProposalReceiptInfo {
+            id: "prop-workshop-1".to_string(),
+            proposal_id: "prop-workshop-1".to_string(),
+            title: "Shipment Control Tower View".to_string(),
+            goal: "Build grounded operational Workshop view".to_string(),
+            mode: Some("workshop_builder".to_string()),
+            status: "applied".to_string(),
+            created_by: "author-alice".to_string(),
+            approved_by: Some("reviewer-bob".to_string()),
+            applied_by: Some("executor-carol".to_string()),
+            artifact: Some(ws_artifact),
+            artifact_digest: Some(digest.to_string()),
+            execution_receipt: Some(FdeProposalExecutionReceiptInfo {
+                outcome: "applied".to_string(),
+                artifact_digest: Some(digest.to_string()),
+                digest_verified: Some(true),
+                view_id: Some("shipment-control-tower".to_string()),
+                installation_id: Some("inst-ws-99".to_string()),
+                release_digest: Some("rel-ws-aabbccddeeff".to_string()),
+                applied_by: Some("executor-carol".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ws_card = render_fde_artifact_card(&ws_proposal, UiLang::Zh, true)
+            .expect("workshop_view artifact card");
+        let (mut ws_texts, mut ws_classes) = (Vec::new(), Vec::new());
+        assert_no_raw_and_collect_classes_and_text(&ws_card, &mut ws_texts, &mut ws_classes);
+        let ws_joined = ws_texts.join("\n");
+        assert!(ws_joined.contains("应用构建 (workshop_view)"));
+        assert!(ws_joined.contains("view_id: shipment-control-tower"));
+        assert!(ws_joined.contains(&format!("视图标题: Control Tower {xss_payload}")));
+        assert!(ws_joined.contains("绑定对象类型: Shipment"));
+        assert!(ws_joined.contains("KPI: 2"));
+        assert!(ws_joined.contains("列数: 4"));
+        assert!(ws_joined.contains("筛选: 1"));
+        assert!(ws_joined.contains("操作: 1"));
+        assert!(
+            ws_classes
+                .join(" ")
+                .contains("fde-artifact-card workshop-view")
+        );
+
+        let ws_receipt_panel = render_fde_execution_receipt_panel(&ws_proposal, UiLang::Zh, false)
+            .expect("workshop_view applied receipt panel");
+        let mut ws_rcpt_texts = Vec::new();
+        assert_no_raw_and_collect_classes_and_text(
+            &ws_receipt_panel,
+            &mut ws_rcpt_texts,
+            &mut Vec::new(),
+        );
+        let ws_rcpt_joined = ws_rcpt_texts.join("\n");
+        assert!(ws_rcpt_joined.contains("view_id: shipment-control-tower"));
+        assert!(ws_rcpt_joined.contains("installation_id: inst-ws-99"));
+        assert!(ws_rcpt_joined.contains("release_digest: rel-ws-aabbccddeeff"));
     }
 }

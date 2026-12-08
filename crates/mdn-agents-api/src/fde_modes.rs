@@ -59,10 +59,14 @@ pub(crate) struct FdeModeProfile {
     pub(crate) status: String,
     pub(crate) default_artifact_kind: String,
     pub(crate) allowed_artifact_kinds: Vec<String>,
+    pub(crate) supported_artifact_kinds: Vec<String>,
+    pub(crate) output_schema_summary: String,
+    pub(crate) sandbox_only: bool,
     pub(crate) system_prompt_overlay: String,
     pub(crate) output_contract: Value,
     pub(crate) allowed_tool_scopes: Vec<String>,
     pub(crate) allowed_tool_patterns: Vec<String>,
+    pub(crate) blocked_tools: Vec<String>,
     pub(crate) safety_boundaries: FdeModeSafetyBoundaries,
 }
 
@@ -93,8 +97,12 @@ pub(crate) struct FdeModeRuntimeContext {
     pub(crate) status: String,
     pub(crate) default_artifact_kind: String,
     pub(crate) allowed_artifact_kinds: Vec<String>,
+    pub(crate) supported_artifact_kinds: Vec<String>,
+    pub(crate) output_schema_summary: String,
+    pub(crate) sandbox_only: bool,
     pub(crate) allowed_tool_scopes: Vec<String>,
     pub(crate) allowed_tool_patterns: Vec<String>,
+    pub(crate) blocked_tools: Vec<String>,
     pub(crate) safety_boundaries: FdeModeSafetyBoundaries,
     pub(crate) output_contract: Value,
 }
@@ -107,12 +115,166 @@ impl From<&FdeModeProfile> for FdeModeRuntimeContext {
             status: profile.status.clone(),
             default_artifact_kind: profile.default_artifact_kind.clone(),
             allowed_artifact_kinds: profile.allowed_artifact_kinds.clone(),
+            supported_artifact_kinds: profile.supported_artifact_kinds.clone(),
+            output_schema_summary: profile.output_schema_summary.clone(),
+            sandbox_only: profile.sandbox_only,
             allowed_tool_scopes: profile.allowed_tool_scopes.clone(),
             allowed_tool_patterns: profile.allowed_tool_patterns.clone(),
+            blocked_tools: profile.blocked_tools.clone(),
             safety_boundaries: profile.safety_boundaries.clone(),
             output_contract: profile.output_contract.clone(),
         }
     }
+}
+
+fn functions_editing_output_contract() -> Value {
+    json!({
+        "type": "object",
+        "required": ["mode", "title", "goal", "artifact", "diff_summary", "verification_receipt"],
+        "properties": {
+            "mode": { "type": "string", "const": "functions_editing" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "goal": { "type": "string", "minLength": 1, "maxLength": 2000 },
+            "artifact": {
+                "type": "object",
+                "required": ["kind", "spec"],
+                "properties": {
+                    "kind": { "type": "string", "const": "wasm_function" },
+                    "target_ontology": { "type": "string" },
+                    "base_release_digest": { "type": "string" },
+                    "branch_id": { "type": "string" },
+                    "function_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "function_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "spec": {
+                        "type": "object",
+                        "required": ["artifact_kind", "name", "kind", "language", "source", "test_cases"],
+                        "properties": {
+                            "artifact_kind": { "type": "string", "const": "wasm_function" },
+                            "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                            "kind": { "type": "string", "enum": ["row_transform", "query_function"] },
+                            "language": { "type": "string", "enum": ["javascript", "typescript"] },
+                            "source": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Pure deterministic sandbox-safe function source; strictly forbids process, fs, fetch, eval, Function, require, and side effects"
+                            },
+                            "test_cases": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["name", "input", "expected"],
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "input": {},
+                                        "expected": {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "diff_summary": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" },
+                    "added": { "type": "array" },
+                    "modified": { "type": "array" },
+                    "removed": { "type": "array" }
+                }
+            },
+            "verification_receipt": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                    "status": { "type": "string", "enum": ["passed", "failed", "skipped"] },
+                    "iterations": { "type": "integer", "minimum": 0 },
+                    "preview_metrics": { "type": "object" },
+                    "validation_errors": { "type": "array" },
+                    "checked_at": { "type": "string", "format": "date-time" }
+                }
+            }
+        },
+        "sandbox_rules": {
+            "pure_function_only": true,
+            "forbidden_globals": ["process", "fs", "fetch", "eval", "Function", "require", "child_process", "XMLHttpRequest", "WebSocket"]
+        },
+        "self_repair": {
+            "enabled": true,
+            "instructions": "When sandbox execution or test diagnostics are fed back, inspect failing assertions or compile errors, patch source/test_cases deterministically without introducing forbidden APIs, increment verification_receipt.iterations, and re-verify before submitting."
+        }
+    })
+}
+
+fn workshop_builder_output_contract() -> Value {
+    json!({
+        "type": "object",
+        "required": ["mode", "title", "goal", "artifact", "diff_summary", "verification_receipt"],
+        "properties": {
+            "mode": { "type": "string", "const": "workshop_builder" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "goal": { "type": "string", "minLength": 1, "maxLength": 2000 },
+            "artifact": {
+                "type": "object",
+                "required": ["kind", "spec"],
+                "properties": {
+                    "kind": { "type": "string", "const": "workshop_view" },
+                    "target_ontology": { "type": "string" },
+                    "base_release_digest": { "type": "string" },
+                    "branch_id": { "type": "string" },
+                    "view_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "installation_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "spec": {
+                        "type": "object",
+                        "required": ["artifact_kind", "view_id", "title", "object_type", "kpis", "columns", "filters", "actions"],
+                        "properties": {
+                            "artifact_kind": { "type": "string", "const": "workshop_view" },
+                            "view_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                            "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+                            "object_type": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128,
+                                "description": "Observed Ontology ObjectType name verified via describe_ontology"
+                            },
+                            "kpis": { "type": "array", "items": { "type": "object" } },
+                            "columns": { "type": "array" },
+                            "filters": { "type": "array" },
+                            "actions": { "type": "array" }
+                        }
+                    }
+                }
+            },
+            "diff_summary": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" },
+                    "added": { "type": "array" },
+                    "modified": { "type": "array" },
+                    "removed": { "type": "array" }
+                }
+            },
+            "verification_receipt": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                    "status": { "type": "string", "enum": ["passed", "failed", "skipped"] },
+                    "iterations": { "type": "integer", "minimum": 0 },
+                    "preview_metrics": { "type": "object" },
+                    "validation_errors": { "type": "array" },
+                    "checked_at": { "type": "string", "format": "date-time" }
+                }
+            }
+        },
+        "grounding_rules": {
+            "require_observed_ontology_schema": true,
+            "no_hallucinated_properties_or_actions": true
+        },
+        "self_repair": {
+            "enabled": true,
+            "instructions": "When Ontology schema validation errors are fed back (unknown object_type, invalid property in kpis/columns/filters, or unknown/ungoverned action), re-inspect the observed Ontology schema, replace or prune invalid bindings, increment verification_receipt.iterations, and re-validate until zero errors remain."
+        }
+    })
 }
 
 fn shared_output_contract(mode_id: &str, artifact_kind: &str) -> Value {
@@ -171,6 +333,12 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 "pipeline_draft".to_string(),
                 "read_only_analysis".to_string(),
             ],
+            supported_artifact_kinds: vec![
+                "pipeline_draft".to_string(),
+                "read_only_analysis".to_string(),
+            ],
+            output_schema_summary: "{ \"mode\": \"data_integration\", \"artifact\": { \"kind\": \"pipeline_draft\", \"pipeline_id\": string, \"target_ontology\": string, \"base_release_digest\": string, \"spec\": object }, \"diff_summary\": { \"summary\", \"added\", \"modified\", \"removed\" }, \"verification_receipt\": { \"status\", \"iterations\", \"preview_metrics\", \"validation_errors\" } }".to_string(),
+            sandbox_only: true,
             system_prompt_overlay: "Active FDE Mode: data_integration. Inspect input snapshots, pipeline definitions, and resource lineage first. Author pipeline transforms strictly as non-production `pipeline_draft` artifacts, run dry-run sample build previews (`ontology_preview_pipeline`, `ontology_compare_sample_builds`), record row/schema metrics in `verification_receipt`, and summarize schema or transform deltas in `diff_summary`. Never deploy or overwrite live production pipelines directly.".to_string(),
             output_contract: shared_output_contract("data_integration", "pipeline_draft"),
             allowed_tool_scopes: vec![
@@ -188,6 +356,13 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 "ontology_preview_pipeline".to_string(),
                 "ontology_compare_sample_builds".to_string(),
                 "ontology_analyze_change_impact".to_string(),
+            ],
+            blocked_tools: vec![
+                "ontology_run_pipeline".to_string(),
+                "ontology_merge_branch".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
             ],
             safety_boundaries: FdeModeSafetyBoundaries {
                 mutates_production: false,
@@ -211,6 +386,12 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 "ontology_branch".to_string(),
                 "read_only_analysis".to_string(),
             ],
+            supported_artifact_kinds: vec![
+                "ontology_branch".to_string(),
+                "read_only_analysis".to_string(),
+            ],
+            output_schema_summary: "{ \"mode\": \"ontology_editing\", \"artifact\": { \"kind\": \"ontology_branch\", \"branch_id\": string, \"target_ontology\": string, \"base_release_digest\": string, \"spec\": object }, \"diff_summary\": { \"summary\", \"added\", \"modified\", \"removed\" }, \"verification_receipt\": { \"status\", \"iterations\", \"preview_metrics\", \"validation_errors\" } }".to_string(),
+            sandbox_only: true,
             system_prompt_overlay: "Active FDE Mode: ontology_editing. Inspect current ontology definitions and cross-repo downstream dependencies (`foundry_ontology_dependencies`) before editing. Stage all object, link, interface, or action edits on an isolated Foundry branch (`ontology_branch` artifact), run `ontology_analyze_change_impact` and validation checks, emit a complete `diff_summary` of added/modified/removed types and properties, and submit for four-eyes approval. Never merge branches into main or mutate production ontology definitions directly.".to_string(),
             output_contract: shared_output_contract("ontology_editing", "ontology_branch"),
             allowed_tool_scopes: vec![
@@ -228,6 +409,13 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 "ontology_update_branch".to_string(),
                 "ontology_prepare_branch".to_string(),
                 "ontology_analyze_change_impact".to_string(),
+            ],
+            blocked_tools: vec![
+                "ontology_merge_branch".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "ontology_run_pipeline".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
             ],
             safety_boundaries: FdeModeSafetyBoundaries {
                 mutates_production: false,
@@ -248,6 +436,9 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
             status: "active".to_string(),
             default_artifact_kind: "read_only_analysis".to_string(),
             allowed_artifact_kinds: vec!["read_only_analysis".to_string()],
+            supported_artifact_kinds: vec!["read_only_analysis".to_string()],
+            output_schema_summary: "{ \"mode\": \"governance_triage\", \"artifact\": { \"kind\": \"read_only_analysis\", \"target_ontology\": string, \"spec\": object }, \"diff_summary\": { \"summary\", \"added\", \"modified\", \"removed\" }, \"verification_receipt\": { \"status\", \"iterations\", \"preview_metrics\", \"validation_errors\" } }".to_string(),
+            sandbox_only: true,
             system_prompt_overlay: "Active FDE Mode: governance_triage. Perform read-only and dry-run governance verification across Foundry impact graphs, candidate bundles, policy revisions, and MDN Agents Evolve regression suites. Emit a `read_only_analysis` artifact with blocking reasons, impacted targets, and `verification_receipt`. Never approve proposals on behalf of their creator and never bypass failing gates.".to_string(),
             output_contract: shared_output_contract("governance_triage", "read_only_analysis"),
             allowed_tool_scopes: vec!["read".to_string(), "dry_run".to_string()],
@@ -259,6 +450,15 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 "ontology_get_candidate_bundle".to_string(),
                 "ontology_evaluate_bundle_gate".to_string(),
                 "ontology_diff_candidate_bundles".to_string(),
+            ],
+            blocked_tools: vec![
+                "ontology_create_branch".to_string(),
+                "ontology_update_branch".to_string(),
+                "ontology_merge_branch".to_string(),
+                "ontology_run_pipeline".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
             ],
             safety_boundaries: FdeModeSafetyBoundaries {
                 mutates_production: false,
@@ -280,6 +480,9 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
             status: "active".to_string(),
             default_artifact_kind: "read_only_analysis".to_string(),
             allowed_artifact_kinds: vec!["read_only_analysis".to_string()],
+            supported_artifact_kinds: vec!["read_only_analysis".to_string()],
+            output_schema_summary: "{ \"mode\": \"exploration\", \"artifact\": { \"kind\": \"read_only_analysis\", \"target_ontology\": string, \"spec\": object }, \"diff_summary\": { \"summary\", \"added\", \"modified\", \"removed\" }, \"verification_receipt\": { \"status\", \"iterations\", \"preview_metrics\", \"validation_errors\" } }".to_string(),
+            sandbox_only: true,
             system_prompt_overlay: "Active FDE Mode: exploration. Operate strictly read-only. Query ontology definitions, resource catalogs, lineage, object graphs, and execution telemetry to answer engineering questions or produce a structured `read_only_analysis` finding. Do not create branches, mutate pipelines, or invoke write actions.".to_string(),
             output_contract: shared_output_contract("exploration", "read_only_analysis"),
             allowed_tool_scopes: vec!["read".to_string()],
@@ -291,6 +494,16 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 "ontology_explore_graph".to_string(),
                 "ontology_list_pipelines".to_string(),
                 "ontology_list_branches".to_string(),
+            ],
+            blocked_tools: vec![
+                "ontology_create_branch".to_string(),
+                "ontology_update_branch".to_string(),
+                "ontology_merge_branch".to_string(),
+                "ontology_run_pipeline".to_string(),
+                "ontology_save_object_view".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
             ],
             safety_boundaries: FdeModeSafetyBoundaries {
                 mutates_production: false,
@@ -307,15 +520,21 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
         FdeModeProfile {
             id: "functions_editing".to_string(),
             label: "Functions Editing".to_string(),
-            description: "Forward-compatible mode for drafting, compiling, and dry-run verifying ontology/WASM compute functions on isolated branches before governed promotion.".to_string(),
-            status: "preview".to_string(),
+            description: "First-class governed mode for authoring, sandbox-testing, and self-repairing deterministic WASM/JS/TS row_transform and query_function compute logic before four-eyes approval.".to_string(),
+            status: "active".to_string(),
             default_artifact_kind: "wasm_function".to_string(),
             allowed_artifact_kinds: vec![
                 "wasm_function".to_string(),
                 "read_only_analysis".to_string(),
             ],
-            system_prompt_overlay: "Active FDE Mode: functions_editing. Draft ontology or WASM compute function logic strictly as a `wasm_function` proposal artifact targeting an isolated branch. Verify type signatures, deterministic execution, and unit/eval dry-run tests before populating `verification_receipt` and `diff_summary`. Never publish or bind unapproved function versions in production.".to_string(),
-            output_contract: shared_output_contract("functions_editing", "wasm_function"),
+            supported_artifact_kinds: vec![
+                "wasm_function".to_string(),
+                "read_only_analysis".to_string(),
+            ],
+            output_schema_summary: "{ \"artifact_kind\": \"wasm_function\", \"name\": string, \"kind\": \"row_transform\"|\"query_function\", \"language\": \"javascript\"|\"typescript\", \"source\": string, \"test_cases\": [{ \"name\": string, \"input\": any, \"expected\": any }] }".to_string(),
+            sandbox_only: true,
+            system_prompt_overlay: "Active FDE Mode: functions_editing. Author deterministic Foundry compute functions strictly as a `wasm_function` proposal artifact whose payload conforms to `{ \"artifact_kind\": \"wasm_function\", \"name\": <string>, \"kind\": \"row_transform\"|\"query_function\", \"language\": \"javascript\"|\"typescript\", \"source\": <string>, \"test_cases\": [...] }`. Enforce strict sandbox safety rules at all times: write a pure deterministic function with zero side effects and NEVER use `process`, `fs`, `fetch`, `eval`, `Function`, `require`, network calls, filesystem access, or environment reads. Self-repair protocol: whenever sandbox compilation or unit test diagnostics are fed back (assertion mismatches, syntax/type errors, or forbidden-API rejections), inspect the exact diagnostic output, patch `source` and/or `test_cases` deterministically without introducing forbidden APIs, increment `verification_receipt.iterations`, and re-run sandbox verification until all `test_cases` pass. Populate `diff_summary` and `verification_receipt` and submit for four-eyes review; never publish or mutate production functions directly.".to_string(),
+            output_contract: functions_editing_output_contract(),
             allowed_tool_scopes: vec![
                 "read".to_string(),
                 "dry_run".to_string(),
@@ -329,6 +548,14 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 "ontology_create_branch".to_string(),
                 "ontology_update_branch".to_string(),
             ],
+            blocked_tools: vec![
+                "ontology_merge_branch".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "ontology_publish_workflow".to_string(),
+                "ontology_run_pipeline".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
+            ],
             safety_boundaries: FdeModeSafetyBoundaries {
                 mutates_production: false,
                 branch_or_draft_only: true,
@@ -338,21 +565,28 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                     "direct_production_function_publish".to_string(),
                     "self_approval".to_string(),
                     "unverified_wasm_publish".to_string(),
+                    "sandbox_escape_process_fs_fetch_eval".to_string(),
                 ],
             },
         },
         FdeModeProfile {
             id: "workshop_builder".to_string(),
             label: "Workshop Builder".to_string(),
-            description: "Forward-compatible mode for authoring declarative operational Workshop views, layouts, and ontology-backed widgets as reviewable drafts.".to_string(),
-            status: "preview".to_string(),
+            description: "First-class governed mode for authoring Ontology-grounded declarative operational Workshop views, KPIs, tables, filters, and governed action bindings as reviewable drafts.".to_string(),
+            status: "active".to_string(),
             default_artifact_kind: "workshop_view".to_string(),
             allowed_artifact_kinds: vec![
                 "workshop_view".to_string(),
                 "read_only_analysis".to_string(),
             ],
-            system_prompt_overlay: "Active FDE Mode: workshop_builder. Draft declarative operational Workshop views and widget bindings strictly as a `workshop_view` artifact referencing verified ontology object types, properties, and governed actions. Validate bindings against the current ontology schema, summarize UI/widget changes in `diff_summary`, and attach validation evidence in `verification_receipt`. Never publish views directly to production.".to_string(),
-            output_contract: shared_output_contract("workshop_builder", "workshop_view"),
+            supported_artifact_kinds: vec![
+                "workshop_view".to_string(),
+                "read_only_analysis".to_string(),
+            ],
+            output_schema_summary: "{ \"artifact_kind\": \"workshop_view\", \"view_id\": string, \"title\": string, \"object_type\": string, \"kpis\": [...], \"columns\": [...], \"filters\": [...], \"actions\": [...] }".to_string(),
+            sandbox_only: true,
+            system_prompt_overlay: "Active FDE Mode: workshop_builder. Inspect the live Ontology schema (`describe_ontology`, `ontology_raw_definition`, `ontology_object_view`, `ontology_list_resources`) BEFORE designing any UI. Author declarative operational Workshop views strictly as a `workshop_view` proposal artifact whose payload conforms to `{ \"artifact_kind\": \"workshop_view\", \"view_id\": <string>, \"title\": <string>, \"object_type\": <string>, \"kpis\": [...], \"columns\": [...], \"filters\": [...], \"actions\": [...] }`. Ground every `object_type`, KPI field, table column, filter property, and governed action strictly in observed Ontology schema definitions—never hallucinate properties or bind ungoverned actions. Self-repair protocol: whenever Ontology schema validation errors are fed back (unknown `object_type`, ungrounded property in `kpis`/`columns`/`filters`, or invalid action reference in `actions`), re-read the observed Ontology schema, fix or prune invalid bindings deterministically, increment `verification_receipt.iterations`, and re-validate until zero schema errors remain. Summarize layout/widget changes in `diff_summary`, attach validation evidence in `verification_receipt`, and submit for four-eyes approval; never publish views directly to production.".to_string(),
+            output_contract: workshop_builder_output_contract(),
             allowed_tool_scopes: vec![
                 "read".to_string(),
                 "dry_run".to_string(),
@@ -360,9 +594,19 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
             ],
             allowed_tool_patterns: vec![
                 "describe_ontology".to_string(),
+                "ontology_raw_definition".to_string(),
                 "ontology_object_view".to_string(),
                 "ontology_list_resources".to_string(),
                 "ontology_analyze_change_impact".to_string(),
+            ],
+            blocked_tools: vec![
+                "ontology_save_object_view".to_string(),
+                "ontology_merge_branch".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "ontology_publish_workflow".to_string(),
+                "ontology_run_pipeline".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
             ],
             safety_boundaries: FdeModeSafetyBoundaries {
                 mutates_production: false,
@@ -373,6 +617,7 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                     "direct_production_view_publish".to_string(),
                     "self_approval".to_string(),
                     "ungoverned_action_binding".to_string(),
+                    "ungrounded_ontology_property_binding".to_string(),
                 ],
             },
         },
@@ -453,16 +698,20 @@ pub(crate) fn build_mode_augmented_system_prompt(
     let contract_json =
         serde_json::to_string(&profile.output_contract).unwrap_or_else(|_| "{}".to_string());
     let mode_block = format!(
-        "=== Active AI FDE Mode: {} ({}) ===\n{}\nAllowed tool scopes: {}\nAllowed tool patterns: {}\nSafety boundaries: mutates_production={}, branch_or_draft_only={}, requires_four_eyes_approval={}, allow_auto_apply={}\nOutput JSON Contract:\n{}",
+        "=== Active AI FDE Mode: {} ({}) ===\n{}\nAllowed tool scopes: {}\nAllowed tool patterns: {}\nBlocked tools: {}\nSandbox only: {}\nSupported artifact kinds: {}\nSafety boundaries: mutates_production={}, branch_or_draft_only={}, requires_four_eyes_approval={}, allow_auto_apply={}\nOutput Schema Summary: {}\nOutput JSON Contract:\n{}",
         profile.id,
         profile.label,
         profile.system_prompt_overlay,
         profile.allowed_tool_scopes.join(", "),
         profile.allowed_tool_patterns.join(", "),
+        profile.blocked_tools.join(", "),
+        profile.sandbox_only,
+        profile.supported_artifact_kinds.join(", "),
         profile.safety_boundaries.mutates_production,
         profile.safety_boundaries.branch_or_draft_only,
         profile.safety_boundaries.requires_four_eyes_approval,
         profile.safety_boundaries.allow_auto_apply,
+        profile.output_schema_summary,
         contract_json,
     );
     if base_prompt.trim().is_empty() {
@@ -580,6 +829,227 @@ fn validate_optional_artifact_string_field(
     Ok(())
 }
 
+const MAX_WASM_FUNCTION_SOURCE_BYTES: usize = 262_144;
+const CANONICAL_WASM_FUNCTION_KINDS: &[&str] = &["row_transform", "query_function"];
+const CANONICAL_WASM_FUNCTION_LANGUAGES: &[&str] = &["javascript", "typescript"];
+
+fn lookup_artifact_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    spec: Option<&'a serde_json::Map<String, Value>>,
+    keys: &[&str],
+) -> Option<&'a Value> {
+    for key in keys {
+        if let Some(value) = obj.get(*key)
+            && !value.is_null()
+        {
+            return Some(value);
+        }
+    }
+    if let Some(spec_obj) = spec {
+        for key in keys {
+            if let Some(value) = spec_obj.get(*key)
+                && !value.is_null()
+            {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn validate_bounded_artifact_identifier(
+    value: &Value,
+    label: &str,
+    max_len: usize,
+) -> Result<(), AppError> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| AppError::bad_request(format!("{label} must be a non-empty string")))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(char::is_control) {
+        return Err(AppError::bad_request(format!(
+            "{label} must be a non-empty string up to {max_len} characters without control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_wasm_function_artifact(obj: &serde_json::Map<String, Value>) -> Result<(), AppError> {
+    let spec = match obj.get("spec") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "artifact.spec for wasm_function must be a JSON object",
+            ));
+        }
+    };
+    if let Some(spec_obj) = spec
+        && let Some(raw_artifact_kind) = spec_obj.get("artifact_kind")
+        && !raw_artifact_kind.is_null()
+    {
+        let kind_str = raw_artifact_kind.as_str().map(str::trim).ok_or_else(|| {
+            AppError::bad_request("artifact.spec.artifact_kind must be 'wasm_function'")
+        })?;
+        if !kind_str.eq_ignore_ascii_case("wasm_function") {
+            return Err(AppError::bad_request(format!(
+                "artifact.spec.artifact_kind '{}' must equal 'wasm_function'",
+                kind_str
+            )));
+        }
+    }
+
+    let name_val = lookup_artifact_field(obj, spec, &["name", "function_name"]).ok_or_else(|| {
+        AppError::bad_request(
+            "artifact (wasm_function) requires a non-empty string 'name' (top-level or in artifact.spec)",
+        )
+    })?;
+    validate_bounded_artifact_identifier(name_val, "artifact (wasm_function) name", 128)?;
+
+    let source_val = lookup_artifact_field(obj, spec, &["source"]).ok_or_else(|| {
+        AppError::bad_request(
+            "artifact (wasm_function) requires a non-empty string 'source' (top-level or in artifact.spec)",
+        )
+    })?;
+    let source_str = source_val.as_str().ok_or_else(|| {
+        AppError::bad_request("artifact (wasm_function) source must be a non-empty string")
+    })?;
+    if source_str.trim().is_empty() || source_str.len() > MAX_WASM_FUNCTION_SOURCE_BYTES {
+        return Err(AppError::bad_request(format!(
+            "artifact (wasm_function) source must be a non-empty string up to {MAX_WASM_FUNCTION_SOURCE_BYTES} bytes"
+        )));
+    }
+    if source_str.contains('\0') {
+        return Err(AppError::bad_request(
+            "artifact (wasm_function) source cannot contain NUL bytes",
+        ));
+    }
+
+    if let Some(fn_kind_val) = obj
+        .get("function_kind")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            spec.and_then(|s| s.get("kind").or_else(|| s.get("function_kind")))
+                .filter(|v| !v.is_null())
+        })
+    {
+        let fn_kind = fn_kind_val
+            .as_str()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| {
+                AppError::bad_request(format!(
+                    "artifact (wasm_function) kind must be one of: {}",
+                    CANONICAL_WASM_FUNCTION_KINDS.join(", ")
+                ))
+            })?;
+        if !CANONICAL_WASM_FUNCTION_KINDS.contains(&fn_kind.as_str()) {
+            return Err(AppError::bad_request(format!(
+                "unsupported wasm_function kind '{}'; must be one of: {}",
+                fn_kind,
+                CANONICAL_WASM_FUNCTION_KINDS.join(", ")
+            )));
+        }
+    }
+
+    if let Some(lang_val) = lookup_artifact_field(obj, spec, &["language"]) {
+        let lang = lang_val
+            .as_str()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| {
+                AppError::bad_request(format!(
+                    "artifact (wasm_function) language must be one of: {}",
+                    CANONICAL_WASM_FUNCTION_LANGUAGES.join(", ")
+                ))
+            })?;
+        if !CANONICAL_WASM_FUNCTION_LANGUAGES.contains(&lang.as_str()) {
+            return Err(AppError::bad_request(format!(
+                "unsupported wasm_function language '{}'; must be one of: {}",
+                lang,
+                CANONICAL_WASM_FUNCTION_LANGUAGES.join(", ")
+            )));
+        }
+    }
+
+    if let Some(test_cases_val) = lookup_artifact_field(obj, spec, &["test_cases"]) {
+        let items = test_cases_val.as_array().ok_or_else(|| {
+            AppError::bad_request("artifact (wasm_function) test_cases must be a JSON array")
+        })?;
+        if items.iter().any(|item| !item.is_object()) {
+            return Err(AppError::bad_request(
+                "artifact (wasm_function) test_cases entries must be JSON objects",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_workshop_view_artifact(obj: &serde_json::Map<String, Value>) -> Result<(), AppError> {
+    let spec = match obj.get("spec") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "artifact.spec for workshop_view must be a JSON object",
+            ));
+        }
+    };
+    if let Some(spec_obj) = spec
+        && let Some(raw_artifact_kind) = spec_obj.get("artifact_kind")
+        && !raw_artifact_kind.is_null()
+    {
+        let kind_str = raw_artifact_kind.as_str().map(str::trim).ok_or_else(|| {
+            AppError::bad_request("artifact.spec.artifact_kind must be 'workshop_view'")
+        })?;
+        if !kind_str.eq_ignore_ascii_case("workshop_view") {
+            return Err(AppError::bad_request(format!(
+                "artifact.spec.artifact_kind '{}' must equal 'workshop_view'",
+                kind_str
+            )));
+        }
+    }
+
+    let view_id_val = lookup_artifact_field(obj, spec, &["view_id", "viewId"]);
+    let title_val = lookup_artifact_field(obj, spec, &["title"]);
+    if let Some(val) = view_id_val {
+        validate_bounded_artifact_identifier(val, "artifact (workshop_view) view_id", 128)?;
+    }
+    if let Some(val) = title_val {
+        validate_bounded_artifact_identifier(val, "artifact (workshop_view) title", 160)?;
+    }
+    if view_id_val.is_none() && title_val.is_none() {
+        return Err(AppError::bad_request(
+            "artifact (workshop_view) requires a non-empty string 'view_id' or 'title' (top-level or in artifact.spec)",
+        ));
+    }
+
+    let object_type_val = lookup_artifact_field(obj, spec, &["object_type", "objectType"])
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "artifact (workshop_view) requires a non-empty string 'object_type' (top-level or in artifact.spec)",
+            )
+        })?;
+    validate_bounded_artifact_identifier(
+        object_type_val,
+        "artifact (workshop_view) object_type",
+        128,
+    )?;
+
+    for array_field in ["kpis", "columns", "filters", "actions"] {
+        if let Some(val) = lookup_artifact_field(obj, spec, &[array_field])
+            && !val.is_array()
+        {
+            return Err(AppError::bad_request(format!(
+                "artifact (workshop_view) {array_field} must be a JSON array"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn validate_fde_proposal_artifact(value: &Value) -> Result<(Value, String), AppError> {
     let obj = value
         .as_object()
@@ -608,8 +1078,17 @@ pub(crate) fn validate_fde_proposal_artifact(value: &Value) -> Result<(Value, St
         "branch_id",
         "pipeline_id",
         "target_ontology",
+        "function_name",
+        "function_id",
+        "view_id",
+        "installation_id",
     ] {
         validate_optional_artifact_string_field(obj, field)?;
+    }
+    match normalized_kind.as_str() {
+        "wasm_function" => validate_wasm_function_artifact(obj)?,
+        "workshop_view" => validate_workshop_view_artifact(obj)?,
+        _ => {}
     }
     let mut normalized_obj = obj.clone();
     normalized_obj.insert("kind".to_string(), Value::String(normalized_kind));
@@ -755,6 +1234,12 @@ mod tests {
         let ids: Vec<&str> = registry.modes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, CANONICAL_FDE_MODE_IDS);
         for mode in &registry.modes {
+            assert_eq!(mode.status, "active");
+            assert!(mode.sandbox_only);
+            assert!(!mode.supported_artifact_kinds.is_empty());
+            assert_eq!(mode.supported_artifact_kinds, mode.allowed_artifact_kinds);
+            assert!(!mode.output_schema_summary.trim().is_empty());
+            assert!(!mode.blocked_tools.is_empty());
             assert!(!mode.safety_boundaries.mutates_production);
             assert!(mode.safety_boundaries.branch_or_draft_only);
             assert!(mode.safety_boundaries.requires_four_eyes_approval);
@@ -762,6 +1247,216 @@ mod tests {
             assert!(!mode.system_prompt_overlay.trim().is_empty());
             assert!(mode.output_contract.is_object());
         }
+
+        let fn_mode = registry
+            .modes
+            .iter()
+            .find(|m| m.id == "functions_editing")
+            .expect("functions_editing mode");
+        assert!(fn_mode.system_prompt_overlay.contains("row_transform"));
+        assert!(fn_mode.system_prompt_overlay.contains("query_function"));
+        assert!(fn_mode.system_prompt_overlay.contains("process"));
+        assert!(fn_mode.system_prompt_overlay.contains("fetch"));
+        assert!(fn_mode.system_prompt_overlay.contains("eval"));
+        assert!(fn_mode.system_prompt_overlay.contains("Self-repair"));
+        assert_eq!(
+            fn_mode.output_contract["properties"]["artifact"]["properties"]["spec"]["properties"]["artifact_kind"]
+                ["const"],
+            json!("wasm_function")
+        );
+
+        let ws_mode = registry
+            .modes
+            .iter()
+            .find(|m| m.id == "workshop_builder")
+            .expect("workshop_builder mode");
+        assert!(ws_mode.system_prompt_overlay.contains("workshop_view"));
+        assert!(ws_mode.system_prompt_overlay.contains("object_type"));
+        assert!(ws_mode.system_prompt_overlay.contains("describe_ontology"));
+        assert!(ws_mode.system_prompt_overlay.contains("Self-repair"));
+        assert_eq!(
+            ws_mode.output_contract["properties"]["artifact"]["properties"]["spec"]["properties"]["artifact_kind"]
+                ["const"],
+            json!("workshop_view")
+        );
+    }
+
+    #[test]
+    fn validate_wasm_function_and_workshop_view_artifacts_fail_closed_and_compute_deterministic_digest()
+     {
+        // Valid spec-nested wasm_function artifact
+        let fn_a = json!({
+            "kind": "wasm_function",
+            "target_ontology": "SupplyOps",
+            "spec": {
+                "artifact_kind": "wasm_function",
+                "name": "normalize_eta_utc",
+                "kind": "row_transform",
+                "language": "typescript",
+                "source": "export function transform(row: { eta: string }) {\n  return { ...row, eta: row.eta.trim() };\n}",
+                "test_cases": [
+                    { "name": "trims whitespace", "input": { "eta": " 2026-12-08Z " }, "expected": { "eta": "2026-12-08Z" } }
+                ]
+            }
+        });
+        let fn_b = json!({
+            "spec": {
+                "test_cases": [
+                    { "expected": { "eta": "2026-12-08Z" }, "input": { "eta": " 2026-12-08Z " }, "name": "trims whitespace" }
+                ],
+                "source": "export function transform(row: { eta: string }) {\n  return { ...row, eta: row.eta.trim() };\n}",
+                "language": "typescript",
+                "kind": "row_transform",
+                "name": "normalize_eta_utc",
+                "artifact_kind": "wasm_function"
+            },
+            "target_ontology": "SupplyOps",
+            "kind": "WASM_FUNCTION"
+        });
+        let (norm_a, dig_a) = validate_fde_proposal_artifact(&fn_a).expect("valid wasm_function");
+        let (norm_b, dig_b) =
+            validate_fde_proposal_artifact(&fn_b).expect("valid reordered wasm_function");
+        assert_eq!(norm_a["kind"], "wasm_function");
+        assert_eq!(norm_b["kind"], "wasm_function");
+        assert_eq!(dig_a, dig_b);
+        assert_eq!(dig_a.len(), 64);
+
+        // Valid top-level wasm_function artifact
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "wasm_function",
+                "name": "risk_score",
+                "source": "function run(x) { return x * 2; }"
+            }))
+            .is_ok()
+        );
+
+        // Malformed wasm_function artifacts fail closed
+        assert!(validate_fde_proposal_artifact(&json!({ "kind": "wasm_function" })).is_err());
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "wasm_function",
+                "name": "   ",
+                "source": "return 1;"
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "wasm_function",
+                "name": "ok_fn",
+                "source": "   "
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "wasm_function",
+                "name": "ok_fn",
+                "source": "return 1;",
+                "language": "python"
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "wasm_function",
+                "spec": {
+                    "name": "ok_fn",
+                    "kind": "arbitrary_exec",
+                    "source": "return 1;"
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "wasm_function",
+                "name": "ok_fn",
+                "source": "return 1;",
+                "test_cases": "not-an-array"
+            }))
+            .is_err()
+        );
+
+        // Valid workshop_view artifacts (spec-nested & top-level)
+        let ws_a = json!({
+            "kind": "workshop_view",
+            "target_ontology": "SupplyOps",
+            "spec": {
+                "artifact_kind": "workshop_view",
+                "view_id": "shipment-control-tower",
+                "title": "Shipment Control Tower",
+                "object_type": "Shipment",
+                "kpis": [{ "id": "late_count", "label": "Late Shipments", "property": "status" }],
+                "columns": [{ "property": "shipment_id" }, { "property": "eta" }],
+                "filters": [{ "property": "status" }],
+                "actions": [{ "action_type": "ExpediteShipment" }]
+            }
+        });
+        let ws_b = json!({
+            "spec": {
+                "actions": [{ "action_type": "ExpediteShipment" }],
+                "filters": [{ "property": "status" }],
+                "columns": [{ "property": "shipment_id" }, { "property": "eta" }],
+                "kpis": [{ "property": "status", "label": "Late Shipments", "id": "late_count" }],
+                "object_type": "Shipment",
+                "title": "Shipment Control Tower",
+                "view_id": "shipment-control-tower",
+                "artifact_kind": "workshop_view"
+            },
+            "target_ontology": "SupplyOps",
+            "kind": "workshop_view"
+        });
+        let (_, ws_dig_a) = validate_fde_proposal_artifact(&ws_a).expect("valid workshop_view");
+        let (_, ws_dig_b) =
+            validate_fde_proposal_artifact(&ws_b).expect("valid reordered workshop_view");
+        assert_eq!(ws_dig_a, ws_dig_b);
+
+        // Title-only (without view_id) + object_type is valid
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workshop_view",
+                "title": "Ops Triage",
+                "object_type": "Incident"
+            }))
+            .is_ok()
+        );
+        // view_id-only (without title) + object_type is valid
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workshop_view",
+                "view_id": "ops-triage",
+                "object_type": "Incident"
+            }))
+            .is_ok()
+        );
+
+        // Malformed workshop_view artifacts fail closed
+        assert!(validate_fde_proposal_artifact(&json!({ "kind": "workshop_view" })).is_err());
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workshop_view",
+                "title": "Missing Object Type"
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workshop_view",
+                "object_type": "Shipment"
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workshop_view",
+                "view_id": "bad-kpis",
+                "object_type": "Shipment",
+                "kpis": "not-an-array"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

@@ -2248,3 +2248,377 @@ async fn postgres_persists_fde_proposal_apply_receipts_anti_toctou_and_single_ap
     .await;
     assert_eq!(four_eyes_st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn fde_p2_functions_editing_and_workshop_builder_postgres_roundtrip_and_apply_receipts() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    seed_demo_tenant(&pool, state.tenant_id).await.unwrap();
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state.store = StoreBackend::Postgres(pool.clone());
+    let app = build_router(state.clone());
+
+    let org = state
+        .create_organization(
+            CreateOrganization {
+                name: format!("FDE P2 PG Org {}", Uuid::new_v4()),
+                slug: format!("fde-p2-pg-org-{}", Uuid::new_v4().simple()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let team = state
+        .create_team(
+            org.id,
+            CreateTeam {
+                name: "FDE P2 PG Team".to_string(),
+                slug: format!("fde-p2-pg-team-{}", Uuid::new_v4().simple()),
+            },
+        )
+        .await
+        .unwrap();
+    let server = state
+        .create_mcp_server(
+            team.id,
+            CreateMcpServerRecord {
+                name: format!("fde-p2-pg-foundry-{}", Uuid::new_v4().simple()),
+                transport: "streamable_http".to_string(),
+                config: json!({
+                    "endpoint": "http://127.0.0.1:1/mcp",
+                    "pinned_ontology": "Logistics"
+                }),
+                tool_allowlist: vec!["ontology_analyze_change_impact".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let make_p2_proposal = |mode: &str, title: &str, artifact: Value| {
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        FdeProposalRecord {
+            id,
+            proposal_id: id,
+            tenant_id: state.current_tenant_id(),
+            team_id: team.id,
+            project_id: None,
+            mcp_server_id: server.id,
+            work_item_id: None,
+            approval_id: None,
+            agent_release_id: None,
+            title: title.to_string(),
+            goal: "Verify P2 Postgres persistence and apply receipt".to_string(),
+            status: "awaiting_human_approval".to_string(),
+            approval_required: true,
+            blocking_reasons: vec![],
+            input_samples: json!({}),
+            generated_changes: json!({}),
+            catalog_resource_count: 1,
+            impact_plan: json!({"impact_digest": "e".repeat(64), "matched_targets": []}),
+            sample_diff_digest: None,
+            sample_diff_response: None,
+            unified_bundle: None,
+            evolve_result: None,
+            approved_by: None,
+            approved_at: None,
+            approval_comment: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+            cancelled_by: None,
+            cancelled_at: None,
+            cancel_reason: None,
+            delivery_readback: None,
+            applied_by: None,
+            applied_at: None,
+            execution_receipt: None,
+            created_by: "pg-p2-creator-alice".to_string(),
+            created_at: now,
+            updated_at: now,
+            mode: Some(mode.to_string()),
+            artifact: Some(artifact),
+            artifact_digest: None,
+            diff_summary: Some(json!({
+                "summary": "P2 structured diff",
+                "added": [{ "name": title }],
+                "modified": [],
+                "removed": []
+            })),
+            verification_receipt: Some(json!({
+                "status": "passed",
+                "iterations": 2,
+                "preview_metrics": { "sandbox_tests_passed": 3 }
+            })),
+            viewer_subject_id: None,
+            viewer_can_approve: None,
+            viewer_approval_block_reason: None,
+            audit_history: vec![],
+        }
+    };
+
+    // Malformed wasm_function & workshop_view artifacts rejected at store layer too
+    assert!(
+        state
+            .create_fde_proposal(make_p2_proposal(
+                "functions_editing",
+                "Invalid Function",
+                json!({ "kind": "wasm_function", "name": "no_source" }),
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        state
+            .create_fde_proposal(make_p2_proposal(
+                "workshop_builder",
+                "Invalid Workshop",
+                json!({ "kind": "workshop_view", "title": "No ObjectType" }),
+            ))
+            .await
+            .is_err()
+    );
+
+    // 1. wasm_function round-trip + four-eyes + anti-TOCTOU apply receipt in Postgres
+    let fn_artifact = json!({
+        "kind": "wasm_function",
+        "target_ontology": "Logistics",
+        "spec": {
+            "artifact_kind": "wasm_function",
+            "name": "score_delay_risk",
+            "kind": "row_transform",
+            "language": "typescript",
+            "source": "export function run(row: { delay_mins: number }) {\n  return { ...row, high_risk: row.delay_mins > 60 };\n}",
+            "test_cases": [
+                { "name": "low", "input": { "delay_mins": 10 }, "expected": { "delay_mins": 10, "high_risk": false } },
+                { "name": "high", "input": { "delay_mins": 90 }, "expected": { "delay_mins": 90, "high_risk": true } }
+            ]
+        }
+    });
+    let expected_fn_digest = compute_artifact_digest(&fn_artifact);
+    let fn_prop = state
+        .create_fde_proposal(make_p2_proposal(
+            "functions_editing",
+            "Score Delay Risk Function",
+            fn_artifact,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        fn_prop.artifact_digest.as_deref(),
+        Some(expected_fn_digest.as_str())
+    );
+
+    let (fn_self_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/approve", fn_prop.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-p2-creator-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_self_st, StatusCode::FORBIDDEN);
+
+    let (fn_ok_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/approve", fn_prop.id),
+            json!({ "comment": "Approved in PG test" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-p2-reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_ok_st, StatusCode::OK);
+
+    let (fn_mismatch_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", fn_prop.id),
+            json!({
+                "expected_artifact_digest": "a".repeat(64),
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-p2-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_mismatch_st, StatusCode::CONFLICT);
+
+    let (fn_apply_st, fn_applied) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", fn_prop.id),
+            json!({
+                "expected_artifact_digest": expected_fn_digest,
+                "outcome": "applied",
+                "result": {
+                    "function_name": "score_delay_risk",
+                    "function_id": "fn-pg-delay-1",
+                    "sandbox_tests_passed": 2,
+                    "release_digest": "rel-pg-fn-001"
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-p2-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_apply_st, StatusCode::OK, "{fn_applied}");
+    assert_eq!(fn_applied["status"], json!("applied"));
+    assert_eq!(
+        fn_applied["execution_receipt"]["function_id"],
+        json!("fn-pg-delay-1")
+    );
+    assert_eq!(
+        fn_applied["execution_receipt"]["sandbox_tests_passed"],
+        json!(2)
+    );
+
+    // Reload from Postgres & confirm replay fails with 409
+    let fn_reloaded = state.get_fde_proposal(fn_prop.id).await.unwrap();
+    assert_eq!(fn_reloaded.status, "applied");
+    assert_eq!(
+        fn_reloaded.execution_receipt.as_ref().unwrap()["function_name"],
+        json!("score_delay_risk")
+    );
+    let (fn_replay_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", fn_prop.id),
+            json!({
+                "expected_artifact_digest": expected_fn_digest,
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-p2-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fn_replay_st, StatusCode::CONFLICT);
+
+    // 2. workshop_view round-trip + four-eyes + anti-TOCTOU apply receipt in Postgres
+    let ws_artifact = json!({
+        "kind": "workshop_view",
+        "target_ontology": "Logistics",
+        "spec": {
+            "artifact_kind": "workshop_view",
+            "view_id": "logistics-control-tower",
+            "title": "Logistics Control Tower",
+            "object_type": "Shipment",
+            "kpis": [{ "id": "delayed", "property": "delay_mins" }],
+            "columns": [{ "property": "shipment_id" }, { "property": "delay_mins" }],
+            "filters": [{ "property": "status" }],
+            "actions": [{ "action_type": "RerouteShipment" }]
+        }
+    });
+    let expected_ws_digest = compute_artifact_digest(&ws_artifact);
+    let ws_prop = state
+        .create_fde_proposal(make_p2_proposal(
+            "workshop_builder",
+            "Logistics Control Tower View",
+            ws_artifact,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_prop.artifact_digest.as_deref(),
+        Some(expected_ws_digest.as_str())
+    );
+
+    let (ws_ok_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/approve", ws_prop.id),
+            json!({ "comment": "Grounded view approved" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-p2-reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(ws_ok_st, StatusCode::OK);
+
+    let (ws_apply_st, ws_applied) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", ws_prop.id),
+            json!({
+                "expected_artifact_digest": expected_ws_digest,
+                "outcome": "applied",
+                "result": {
+                    "view_id": "logistics-control-tower",
+                    "installation_id": "inst-pg-tower-7",
+                    "release_digest": "rel-pg-ws-007"
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-p2-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(ws_apply_st, StatusCode::OK, "{ws_applied}");
+    assert_eq!(ws_applied["status"], json!("applied"));
+    assert_eq!(
+        ws_applied["execution_receipt"]["view_id"],
+        json!("logistics-control-tower")
+    );
+    assert_eq!(
+        ws_applied["execution_receipt"]["installation_id"],
+        json!("inst-pg-tower-7")
+    );
+
+    let (ws_filter_st, ws_filtered) = request_value(
+        app,
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/fde/proposals?team_id={}&mode=workshop_builder",
+                team.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "pg-p2-reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ws_filter_st, StatusCode::OK, "{ws_filtered}");
+    let ws_rows = ws_filtered.as_array().unwrap();
+    assert_eq!(ws_rows.len(), 1);
+    assert_eq!(ws_rows[0]["id"], json!(ws_prop.id));
+    assert_eq!(
+        ws_rows[0]["execution_receipt"]["installation_id"],
+        json!("inst-pg-tower-7")
+    );
+}
