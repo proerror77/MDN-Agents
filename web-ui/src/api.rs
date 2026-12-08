@@ -1048,6 +1048,115 @@ pub struct FdeProposalVerificationReceiptInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeProposalExecutionReceiptInfo {
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub artifact_digest: Option<String>,
+    #[serde(default)]
+    pub expected_artifact_digest: Option<String>,
+    #[serde(default)]
+    pub digest_verified: Option<bool>,
+    #[serde(default)]
+    pub base_release_digest: Option<String>,
+    #[serde(default)]
+    pub release_digest: Option<String>,
+    #[serde(default)]
+    pub pipeline_id: Option<String>,
+    #[serde(default)]
+    pub branch_id: Option<String>,
+    #[serde(default)]
+    pub target_ontology: Option<String>,
+    #[serde(default)]
+    pub artifact_kind: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub approved_at: Option<String>,
+    #[serde(default)]
+    pub applied_by: Option<String>,
+    #[serde(default)]
+    pub applied_at: Option<String>,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl FdeProposalExecutionReceiptInfo {
+    fn result_str(&self, keys: &[&str]) -> Option<&str> {
+        let obj = self.result.as_ref()?.as_object()?;
+        for key in keys {
+            if let Some(val) = obj
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    pub fn effective_artifact_digest<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.artifact_digest
+            .as_deref()
+            .or(self.expected_artifact_digest.as_deref())
+            .or(fallback)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_pipeline_id<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.pipeline_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["pipeline_id", "pipelineId"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_branch_id<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.branch_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["branch_id", "branchId"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_release_digest(&self) -> Option<&str> {
+        self.release_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.result_str(&[
+                    "release_digest",
+                    "releaseDigest",
+                    "new_release_digest",
+                    "ontology_release_digest",
+                ])
+            })
+    }
+
+    pub fn effective_base_release_digest<'a>(
+        &'a self,
+        fallback: Option<&'a str>,
+    ) -> Option<&'a str> {
+        self.base_release_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["base_release_digest", "baseReleaseDigest"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct FdeProposalAuditEntryInfo {
     #[serde(default)]
     pub id: String,
@@ -1121,6 +1230,12 @@ pub struct FdeChangeProposalReceiptInfo {
     pub cancel_reason: Option<String>,
     #[serde(default)]
     pub delivery_readback: Option<Value>,
+    #[serde(default)]
+    pub applied_by: Option<String>,
+    #[serde(default)]
+    pub applied_at: Option<String>,
+    #[serde(default)]
+    pub execution_receipt: Option<FdeProposalExecutionReceiptInfo>,
     #[serde(default)]
     pub created_by: String,
     #[serde(default)]
@@ -2509,6 +2624,13 @@ pub fn format_fde_action_error(raw: &str, zh: bool) -> String {
             "Four-eyes policy: proposal creator cannot self-approve this AI FDE proposal. Ask an independent reviewer with approval permissions to approve it.".to_string()
         };
     }
+    if lower.contains("artifact_digest_mismatch") {
+        return if zh {
+            "防 TOCTOU 摘要校验失败（artifact_digest_mismatch）：待落地产物摘要与已批准提案的规范摘要不一致，已拒绝落地。".to_string()
+        } else {
+            "Anti-TOCTOU digest check failed (artifact_digest_mismatch): expected artifact digest does not match the approved proposal's canonical digest.".to_string()
+        };
+    }
     if let Some((_, body)) = raw.split_once(':')
         && let Ok(parsed) = serde_json::from_str::<Value>(body.trim())
         && let Some(err_msg) = parsed.get("error").and_then(Value::as_str)
@@ -3463,5 +3585,73 @@ mod task_flow_tests {
         assert_eq!(registry.modes.len(), 1);
         assert_eq!(registry.modes[0].id, "data_integration");
         assert!(!registry.modes[0].safety_boundaries.mutates_production);
+
+        // P1: execution_receipt, applied_by, applied_at deserialization & error formatting
+        let applied_proposal: FdeChangeProposalReceiptInfo = serde_json::from_value(json!({
+            "id": "prop-fde-applied-1",
+            "proposal_id": "prop-fde-applied-1",
+            "title": "Applied Pipeline",
+            "goal": "Apply pipeline draft",
+            "status": "applied",
+            "created_by": "author-alice",
+            "approved_by": "reviewer-bob",
+            "approved_at": "2026-12-08T12:05:00Z",
+            "applied_by": "executor-carol",
+            "applied_at": "2026-12-08T12:10:00Z",
+            "artifact": {
+                "kind": "pipeline_draft",
+                "pipeline_id": "pipe-42",
+                "base_release_digest": "base-v1"
+            },
+            "artifact_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "execution_receipt": {
+                "outcome": "applied",
+                "artifact_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "digest_verified": true,
+                "pipeline_id": "pipe-42",
+                "release_digest": "rel-v2-999999999999",
+                "base_release_digest": "base-v1",
+                "applied_by": "executor-carol",
+                "applied_at": "2026-12-08T12:10:00Z",
+                "result": {
+                    "pipeline_id": "pipe-42",
+                    "release_digest": "rel-v2-999999999999"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            applied_proposal.applied_by.as_deref(),
+            Some("executor-carol")
+        );
+        assert_eq!(
+            applied_proposal.applied_at.as_deref(),
+            Some("2026-12-08T12:10:00Z")
+        );
+        let receipt = applied_proposal.execution_receipt.as_ref().unwrap();
+        assert_eq!(receipt.outcome, "applied");
+        assert_eq!(
+            receipt.effective_artifact_digest(applied_proposal.artifact_digest.as_deref()),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(receipt.effective_pipeline_id(None), Some("pipe-42"));
+        assert_eq!(
+            receipt.effective_release_digest(),
+            Some("rel-v2-999999999999")
+        );
+        assert!(
+            format_fde_action_error(
+                r#"409: {"error":"artifact_digest_mismatch: expected_artifact_digest does not match"}"#,
+                false
+            )
+            .contains("artifact_digest_mismatch")
+        );
+        assert!(
+            format_fde_action_error(
+                r#"409: {"error":"artifact_digest_mismatch: expected_artifact_digest does not match"}"#,
+                true
+            )
+            .contains("防 TOCTOU")
+        );
     }
 }

@@ -7452,3 +7452,641 @@ async fn fde_proposals_structured_artifacts_digest_verification_and_four_eyes() 
 
     foundry_handle.abort();
 }
+
+#[tokio::test]
+async fn fde_proposals_apply_receipt_anti_toctou_four_eyes_and_single_apply_guard() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(None, Vec::new()).await;
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    *foundry_state.impact_response.lock().await = Some(json!({
+        "ontology": "SupplyOps",
+        "ontologyRelease": "rel-supply-2026-12",
+        "affectedProperties": [{ "objectType": "Shipment", "property": "eta" }],
+        "affectedObjectTypes": ["Shipment"],
+        "affectedDataSources": [],
+        "affectedDerivedProperties": [],
+        "affectedInterfaces": [],
+        "affectedFunctions": [],
+        "affectedActions": [],
+        "affectedAgentProfiles": [],
+        "affectedProcesses": [],
+        "affectedDecisionPolicies": [],
+        "affectedAutomationRules": []
+    }));
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_bridge_test_team(app.clone(), None, "Apply Team", "apply-team").await;
+    let server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "ApplyOps Foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "pinned_ontology": "SupplyOps"
+                },
+                "tool_allowlist": [
+                    "ontology_analyze_change_impact",
+                    "ontology_list_resources"
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let artifact = json!({
+        "kind": "pipeline_draft",
+        "pipeline_id": "pipe-apply-42",
+        "target_ontology": "SupplyOps",
+        "base_release_digest": "base-digest-v1",
+        "spec": { "transforms": ["normalize_eta"] }
+    });
+    let expected_digest = compute_artifact_digest(&artifact);
+
+    // Create Proposal 1 (happy-path apply)
+    let (create_st, created) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Apply-Receipt Pipeline Upgrade",
+                "goal": "Governed anti-TOCTOU apply of Shipment ETA pipeline",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "data_integration",
+                "artifact": artifact,
+                "diff_summary": {
+                    "summary": "Add normalize_eta stage",
+                    "added": [{"name": "normalize_eta"}],
+                    "modified": ["Shipment.eta"],
+                    "removed": []
+                },
+                "verification_receipt": {
+                    "status": "passed",
+                    "iterations": 2
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(create_st, StatusCode::OK, "{created}");
+    let prop_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["status"], json!("awaiting_human_approval"));
+    assert_eq!(created["created_by"], json!("author-alice"));
+    assert_eq!(created["artifact_digest"], json!(expected_digest));
+    assert!(created["applied_by"].is_null());
+    assert!(created["applied_at"].is_null());
+    assert!(created["execution_receipt"].is_null());
+
+    // 1. Unapproved proposal apply-receipt -> 409 Conflict
+    let (unapproved_st, unapproved_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": expected_digest,
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(unapproved_st, StatusCode::CONFLICT, "{unapproved_body}");
+
+    // 2. Non-admin roles fail closed with 403 Forbidden
+    for role in ["viewer", "approver", "operator"] {
+        let (forb_st, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+                json!({
+                    "expected_artifact_digest": expected_digest,
+                    "outcome": "applied"
+                }),
+                &[
+                    ("x-mdn-agents-roles", role),
+                    ("x-mdn-agents-subject", "executor-carol"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(
+            forb_st,
+            StatusCode::FORBIDDEN,
+            "role {role} must be rejected"
+        );
+    }
+
+    // 3. Creator self-approve -> 403, distinct reviewer approve -> 200 (populates approved_by & approved_at)
+    let (self_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/approve"),
+            json!({ "comment": "self-approve attempt" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(self_st, StatusCode::FORBIDDEN);
+
+    let (approve_st, approved) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/approve"),
+            json!({ "comment": "Independent LGTM" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(approve_st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], json!("approved"));
+    assert_eq!(approved["approved_by"], json!("reviewer-bob"));
+    assert!(approved["approved_at"].as_str().is_some());
+
+    // 4. Invalid outcome -> 400 Bad Request
+    let (bad_outcome_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": expected_digest,
+                "outcome": "completed"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(bad_outcome_st, StatusCode::BAD_REQUEST);
+
+    // 5. Missing expected_artifact_digest on artifact-backed proposal -> 409 artifact_digest_mismatch
+    let (missing_digest_st, missing_digest_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+            json!({
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        missing_digest_st,
+        StatusCode::CONFLICT,
+        "{missing_digest_body}"
+    );
+    assert!(
+        missing_digest_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("artifact_digest_mismatch"),
+        "expected artifact_digest_mismatch, got {missing_digest_body}"
+    );
+
+    // 6. Wrong expected_artifact_digest -> 409 artifact_digest_mismatch
+    let (wrong_digest_st, wrong_digest_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": "0".repeat(64),
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(wrong_digest_st, StatusCode::CONFLICT, "{wrong_digest_body}");
+    assert!(
+        wrong_digest_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("artifact_digest_mismatch"),
+        "expected artifact_digest_mismatch, got {wrong_digest_body}"
+    );
+
+    // 7. Matching expected_artifact_digest -> 200, transitions to applied, persists immutable receipt
+    let (apply_st, applied) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": expected_digest,
+                "outcome": "applied",
+                "base_release_digest": "base-digest-v1",
+                "result": {
+                    "pipeline_id": "pipe-apply-42",
+                    "release_digest": "release-digest-v2-abc123"
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(apply_st, StatusCode::OK, "{applied}");
+    assert_eq!(applied["status"], json!("applied"));
+    assert_eq!(applied["created_by"], json!("author-alice"));
+    assert_eq!(applied["approved_by"], json!("reviewer-bob"));
+    assert!(applied["approved_at"].as_str().is_some());
+    assert_eq!(applied["applied_by"], json!("executor-carol"));
+    assert!(applied["applied_at"].as_str().is_some());
+    assert_eq!(applied["execution_receipt"]["outcome"], json!("applied"));
+    assert_eq!(
+        applied["execution_receipt"]["artifact_digest"],
+        json!(expected_digest)
+    );
+    assert_eq!(applied["execution_receipt"]["digest_verified"], json!(true));
+    assert_eq!(
+        applied["execution_receipt"]["pipeline_id"],
+        json!("pipe-apply-42")
+    );
+    assert_eq!(
+        applied["execution_receipt"]["release_digest"],
+        json!("release-digest-v2-abc123")
+    );
+
+    // 8. Reload via GET /api/fde/proposals and GET /api/fde/proposals/:id
+    let (list_st, list_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/proposals?status=applied")
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "auditor-dave")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK, "{list_body}");
+    let list_arr = list_body.as_array().unwrap();
+    assert_eq!(list_arr.len(), 1);
+    assert_eq!(list_arr[0]["created_by"], json!("author-alice"));
+    assert_eq!(list_arr[0]["approved_by"], json!("reviewer-bob"));
+    assert_eq!(list_arr[0]["applied_by"], json!("executor-carol"));
+    assert!(list_arr[0]["applied_at"].as_str().is_some());
+    assert_eq!(
+        list_arr[0]["execution_receipt"]["release_digest"],
+        json!("release-digest-v2-abc123")
+    );
+
+    let (get_st, get_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/fde/proposals/{prop_id}"))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "auditor-dave")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(get_st, StatusCode::OK, "{get_body}");
+    assert_eq!(get_body["status"], json!("applied"));
+    assert_eq!(get_body["applied_by"], json!("executor-carol"));
+    assert_eq!(
+        get_body["execution_receipt"]["release_digest"],
+        json!("release-digest-v2-abc123")
+    );
+    assert!(
+        get_body["audit_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == json!("fde.proposal_applied"))
+    );
+
+    // 9. Replay apply-receipt -> 409 Conflict (single-apply guard preserves original receipt)
+    let (replay_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": expected_digest,
+                "outcome": "applied",
+                "result": { "release_digest": "should-not-overwrite" }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(replay_st, StatusCode::CONFLICT);
+    let persisted = state
+        .get_fde_proposal(Uuid::parse_str(&prop_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted.execution_receipt.as_ref().unwrap()["release_digest"],
+        json!("release-digest-v2-abc123")
+    );
+
+    // 10. Failure path: outcome = execution_failed persists error receipt & blocks replay
+    let branch_artifact = json!({
+        "kind": "ontology_branch",
+        "branch_id": "br-shipment-v2",
+        "target_ontology": "SupplyOps",
+        "spec": { "object_types": ["Shipment"] }
+    });
+    let branch_digest = compute_artifact_digest(&branch_artifact);
+    let (create_fail_st, created_fail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Apply-Receipt Failure Path",
+                "goal": "Verify execution_failed receipt persistence",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "ontology_editing",
+                "artifact": branch_artifact
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(create_fail_st, StatusCode::OK, "{created_fail}");
+    let fail_id = created_fail["id"].as_str().unwrap().to_string();
+
+    let (app_fail_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fail_id}/approve"),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(app_fail_st, StatusCode::OK);
+
+    let (exec_fail_st, exec_fail_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fail_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": branch_digest,
+                "outcome": "execution_failed",
+                "result": { "branch_id": "br-shipment-v2" },
+                "error": "base_release_digest conflict during Foundry merge"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(exec_fail_st, StatusCode::OK, "{exec_fail_body}");
+    assert_eq!(exec_fail_body["status"], json!("execution_failed"));
+    assert_eq!(exec_fail_body["applied_by"], json!("executor-carol"));
+    assert_eq!(
+        exec_fail_body["execution_receipt"]["outcome"],
+        json!("execution_failed")
+    );
+    assert_eq!(
+        exec_fail_body["execution_receipt"]["branch_id"],
+        json!("br-shipment-v2")
+    );
+    assert_eq!(
+        exec_fail_body["execution_receipt"]["error"],
+        json!("base_release_digest conflict during Foundry merge")
+    );
+
+    let (fail_replay_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{fail_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": branch_digest,
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fail_replay_st, StatusCode::CONFLICT);
+
+    // 11. Four-eyes invariant violation (missing approved_by OR approved_by == created_by) -> 403
+    let bad_prop_id = Uuid::new_v4();
+    let now = Utc::now();
+    state
+        .create_fde_proposal(FdeProposalRecord {
+            id: bad_prop_id,
+            proposal_id: bad_prop_id,
+            tenant_id: state.current_tenant_id(),
+            team_id: team.id,
+            project_id: None,
+            mcp_server_id: server.id,
+            work_item_id: None,
+            approval_id: None,
+            agent_release_id: None,
+            title: "Tampered Four-Eyes Proposal".to_string(),
+            goal: "Ensure missing approver fails closed with 403".to_string(),
+            status: "approved".to_string(),
+            approval_required: true,
+            blocking_reasons: vec![],
+            input_samples: json!({}),
+            generated_changes: json!({}),
+            catalog_resource_count: 0,
+            impact_plan: json!({"impact_digest": "d".repeat(64), "matched_targets": []}),
+            sample_diff_digest: None,
+            sample_diff_response: None,
+            unified_bundle: None,
+            evolve_result: None,
+            approved_by: None,
+            approved_at: None,
+            approval_comment: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+            cancelled_by: None,
+            cancelled_at: None,
+            cancel_reason: None,
+            delivery_readback: None,
+            applied_by: None,
+            applied_at: None,
+            execution_receipt: None,
+            created_by: "author-alice".to_string(),
+            created_at: now,
+            updated_at: now,
+            mode: Some("data_integration".to_string()),
+            artifact: Some(json!({ "kind": "pipeline_draft" })),
+            artifact_digest: Some(compute_artifact_digest(
+                &json!({ "kind": "pipeline_draft" }),
+            )),
+            diff_summary: None,
+            verification_receipt: None,
+            viewer_subject_id: None,
+            viewer_can_approve: None,
+            viewer_approval_block_reason: None,
+            audit_history: vec![],
+        })
+        .await
+        .unwrap();
+    let (missing_approver_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{bad_prop_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": compute_artifact_digest(&json!({ "kind": "pipeline_draft" })),
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(missing_approver_st, StatusCode::FORBIDDEN);
+
+    // 12. Legacy proposal without artifact_digest rejects stray expected_artifact_digest (409), accepts omitted digest (200)
+    let (legacy_create_st, legacy_created) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Legacy Apply-Receipt Proposal",
+                "goal": "Ensure legacy proposals without artifact_digest remain supported",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(legacy_create_st, StatusCode::OK, "{legacy_created}");
+    let legacy_id = legacy_created["id"].as_str().unwrap().to_string();
+    let (legacy_app_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{legacy_id}/approve"),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(legacy_app_st, StatusCode::OK);
+
+    let (stray_digest_st, stray_digest_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{legacy_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": "a".repeat(64),
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(stray_digest_st, StatusCode::CONFLICT, "{stray_digest_body}");
+    assert!(
+        stray_digest_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("artifact_digest_mismatch")
+    );
+
+    let (legacy_apply_st, legacy_applied) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{legacy_id}/apply-receipt"),
+            json!({
+                "outcome": "applied",
+                "result": { "release_digest": "legacy-rel-1" }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(legacy_apply_st, StatusCode::OK, "{legacy_applied}");
+    assert_eq!(legacy_applied["status"], json!("applied"));
+    assert_eq!(
+        legacy_applied["execution_receipt"]["digest_verified"],
+        json!(false)
+    );
+
+    foundry_handle.abort();
+}

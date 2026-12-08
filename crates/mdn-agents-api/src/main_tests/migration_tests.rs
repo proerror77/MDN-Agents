@@ -91,6 +91,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0091_session_interaction_events.sql"));
     assert!(names.contains(&"0092_foundry_change_wake_projection.sql"));
     assert!(names.contains(&"0093_fde_modes_and_proposal_artifacts.sql"));
+    assert!(names.contains(&"0094_fde_proposal_apply_receipts.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1685,6 +1686,9 @@ async fn postgres_persists_fde_session_modes_and_structured_proposal_artifacts_w
             cancelled_at: None,
             cancel_reason: None,
             delivery_readback: None,
+            applied_by: None,
+            applied_at: None,
+            execution_receipt: None,
             created_by: "pg-author-alice".to_string(),
             created_at: now,
             updated_at: now,
@@ -1742,6 +1746,9 @@ async fn postgres_persists_fde_session_modes_and_structured_proposal_artifacts_w
             cancelled_at: None,
             cancel_reason: None,
             delivery_readback: None,
+            applied_by: None,
+            applied_at: None,
+            execution_receipt: None,
             created_by: "pg-author-alice".to_string(),
             created_at: now,
             updated_at: now,
@@ -1815,4 +1822,429 @@ async fn postgres_persists_fde_session_modes_and_structured_proposal_artifacts_w
     assert_eq!(rev_st, StatusCode::OK, "{rev_val}");
     assert_eq!(rev_val["status"], json!("approved"));
     assert_eq!(rev_val["artifact_digest"], json!(expected_digest));
+}
+
+#[test]
+fn fde_proposal_apply_receipts_migration_is_additive_idempotent_and_rollback_safe() {
+    let migration = include_str!("../../../../db/migrations/0094_fde_proposal_apply_receipts.sql");
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS applied_by TEXT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS execution_receipt JSONB NULL"));
+    assert!(migration.contains("DROP CONSTRAINT IF EXISTS fde_proposals_status_check"));
+    for status in [
+        "draft",
+        "blocked_by_gate",
+        "gate_blocked",
+        "awaiting_human_approval",
+        "approved",
+        "rejected",
+        "continued",
+        "completed",
+        "cancelled",
+        "applied",
+        "execution_failed",
+    ] {
+        assert!(
+            migration.contains(&format!("'{status}'")),
+            "migration 0094 must allow status '{status}'"
+        );
+    }
+    assert!(!migration.contains("DROP TABLE"));
+    assert!(!migration.contains("DROP COLUMN"));
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_persists_fde_proposal_apply_receipts_anti_toctou_and_single_apply_guard() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    // Re-running migrations including 0094 must remain idempotent.
+    run_migrations(&pool).await.unwrap();
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    seed_demo_tenant(&pool, state.tenant_id).await.unwrap();
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state.store = StoreBackend::Postgres(pool.clone());
+    let app = build_router(state.clone());
+
+    let org = state
+        .create_organization(
+            CreateOrganization {
+                name: format!("PG Apply Org {}", Uuid::new_v4()),
+                slug: format!("pg-apply-org-{}", Uuid::new_v4().simple()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let team = state
+        .create_team(
+            org.id,
+            CreateTeam {
+                name: "PG Apply Team".to_string(),
+                slug: format!("pg-apply-team-{}", Uuid::new_v4().simple()),
+            },
+        )
+        .await
+        .unwrap();
+    let server = state
+        .create_mcp_server(
+            team.id,
+            CreateMcpServerRecord {
+                name: format!("pg-apply-foundry-{}", Uuid::new_v4().simple()),
+                transport: "streamable_http".to_string(),
+                config: json!({
+                    "endpoint": "http://127.0.0.1:1/mcp",
+                    "pinned_ontology": "Logistics"
+                }),
+                tool_allowlist: vec!["ontology_analyze_change_impact".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let make_proposal = |title: &str,
+                         artifact: Value,
+                         digest: String,
+                         status: &str,
+                         approved_by: Option<String>| {
+        let now = Utc::now();
+        let pid = Uuid::new_v4();
+        FdeProposalRecord {
+            id: pid,
+            proposal_id: pid,
+            tenant_id: state.current_tenant_id(),
+            team_id: team.id,
+            project_id: None,
+            mcp_server_id: server.id,
+            work_item_id: None,
+            approval_id: None,
+            agent_release_id: None,
+            title: title.to_string(),
+            goal: "Verify P1 anti-TOCTOU apply receipt persistence in Postgres".to_string(),
+            status: status.to_string(),
+            approval_required: true,
+            blocking_reasons: vec![],
+            input_samples: json!({}),
+            generated_changes: json!({}),
+            catalog_resource_count: 1,
+            impact_plan: json!({"impact_digest": "c".repeat(64), "matched_targets": []}),
+            sample_diff_digest: None,
+            sample_diff_response: None,
+            unified_bundle: None,
+            evolve_result: None,
+            approved_by,
+            approved_at: None,
+            approval_comment: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+            cancelled_by: None,
+            cancelled_at: None,
+            cancel_reason: None,
+            delivery_readback: None,
+            applied_by: None,
+            applied_at: None,
+            execution_receipt: None,
+            created_by: "pg-creator-alice".to_string(),
+            created_at: now,
+            updated_at: now,
+            mode: Some("data_integration".to_string()),
+            artifact: Some(artifact),
+            artifact_digest: Some(digest),
+            diff_summary: Some(json!({
+                "summary": "Add warehouse ETL stage",
+                "added": [{"name": "warehouse_etl"}],
+                "modified": [],
+                "removed": []
+            })),
+            verification_receipt: Some(json!({
+                "status": "passed",
+                "iterations": 1
+            })),
+            viewer_subject_id: None,
+            viewer_can_approve: None,
+            viewer_approval_block_reason: None,
+            audit_history: vec![],
+        }
+    };
+
+    // 1. Happy path: unapproved -> 409, approve -> 200, wrong digest -> 409, matching digest -> 200, replay -> 409
+    let artifact = json!({
+        "kind": "pipeline_draft",
+        "pipeline_id": "pipe-pg-apply-1",
+        "target_ontology": "Logistics",
+        "base_release_digest": "base-rel-001",
+        "spec": { "nodes": ["ingest", "clean"] }
+    });
+    let digest = compute_artifact_digest(&artifact);
+    let prop = state
+        .create_fde_proposal(make_proposal(
+            "PG Apply Success Proposal",
+            artifact.clone(),
+            digest.clone(),
+            "awaiting_human_approval",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let (unapproved_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", prop.id),
+            json!({
+                "expected_artifact_digest": digest,
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(unapproved_st, StatusCode::CONFLICT);
+
+    let (approve_st, approve_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/approve", prop.id),
+            json!({ "comment": "Four-eyes verified" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(approve_st, StatusCode::OK, "{approve_val}");
+    assert_eq!(approve_val["approved_by"], json!("pg-reviewer-bob"));
+    assert!(approve_val["approved_at"].as_str().is_some());
+
+    let (mismatch_st, mismatch_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", prop.id),
+            json!({
+                "expected_artifact_digest": "f".repeat(64),
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(mismatch_st, StatusCode::CONFLICT, "{mismatch_val}");
+    assert!(
+        mismatch_val["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("artifact_digest_mismatch"),
+        "expected artifact_digest_mismatch, got {mismatch_val}"
+    );
+
+    let (apply_st, apply_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", prop.id),
+            json!({
+                "expected_artifact_digest": digest,
+                "outcome": "applied",
+                "base_release_digest": "base-rel-001",
+                "result": {
+                    "pipeline_id": "pipe-pg-apply-1",
+                    "release_digest": "rel-pg-apply-new-999"
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(apply_st, StatusCode::OK, "{apply_val}");
+    assert_eq!(apply_val["status"], json!("applied"));
+    assert_eq!(apply_val["created_by"], json!("pg-creator-alice"));
+    assert_eq!(apply_val["approved_by"], json!("pg-reviewer-bob"));
+    assert_eq!(apply_val["applied_by"], json!("pg-executor-carol"));
+    assert!(apply_val["applied_at"].as_str().is_some());
+    assert_eq!(
+        apply_val["execution_receipt"]["release_digest"],
+        json!("rel-pg-apply-new-999")
+    );
+
+    // Reload from Postgres via GET /api/fde/proposals/{id} and GET /api/fde/proposals
+    let (get_st, get_val) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/fde/proposals/{}", prop.id))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "pg-reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(get_st, StatusCode::OK, "{get_val}");
+    assert_eq!(get_val["status"], json!("applied"));
+    assert_eq!(get_val["applied_by"], json!("pg-executor-carol"));
+    assert_eq!(
+        get_val["execution_receipt"]["artifact_digest"],
+        json!(digest)
+    );
+    assert_eq!(
+        get_val["execution_receipt"]["pipeline_id"],
+        json!("pipe-pg-apply-1")
+    );
+    assert_eq!(
+        get_val["execution_receipt"]["release_digest"],
+        json!("rel-pg-apply-new-999")
+    );
+    assert!(
+        get_val["audit_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["action"] == json!("fde.proposal_applied"))
+    );
+
+    let (list_st, list_val) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/fde/proposals?team_id={}&status=applied",
+                team.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "pg-reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK, "{list_val}");
+    let applied_rows = list_val.as_array().unwrap();
+    assert_eq!(applied_rows.len(), 1);
+    assert_eq!(applied_rows[0]["applied_by"], json!("pg-executor-carol"));
+    assert_eq!(
+        applied_rows[0]["execution_receipt"]["release_digest"],
+        json!("rel-pg-apply-new-999")
+    );
+
+    // Replay apply-receipt -> 409 single-apply guard
+    let (replay_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", prop.id),
+            json!({
+                "expected_artifact_digest": digest,
+                "outcome": "applied",
+                "result": { "release_digest": "tampered-replay" }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(replay_st, StatusCode::CONFLICT);
+    let reloaded = state.get_fde_proposal(prop.id).await.unwrap();
+    assert_eq!(
+        reloaded.execution_receipt.as_ref().unwrap()["release_digest"],
+        json!("rel-pg-apply-new-999")
+    );
+
+    // 2. Execution failure path persists error receipt cleanly in Postgres
+    let fail_prop = state
+        .create_fde_proposal(make_proposal(
+            "PG Apply Failed Proposal",
+            artifact.clone(),
+            digest.clone(),
+            "awaiting_human_approval",
+            None,
+        ))
+        .await
+        .unwrap();
+    let (app2_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/approve", fail_prop.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(app2_st, StatusCode::OK);
+
+    let (fail_apply_st, fail_apply_val) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", fail_prop.id),
+            json!({
+                "expected_artifact_digest": digest,
+                "outcome": "execution_failed",
+                "error": "Foundry branch merge conflict on Shipment.eta"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fail_apply_st, StatusCode::OK, "{fail_apply_val}");
+    assert_eq!(fail_apply_val["status"], json!("execution_failed"));
+    assert_eq!(
+        fail_apply_val["execution_receipt"]["error"],
+        json!("Foundry branch merge conflict on Shipment.eta")
+    );
+
+    // 3. Four-eyes invariant violation on apply-receipt -> 403
+    let bad_four_eyes_prop = state
+        .create_fde_proposal(make_proposal(
+            "PG Violated Four-Eyes Proposal",
+            artifact,
+            digest.clone(),
+            "approved",
+            Some("pg-creator-alice".to_string()),
+        ))
+        .await
+        .unwrap();
+    let (four_eyes_st, _) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{}/apply-receipt", bad_four_eyes_prop.id),
+            json!({
+                "expected_artifact_digest": digest,
+                "outcome": "applied"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-executor-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(four_eyes_st, StatusCode::FORBIDDEN);
 }

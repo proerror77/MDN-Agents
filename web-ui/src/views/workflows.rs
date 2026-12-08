@@ -3,18 +3,18 @@ use crate::api::{
     EvalEvolveProposalInfo, EvalEvolveReleaseRequestResponse, EvalJudgeProfileInfo, EvalRunInfo,
     FOUNDRY_DEPENDENCY_RESOURCE_KINDS, FOUNDRY_DEPENDENCY_TARGET_KINDS,
     FdeChangeProposalReceiptInfo, FdeModesRegistryInfo, FdeProposalArtifactInfo,
-    FdeProposalDiffSummaryInfo, FdeProposalVerificationReceiptInfo,
-    FoundryBundleEvaluationReceiptInfo, FoundryCrossRepoImpactReportInfo,
-    FoundryImpactEvolvePlanInfo, FoundryImpactEvolveResultInfo, FoundryOntologyDependencyInfo,
-    FoundryTraceCorrelationReceiptInfo, FoundryUnifiedBundleReceiptInfo, McpServerInfo,
-    OrganizationInfo, RuntimeAdapterInfo, TeamInfo, WorkflowDefinition, WorkflowRun,
-    WorkflowRunDelegationReadback, api_delete, api_get, api_post, build_eval_compare_body,
-    build_fde_approve_body, build_fde_cancel_body, build_fde_continue_body,
-    build_fde_proposal_body, build_fde_reject_body, build_foundry_bundle_evaluation_body,
-    build_foundry_dependency_body, build_foundry_impact_analysis_body,
-    build_foundry_impact_evolve_body, build_foundry_impact_plan_body,
-    build_foundry_trace_correlation_body, build_foundry_unified_bundle_body,
-    create_workflow_task_body, format_fde_action_error,
+    FdeProposalDiffSummaryInfo, FdeProposalExecutionReceiptInfo,
+    FdeProposalVerificationReceiptInfo, FoundryBundleEvaluationReceiptInfo,
+    FoundryCrossRepoImpactReportInfo, FoundryImpactEvolvePlanInfo, FoundryImpactEvolveResultInfo,
+    FoundryOntologyDependencyInfo, FoundryTraceCorrelationReceiptInfo,
+    FoundryUnifiedBundleReceiptInfo, McpServerInfo, OrganizationInfo, RuntimeAdapterInfo, TeamInfo,
+    WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_delete, api_get, api_post,
+    build_eval_compare_body, build_fde_approve_body, build_fde_cancel_body,
+    build_fde_continue_body, build_fde_proposal_body, build_fde_reject_body,
+    build_foundry_bundle_evaluation_body, build_foundry_dependency_body,
+    build_foundry_impact_analysis_body, build_foundry_impact_evolve_body,
+    build_foundry_impact_plan_body, build_foundry_trace_correlation_body,
+    build_foundry_unified_bundle_body, create_workflow_task_body, format_fde_action_error,
 };
 use crate::components::{
     ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, StatusLogo,
@@ -4659,6 +4659,8 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                     <option value="all">{ lang.text("All statuses", "全部状态") }</option>
                     <option value="awaiting_human_approval">{ "awaiting_human_approval" }</option>
                     <option value="approved">{ "approved" }</option>
+                    <option value="applied">{ "applied" }</option>
+                    <option value="execution_failed">{ "execution_failed" }</option>
                     <option value="blocked_by_gate">{ "blocked_by_gate" }</option>
                     <option value="completed">{ "completed" }</option>
                     <option value="rejected">{ "rejected" }</option>
@@ -4771,6 +4773,7 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                             <strong>{ label_or(&proposal.title, &pid) }</strong>
                                             <span>{ impact_summary }</span>
                                             <span>{ &proposal.goal }</span>
+                                            { render_fde_four_eyes_actor_chain(proposal, lang) }
                                             if mode_badge.is_some()
                                                 || artifact_badge.is_some()
                                                 || verification_badge.is_some()
@@ -4798,6 +4801,9 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                                         </span>
                                                     }
                                                 </div>
+                                            }
+                                            if let Some(receipt_panel) = render_fde_execution_receipt_panel(proposal, lang, true) {
+                                                { receipt_panel }
                                             }
                                             if let Some(diff) = proposal.diff_summary.as_ref() {
                                                 { render_fde_diff_summary_details(diff, lang, false) }
@@ -4945,6 +4951,273 @@ fn format_fde_diff_item(item: &Value) -> String {
     }
 }
 
+fn render_fde_four_eyes_actor_chain(proposal: &FdeChangeProposalReceiptInfo, lang: UiLang) -> Html {
+    let creator_value = label_or(&proposal.created_by, "—").to_string();
+    let (reviewer_value, reviewer_tone) = match proposal
+        .approved_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(approver) => (approver.to_string(), "good"),
+        None => match proposal
+            .rejected_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(rejector) => (
+                format!("{} ({rejector})", lang.text("Rejected", "已驳回")),
+                "bad",
+            ),
+            None => (
+                lang.text("Pending review", "待独立审阅").to_string(),
+                "warn",
+            ),
+        },
+    };
+    let executor_subject = proposal
+        .applied_by
+        .as_deref()
+        .or_else(|| {
+            proposal
+                .execution_receipt
+                .as_ref()
+                .and_then(|receipt| receipt.applied_by.as_deref())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (executor_value, executor_tone) = match executor_subject {
+        Some(executor) => {
+            let tone = if proposal.status == "execution_failed"
+                || proposal
+                    .execution_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.outcome == "execution_failed")
+            {
+                "bad"
+            } else {
+                "good"
+            };
+            (executor.to_string(), tone)
+        }
+        None => (lang.text("Pending apply", "待受控落地").to_string(), ""),
+    };
+    html! {
+        <div
+            class="fde-actor-chain"
+            data-fde-four-eyes-chain="true"
+            aria-label={lang.text("Four-eyes governance actor chain", "四眼治理责任链")}
+        >
+            <span class="fde-actor-step" data-fde-actor-role="creator">
+                <span class="fde-actor-role">{ lang.text("Creator", "发起人") }</span>
+                <span>{ creator_value }</span>
+            </span>
+            <span class="fde-actor-arrow" aria-hidden="true">{ "→" }</span>
+            <span class={classes!("fde-actor-step", reviewer_tone)} data-fde-actor-role="reviewer">
+                <span class="fde-actor-role">{ lang.text("Independent Reviewer", "独立审阅人") }</span>
+                <span>{ reviewer_value }</span>
+            </span>
+            <span class="fde-actor-arrow" aria-hidden="true">{ "→" }</span>
+            <span class={classes!("fde-actor-step", executor_tone)} data-fde-actor-role="executor">
+                <span class="fde-actor-role">{ lang.text("Apply Executor", "落地执行人") }</span>
+                <span>{ executor_value }</span>
+            </span>
+        </div>
+    }
+}
+
+fn render_fde_execution_receipt_panel(
+    proposal: &FdeChangeProposalReceiptInfo,
+    lang: UiLang,
+    compact: bool,
+) -> Option<Html> {
+    let receipt_opt = proposal.execution_receipt.as_ref();
+    let outcome = receipt_opt
+        .map(|r| r.outcome.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(proposal.status.as_str());
+    if receipt_opt.is_none() && !matches!(outcome, "applied" | "execution_failed") {
+        return None;
+    }
+    let is_failed = outcome == "execution_failed";
+    let tone = if is_failed { "bad" } else { "good" };
+    let heading = if is_failed {
+        lang.text(
+            "Execution Failed (execution_failed)",
+            "落地失败 (execution_failed)",
+        )
+    } else {
+        lang.text("Governed Apply Confirmed (applied)", "已受控落地 (applied)")
+    };
+
+    let artifact_digest = receipt_opt
+        .and_then(|r| r.effective_artifact_digest(proposal.artifact_digest.as_deref()))
+        .or_else(|| {
+            proposal
+                .artifact_digest
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let pipeline_id = receipt_opt
+        .and_then(|r| {
+            r.effective_pipeline_id(
+                proposal
+                    .artifact
+                    .as_ref()
+                    .and_then(|a| a.pipeline_id.as_deref()),
+            )
+        })
+        .or_else(|| {
+            proposal
+                .artifact
+                .as_ref()
+                .and_then(|a| a.pipeline_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let branch_id = receipt_opt
+        .and_then(|r| {
+            r.effective_branch_id(
+                proposal
+                    .artifact
+                    .as_ref()
+                    .and_then(|a| a.branch_id.as_deref()),
+            )
+        })
+        .or_else(|| {
+            proposal
+                .artifact
+                .as_ref()
+                .and_then(|a| a.branch_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let release_digest =
+        receipt_opt.and_then(FdeProposalExecutionReceiptInfo::effective_release_digest);
+    let base_release_digest = receipt_opt.and_then(|r| {
+        r.effective_base_release_digest(
+            proposal
+                .artifact
+                .as_ref()
+                .and_then(|a| a.base_release_digest.as_deref()),
+        )
+    });
+    let applied_by = proposal
+        .applied_by
+        .as_deref()
+        .or_else(|| receipt_opt.and_then(|r| r.applied_by.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let applied_at = proposal
+        .applied_at
+        .as_deref()
+        .or_else(|| receipt_opt.and_then(|r| r.applied_at.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let error_msg = receipt_opt
+        .and_then(|r| r.error.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let result_json = receipt_opt
+        .and_then(|r| r.result.as_ref())
+        .filter(|v| !v.is_null());
+
+    let display_artifact_digest = artifact_digest.map(|d| {
+        if compact {
+            short_fde_digest(Some(d)).unwrap_or_else(|| d.to_string())
+        } else {
+            d.to_string()
+        }
+    });
+    let display_release_digest = release_digest.map(|d| {
+        if compact {
+            short_fde_digest(Some(d)).unwrap_or_else(|| d.to_string())
+        } else {
+            d.to_string()
+        }
+    });
+    let display_base_digest = base_release_digest.map(|d| {
+        if compact {
+            short_fde_digest(Some(d)).unwrap_or_else(|| d.to_string())
+        } else {
+            d.to_string()
+        }
+    });
+
+    Some(html! {
+        <section
+            class={classes!("fde-execution-receipt", tone)}
+            data-fde-execution-outcome={outcome.to_string()}
+            aria-label={heading}
+        >
+            <div class="fde-execution-receipt-header">
+                <strong>{ heading }</strong>
+                if let Some(executor) = applied_by {
+                    <small>
+                        { format!(
+                            "{}: {}{}",
+                            lang.text("Executor", "落地执行人"),
+                            executor,
+                            applied_at.map(|ts| format!(" · {ts}")).unwrap_or_default(),
+                        ) }
+                    </small>
+                }
+            </div>
+            <div class="fde-execution-receipt-meta">
+                if let Some(digest_text) = display_artifact_digest {
+                    <span
+                        class="fde-receipt-chip"
+                        data-fde-receipt-field="artifact_digest"
+                        title={artifact_digest.unwrap_or_default().to_string()}
+                    >
+                        { format!("artifact_digest: {digest_text}") }
+                    </span>
+                }
+                if let Some(pid) = pipeline_id {
+                    <span class="fde-receipt-chip" data-fde-receipt-field="pipeline_id">
+                        { format!("pipeline_id: {pid}") }
+                    </span>
+                }
+                if let Some(bid) = branch_id {
+                    <span class="fde-receipt-chip" data-fde-receipt-field="branch_id">
+                        { format!("branch_id: {bid}") }
+                    </span>
+                }
+                if let Some(rel) = display_release_digest {
+                    <span
+                        class="fde-receipt-chip"
+                        data-fde-receipt-field="release_digest"
+                        title={release_digest.unwrap_or_default().to_string()}
+                    >
+                        { format!("release_digest: {rel}") }
+                    </span>
+                }
+                if let Some(base) = display_base_digest {
+                    <span
+                        class="fde-receipt-chip"
+                        data-fde-receipt-field="base_release_digest"
+                        title={base_release_digest.unwrap_or_default().to_string()}
+                    >
+                        { format!("base_release_digest: {base}") }
+                    </span>
+                }
+            </div>
+            if let Some(err) = error_msg {
+                <p role="alert" data-fde-receipt-field="error">
+                    { format!("{}: {err}", lang.text("Apply error", "落地错误")) }
+                </p>
+            }
+            if !compact {
+                if let Some(result_val) = result_json {
+                    <JsonPreview value={result_val.clone()} />
+                }
+            }
+        </section>
+    })
+}
+
 fn render_fde_diff_summary_details(
     diff: &FdeProposalDiffSummaryInfo,
     lang: UiLang,
@@ -4980,31 +5253,55 @@ fn render_fde_diff_summary_details(
             } else {
                 <div class="form-stack">
                     if !diff.added.is_empty() {
-                        <div>
-                            <strong>{ format!("{} ({})", lang.text("Added", "新增"), diff.added.len()) }</strong>
-                            <ul>
+                        <div class="fde-diff-group" data-fde-diff-section="added">
+                            <span class="fde-diff-badge added">
+                                { format!("+ {} ({})", lang.text("Added", "新增"), diff.added.len()) }
+                            </span>
+                            <ul class="fde-diff-list">
                                 { for diff.added.iter().enumerate().map(|(idx, item)| html! {
-                                    <li key={format!("add-{idx}")}>{ format!("+ {}", format_fde_diff_item(item)) }</li>
+                                    <li
+                                        class="fde-diff-item added"
+                                        data-fde-diff-kind="added"
+                                        key={format!("add-{idx}")}
+                                    >
+                                        { format!("+ {}", format_fde_diff_item(item)) }
+                                    </li>
                                 }) }
                             </ul>
                         </div>
                     }
                     if !diff.modified.is_empty() {
-                        <div>
-                            <strong>{ format!("{} ({})", lang.text("Modified", "修改"), diff.modified.len()) }</strong>
-                            <ul>
+                        <div class="fde-diff-group" data-fde-diff-section="modified">
+                            <span class="fde-diff-badge modified">
+                                { format!("~ {} ({})", lang.text("Modified", "修改"), diff.modified.len()) }
+                            </span>
+                            <ul class="fde-diff-list">
                                 { for diff.modified.iter().enumerate().map(|(idx, item)| html! {
-                                    <li key={format!("mod-{idx}")}>{ format!("~ {}", format_fde_diff_item(item)) }</li>
+                                    <li
+                                        class="fde-diff-item modified"
+                                        data-fde-diff-kind="modified"
+                                        key={format!("mod-{idx}")}
+                                    >
+                                        { format!("~ {}", format_fde_diff_item(item)) }
+                                    </li>
                                 }) }
                             </ul>
                         </div>
                     }
                     if !diff.removed.is_empty() {
-                        <div>
-                            <strong>{ format!("{} ({})", lang.text("Removed", "删除"), diff.removed.len()) }</strong>
-                            <ul>
+                        <div class="fde-diff-group" data-fde-diff-section="removed">
+                            <span class="fde-diff-badge removed">
+                                { format!("- {} ({})", lang.text("Removed", "删除"), diff.removed.len()) }
+                            </span>
+                            <ul class="fde-diff-list">
                                 { for diff.removed.iter().enumerate().map(|(idx, item)| html! {
-                                    <li key={format!("rem-{idx}")}>{ format!("- {}", format_fde_diff_item(item)) }</li>
+                                    <li
+                                        class="fde-diff-item removed"
+                                        data-fde-diff-kind="removed"
+                                        key={format!("rem-{idx}")}
+                                    >
+                                        { format!("- {}", format_fde_diff_item(item)) }
+                                    </li>
                                 }) }
                             </ul>
                         </div>
@@ -5076,6 +5373,10 @@ fn render_fde_proposal_detail(
                 <small>{ detail.effective_id() }</small>
             </div>
             <p class="row-action-note">{ &detail.goal }</p>
+            { render_fde_four_eyes_actor_chain(detail, lang) }
+            if let Some(receipt_panel) = render_fde_execution_receipt_panel(detail, lang, false) {
+                { receipt_panel }
+            }
 
             <KeyMetrics values={vec![
                 (lang.text("Status", "状态").to_string(), detail.status.clone()),
@@ -5091,7 +5392,15 @@ fn render_fde_proposal_detail(
                         .map(|(text, _)| text)
                         .unwrap_or_else(|| "—".to_string()),
                 ),
-                (lang.text("Created By", "创建人").to_string(), label_or(&detail.created_by, "—").to_string()),
+                (lang.text("Creator", "发起人").to_string(), label_or(&detail.created_by, "—").to_string()),
+                (
+                    lang.text("Independent Reviewer", "独立审阅人").to_string(),
+                    detail.approved_by.clone().unwrap_or_else(|| "—".to_string()),
+                ),
+                (
+                    lang.text("Apply Executor", "落地执行人").to_string(),
+                    detail.applied_by.clone().unwrap_or_else(|| "—".to_string()),
+                ),
                 (lang.text("Four-Eyes State", "四眼审批状态").to_string(), four_eyes_summary),
                 (lang.text("Ontology / Release", "本体 / 发布版本").to_string(), ontology_label),
                 (lang.text("Matched Targets", "命中目标数").to_string(), detail.impact_plan.matched_targets.len().to_string()),
@@ -5823,5 +6132,146 @@ mod workflow_view_tests {
         assert!(joined.contains("+ clean_orders:"));
         assert!(joined.contains("~ pipeline.join_keys"));
         assert!(joined.contains("- legacy_drop"));
+
+        // Verify color-coded structured diff classes and ZH labels (+ 新增 / ~ 修改 / - 删除)
+        fn assert_no_raw_and_collect_classes_and_text(
+            node: &yew::virtual_dom::VNode,
+            texts: &mut Vec<String>,
+            classes: &mut Vec<String>,
+        ) {
+            match node {
+                yew::virtual_dom::VNode::VRaw(_) => {
+                    panic!("unsafe VRaw / innerHTML node detected in FDE proposal rendering");
+                }
+                yew::virtual_dom::VNode::VText(text) => {
+                    texts.push(text.text.to_string());
+                }
+                yew::virtual_dom::VNode::VTag(tag) => {
+                    for (k, v) in tag.attributes.iter() {
+                        if k == "class" {
+                            classes.push(v.to_string());
+                        }
+                    }
+                    if let Some(children) = tag.children() {
+                        assert_no_raw_and_collect_classes_and_text(children, texts, classes);
+                    }
+                }
+                yew::virtual_dom::VNode::VList(list) => {
+                    for child in list.iter() {
+                        assert_no_raw_and_collect_classes_and_text(child, texts, classes);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let zh_diff = render_fde_diff_summary_details(&diff, UiLang::Zh, true);
+        let (mut zh_texts, mut zh_classes) = (Vec::new(), Vec::new());
+        assert_no_raw_and_collect_classes_and_text(&zh_diff, &mut zh_texts, &mut zh_classes);
+        let zh_joined = zh_texts.join("\n");
+        let zh_class_joined = zh_classes.join(" ");
+        assert!(zh_joined.contains("+ 新增 (1)"));
+        assert!(zh_joined.contains("~ 修改 (1)"));
+        assert!(zh_joined.contains("- 删除 (1)"));
+        assert!(zh_class_joined.contains("fde-diff-item added"));
+        assert!(zh_class_joined.contains("fde-diff-item modified"));
+        assert!(zh_class_joined.contains("fde-diff-item removed"));
+
+        // Verify four-eyes actor chain (发起人 -> 独立审阅人 -> 落地执行人) & immutable applied receipt panel
+        let applied_proposal = FdeChangeProposalReceiptInfo {
+            id: "prop-applied-1".to_string(),
+            proposal_id: "prop-applied-1".to_string(),
+            title: "Applied Proposal".to_string(),
+            goal: "Verify governed apply rendering".to_string(),
+            status: "applied".to_string(),
+            created_by: format!("alice-{xss_payload}"),
+            approved_by: Some("reviewer-bob".to_string()),
+            approved_at: Some("2026-12-08T12:05:00Z".to_string()),
+            applied_by: Some("executor-carol".to_string()),
+            applied_at: Some("2026-12-08T12:10:00Z".to_string()),
+            artifact: Some(artifact.clone()),
+            artifact_digest: Some(digest.to_string()),
+            execution_receipt: Some(FdeProposalExecutionReceiptInfo {
+                outcome: "applied".to_string(),
+                artifact_digest: Some(digest.to_string()),
+                digest_verified: Some(true),
+                base_release_digest: Some("base123".to_string()),
+                release_digest: Some("rel-998877665544332211".to_string()),
+                pipeline_id: Some("pipe-9".to_string()),
+                branch_id: Some("br-supply-7".to_string()),
+                applied_by: Some("executor-carol".to_string()),
+                applied_at: Some("2026-12-08T12:10:00Z".to_string()),
+                result: Some(json!({
+                    "pipeline_id": "pipe-9",
+                    "branch_id": "br-supply-7",
+                    "release_digest": "rel-998877665544332211"
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let actor_chain_zh = render_fde_four_eyes_actor_chain(&applied_proposal, UiLang::Zh);
+        let mut chain_texts = Vec::new();
+        assert_no_raw_and_collect_classes_and_text(
+            &actor_chain_zh,
+            &mut chain_texts,
+            &mut Vec::new(),
+        );
+        let chain_joined = chain_texts.join(" ");
+        assert!(chain_joined.contains("发起人"));
+        assert!(chain_joined.contains("独立审阅人"));
+        assert!(chain_joined.contains("落地执行人"));
+        assert!(chain_joined.contains(&format!("alice-{xss_payload}")));
+        assert!(chain_joined.contains("reviewer-bob"));
+        assert!(chain_joined.contains("executor-carol"));
+
+        let applied_panel =
+            render_fde_execution_receipt_panel(&applied_proposal, UiLang::Zh, false)
+                .expect("applied receipt panel");
+        let (mut receipt_texts, mut receipt_classes) = (Vec::new(), Vec::new());
+        assert_no_raw_and_collect_classes_and_text(
+            &applied_panel,
+            &mut receipt_texts,
+            &mut receipt_classes,
+        );
+        let receipt_joined = receipt_texts.join("\n");
+        assert!(receipt_joined.contains("已受控落地 (applied)"));
+        assert!(receipt_joined.contains(&format!("artifact_digest: {digest}")));
+        assert!(receipt_joined.contains("pipeline_id: pipe-9"));
+        assert!(receipt_joined.contains("branch_id: br-supply-7"));
+        assert!(receipt_joined.contains("release_digest: rel-998877665544332211"));
+        assert!(
+            receipt_classes
+                .join(" ")
+                .contains("fde-execution-receipt good")
+        );
+
+        // Verify immutable execution_failed receipt panel renders error safely
+        let failed_proposal = FdeChangeProposalReceiptInfo {
+            status: "execution_failed".to_string(),
+            execution_receipt: Some(FdeProposalExecutionReceiptInfo {
+                outcome: "execution_failed".to_string(),
+                artifact_digest: Some(digest.to_string()),
+                branch_id: Some("br-fail-1".to_string()),
+                applied_by: Some("executor-carol".to_string()),
+                error: Some(format!("merge conflict {xss_payload}")),
+                ..Default::default()
+            }),
+            ..applied_proposal
+        };
+        let failed_panel = render_fde_execution_receipt_panel(&failed_proposal, UiLang::Zh, true)
+            .expect("failed receipt panel");
+        let (mut fail_texts, mut fail_classes) = (Vec::new(), Vec::new());
+        assert_no_raw_and_collect_classes_and_text(
+            &failed_panel,
+            &mut fail_texts,
+            &mut fail_classes,
+        );
+        let fail_joined = fail_texts.join("\n");
+        assert!(fail_joined.contains("落地失败 (execution_failed)"));
+        assert!(fail_joined.contains("branch_id: br-fail-1"));
+        assert!(fail_joined.contains(&format!("merge conflict {xss_payload}")));
+        assert!(fail_classes.join(" ").contains("fde-execution-receipt bad"));
     }
 }

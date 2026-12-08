@@ -1718,6 +1718,8 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
     match status {
         "ready"
         | "completed"
+        | "continued"
+        | "applied"
         | "succeeded"
         | "active"
         | "approved"
@@ -1737,9 +1739,9 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
         | "attention"
         | "pilot_ready" => "warn",
         "active_trigger_failed" => "warn",
-        "failed" | "outcome_unknown" | "blocked" | "blocked_by_gate" | "critical" | "canceled"
-        | "cancelled" | "revoked" | "expired" | "denied" | "rejected" | "rejected_by_gate"
-        | "rolled_back" => "bad",
+        "failed" | "execution_failed" | "outcome_unknown" | "blocked" | "blocked_by_gate"
+        | "gate_blocked" | "critical" | "canceled" | "cancelled" | "revoked" | "expired"
+        | "denied" | "rejected" | "rejected_by_gate" | "rolled_back" => "bad",
         _ => "neutral",
     }
 }

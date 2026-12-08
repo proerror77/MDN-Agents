@@ -4606,6 +4606,39 @@ pub(crate) struct CancelFdeProposalRequest {
     pub(crate) cancel_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RecordFdeProposalApplyReceiptRequest {
+    #[serde(default)]
+    pub(crate) expected_artifact_digest: Option<String>,
+    pub(crate) outcome: String,
+    #[serde(default)]
+    pub(crate) base_release_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) result: Option<Value>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+}
+
+fn constant_time_digest_eq(presented: &str, expected: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    bool::from(presented.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+fn extract_json_nonempty_str(value: Option<&Value>, keys: &[&str]) -> Option<String> {
+    let obj = value?.as_object()?;
+    for key in keys {
+        if let Some(text) = obj
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
 pub(crate) async fn synthesize_fde_change_proposal(
     state: &AppState,
     principal: &Principal,
@@ -5057,6 +5090,9 @@ pub(crate) async fn synthesize_fde_change_proposal(
             cancelled_at: None,
             cancel_reason: None,
             delivery_readback: None,
+            applied_by: None,
+            applied_at: None,
+            execution_receipt: None,
             created_by: principal.subject_id.clone(),
             created_at,
             updated_at: created_at,
@@ -5118,11 +5154,14 @@ pub(crate) async fn approve_fde_proposal(
             existing.status
         )));
     }
-    if principal
-        .subject_id
-        .trim()
-        .eq_ignore_ascii_case(existing.created_by.trim())
-    {
+    let approver_subject = principal.subject_id.trim();
+    let creator_subject = existing.created_by.trim();
+    if approver_subject.is_empty() || creator_subject.is_empty() {
+        return Err(AppError::forbidden(
+            "four-eyes policy violation: approver and creator subjects must be non-empty",
+        ));
+    }
+    if approver_subject.eq_ignore_ascii_case(creator_subject) {
         return Err(AppError::forbidden(
             "four-eyes policy violation: FDE proposal creator cannot approve their own proposal",
         ));
@@ -5141,7 +5180,7 @@ pub(crate) async fn approve_fde_proposal(
             &["awaiting_human_approval"],
             FdeProposalTransitionUpdate {
                 new_status: "approved".to_string(),
-                approved_by: Some(principal.subject_id.clone()),
+                approved_by: Some(approver_subject.to_string()),
                 approved_at: Some(now),
                 approval_comment: comment,
                 updated_at: now,
@@ -5584,6 +5623,224 @@ pub(crate) async fn cancel_fde_proposal(
                 "cancelled_by": updated.cancelled_by,
                 "cancel_reason": updated.cancel_reason,
                 "cancelled_at": updated.cancelled_at,
+            }),
+        ))
+        .await?;
+    Ok(updated)
+}
+
+pub(crate) async fn record_fde_proposal_apply_receipt(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    input: RecordFdeProposalApplyReceiptRequest,
+) -> Result<FdeProposalRecord, AppError> {
+    let outcome = input.outcome.trim().to_ascii_lowercase();
+    if !matches!(outcome.as_str(), "applied" | "execution_failed") {
+        return Err(AppError::bad_request(
+            "outcome must be 'applied' or 'execution_failed'",
+        ));
+    }
+    let base_release_digest = input
+        .base_release_digest
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "base_release_digest", 256))
+        .transpose()?;
+    let validated_error = input
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.len() > 4000 {
+                return Err(AppError::bad_request("error must be at most 4000 bytes"));
+            }
+            if s.chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err(AppError::bad_request(
+                    "error cannot contain non-whitespace control characters",
+                ));
+            }
+            Ok(s.to_string())
+        })
+        .transpose()?;
+
+    let applied_by = principal.subject_id.trim();
+    if applied_by.is_empty() {
+        return Err(AppError::forbidden(
+            "apply-receipt requires a non-empty authenticated executor subject",
+        ));
+    }
+
+    let proposal = state.get_fde_proposal(id).await?;
+    if proposal.status != "approved" {
+        return Err(AppError::conflict(format!(
+            "FDE proposal in status '{}' cannot record apply receipt; status must be 'approved'",
+            proposal.status
+        )));
+    }
+
+    let creator = proposal.created_by.trim();
+    let Some(approver) = proposal
+        .approved_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(AppError::forbidden(
+            "four-eyes policy violation: FDE proposal is missing recorded independent approver",
+        ));
+    };
+    if creator.is_empty() || approver.eq_ignore_ascii_case(creator) {
+        return Err(AppError::forbidden(
+            "four-eyes policy violation: FDE proposal cannot be applied when creator matches approver",
+        ));
+    }
+
+    let presented_digest = input
+        .expected_artifact_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(stored_digest) = proposal
+        .artifact_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(artifact) = proposal.artifact.as_ref() {
+            let recomputed = crate::compute_artifact_digest(artifact);
+            if !constant_time_digest_eq(&recomputed, stored_digest) {
+                return Err(AppError::conflict(
+                    "artifact_digest_mismatch: stored proposal artifact no longer matches canonical artifact_digest",
+                ));
+            }
+        }
+        let Some(expected) = presented_digest else {
+            return Err(AppError::conflict(
+                "artifact_digest_mismatch: expected_artifact_digest is required for artifact-backed proposals",
+            ));
+        };
+        if !constant_time_digest_eq(expected, stored_digest) {
+            return Err(AppError::conflict(
+                "artifact_digest_mismatch: expected_artifact_digest does not match canonical proposal artifact_digest",
+            ));
+        }
+    } else if presented_digest.is_some() {
+        return Err(AppError::conflict(
+            "artifact_digest_mismatch: expected_artifact_digest supplied but proposal has no stored artifact_digest",
+        ));
+    }
+
+    if proposal.execution_receipt.is_some() {
+        return Err(AppError::conflict(
+            "FDE proposal already has an immutable execution_receipt",
+        ));
+    }
+
+    let effective_base_release_digest = base_release_digest.or_else(|| {
+        extract_json_nonempty_str(
+            proposal.artifact.as_ref(),
+            &["base_release_digest", "baseReleaseDigest"],
+        )
+    });
+    let release_digest = extract_json_nonempty_str(
+        input.result.as_ref(),
+        &[
+            "release_digest",
+            "releaseDigest",
+            "new_release_digest",
+            "ontology_release_digest",
+        ],
+    );
+    let pipeline_id = extract_json_nonempty_str(
+        input.result.as_ref(),
+        &["pipeline_id", "pipelineId"],
+    )
+    .or_else(|| {
+        extract_json_nonempty_str(proposal.artifact.as_ref(), &["pipeline_id", "pipelineId"])
+    });
+    let branch_id = extract_json_nonempty_str(input.result.as_ref(), &["branch_id", "branchId"])
+        .or_else(|| {
+            extract_json_nonempty_str(proposal.artifact.as_ref(), &["branch_id", "branchId"])
+        });
+    let target_ontology = extract_json_nonempty_str(
+        input.result.as_ref(),
+        &["target_ontology", "targetOntology"],
+    )
+    .or_else(|| {
+        extract_json_nonempty_str(
+            proposal.artifact.as_ref(),
+            &["target_ontology", "targetOntology"],
+        )
+    });
+    let artifact_kind = extract_json_nonempty_str(proposal.artifact.as_ref(), &["kind"]);
+
+    let now = Utc::now();
+    let applied_by_owned = applied_by.to_string();
+    let execution_receipt = json!({
+        "outcome": outcome,
+        "artifact_digest": proposal.artifact_digest,
+        "expected_artifact_digest": presented_digest,
+        "digest_verified": proposal.artifact_digest.is_some(),
+        "base_release_digest": effective_base_release_digest,
+        "release_digest": release_digest,
+        "pipeline_id": pipeline_id,
+        "branch_id": branch_id,
+        "target_ontology": target_ontology,
+        "artifact_kind": artifact_kind,
+        "created_by": proposal.created_by,
+        "approved_by": approver,
+        "approved_at": proposal.approved_at,
+        "applied_by": applied_by_owned,
+        "applied_at": now,
+        "result": input.result,
+        "error": validated_error,
+    });
+
+    let updated = state
+        .transition_fde_proposal(
+            id,
+            &["approved"],
+            FdeProposalTransitionUpdate {
+                new_status: outcome.clone(),
+                applied_by: Some(applied_by_owned.clone()),
+                applied_at: Some(now),
+                execution_receipt: Some(execution_receipt.clone()),
+                updated_at: now,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let audit_action = if outcome == "applied" {
+        "fde.proposal_applied"
+    } else {
+        "fde.proposal_apply_failed"
+    };
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            audit_action,
+            "fde_proposal",
+            Some(updated.id),
+            json!({
+                "proposal_id": updated.id,
+                "outcome": outcome,
+                "mode": updated.mode,
+                "artifact_digest": updated.artifact_digest,
+                "base_release_digest": effective_base_release_digest,
+                "release_digest": release_digest,
+                "pipeline_id": pipeline_id,
+                "branch_id": branch_id,
+                "created_by": updated.created_by,
+                "approved_by": updated.approved_by,
+                "applied_by": updated.applied_by,
+                "applied_at": updated.applied_at,
+                "error": validated_error,
             }),
         ))
         .await?;

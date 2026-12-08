@@ -8,15 +8,20 @@ use crate::store_backend::StoreBackend;
 use crate::{AppError, AppState};
 
 pub(crate) const FDE_PROPOSAL_STATUSES: &[&str] = &[
+    "draft",
     "blocked_by_gate",
+    "gate_blocked",
     "awaiting_human_approval",
     "approved",
+    "rejected",
+    "continued",
     "completed",
     "cancelled",
-    "rejected",
+    "applied",
+    "execution_failed",
 ];
 
-const FDE_PROPOSAL_COLUMNS: &str = "id, tenant_id, team_id, project_id, mcp_server_id, work_item_id, approval_id, agent_release_id, title, goal, status, approval_required, blocking_reasons, input_samples, generated_changes, catalog_resource_count, impact_plan, sample_diff_digest, sample_diff_response, unified_bundle, evolve_result, approved_by, approved_at, approval_comment, rejected_by, rejected_at, rejection_reason, cancelled_by, cancelled_at, cancel_reason, delivery_readback, created_by, created_at, updated_at, mode, artifact, artifact_digest, diff_summary, verification_receipt";
+const FDE_PROPOSAL_COLUMNS: &str = "id, tenant_id, team_id, project_id, mcp_server_id, work_item_id, approval_id, agent_release_id, title, goal, status, approval_required, blocking_reasons, input_samples, generated_changes, catalog_resource_count, impact_plan, sample_diff_digest, sample_diff_response, unified_bundle, evolve_result, approved_by, approved_at, approval_comment, rejected_by, rejected_at, rejection_reason, cancelled_by, cancelled_at, cancel_reason, delivery_readback, applied_by, applied_at, execution_receipt, created_by, created_at, updated_at, mode, artifact, artifact_digest, diff_summary, verification_receipt";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FdeProposalAuditEntry {
@@ -61,6 +66,9 @@ pub(crate) struct FdeProposalRecord {
     pub(crate) cancelled_at: Option<DateTime<Utc>>,
     pub(crate) cancel_reason: Option<String>,
     pub(crate) delivery_readback: Option<Value>,
+    pub(crate) applied_by: Option<String>,
+    pub(crate) applied_at: Option<DateTime<Utc>>,
+    pub(crate) execution_receipt: Option<Value>,
     pub(crate) created_by: String,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
@@ -131,6 +139,9 @@ pub(crate) struct FdeProposalTransitionUpdate {
     pub(crate) cancelled_at: Option<DateTime<Utc>>,
     pub(crate) cancel_reason: Option<String>,
     pub(crate) delivery_readback: Option<Value>,
+    pub(crate) applied_by: Option<String>,
+    pub(crate) applied_at: Option<DateTime<Utc>>,
+    pub(crate) execution_receipt: Option<Value>,
     pub(crate) updated_at: DateTime<Utc>,
 }
 
@@ -174,6 +185,9 @@ fn fde_proposal_from_row(row: PgRow) -> Result<FdeProposalRecord, AppError> {
         cancelled_at: row.try_get("cancelled_at")?,
         cancel_reason: row.try_get("cancel_reason")?,
         delivery_readback: row.try_get("delivery_readback")?,
+        applied_by: row.try_get("applied_by").unwrap_or(None),
+        applied_at: row.try_get("applied_at").unwrap_or(None),
+        execution_receipt: row.try_get("execution_receipt").unwrap_or(None),
         created_by: row.try_get("created_by")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -224,7 +238,8 @@ impl AppState {
                         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
                         $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                        $31, $32, $33, $34, $35, $36, $37, $38, $39
+                        $31, $32, $33, $34, $35, $36, $37, $38, $39, $40,
+                        $41, $42
                      )
                      RETURNING {FDE_PROPOSAL_COLUMNS}"
                 );
@@ -260,6 +275,9 @@ impl AppState {
                     .bind(proposal.cancelled_at)
                     .bind(&proposal.cancel_reason)
                     .bind(&proposal.delivery_readback)
+                    .bind(&proposal.applied_by)
+                    .bind(proposal.applied_at)
+                    .bind(&proposal.execution_receipt)
                     .bind(&proposal.created_by)
                     .bind(proposal.created_at)
                     .bind(proposal.updated_at)
@@ -421,6 +439,20 @@ impl AppState {
                 if update.delivery_readback.is_some() {
                     existing.delivery_readback = update.delivery_readback;
                 }
+                if update.execution_receipt.is_some() {
+                    if existing.execution_receipt.is_some() {
+                        return Err(AppError::conflict(
+                            "FDE proposal already has an immutable execution_receipt",
+                        ));
+                    }
+                    existing.execution_receipt = update.execution_receipt;
+                }
+                if update.applied_by.is_some() {
+                    existing.applied_by = update.applied_by;
+                }
+                if update.applied_at.is_some() {
+                    existing.applied_at = update.applied_at;
+                }
                 existing.updated_at = update.updated_at;
                 Ok(existing.clone())
             }
@@ -475,6 +507,20 @@ impl AppState {
                 if update.delivery_readback.is_some() {
                     current.delivery_readback = update.delivery_readback;
                 }
+                if update.execution_receipt.is_some() {
+                    if current.execution_receipt.is_some() {
+                        return Err(AppError::conflict(
+                            "FDE proposal already has an immutable execution_receipt",
+                        ));
+                    }
+                    current.execution_receipt = update.execution_receipt;
+                }
+                if update.applied_by.is_some() {
+                    current.applied_by = update.applied_by;
+                }
+                if update.applied_at.is_some() {
+                    current.applied_at = update.applied_at;
+                }
                 let update_sql = format!(
                     "UPDATE fde_proposals
                      SET status = $3,
@@ -488,7 +534,10 @@ impl AppState {
                          cancelled_at = $11,
                          cancel_reason = $12,
                          delivery_readback = $13,
-                         updated_at = $14
+                         applied_by = $14,
+                         applied_at = $15,
+                         execution_receipt = $16,
+                         updated_at = $17
                      WHERE tenant_id = $1 AND id = $2
                      RETURNING {FDE_PROPOSAL_COLUMNS}"
                 );
@@ -506,6 +555,9 @@ impl AppState {
                     .bind(current.cancelled_at)
                     .bind(&current.cancel_reason)
                     .bind(&current.delivery_readback)
+                    .bind(&current.applied_by)
+                    .bind(current.applied_at)
+                    .bind(&current.execution_receipt)
                     .bind(update.updated_at)
                     .fetch_one(&mut *tx)
                     .await?;
