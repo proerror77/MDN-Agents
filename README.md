@@ -17,6 +17,21 @@ MDN Agents runs, governs, audits, and replays those agents.
 
 The goal is to build a reusable operating layer for agents across industries. A commerce agent, finance agent, internal operations agent, code execution agent, legal review agent, or data analysis agent should not each rebuild its own runtime, approval system, audit log, sandbox, cost tracking, and release gate. MDN Agents provides that shared foundation.
 
+## Platform Topology (3 Platform Repos + Independent Solutions)
+
+MDN Agents is one of **three generic platform repositories**, kept cleanly decoupled from independent business Solution repositories:
+
+| Layer | Repository | Release / Role |
+| --- | --- | --- |
+| **Enterprise Data & Ontology Engine** | [`proerror77/MDN-Foundry`](https://github.com/proerror77/MDN-Foundry) | `v0.17.1` (`21fe269b`) — Authoritative Objects, Links, Actions, Scenarios, Machinery, Rust `eigos-kernel`, WASM Function Host, D1 Pipelines/Lineage, D2 `CandidateBundle` gate, D4a `SolutionPackage`, and Ontology Workbench |
+| **Fleet Deployment & Release Controller** | [`proerror77/MDN-Apollo`](https://github.com/proerror77/MDN-Apollo) | `v0.8.1` (`5f3e3d4d`; `main` PR `#10` WAL / Console v0.8) — Signed release verification, Hub/Spoke reconciliation, VM/Kubernetes/launchd rollout adapters, and rollback governance |
+| **Agent OS Control Plane & Managed Runtime** | `proerror77/MDN-Agents` (this repo) | `v0.2.1` (post-PR `#110` `5376d3bc`) — Managed sessions, event log, worker queue, multi-harness `RuntimeAdapter`s, Scoped MCP Governance Bridge, tenant policy runtime, four-eyes approvals, AIP Evolve, and AI FDE Proposals |
+| **Independent Business Solutions** | `Forge`, `monday-foundry-solution`, etc. | Domain-specific ontology packages, sync bridges (such as `MDNCompany`), and business workflow packs installed onto the generic platform via versioned packages and overlays — never merged into the platform core |
+
+The verified three-repo platform matrix is pinned in [release/three-repo-manifest.json](release/three-repo-manifest.json) and exercised end-to-end by `.github/workflows/three-repo-live-gate.yml` (zero-skip multi-process gate across Foundry, Agents, and Apollo).
+
+**Upcoming cross-repo UI integration:** Foundry Workbench right-side **AI FDE drawer** integration (Item 25), embedding MDN Agents' persisted AI FDE Proposals lifecycle directly inside the Foundry Workbench surface alongside ontology inspection.
+
 ## Agent OS Stack
 
 MDN Agents is organized as an Agent OS, not as a production-evidence checklist:
@@ -160,6 +175,16 @@ Stage 2 adds the governed middleware pilot layer:
 - Remote Computer control-plane skeleton with on-demand Kubernetes Pod provisioning when the warm pool is empty.
 
 Stage 2 is complete for the repo-controlled pilot. The core completion evidence is the runtime action record: session events, tool calls, approvals, artifacts, and audit logs.
+
+### `v0.2.1` Platform Baseline (Post-PR `#110` `5376d3bc`)
+
+In addition to the managed-session runtime and Stage 2 governance baseline, **`MDN-Agents v0.2.1`** ships:
+
+- **Unified Foundry impact blast-radius graph**: `plan_foundry_impact_evolve` (backing `POST /api/eval/foundry-impact-plan`, `POST /api/eval/foundry-impact-evolve`, and `POST /api/fde/proposals`) queries the authoritative tenant-scoped `foundry_ontology_dependencies` table as its primary blast-radius graph (direct `workflow_definition` / `eval_dataset` rows plus transitive `eval_gate_refs` and captured trajectories), keeping heuristic scope/tool/eval-case matching as a deduplicated additive fallback tagged via `match_sources` (`foundry_ontology_dependencies` / `heuristic`) and `matched_reasons`.
+- **Persisted AI FDE Proposals Lifecycle UI** (`web-ui/src/views/workflows.rs`): lists persisted proposals (`GET /api/fde/proposals`) with status filters, creator, ontology/release, blocker count, and `matched_targets`; opens full proposal details (`GET /api/fde/proposals/:id`) with chronological `audit_history` and explicit four-eyes approval guards (`viewer_subject_id`, `viewer_can_approve`, `viewer_approval_block_reason`); and exposes Approve, Reject, Continue (when approved, without auto-activating Foundry ontology releases), and Cancel lifecycle actions.
+- **Native dependency-aware `GET /readyz` + Kubernetes `readinessProbe`**: unauthenticated `GET /readyz` checks PostgreSQL connectivity (`SELECT 1` with a 3s bounded timeout) + `schema_migrations` readiness and, when Vault is configured, Vault health (`/v1/sys/health`) + token validity (`/v1/auth/token/lookup-self`) without leaking secrets, returning HTTP `200` (`ready`) or `503` (`not_ready`); `deploy/k8s/api.yaml` wires `readinessProbe` to `/readyz` while keeping `livenessProbe` on fast process-only `GET /healthz`.
+- **In-process Vault token reload & AppRole renewal** (`crates/mdn-agents-api/src/secrets.rs`): supports dynamic Vault token sources (`MDN_AGENTS_VAULT_TOKEN_FILE`, `MDN_AGENTS_VAULT_ENV_JSON`, and Vault AppRole via `MDN_AGENTS_VAULT_ROLE_ID` / `MDN_AGENTS_VAULT_SECRET_ID` + optional `*_FILE` and `MDN_AGENTS_VAULT_APPROLE_MOUNT`) alongside backward-compatible static `MDN_AGENTS_VAULT_TOKEN`, with file mtime change detection, redacted `Debug` output, and automatic reload/re-login + single retry on Vault `403`/`401`.
+- **Pinned three-repo live integration matrix**: [release/three-repo-manifest.json](release/three-repo-manifest.json) pins verified `MDN-Foundry v0.17.1` (`21fe269b`) + `MDN-Apollo v0.8.1` (`5f3e3d4d`) + `MDN-Agents v0.2.1`.
 
 ## Main Design Direction
 
@@ -436,6 +461,9 @@ These manifests are a self-hosted pilot starting point, not a production hardeni
 
 ## Key Documents
 
+- [Runtime Truth Audit](docs/runtime-truth-audit.md)
+- [Three-Repository Integration Architecture](docs/three-repo-integration-architecture.md)
+- [Foundry Platform Acceptance](docs/foundry-platform-acceptance.md)
 - [Runtime Architecture](docs/architecture.md)
 - [Stage 1 Plan](docs/stage1-plan.md)
 - [Stage 1 Completion Audit](docs/stage1-completion-audit.md)
@@ -454,7 +482,8 @@ These manifests are a self-hosted pilot starting point, not a production hardeni
 
 Runtime:
 
-- `GET /healthz`
+- `GET /healthz` (fast process-only liveness)
+- `GET /readyz` (dependency-aware Postgres + migrations + Vault readiness)
 - `GET /api/agents`
 - `GET /api/agents/:id/versions`
 - `POST /api/agents/:id/versions`
@@ -493,6 +522,23 @@ Governance and operations:
 - `POST /api/scheduler/run-due`
 - `GET /api/usage`
 - `GET /api/observability/collector-readiness`
+
+Foundry bridge, impact planning, and AI FDE proposals:
+
+- `GET /api/foundry/dependencies`
+- `POST /api/foundry/dependencies`
+- `DELETE /api/foundry/dependencies/:id`
+- `POST /api/foundry/impact-analysis`
+- `POST /api/eval/foundry-impact-plan`
+- `POST /api/eval/foundry-impact-evolve`
+- `POST /api/eval/foundry-unified-bundle`
+- `GET /api/fde/proposals`
+- `POST /api/fde/proposals`
+- `GET /api/fde/proposals/:id`
+- `POST /api/fde/proposals/:id/approve`
+- `POST /api/fde/proposals/:id/reject`
+- `POST /api/fde/proposals/:id/continue`
+- `POST /api/fde/proposals/:id/cancel`
 
 ## Security Boundary
 

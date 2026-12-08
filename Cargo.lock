@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "mdn-agents-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "mdn-agents-sandbox-runtime"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "mdn-agents-types",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "mdn-agents-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",

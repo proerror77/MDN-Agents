@@ -3,19 +3,19 @@
   "repos": {
     "mdnFoundry": {
       "repository": "proerror77/MDN-Foundry",
-      "version": "0.17.0",
-      "tag": "v0.17.0",
-      "sha": "52371323f719c527148549ccd99abccf7b0a6aa3",
-      "releaseUrl": "https://github.com/proerror77/MDN-Foundry/releases/tag/v0.17.0",
+      "version": "0.17.1",
+      "tag": "v0.17.1",
+      "sha": "21fe269b70210a266b24de5a0cb86cd7011ba0c5",
+      "releaseUrl": "https://github.com/proerror77/MDN-Foundry/releases/tag/v0.17.1",
       "verifiedRuns": {
-        "check": "47783237728",
-        "release": "47783796767"
+        "check": "47998806116",
+        "release": "47999325429"
       },
       "assetSha256": {
-        "mdn-foundry-engine-0.17.0.tgz": "39433c7f9b7786f58d7944d5b9a88c468a227bc841763f98aa8330d823dc8ad5",
-        "mdn-foundry-sdk-0.17.0.tgz": "18c7075214e5f2493a9e13898a3290f58ee86830a7eedf33b573c817322d426c",
-        "mdn-foundry-native-src-0.17.0.tar.gz": "17774c1c11924798873f60006852baa3b9a2df91f8189aad54be50c01176b8c0",
-        "manifest.json": "696c2530a96bf155bfd0fefa260d179623011c40ced50ba309522105527f319e"
+        "mdn-foundry-engine-0.17.1.tgz": "26193dadcb93dfa27607e3eae0c2f1d74bb75fef04d4f0fca7e3bb09aa5f77e2",
+        "mdn-foundry-sdk-0.17.1.tgz": "e4142073f9624a593efe412c3a30d2cfb880213abfa4a8c314b16483641dba4a",
+        "mdn-foundry-native-src-0.17.1.tar.gz": "df612bb5b6ac2460415fb4fe98adad8174d7887f361270091706029406c56e01",
+        "manifest.json": "3b5a0b2425f2855aa7d6691f180624f6464696cafc3c656a4ede68bfe78b13da"
       },
       "engineEntrypoints": [
         "dist/engine/apps/gateway/host.js",
@@ -31,9 +31,9 @@
     },
     "mdnAgents": {
       "repository": "proerror77/MDN-Agents",
-      "version": "0.2.0",
-      "tag": "v0.2.0",
-      "baseSha": "fa50b0b2a19ea9d0337db28f96a6caaa669bfdd2",
+      "version": "0.2.1",
+      "tag": "v0.2.1",
+      "baseSha": "5376d3bc6dd7efe370151ab681f33ac95d6aed18",
       "binaries": [
         "mdn-agents-api",
         "mdn-agents-worker"
@@ -43,17 +43,17 @@
     },
     "mdnApollo": {
       "repository": "proerror77/MDN-Apollo",
-      "version": "0.8.0",
-      "tag": "v0.8.0",
-      "sha": "6a5f41b7faea6cfca191706212c9ca662edc229a",
-      "releaseUrl": "https://github.com/proerror77/MDN-Apollo/releases/tag/v0.8.0",
+      "version": "0.8.1",
+      "tag": "v0.8.1",
+      "sha": "5f3e3d4d634dd413383f821bfcab78462f4fff1e",
+      "releaseUrl": "https://github.com/proerror77/MDN-Apollo/releases/tag/v0.8.1",
       "verifiedRuns": {
-        "check": "47784848743",
-        "release": "47785324729"
+        "check": "47998741610",
+        "release": "47999216473"
       },
       "assetSha256": {
-        "mdn-apollo-0.8.0.tgz": "c04aa6a5afdbc272947cc4b5e2fa0de0be93f69aaeb0a528dbe7cdff179b2b50",
-        "manifest.json": "32feccb4be7ea5892a2a2ce515b7febe3dfc2f036e9366ba427da34a2654de3a"
+        "mdn-apollo-0.8.1.tgz": "f86d1d55c88b042590668460a299510c56b92fc62d4b5fcd6f2fae87df33dd83",
+        "manifest.json": "5d7ad83e83598c3b3279ef79e020003ef14628c777a52c9273d1d3acb9ea9aa0"
       },
       "entrypoints": [
         "hub.mjs",
