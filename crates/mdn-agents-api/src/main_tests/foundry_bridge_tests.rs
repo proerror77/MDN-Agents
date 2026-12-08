@@ -6828,3 +6828,627 @@ async fn foundry_impact_plan_and_fde_proposal_resolve_registered_ontology_depend
 
     foundry_handle.abort();
 }
+
+#[tokio::test]
+async fn fde_modes_registry_and_foundry_fde_agent_profile_preset() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    let (st, body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/modes")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], json!("fde-modes-v1"));
+    assert_eq!(body["default_mode"], json!("exploration"));
+    let modes = body["modes"].as_array().expect("modes array");
+    assert_eq!(modes.len(), 6);
+    let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "data_integration",
+            "ontology_editing",
+            "governance_triage",
+            "exploration",
+            "functions_editing",
+            "workshop_builder"
+        ]
+    );
+    for mode in modes {
+        assert!(
+            !mode["system_prompt_overlay"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+        assert!(mode["output_contract"].is_object());
+        assert!(!mode["allowed_tool_scopes"].as_array().unwrap().is_empty());
+        assert_eq!(
+            mode["safety_boundaries"]["mutates_production"],
+            json!(false)
+        );
+        assert_eq!(
+            mode["safety_boundaries"]["branch_or_draft_only"],
+            json!(true)
+        );
+        assert_eq!(
+            mode["safety_boundaries"]["requires_four_eyes_approval"],
+            json!(true)
+        );
+        assert_eq!(mode["safety_boundaries"]["allow_auto_apply"], json!(false));
+    }
+    let profiles = body["agent_profiles"].as_array().expect("agent_profiles");
+    assert!(profiles.iter().any(|p| p["id"] == json!("foundry_fde")));
+
+    // Provision Foundry AI FDE Engineer agent using fde_profile preset
+    let (ag_st, ag_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Foundry AI FDE Engineer",
+                "provider": "mock",
+                "model": "mock-1",
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ag_st, StatusCode::OK, "{ag_body}");
+    let prompt = ag_body["system_prompt"].as_str().expect("system_prompt");
+    assert!(prompt.contains("Foundry AI Forward-Deployed Engineer"));
+    assert!(prompt.contains("Four-Eyes Governance"));
+    assert_eq!(ag_body["tool_policy"]["fde_profile"], json!("foundry_fde"));
+    assert_eq!(
+        ag_body["tool_policy"]["direct_production_write"],
+        json!("deny")
+    );
+    let agent_id = Uuid::parse_str(ag_body["id"].as_str().unwrap()).unwrap();
+    let v1 = state.current_agent_version(agent_id).await.unwrap();
+    assert_eq!(v1.runtime_config["fde_profile"], json!("foundry_fde"));
+    assert_eq!(v1.runtime_config["four_eyes_required"], json!(true));
+
+    // Invalid fde_profile fails closed with 400
+    let (bad_st, _) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Invalid Preset Agent",
+                "provider": "mock",
+                "model": "mock-1",
+                "fde_profile": "root_prod_bypass"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn fde_mode_aware_sessions_and_messages_inject_runtime_context_and_fail_closed() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Mode Test FDE Agent",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Base engineering prompt.",
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Invalid mode on POST /api/sessions fails closed with 400
+    let (bad_sess_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "Bad mode session",
+                "mode": "direct_prod_mutation"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(bad_sess_st, StatusCode::BAD_REQUEST);
+
+    // Valid mode on POST /api/sessions persists and injects into HarnessContext
+    let (sess_st, sess_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "Pipeline Draft Session",
+                "mode": "data_integration",
+                "message": "Draft a normalized orders pipeline"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sess_st, StatusCode::OK, "{sess_body}");
+    assert_eq!(sess_body["mode"], json!("data_integration"));
+    let session_id = Uuid::parse_str(sess_body["id"].as_str().unwrap()).unwrap();
+
+    let ctx = build_harness_context(&state, session_id, None, None)
+        .await
+        .expect("harness context");
+    assert!(ctx.system_prompt.contains("Base engineering prompt."));
+    assert!(
+        ctx.system_prompt
+            .contains("Active AI FDE Mode: data_integration")
+    );
+    assert!(ctx.system_prompt.contains("pipeline_draft"));
+    let fde_ctx = ctx.fde_mode.expect("fde_mode runtime context");
+    assert_eq!(fde_ctx.mode, "data_integration");
+    assert_eq!(fde_ctx.default_artifact_kind, "pipeline_draft");
+    assert!(!fde_ctx.safety_boundaries.mutates_production);
+
+    // Invalid mode on POST /api/sessions/:id/messages fails closed with 400 and preserves prior mode
+    let (bad_msg_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({
+                "message": "Try invalid mode",
+                "mode": "nonexistent_mode"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(bad_msg_st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.get_session(session_id).await.unwrap().mode.as_deref(),
+        Some("data_integration")
+    );
+
+    // Valid mode switch on POST /api/sessions/:id/messages persists & injects updated mode
+    let (msg_st, msg_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({
+                "message": "Now inspect ontology branch impact",
+                "mode": "ontology_editing"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(msg_st, StatusCode::OK, "{msg_body}");
+    assert_eq!(msg_body["payload"]["mode"], json!("ontology_editing"));
+    assert_eq!(
+        state.get_session(session_id).await.unwrap().mode.as_deref(),
+        Some("ontology_editing")
+    );
+    let updated_ctx = build_harness_context(&state, session_id, None, None)
+        .await
+        .expect("updated harness context");
+    assert!(
+        updated_ctx
+            .system_prompt
+            .contains("Active AI FDE Mode: ontology_editing")
+    );
+    assert_eq!(
+        updated_ctx.fde_mode.as_ref().map(|m| m.mode.as_str()),
+        Some("ontology_editing")
+    );
+
+    // Omitting mode stays 100% backward-compatible
+    let (legacy_st, legacy_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "Legacy Mode-Omitted Session",
+                "message": "Plain message"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(legacy_st, StatusCode::OK, "{legacy_body}");
+    assert!(legacy_body.get("mode").is_none());
+    let legacy_id = Uuid::parse_str(legacy_body["id"].as_str().unwrap()).unwrap();
+    let legacy_ctx = build_harness_context(&state, legacy_id, None, None)
+        .await
+        .expect("legacy harness context");
+    assert!(legacy_ctx.fde_mode.is_none());
+    assert!(!legacy_ctx.system_prompt.contains("Active AI FDE Mode:"));
+}
+
+#[tokio::test]
+async fn fde_proposals_structured_artifacts_digest_verification_and_four_eyes() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(None, Vec::new()).await;
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    *foundry_state.impact_response.lock().await = Some(json!({
+        "ontology": "SupplyOps",
+        "ontologyRelease": "rel-supply-2026-12",
+        "affectedProperties": [{ "objectType": "Shipment", "property": "eta" }],
+        "affectedObjectTypes": ["Shipment"],
+        "affectedDataSources": [],
+        "affectedDerivedProperties": [],
+        "affectedInterfaces": [],
+        "affectedFunctions": [],
+        "affectedActions": [],
+        "affectedAgentProfiles": [],
+        "affectedProcesses": [],
+        "affectedDecisionPolicies": [],
+        "affectedAutomationRules": []
+    }));
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_bridge_test_team(app.clone(), None, "Artifact Team", "artifact-team").await;
+    let server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "SupplyOps Foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "pinned_ontology": "SupplyOps"
+                },
+                "tool_allowlist": [
+                    "ontology_analyze_change_impact",
+                    "ontology_list_resources"
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Fail-closed validations on invalid mode, artifact.kind, diff_summary, verification_receipt
+    for (label, expected_err, bad_payload) in [
+        (
+            "invalid mode",
+            "unsupported FDE mode",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Bad mode",
+                "goal": "Should reject",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "unsafe_mode"
+            }),
+        ),
+        (
+            "invalid artifact kind",
+            "unsupported artifact.kind",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Bad artifact",
+                "goal": "Should reject",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "artifact": { "kind": "arbitrary_shell_exec" }
+            }),
+        ),
+        (
+            "invalid diff_summary",
+            "diff_summary.added must be a JSON array",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Bad diff",
+                "goal": "Should reject",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "diff_summary": { "added": "not-an-array" }
+            }),
+        ),
+        (
+            "invalid verification_receipt status",
+            "unsupported verification_receipt.status",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Bad receipt",
+                "goal": "Should reject",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "verification_receipt": { "status": "unknown_status" }
+            }),
+        ),
+    ] {
+        let (st, resp) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/fde/proposals",
+                bad_payload,
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "author-alice"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected_err),
+            "{label}: expected error containing '{expected_err}', got {resp}"
+        );
+    }
+
+    // 2. Structured proposal with artifact, diff_summary, verification_receipt computes canonical SHA-256 digest
+    let artifact_a = json!({
+        "kind": "pipeline_draft",
+        "pipeline_id": "pipe-shipment-eta",
+        "target_ontology": "SupplyOps",
+        "base_release_digest": "abc123def456",
+        "spec": {
+            "transforms": ["parse_eta", "normalize_tz"],
+            "schema": { "z_col": "timestamp", "a_col": "string" }
+        }
+    });
+    let artifact_a_reordered = json!({
+        "spec": {
+            "schema": { "a_col": "string", "z_col": "timestamp" },
+            "transforms": ["parse_eta", "normalize_tz"]
+        },
+        "base_release_digest": "abc123def456",
+        "target_ontology": "SupplyOps",
+        "pipeline_id": "pipe-shipment-eta",
+        "kind": "pipeline_draft"
+    });
+    let expected_digest = compute_artifact_digest(&artifact_a);
+    assert_eq!(
+        expected_digest,
+        compute_artifact_digest(&artifact_a_reordered)
+    );
+
+    let diff_summary = json!({
+        "summary": "Add timezone normalization to Shipment ETA pipeline",
+        "added": [{ "name": "normalize_tz", "type": "transform" }],
+        "modified": [{ "name": "Shipment.eta", "change": "UTC coerced" }],
+        "removed": []
+    });
+    let verification_receipt = json!({
+        "status": "passed",
+        "iterations": 2,
+        "preview_metrics": { "sample_rows": 500, "null_rate": 0.0 },
+        "validation_errors": [],
+        "checked_at": "2026-12-08T12:00:00Z"
+    });
+
+    let (st1, prop1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Normalize Shipment ETA Pipeline",
+                "goal": "Standardize ETA timestamps to UTC on isolated draft",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "data_integration",
+                "artifact": artifact_a,
+                "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "diff_summary": diff_summary,
+                "verification_receipt": verification_receipt
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{prop1}");
+    assert_eq!(prop1["status"], json!("awaiting_human_approval"));
+    assert_eq!(prop1["mode"], json!("data_integration"));
+    assert_eq!(prop1["artifact_digest"], json!(expected_digest));
+    assert_eq!(prop1["diff_summary"], diff_summary);
+    assert_eq!(prop1["verification_receipt"], verification_receipt);
+
+    // Permuted key order produces the exact same server-side digest
+    let (st2, prop2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Normalize Shipment ETA Pipeline (Permuted Keys)",
+                "goal": "Confirm canonical digest invariance",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "data_integration",
+                "artifact": artifact_a_reordered
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{prop2}");
+    assert_eq!(prop2["artifact_digest"], json!(expected_digest));
+
+    // 3. Failed verification_receipt blocks the proposal fail-closed
+    let (st_fail, prop_fail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Failing Verification Receipt Proposal",
+                "goal": "Ensure failed verification lands in blocked_by_gate",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false,
+                "mode": "ontology_editing",
+                "artifact": { "kind": "ontology_branch", "branch_id": "br-fail" },
+                "verification_receipt": {
+                    "status": "failed",
+                    "iterations": 3,
+                    "validation_errors": ["missing required primary key"]
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st_fail, StatusCode::OK, "{prop_fail}");
+    assert_eq!(prop_fail["status"], json!("blocked_by_gate"));
+    assert!(
+        prop_fail["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("verification_receipt"))
+    );
+
+    // 4. Legacy proposal without structured fields still works cleanly
+    let (st_legacy, prop_legacy) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Legacy Unstructured Proposal",
+                "goal": "Backward compatibility check",
+                "ontology_release": "rel-supply-2026-12",
+                "changed_properties": [{ "object_type": "Shipment", "property": "eta" }],
+                "run_impact_evolve": false
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st_legacy, StatusCode::OK, "{prop_legacy}");
+    assert!(prop_legacy.get("mode").is_none());
+    assert!(prop_legacy.get("artifact").is_none());
+    assert!(prop_legacy.get("artifact_digest").is_none());
+
+    // 5. GET /api/fde/proposals (with & without mode filter) and GET /api/fde/proposals/:id return persisted fields
+    let prop1_id = prop1["id"].as_str().unwrap();
+    let (list_st, list_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/proposals?mode=data_integration")
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK, "{list_body}");
+    let filtered = list_body.as_array().unwrap();
+    assert_eq!(filtered.len(), 2);
+    assert!(
+        filtered
+            .iter()
+            .all(|p| p["mode"] == json!("data_integration"))
+    );
+
+    let (get_st, get_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/fde/proposals/{prop1_id}"))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(get_st, StatusCode::OK, "{get_body}");
+    assert_eq!(get_body["artifact_digest"], json!(expected_digest));
+    assert_eq!(get_body["diff_summary"], diff_summary);
+    assert_eq!(get_body["verification_receipt"], verification_receipt);
+
+    // 6. Four-eyes approval invariants strictly preserved: creator -> 403, distinct reviewer -> 200
+    let (self_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop1_id}/approve"),
+            json!({ "comment": "cannot self approve" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(self_st, StatusCode::FORBIDDEN);
+
+    let (rev_st, rev_body) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop1_id}/approve"),
+            json!({ "comment": "Independent review passed" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "reviewer-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rev_st, StatusCode::OK, "{rev_body}");
+    assert_eq!(rev_body["status"], json!("approved"));
+    assert_eq!(rev_body["approved_by"], json!("reviewer-bob"));
+    assert_eq!(rev_body["artifact_digest"], json!(expected_digest));
+
+    foundry_handle.abort();
+}

@@ -478,12 +478,37 @@ pub(crate) async fn build_harness_context(
     let (task_grant_id, context_packet_id, rendered_context_packet, provider_tool_names) =
         build_provider_context_packet(state, session_id, refresh_context).await?;
     let step_output = active_step_output_contract(state, session_id, task_grant_id).await?;
+    let session = state.get_session(session_id).await?;
+    let effective_mode_id = context_events
+        .iter()
+        .rev()
+        .find(|event| event.event_type == "user.message" && event.payload.get("mode").is_some())
+        .and_then(|event| event.payload.get("mode").and_then(Value::as_str))
+        .or_else(|| {
+            events
+                .iter()
+                .rev()
+                .find(|event| {
+                    event.event_type == "user.message" && event.payload.get("mode").is_some()
+                })
+                .and_then(|event| event.payload.get("mode").and_then(Value::as_str))
+        })
+        .or(session.mode.as_deref());
+    let active_fde_mode_profile = effective_mode_id.and_then(crate::find_fde_mode);
+    let effective_system_prompt = match active_fde_mode_profile.as_ref() {
+        Some(profile) => {
+            crate::build_mode_augmented_system_prompt(&agent_version.system_prompt, profile)
+        }
+        None => agent_version.system_prompt,
+    };
+    let fde_mode = active_fde_mode_profile
+        .as_ref()
+        .map(crate::FdeModeRuntimeContext::from);
     let interaction = if agent_version
         .runtime_config
         .get("session_interaction")
         .is_some()
     {
-        let session = state.get_session(session_id).await?;
         if session.agent_version_id == Some(agent_version.id) {
             let definition = crate::session_interaction::InteractionContract::from_config(
                 &agent_version.runtime_config,
@@ -514,7 +539,8 @@ pub(crate) async fn build_harness_context(
         session_id,
         agent_version_id: agent_version.id,
         agent_version: agent_version.version,
-        system_prompt: agent_version.system_prompt,
+        system_prompt: effective_system_prompt,
+        fde_mode,
         task_grant_id,
         context_packet_id,
         rendered_context_packet,

@@ -304,6 +304,7 @@ pub(crate) fn build_live_eval_harness_context(
         agent_version_id: agent_version.id,
         agent_version: agent_version.version,
         system_prompt: agent_version.system_prompt.clone(),
+        fde_mode: None,
         task_grant_id: None,
         context_packet_id: None,
         rendered_context_packet,

@@ -78,6 +78,7 @@ async fn create_agent(
 ) -> Result<Json<Agent>, AppError> {
     authorize_request(&state, &headers, Permission::AgentsWrite, "agents", None).await?;
     let principal = principal_from_request(&state, &headers).await?;
+    let fde_profile = input.fde_profile.clone();
     let agent = state.create_agent(input).await?;
     state
         .append_audit_log(new_audit_log(
@@ -93,6 +94,7 @@ async fn create_agent(
                 "model": agent.model,
                 "release_state": agent.release_state,
                 "runtime_profile_id": agent.runtime_profile_id,
+                "fde_profile": fde_profile,
             }),
         ))
         .await?;

@@ -247,6 +247,8 @@ pub(crate) struct CreateAgent {
     pub(crate) semantic_scopes: Value,
     #[serde(default = "crate::default_agent_release_state")]
     pub(crate) release_state: String,
+    #[serde(default)]
+    pub(crate) fde_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

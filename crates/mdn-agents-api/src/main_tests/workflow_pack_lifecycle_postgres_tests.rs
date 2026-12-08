@@ -122,6 +122,7 @@ async fn postgres_shared_workflow_pack_release_survives_until_last_rollback() {
             remote_computer_profile: json!({}),
             semantic_scopes: json!({}),
             release_state: "draft".to_string(),
+            fde_profile: None,
         })
         .await
         .expect("create postgres agent");

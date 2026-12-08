@@ -794,14 +794,22 @@ pub(crate) async fn append_user_message_event(
     session_id: Uuid,
     message: String,
 ) -> Result<SessionEvent, AppError> {
+    append_user_message_event_with_mode(state, session_id, message, None).await
+}
+
+pub(crate) async fn append_user_message_event_with_mode(
+    state: &AppState,
+    session_id: Uuid,
+    message: String,
+    mode: Option<&str>,
+) -> Result<SessionEvent, AppError> {
+    let payload = if let Some(active_mode) = mode {
+        json!({ "message": message, "mode": active_mode })
+    } else {
+        json!({ "message": message })
+    };
     state
-        .append_event(
-            "user",
-            None,
-            session_id,
-            "user.message",
-            json!({ "message": message }),
-        )
+        .append_event("user", None, session_id, "user.message", payload)
         .await
 }
 

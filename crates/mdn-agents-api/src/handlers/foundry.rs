@@ -10,12 +10,12 @@ use uuid::Uuid;
 use crate::{
     AppError, AppState, ApproveFdeProposalRequest, AuthorizationRequest, CancelFdeProposalRequest,
     ContinueFdeProposalRequest, CreateFdeChangeProposalRequest,
-    CreateFoundryOntologyDependencyRequest, FdeProposalFilter, FdeProposalRecord,
-    FoundryChangeImpactAnalysisRequest, FoundryCrossRepoImpactReport, FoundryDependencyFilter,
-    FoundryOntologyDependency, FoundryPreActionGateReceipt, Permission, Principal,
-    RejectFdeProposalRequest, ResourceScope, VerifyFoundryPreActionRequest,
+    CreateFoundryOntologyDependencyRequest, FdeModesRegistryResponse, FdeProposalFilter,
+    FdeProposalRecord, FoundryChangeImpactAnalysisRequest, FoundryCrossRepoImpactReport,
+    FoundryDependencyFilter, FoundryOntologyDependency, FoundryPreActionGateReceipt, Permission,
+    Principal, RejectFdeProposalRequest, ResourceScope, VerifyFoundryPreActionRequest,
     analyze_foundry_change_impact, approve_fde_proposal, cancel_fde_proposal,
-    continue_fde_proposal, enforce_resource_scope,
+    continue_fde_proposal, enforce_resource_scope, fde_modes_registry_response,
     foundry_bridge::validate_foundry_ontology_name,
     foundry_impact::{validate_dependency_resource_kind, validate_dependency_target_kind},
     new_audit_log, principal_from_request, register_foundry_ontology_dependency,
@@ -76,6 +76,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/foundry/pre-action-check",
             post(verify_foundry_pre_action_handler),
         )
+        .route("/api/fde/modes", get(get_fde_modes_handler))
         .route(
             "/api/fde/proposals",
             get(list_fde_proposals_handler).post(create_fde_proposal_handler),
@@ -209,6 +210,15 @@ async fn verify_foundry_pre_action_handler(
         StatusCode::CONFLICT
     };
     Ok((status, Json(receipt)))
+}
+
+async fn get_fde_modes_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<FdeModesRegistryResponse>, AppError> {
+    authorize_foundry_permission(&state, &headers, Permission::AgentsRead, "fde_modes", None)
+        .await?;
+    Ok(Json(fde_modes_registry_response()))
 }
 
 async fn list_fde_proposals_handler(

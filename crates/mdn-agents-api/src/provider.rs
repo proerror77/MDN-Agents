@@ -31,6 +31,8 @@ pub(crate) struct HarnessContext {
     pub(crate) agent_version_id: Uuid,
     pub(crate) agent_version: i32,
     pub(crate) system_prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fde_mode: Option<crate::FdeModeRuntimeContext>,
     pub(crate) task_grant_id: Option<Uuid>,
     pub(crate) context_packet_id: Option<Uuid>,
     pub(crate) rendered_context_packet: Option<Value>,
@@ -1475,6 +1477,7 @@ mod tests {
             agent_version_id: Uuid::new_v4(),
             agent_version: 1,
             system_prompt: String::new(),
+            fde_mode: None,
             task_grant_id: None,
             context_packet_id: None,
             rendered_context_packet: None,
