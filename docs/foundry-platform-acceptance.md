@@ -50,3 +50,16 @@ pre-approval and post-approval reads, Machinery transition, execution trace
 and evaluation gates passed. The evidence class is `local_live_three_repo_e2e`
 with synthetic inputs and `customer_grade: false`. See the [Engine release](https://github.com/proerror77/MDN-Foundry/releases/tag/v0.16.0)
 and [Engine CI](https://github.com/proerror77/MDN-Foundry/actions/runs/47047615525).
+
+On 2026-12-08, the pinned three-repo platform manifest
+([release/three-repo-manifest.json](../release/three-repo-manifest.json)) advanced
+to **`MDN-Foundry v0.17.1`** (`21fe269b`, zero-patch + Rust `eigos-kernel`),
+**`MDN-Apollo v0.8.1`** (`5f3e3d4d`, with `main` PR `#10` adding native
+Foundry/Ontology & launchd adapters, WAL/Console v0.8, and airgap hardening), and
+**`MDN-Agents v0.2.1`** (post-PR `#110` `5376d3bc`, adding unified
+`foundry_ontology_dependencies` blast-radius resolution inside
+`plan_foundry_impact_evolve` and `POST /api/fde/proposals`, the persisted AI FDE
+Proposals Lifecycle UI with four-eyes approval guards, native dependency-aware
+`GET /readyz`, and in-process Vault token reload / AppRole renewal on `403`).
+Foundry Workbench right-side AI FDE drawer integration (Item 25) and
+customer-grade enterprise OIDC / multi-tenant drills remain open.
