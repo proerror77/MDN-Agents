@@ -1,7 +1,9 @@
+use std::{collections::HashSet, time::Duration};
+
 use axum::{
     Json, Router,
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -11,14 +13,21 @@ use crate::{
     EnterpriseSecurityAdminReadiness, Permission, ProductionAutoDeployRequest,
     ProductionDeploymentVerifyRequest, Stage2CompletionReadiness, authorize_request,
     build_enterprise_product_completion_readiness, build_enterprise_security_admin_readiness,
-    build_stage2_completion_readiness, deployment_expected_value_matches,
-    deployment_version_from_env, native_connectors, new_audit_log, principal_from_request,
+    build_stage2_completion_readiness,
+    db_bootstrap::migration_paths,
+    deployment_expected_value_matches, deployment_version_from_env, native_connectors,
+    new_audit_log, principal_from_request,
+    secrets::{SecretProviderConfig, SecretProviderKind, VaultSecretProvider},
+    store_backend::StoreBackend,
     validate_handoff_token,
 };
+
+const READYZ_DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/api/deployment/version", get(get_deployment_version))
         .route(
             "/api/deployment/production/verify",
@@ -50,6 +59,183 @@ async fn healthz() -> Json<Value> {
         payload["desktop_health_nonce"] = json!(nonce);
     }
     Json(payload)
+}
+
+async fn check_database_readiness(store: &StoreBackend, timeout: Duration) -> (bool, Value) {
+    match store {
+        StoreBackend::Memory(_) => (
+            true,
+            json!({
+                "status": "ok",
+                "backend": "memory",
+            }),
+        ),
+        StoreBackend::Postgres(pool) => {
+            let result = tokio::time::timeout(timeout, async {
+                let probe: i32 = sqlx::query_scalar("SELECT 1")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|_| "postgres connectivity check failed".to_string())?;
+                if probe != 1 {
+                    return Err("postgres SELECT 1 returned unexpected result".to_string());
+                }
+                let applied: Vec<String> =
+                    sqlx::query_scalar("SELECT filename FROM schema_migrations")
+                        .fetch_all(pool)
+                        .await
+                        .map_err(|_| "schema_migrations ledger is not ready".to_string())?;
+                if applied.is_empty() {
+                    return Err("no schema migrations have been applied".to_string());
+                }
+                let applied_set: HashSet<&str> = applied.iter().map(String::as_str).collect();
+                if let Ok(expected_paths) = migration_paths().await {
+                    let missing = expected_paths
+                        .iter()
+                        .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+                        .filter(|name| !applied_set.contains(name))
+                        .count();
+                    if missing > 0 {
+                        return Err(format!(
+                            "pending schema migrations detected ({missing} unapplied)"
+                        ));
+                    }
+                }
+                Ok::<usize, String>(applied.len())
+            })
+            .await;
+
+            match result {
+                Ok(Ok(migrations_applied)) => (
+                    true,
+                    json!({
+                        "status": "ok",
+                        "backend": "postgres",
+                        "migrations_applied": migrations_applied,
+                    }),
+                ),
+                Ok(Err(error)) => (
+                    false,
+                    json!({
+                        "status": "unhealthy",
+                        "backend": "postgres",
+                        "error": error,
+                    }),
+                ),
+                Err(_) => (
+                    false,
+                    json!({
+                        "status": "unhealthy",
+                        "backend": "postgres",
+                        "error": "postgres readiness check timed out",
+                    }),
+                ),
+            }
+        }
+    }
+}
+
+async fn check_secrets_readiness<F>(lookup: &F, timeout: Duration) -> (bool, Value)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match SecretProviderKind::from_lookup(lookup) {
+        Ok(SecretProviderKind::Reserved) => (
+            true,
+            json!({
+                "status": "not_configured",
+                "provider": "reserved",
+            }),
+        ),
+        Ok(SecretProviderKind::Vault) => match SecretProviderConfig::from_lookup(lookup) {
+            Ok(config) => match VaultSecretProvider::new() {
+                Ok(provider) => match provider.verify_readiness(&config, timeout).await {
+                    Ok(()) => (
+                        true,
+                        json!({
+                            "status": "ok",
+                            "provider": "vault",
+                        }),
+                    ),
+                    Err(error) => (
+                        false,
+                        json!({
+                            "status": "unhealthy",
+                            "provider": "vault",
+                            "error": error.message,
+                        }),
+                    ),
+                },
+                Err(error) => (
+                    false,
+                    json!({
+                        "status": "unhealthy",
+                        "provider": "vault",
+                        "error": error.message,
+                    }),
+                ),
+            },
+            Err(error) => (
+                false,
+                json!({
+                    "status": "misconfigured",
+                    "provider": "vault",
+                    "error": error.message,
+                }),
+            ),
+        },
+        Err(error) => (
+            false,
+            json!({
+                "status": "misconfigured",
+                "error": error.message,
+            }),
+        ),
+    }
+}
+
+pub(crate) async fn evaluate_readiness_with_lookup<F>(
+    state: &AppState,
+    lookup: &F,
+    timeout: Duration,
+) -> (StatusCode, Value)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let (db_ok, db_check) = check_database_readiness(&state.store, timeout).await;
+    let (secrets_ok, secrets_check) = check_secrets_readiness(lookup, timeout).await;
+    if db_ok && secrets_ok {
+        (
+            StatusCode::OK,
+            json!({
+                "status": "ready",
+                "checks": {
+                    "database": db_check,
+                    "secrets": secrets_check,
+                }
+            }),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "status": "not_ready",
+                "checks": {
+                    "database": db_check,
+                    "secrets": secrets_check,
+                }
+            }),
+        )
+    }
+}
+
+async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let (status, payload) = evaluate_readiness_with_lookup(
+        &state,
+        &|key| std::env::var(key).ok(),
+        READYZ_DEPENDENCY_TIMEOUT,
+    )
+    .await;
+    (status, Json(payload))
 }
 
 async fn get_deployment_version() -> Json<DeploymentVersion> {

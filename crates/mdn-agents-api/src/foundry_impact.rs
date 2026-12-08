@@ -577,10 +577,17 @@ fn dependency_matches_blast_radius(
     affected_property_keys: &BTreeSet<String>,
 ) -> bool {
     match dep.resource_kind.as_str() {
-        "object_type" => impact
-            .affected_object_types
-            .binary_search(&dep.resource_ref)
-            .is_ok(),
+        "object_type" => {
+            impact
+                .affected_object_types
+                .binary_search(&dep.resource_ref)
+                .is_ok()
+                || impact
+                    .affected_properties
+                    .iter()
+                    .chain(impact.affected_derived_properties.iter())
+                    .any(|prop| prop.object_type == dep.resource_ref)
+        }
         "property" | "derived_property" => affected_property_keys.contains(&dep.resource_ref),
         "interface" => impact
             .affected_interfaces
@@ -624,6 +631,246 @@ fn dependency_matches_blast_radius(
             .any(|rule| rule.id == dep.resource_ref || rule.name == dep.resource_ref),
         _ => false,
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedFoundryDependencyImpact {
+    pub(crate) foundry_impact: FoundryImpactBlastRadius,
+    pub(crate) impacted_workflows: Vec<ImpactedWorkflowEntry>,
+    pub(crate) required_eval_datasets: Vec<RequiredEvalDatasetEntry>,
+    pub(crate) workflows_by_id: HashMap<Uuid, WorkflowDefinition>,
+    pub(crate) workflow_matched_resources: HashMap<Uuid, BTreeSet<(String, String)>>,
+    pub(crate) dataset_matched_resources: HashMap<Uuid, BTreeSet<(String, String)>>,
+}
+
+pub(crate) async fn resolve_foundry_dependency_impact(
+    state: &AppState,
+    mcp_server_id: Uuid,
+    ontology_name: Option<&str>,
+    impact_report_value: &Value,
+) -> Result<ResolvedFoundryDependencyImpact, AppError> {
+    let foundry_impact = parse_foundry_impact_report(impact_report_value)?;
+
+    let mut affected_property_keys = BTreeSet::new();
+    for prop in foundry_impact
+        .affected_properties
+        .iter()
+        .chain(foundry_impact.affected_derived_properties.iter())
+    {
+        affected_property_keys.insert(format!("{}.{}", prop.object_type, prop.property));
+    }
+
+    let dependencies = state
+        .list_foundry_ontology_dependencies(&FoundryDependencyFilter {
+            mcp_server_id: Some(mcp_server_id),
+            ontology_name: ontology_name.map(ToString::to_string),
+            ..Default::default()
+        })
+        .await?;
+
+    let workflows_by_id: HashMap<Uuid, WorkflowDefinition> = state
+        .list_workflow_definitions()
+        .await?
+        .into_iter()
+        .map(|wf| (wf.id, wf))
+        .collect();
+
+    let datasets: Vec<EvalDataset> = state.list_eval_datasets().await?;
+    let datasets_by_id: HashMap<Uuid, EvalDataset> =
+        datasets.iter().cloned().map(|ds| (ds.id, ds)).collect();
+    let mut datasets_by_name: HashMap<String, Vec<Uuid>> = HashMap::new();
+    for ds in &datasets {
+        datasets_by_name
+            .entry(ds.name.clone())
+            .or_default()
+            .push(ds.id);
+    }
+
+    #[derive(Default)]
+    struct WorkflowAccumulator {
+        matched_resources: BTreeSet<String>,
+        matched_resource_pairs: BTreeSet<(String, String)>,
+        dependency_ids: BTreeSet<Uuid>,
+    }
+
+    #[derive(Default)]
+    struct DatasetAccumulator {
+        required_for_gate: bool,
+        policy_names: BTreeSet<String>,
+        match_reasons: BTreeSet<String>,
+        matched_resource_pairs: BTreeSet<(String, String)>,
+        via_workflow_ids: BTreeSet<Uuid>,
+        dependency_ids: BTreeSet<Uuid>,
+    }
+
+    let mut matched_workflows: BTreeMap<Uuid, WorkflowAccumulator> = BTreeMap::new();
+    let mut matched_datasets: BTreeMap<Uuid, DatasetAccumulator> = BTreeMap::new();
+
+    for dep in &dependencies {
+        if !dependency_matches_blast_radius(dep, &foundry_impact, &affected_property_keys) {
+            continue;
+        }
+        let resource_tag = format!("{}:{}", dep.resource_kind, dep.resource_ref);
+        let resource_pair = (dep.resource_kind.clone(), dep.resource_ref.clone());
+        match dep.target_kind.as_str() {
+            "workflow_definition" if workflows_by_id.contains_key(&dep.target_id) => {
+                let acc = matched_workflows.entry(dep.target_id).or_default();
+                acc.matched_resources.insert(resource_tag);
+                acc.matched_resource_pairs.insert(resource_pair);
+                acc.dependency_ids.insert(dep.id);
+            }
+            "eval_dataset" if datasets_by_id.contains_key(&dep.target_id) => {
+                let acc = matched_datasets.entry(dep.target_id).or_default();
+                acc.required_for_gate |= dep.required_for_gate;
+                if let Some(ref policy_name) = dep.policy_name {
+                    acc.policy_names.insert(policy_name.clone());
+                }
+                acc.match_reasons
+                    .insert(format!("direct_dependency:{resource_tag}"));
+                acc.matched_resource_pairs.insert(resource_pair);
+                acc.dependency_ids.insert(dep.id);
+            }
+            _ => {}
+        }
+    }
+
+    // Transitive linkage 1: impacted WorkflowDefinition.eval_gate_refs -> EvalDataset (by UUID or exact name)
+    for workflow_id in matched_workflows.keys().copied().collect::<Vec<_>>() {
+        let Some(wf) = workflows_by_id.get(&workflow_id) else {
+            continue;
+        };
+        let wf_resource_pairs = matched_workflows
+            .get(&workflow_id)
+            .map(|acc| acc.matched_resource_pairs.clone())
+            .unwrap_or_default();
+        for gate_ref in &wf.eval_gate_refs {
+            let trimmed = gate_ref.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed_id) = Uuid::parse_str(trimmed)
+                && datasets_by_id.contains_key(&parsed_id)
+            {
+                let acc = matched_datasets.entry(parsed_id).or_default();
+                acc.required_for_gate = true;
+                acc.via_workflow_ids.insert(workflow_id);
+                acc.matched_resource_pairs
+                    .extend(wf_resource_pairs.iter().cloned());
+                acc.match_reasons
+                    .insert(format!("workflow_eval_gate_ref:{workflow_id}:{trimmed}"));
+            } else if let Some(named_ids) = datasets_by_name.get(trimmed) {
+                for dataset_id in named_ids {
+                    let acc = matched_datasets.entry(*dataset_id).or_default();
+                    acc.required_for_gate = true;
+                    acc.via_workflow_ids.insert(workflow_id);
+                    acc.matched_resource_pairs
+                        .extend(wf_resource_pairs.iter().cloned());
+                    acc.match_reasons
+                        .insert(format!("workflow_eval_gate_ref:{workflow_id}:{trimmed}"));
+                }
+            }
+        }
+    }
+
+    // Transitive linkage 2: EvalCases captured from WorkflowRuns belonging to an impacted WorkflowDefinition
+    if !matched_workflows.is_empty() {
+        for ds in &datasets {
+            let cases = state.list_eval_cases(ds.id).await?;
+            let mut matched_wf_ids = BTreeSet::new();
+            for case in &cases {
+                if let Some(wf_id_str) = case
+                    .input
+                    .pointer("/source/workflow_definition_id")
+                    .and_then(Value::as_str)
+                    && let Ok(wf_id) = Uuid::parse_str(wf_id_str)
+                    && matched_workflows.contains_key(&wf_id)
+                {
+                    matched_wf_ids.insert(wf_id);
+                }
+            }
+            if !matched_wf_ids.is_empty() {
+                let acc = matched_datasets.entry(ds.id).or_default();
+                acc.required_for_gate = true;
+                for wf_id in matched_wf_ids {
+                    acc.via_workflow_ids.insert(wf_id);
+                    if let Some(wf_acc) = matched_workflows.get(&wf_id) {
+                        acc.matched_resource_pairs
+                            .extend(wf_acc.matched_resource_pairs.iter().cloned());
+                    }
+                    acc.match_reasons
+                        .insert(format!("captured_workflow_trajectory:{wf_id}"));
+                }
+            }
+        }
+    }
+
+    let mut workflow_matched_resources = HashMap::new();
+    let mut impacted_workflows: Vec<ImpactedWorkflowEntry> = matched_workflows
+        .into_iter()
+        .filter_map(|(wf_id, acc)| {
+            let wf = workflows_by_id.get(&wf_id)?;
+            workflow_matched_resources.insert(wf.id, acc.matched_resource_pairs);
+            Some(ImpactedWorkflowEntry {
+                workflow_definition_id: wf.id,
+                workflow_rid: agents_workflow_definition_rid(wf.id),
+                name: wf.name.clone(),
+                release_state: wf.release_state.clone(),
+                default_agent_id: wf.default_agent_id,
+                eval_gate_refs: wf.eval_gate_refs.clone(),
+                matched_resources: acc.matched_resources.into_iter().collect(),
+                dependency_ids: acc.dependency_ids.into_iter().collect(),
+            })
+        })
+        .collect();
+    impacted_workflows.sort_by(|left, right| {
+        left.name.cmp(&right.name).then_with(|| {
+            left.workflow_definition_id
+                .cmp(&right.workflow_definition_id)
+        })
+    });
+
+    let mut dataset_matched_resources = HashMap::new();
+    let mut required_eval_datasets: Vec<RequiredEvalDatasetEntry> = Vec::new();
+    for (dataset_id, acc) in matched_datasets {
+        let Some(ds) = datasets_by_id.get(&dataset_id) else {
+            continue;
+        };
+        dataset_matched_resources.insert(ds.id, acc.matched_resource_pairs);
+        let latest_run = state
+            .list_eval_runs(Some(dataset_id))
+            .await?
+            .into_iter()
+            .max_by_key(|run| (run.created_at, run.id));
+        required_eval_datasets.push(RequiredEvalDatasetEntry {
+            dataset_id: ds.id,
+            dataset_rid: agents_eval_dataset_rid(ds.id),
+            name: ds.name.clone(),
+            required_for_gate: acc.required_for_gate,
+            policy_names: acc.policy_names.into_iter().collect(),
+            match_reasons: acc.match_reasons.into_iter().collect(),
+            via_workflow_ids: acc.via_workflow_ids.into_iter().collect(),
+            dependency_ids: acc.dependency_ids.into_iter().collect(),
+            latest_eval_run_id: latest_run.as_ref().map(|run| run.id),
+            latest_eval_status: latest_run.as_ref().map(|run| run.status.clone()),
+            latest_eval_score: latest_run.as_ref().and_then(|run| run.score),
+        });
+    }
+    required_eval_datasets.sort_by(|left, right| {
+        right
+            .required_for_gate
+            .cmp(&left.required_for_gate)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.dataset_id.cmp(&right.dataset_id))
+    });
+
+    Ok(ResolvedFoundryDependencyImpact {
+        foundry_impact,
+        impacted_workflows,
+        required_eval_datasets,
+        workflows_by_id,
+        workflow_matched_resources,
+        dataset_matched_resources,
+    })
 }
 
 pub(crate) async fn analyze_foundry_change_impact(
@@ -794,198 +1041,13 @@ pub(crate) async fn analyze_foundry_change_impact(
         &trace,
     )
     .await?;
-    let foundry_impact = parse_foundry_impact_report(&response.result)?;
-
-    let mut affected_property_keys = BTreeSet::new();
-    for prop in foundry_impact
-        .affected_properties
-        .iter()
-        .chain(foundry_impact.affected_derived_properties.iter())
-    {
-        affected_property_keys.insert(format!("{}.{}", prop.object_type, prop.property));
-    }
-
-    let dependencies = state
-        .list_foundry_ontology_dependencies(&FoundryDependencyFilter {
-            mcp_server_id: Some(server.id),
-            ontology_name: Some(ontology_name.clone()),
-            ..Default::default()
-        })
-        .await?;
-
-    let workflows_by_id: HashMap<Uuid, WorkflowDefinition> = state
-        .list_workflow_definitions()
-        .await?
-        .into_iter()
-        .map(|wf| (wf.id, wf))
-        .collect();
-
-    let datasets: Vec<EvalDataset> = state.list_eval_datasets().await?;
-    let datasets_by_id: HashMap<Uuid, EvalDataset> =
-        datasets.iter().cloned().map(|ds| (ds.id, ds)).collect();
-    let mut datasets_by_name: HashMap<String, Vec<Uuid>> = HashMap::new();
-    for ds in &datasets {
-        datasets_by_name
-            .entry(ds.name.clone())
-            .or_default()
-            .push(ds.id);
-    }
-
-    #[derive(Default)]
-    struct WorkflowAccumulator {
-        matched_resources: BTreeSet<String>,
-        dependency_ids: BTreeSet<Uuid>,
-    }
-
-    #[derive(Default)]
-    struct DatasetAccumulator {
-        required_for_gate: bool,
-        policy_names: BTreeSet<String>,
-        match_reasons: BTreeSet<String>,
-        via_workflow_ids: BTreeSet<Uuid>,
-        dependency_ids: BTreeSet<Uuid>,
-    }
-
-    let mut matched_workflows: BTreeMap<Uuid, WorkflowAccumulator> = BTreeMap::new();
-    let mut matched_datasets: BTreeMap<Uuid, DatasetAccumulator> = BTreeMap::new();
-
-    for dep in &dependencies {
-        if !dependency_matches_blast_radius(dep, &foundry_impact, &affected_property_keys) {
-            continue;
-        }
-        let resource_tag = format!("{}:{}", dep.resource_kind, dep.resource_ref);
-        match dep.target_kind.as_str() {
-            "workflow_definition" if workflows_by_id.contains_key(&dep.target_id) => {
-                let acc = matched_workflows.entry(dep.target_id).or_default();
-                acc.matched_resources.insert(resource_tag);
-                acc.dependency_ids.insert(dep.id);
-            }
-            "eval_dataset" if datasets_by_id.contains_key(&dep.target_id) => {
-                let acc = matched_datasets.entry(dep.target_id).or_default();
-                acc.required_for_gate |= dep.required_for_gate;
-                if let Some(ref policy_name) = dep.policy_name {
-                    acc.policy_names.insert(policy_name.clone());
-                }
-                acc.match_reasons
-                    .insert(format!("direct_dependency:{resource_tag}"));
-                acc.dependency_ids.insert(dep.id);
-            }
-            _ => {}
-        }
-    }
-
-    // Transitive linkage 1: impacted WorkflowDefinition.eval_gate_refs -> EvalDataset (by UUID or exact name)
-    for workflow_id in matched_workflows.keys().copied().collect::<Vec<_>>() {
-        let Some(wf) = workflows_by_id.get(&workflow_id) else {
-            continue;
-        };
-        for gate_ref in &wf.eval_gate_refs {
-            let trimmed = gate_ref.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(parsed_id) = Uuid::parse_str(trimmed)
-                && datasets_by_id.contains_key(&parsed_id)
-            {
-                let acc = matched_datasets.entry(parsed_id).or_default();
-                acc.required_for_gate = true;
-                acc.via_workflow_ids.insert(workflow_id);
-                acc.match_reasons
-                    .insert(format!("workflow_eval_gate_ref:{workflow_id}:{trimmed}"));
-            } else if let Some(named_ids) = datasets_by_name.get(trimmed) {
-                for dataset_id in named_ids {
-                    let acc = matched_datasets.entry(*dataset_id).or_default();
-                    acc.required_for_gate = true;
-                    acc.via_workflow_ids.insert(workflow_id);
-                    acc.match_reasons
-                        .insert(format!("workflow_eval_gate_ref:{workflow_id}:{trimmed}"));
-                }
-            }
-        }
-    }
-
-    // Transitive linkage 2: EvalCases captured from WorkflowRuns belonging to an impacted WorkflowDefinition
-    if !matched_workflows.is_empty() {
-        for ds in &datasets {
-            let cases = state.list_eval_cases(ds.id).await?;
-            let mut matched_wf_ids = BTreeSet::new();
-            for case in &cases {
-                if let Some(wf_id_str) = case
-                    .input
-                    .pointer("/source/workflow_definition_id")
-                    .and_then(Value::as_str)
-                    && let Ok(wf_id) = Uuid::parse_str(wf_id_str)
-                    && matched_workflows.contains_key(&wf_id)
-                {
-                    matched_wf_ids.insert(wf_id);
-                }
-            }
-            if !matched_wf_ids.is_empty() {
-                let acc = matched_datasets.entry(ds.id).or_default();
-                acc.required_for_gate = true;
-                for wf_id in matched_wf_ids {
-                    acc.via_workflow_ids.insert(wf_id);
-                    acc.match_reasons
-                        .insert(format!("captured_workflow_trajectory:{wf_id}"));
-                }
-            }
-        }
-    }
-
-    let mut impacted_workflows: Vec<ImpactedWorkflowEntry> = matched_workflows
-        .into_iter()
-        .filter_map(|(wf_id, acc)| {
-            let wf = workflows_by_id.get(&wf_id)?;
-            Some(ImpactedWorkflowEntry {
-                workflow_definition_id: wf.id,
-                workflow_rid: agents_workflow_definition_rid(wf.id),
-                name: wf.name.clone(),
-                release_state: wf.release_state.clone(),
-                default_agent_id: wf.default_agent_id,
-                eval_gate_refs: wf.eval_gate_refs.clone(),
-                matched_resources: acc.matched_resources.into_iter().collect(),
-                dependency_ids: acc.dependency_ids.into_iter().collect(),
-            })
-        })
-        .collect();
-    impacted_workflows.sort_by(|left, right| {
-        left.name.cmp(&right.name).then_with(|| {
-            left.workflow_definition_id
-                .cmp(&right.workflow_definition_id)
-        })
-    });
-
-    let mut required_eval_datasets: Vec<RequiredEvalDatasetEntry> = Vec::new();
-    for (dataset_id, acc) in matched_datasets {
-        let Some(ds) = datasets_by_id.get(&dataset_id) else {
-            continue;
-        };
-        let latest_run = state
-            .list_eval_runs(Some(dataset_id))
-            .await?
-            .into_iter()
-            .max_by_key(|run| (run.created_at, run.id));
-        required_eval_datasets.push(RequiredEvalDatasetEntry {
-            dataset_id: ds.id,
-            dataset_rid: agents_eval_dataset_rid(ds.id),
-            name: ds.name.clone(),
-            required_for_gate: acc.required_for_gate,
-            policy_names: acc.policy_names.into_iter().collect(),
-            match_reasons: acc.match_reasons.into_iter().collect(),
-            via_workflow_ids: acc.via_workflow_ids.into_iter().collect(),
-            dependency_ids: acc.dependency_ids.into_iter().collect(),
-            latest_eval_run_id: latest_run.as_ref().map(|run| run.id),
-            latest_eval_status: latest_run.as_ref().map(|run| run.status.clone()),
-            latest_eval_score: latest_run.as_ref().and_then(|run| run.score),
-        });
-    }
-    required_eval_datasets.sort_by(|left, right| {
-        right
-            .required_for_gate
-            .cmp(&left.required_for_gate)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.dataset_id.cmp(&right.dataset_id))
-    });
+    let resolved =
+        resolve_foundry_dependency_impact(state, server.id, Some(&ontology_name), &response.result)
+            .await?;
+    let foundry_impact = resolved.foundry_impact;
+    let impacted_workflows = resolved.impacted_workflows;
+    let mut required_eval_datasets = resolved.required_eval_datasets;
+    let workflows_by_id = resolved.workflows_by_id;
 
     let mut triggered_eval_runs = Vec::new();
     let required_entries: Vec<&RequiredEvalDatasetEntry> = required_eval_datasets

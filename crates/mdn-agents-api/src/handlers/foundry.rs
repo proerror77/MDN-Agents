@@ -246,7 +246,7 @@ async fn list_fde_proposals_handler(
     }
     let proposals = state.list_fde_proposals(&filter).await?;
     let mut visible = Vec::with_capacity(proposals.len());
-    for proposal in proposals {
+    for mut proposal in proposals {
         if scope_visible_to_principal(
             &state,
             &principal,
@@ -257,6 +257,7 @@ async fn list_fde_proposals_handler(
         )
         .await?
         {
+            proposal.attach_viewer_four_eyes_context(&principal.subject_id);
             visible.push(proposal);
         }
     }
@@ -268,7 +269,7 @@ async fn get_fde_proposal_handler(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<FdeProposalRecord>, AppError> {
-    authorize_foundry_permission(
+    let principal = authorize_foundry_permission(
         &state,
         &headers,
         Permission::AgentsRead,
@@ -276,7 +277,23 @@ async fn get_fde_proposal_handler(
         Some(id),
     )
     .await?;
-    let proposal = state.get_fde_proposal(id).await?;
+    let mut proposal = state.get_fde_proposal(id).await?;
+    proposal.attach_viewer_four_eyes_context(&principal.subject_id);
+    let mut audit_history: Vec<crate::store_fde_proposals::FdeProposalAuditEntry> = state
+        .list_audit_logs(None)
+        .await?
+        .into_iter()
+        .filter(|log| log.resource_type == "fde_proposal" && log.resource_id == Some(id))
+        .map(|log| crate::store_fde_proposals::FdeProposalAuditEntry {
+            id: log.id,
+            action: log.action,
+            actor_type: log.actor_type,
+            details: log.details,
+            created_at: log.created_at,
+        })
+        .collect();
+    audit_history.sort_by_key(|entry| entry.created_at);
+    proposal.audit_history = audit_history;
     Ok(Json(proposal))
 }
 
@@ -310,7 +327,8 @@ async fn create_fde_proposal_handler(
     let server = state
         .get_mcp_server_by_id(input.query.mcp_server_id)
         .await?;
-    let proposal = synthesize_fde_change_proposal(&state, &principal, &server, input).await?;
+    let mut proposal = synthesize_fde_change_proposal(&state, &principal, &server, input).await?;
+    proposal.attach_viewer_four_eyes_context(&principal.subject_id);
     Ok(Json(proposal))
 }
 
@@ -329,7 +347,8 @@ async fn approve_fde_proposal_handler(
     )
     .await?;
     let input = body.map(|Json(v)| v).unwrap_or_default();
-    let updated = approve_fde_proposal(&state, &principal, id, input).await?;
+    let mut updated = approve_fde_proposal(&state, &principal, id, input).await?;
+    updated.attach_viewer_four_eyes_context(&principal.subject_id);
     Ok(Json(updated))
 }
 
@@ -347,7 +366,8 @@ async fn reject_fde_proposal_handler(
         Some(id),
     )
     .await?;
-    let updated = reject_fde_proposal(&state, &principal, id, input).await?;
+    let mut updated = reject_fde_proposal(&state, &principal, id, input).await?;
+    updated.attach_viewer_four_eyes_context(&principal.subject_id);
     Ok(Json(updated))
 }
 
@@ -359,7 +379,8 @@ async fn continue_fde_proposal_handler(
 ) -> Result<Json<FdeProposalRecord>, AppError> {
     let principal = authorize_foundry_admin(&state, &headers, "fde_proposal", Some(id)).await?;
     let input = body.map(|Json(v)| v).unwrap_or_default();
-    let updated = continue_fde_proposal(&state, &principal, id, input).await?;
+    let mut updated = continue_fde_proposal(&state, &principal, id, input).await?;
+    updated.attach_viewer_four_eyes_context(&principal.subject_id);
     Ok(Json(updated))
 }
 
@@ -378,6 +399,7 @@ async fn cancel_fde_proposal_handler(
     )
     .await?;
     let input = body.map(|Json(v)| v).unwrap_or_default();
-    let updated = cancel_fde_proposal(&state, &principal, id, input).await?;
+    let mut updated = cancel_fde_proposal(&state, &principal, id, input).await?;
+    updated.attach_viewer_four_eyes_context(&principal.subject_id);
     Ok(Json(updated))
 }
