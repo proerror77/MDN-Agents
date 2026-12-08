@@ -1720,19 +1720,26 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
         | "completed"
         | "succeeded"
         | "active"
+        | "approved"
         | "verified"
         | "promoted"
         | "released"
         | "enterprise_product_complete" => "good",
         "running" | "executing" | "finalizing" | "queued" | "claimed" | "in_progress"
         | "resumable" | "submitted" | "draft" | "installed" | "staged" => "info",
-        "pending" | "requires_action" | "waiting_approval" | "cancel_requested" | "review"
-        | "warning" | "attention" | "pilot_ready" => "warn",
+        "pending"
+        | "requires_action"
+        | "waiting_approval"
+        | "awaiting_human_approval"
+        | "cancel_requested"
+        | "review"
+        | "warning"
+        | "attention"
+        | "pilot_ready" => "warn",
         "active_trigger_failed" => "warn",
-        "failed" | "outcome_unknown" | "blocked" | "critical" | "canceled" | "cancelled"
-        | "revoked" | "expired" | "denied" | "rejected" | "rejected_by_gate" | "rolled_back" => {
-            "bad"
-        }
+        "failed" | "outcome_unknown" | "blocked" | "blocked_by_gate" | "critical" | "canceled"
+        | "cancelled" | "revoked" | "expired" | "denied" | "rejected" | "rejected_by_gate"
+        | "rolled_back" => "bad",
         _ => "neutral",
     }
 }

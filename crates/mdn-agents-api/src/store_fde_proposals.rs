@@ -19,6 +19,15 @@ pub(crate) const FDE_PROPOSAL_STATUSES: &[&str] = &[
 const FDE_PROPOSAL_COLUMNS: &str = "id, tenant_id, team_id, project_id, mcp_server_id, work_item_id, approval_id, agent_release_id, title, goal, status, approval_required, blocking_reasons, input_samples, generated_changes, catalog_resource_count, impact_plan, sample_diff_digest, sample_diff_response, unified_bundle, evolve_result, approved_by, approved_at, approval_comment, rejected_by, rejected_at, rejection_reason, cancelled_by, cancelled_at, cancel_reason, delivery_readback, created_by, created_at, updated_at";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FdeProposalAuditEntry {
+    pub(crate) id: Uuid,
+    pub(crate) action: String,
+    pub(crate) actor_type: String,
+    pub(crate) details: Value,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FdeProposalRecord {
     pub(crate) id: Uuid,
     pub(crate) proposal_id: Uuid,
@@ -55,6 +64,36 @@ pub(crate) struct FdeProposalRecord {
     pub(crate) created_by: String,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) viewer_subject_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) viewer_can_approve: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) viewer_approval_block_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) audit_history: Vec<FdeProposalAuditEntry>,
+}
+
+impl FdeProposalRecord {
+    pub(crate) fn attach_viewer_four_eyes_context(&mut self, viewer_subject_id: &str) {
+        let subject = viewer_subject_id.trim().to_string();
+        let is_creator = subject.eq_ignore_ascii_case(self.created_by.trim());
+        self.viewer_subject_id = Some(subject);
+        if self.status == "awaiting_human_approval" {
+            if is_creator {
+                self.viewer_can_approve = Some(false);
+                self.viewer_approval_block_reason = Some(
+                    "four-eyes policy: proposal creator cannot self-approve; an independent reviewer must approve this proposal".to_string(),
+                );
+            } else {
+                self.viewer_can_approve = Some(true);
+                self.viewer_approval_block_reason = None;
+            }
+        } else {
+            self.viewer_can_approve = Some(false);
+            self.viewer_approval_block_reason = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -126,6 +165,10 @@ fn fde_proposal_from_row(row: PgRow) -> Result<FdeProposalRecord, AppError> {
         created_by: row.try_get("created_by")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        viewer_subject_id: None,
+        viewer_can_approve: None,
+        viewer_approval_block_reason: None,
+        audit_history: Vec::new(),
     })
 }
 

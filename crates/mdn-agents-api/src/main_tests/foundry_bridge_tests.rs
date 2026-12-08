@@ -6455,3 +6455,376 @@ async fn concurrent_foundry_pre_action_gate_reuses_warm_mcp_session_across_objec
     foundry_handle.abort();
     vault_handle.abort();
 }
+
+#[tokio::test]
+async fn foundry_impact_plan_and_fde_proposal_resolve_registered_ontology_dependencies() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (foundry_addr, foundry_state, foundry_handle) =
+        spawn_mock_bridge_foundry(None, Vec::new()).await;
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    *foundry_state.impact_response.lock().await = Some(json!({
+        "ontology": "CompanyOps",
+        "ontologyRelease": "rel-company-2026-12",
+        "affectedProperties": [
+            { "objectType": "Organization", "property": "customerStatus" },
+            { "objectType": "Commitment", "property": "confirmationState" }
+        ],
+        "affectedObjectTypes": ["Organization", "Commitment"],
+        "affectedDataSources": [],
+        "affectedDerivedProperties": [],
+        "affectedInterfaces": [],
+        "affectedFunctions": [],
+        "affectedActions": [],
+        "affectedAgentProfiles": [],
+        "affectedProcesses": [],
+        "affectedDecisionPolicies": [],
+        "affectedAutomationRules": []
+    }));
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_bridge_test_team(app.clone(), None, "DepGraph Team", "depgraph-team").await;
+    state
+        .create_provider_access(
+            team.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider");
+    let server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "CompanyOps Foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "pinned_ontology": "CompanyOps"
+                },
+                "tool_allowlist": [
+                    "ontology_analyze_change_impact",
+                    "ontology_list_resources"
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Agent with NO heuristic strings matching Organization/customerStatus/Commitment/confirmationState
+    let agent_generic: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Generic Ops Agent",
+                "kind": "assistant",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Assist operators",
+                "tools": ["file.read"],
+                "mcp_server_ids": [server.id],
+                "semantic_scopes": { "domain": "general" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Agent that ALSO matches heuristically via semantic_scopes to verify deduplication
+    let agent_both: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Dual Match Agent",
+                "kind": "assistant",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Manage organizations",
+                "tools": ["file.read"],
+                "mcp_server_ids": [server.id],
+                "semantic_scopes": { "object_type": "Organization" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Dataset 1: direct eval_dataset dependency on Organization.customerStatus (no heuristic match)
+    let ds_direct = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "Customer Status Direct Gate".to_string(),
+            description: Some("Unrelated generic prompt text".to_string()),
+        })
+        .await
+        .expect("create direct dataset");
+    state
+        .create_eval_case(
+            ds_direct.id,
+            CreateEvalCase {
+                input: json!({ "final_answer": "Verified account status with evidence." }),
+                expected: Some(json!({ "contains": ["evidence"] })),
+                grading_policy: json!({ "kind": "final_answer" }),
+            },
+        )
+        .await
+        .expect("create direct case");
+    // Give agent_both a baseline run on ds_direct so heuristic matching also fires for (agent_both, ds_direct)
+    state
+        .create_eval_run(
+            ds_direct.id,
+            CreateEvalRun {
+                agent_id: agent_both.id,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create baseline run");
+
+    // Dataset 2: transitively linked via workflow_definition.eval_gate_refs on Commitment.confirmationState
+    let ds_via_wf = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "Commitment Workflow Gate".to_string(),
+            description: Some("Linked through workflow eval_gate_refs".to_string()),
+        })
+        .await
+        .expect("create workflow dataset");
+    state
+        .create_eval_case(
+            ds_via_wf.id,
+            CreateEvalCase {
+                input: json!({ "final_answer": "Checked approval trail cleanly." }),
+                expected: Some(json!({ "contains": ["approval"] })),
+                grading_policy: json!({ "kind": "final_answer" }),
+            },
+        )
+        .await
+        .expect("create workflow case");
+
+    let wf: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Commitment Confirmation Workflow",
+                "entrypoint": format!("commitment-confirm-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "description": "Checks commitment states",
+                "default_agent_id": agent_generic.id,
+                "eval_gate_refs": [ds_via_wf.id.to_string()],
+                "steps": [{
+                    "step_key": "review",
+                    "name": "Review commitment",
+                    "agent_id": agent_generic.id,
+                    "prompt_template": "Review state"
+                }]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Register authoritative foundry_ontology_dependencies rows
+    let (dep1_st, dep1_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": server.id,
+                "ontology_name": "CompanyOps",
+                "target_kind": "eval_dataset",
+                "target_id": ds_direct.id,
+                "resource_kind": "property",
+                "resource_ref": "Organization.customerStatus",
+                "required_for_gate": true,
+                "policy_name": "company_eval_gate"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dep1_st, StatusCode::OK, "{dep1_body}");
+
+    let (dep2_st, dep2_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/dependencies",
+            json!({
+                "mcp_server_id": server.id,
+                "ontology_name": "CompanyOps",
+                "target_kind": "workflow_definition",
+                "target_id": wf.id,
+                "resource_kind": "property",
+                "resource_ref": "Commitment.confirmationState",
+                "required_for_gate": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(dep2_st, StatusCode::OK, "{dep2_body}");
+
+    // 1. POST /api/eval/foundry-impact-plan must populate matched_targets from foundry_ontology_dependencies
+    let (plan_st, plan) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/foundry-impact-plan",
+            json!({
+                "mcp_server_id": server.id,
+                "changed_properties": [
+                    { "object_type": "Organization", "property": "customerStatus" },
+                    { "object_type": "Commitment", "property": "confirmationState" }
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(plan_st, StatusCode::OK, "{plan}");
+    let targets = plan["matched_targets"]
+        .as_array()
+        .expect("matched_targets array");
+    assert!(
+        targets.len() >= 2,
+        "expected both direct and workflow-transitive targets, got: {plan}"
+    );
+
+    // Transitive workflow -> ds_via_wf matched purely via foundry_ontology_dependencies (zero heuristic match!)
+    let wf_target = targets
+        .iter()
+        .find(|t| {
+            t["agent_id"] == json!(agent_generic.id) && t["dataset_id"] == json!(ds_via_wf.id)
+        })
+        .expect("expected workflow-linked (agent_generic, ds_via_wf) target");
+    assert_eq!(
+        wf_target["match_sources"],
+        json!(["foundry_ontology_dependencies"])
+    );
+    assert!(
+        wf_target["matched_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r
+                .as_str()
+                .unwrap_or_default()
+                .contains("foundry_ontology_dependency")),
+        "expected dependency reason tag: {wf_target}"
+    );
+
+    // Deduplication: (agent_both, ds_direct) matches BOTH foundry_ontology_dependencies and heuristic once
+    let dual_matches: Vec<_> = targets
+        .iter()
+        .filter(|t| t["agent_id"] == json!(agent_both.id) && t["dataset_id"] == json!(ds_direct.id))
+        .collect();
+    assert_eq!(
+        dual_matches.len(),
+        1,
+        "dual-matched target must be deduplicated: {targets:?}"
+    );
+    assert_eq!(
+        dual_matches[0]["match_sources"],
+        json!(["foundry_ontology_dependencies", "heuristic"])
+    );
+
+    // 2. POST /api/fde/proposals must ALSO populate impact_plan.matched_targets cleanly!
+    let (fde_st, fde) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Status & Commitment Migration",
+                "goal": "Propagate Organization.customerStatus and Commitment.confirmationState changes",
+                "changed_properties": [
+                    { "object_type": "Organization", "property": "customerStatus" },
+                    { "object_type": "Commitment", "property": "confirmationState" }
+                ],
+                "run_impact_evolve": false
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author-alice"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(fde_st, StatusCode::OK, "{fde}");
+    let fde_targets = fde["impact_plan"]["matched_targets"]
+        .as_array()
+        .expect("fde matched_targets");
+    assert!(
+        fde_targets
+            .iter()
+            .any(|t| t["agent_id"] == json!(agent_generic.id)
+                && t["dataset_id"] == json!(ds_via_wf.id)),
+        "FDE proposal impact_plan must include dependency-resolved targets: {fde}"
+    );
+
+    // 3. Verify GET /api/fde/proposals/{id} exposes four-eyes viewer context + audit_history
+    let prop_id = fde["id"].as_str().expect("proposal id");
+    let (creator_st, creator_view) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/fde/proposals/{prop_id}"))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "author-alice")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(creator_st, StatusCode::OK, "{creator_view}");
+    assert_eq!(creator_view["viewer_subject_id"], json!("author-alice"));
+    assert_eq!(creator_view["viewer_can_approve"], json!(false));
+    assert!(
+        creator_view["viewer_approval_block_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("four-eyes"),
+        "creator view must explain four-eyes restriction: {creator_view}"
+    );
+    assert!(
+        !creator_view["audit_history"]
+            .as_array()
+            .expect("audit_history")
+            .is_empty(),
+        "GET /api/fde/proposals/{{id}} should include audit_history: {creator_view}"
+    );
+
+    let (reviewer_st, reviewer_view) = request_value(
+        app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/fde/proposals/{prop_id}"))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "reviewer-bob")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reviewer_st, StatusCode::OK, "{reviewer_view}");
+    assert_eq!(reviewer_view["viewer_subject_id"], json!("reviewer-bob"));
+    assert_eq!(reviewer_view["viewer_can_approve"], json!(true));
+    assert!(reviewer_view.get("viewer_approval_block_reason").is_none());
+
+    foundry_handle.abort();
+}

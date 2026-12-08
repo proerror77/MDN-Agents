@@ -1,9 +1,19 @@
-use std::fmt;
+use std::{
+    collections::HashMap,
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{
+    StatusCode,
+    header::{HeaderMap, HeaderValue},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
 
 use crate::AppError;
 
@@ -14,6 +24,13 @@ pub(crate) struct SecretProviderConfig {
     pub(crate) namespace: Option<String>,
     pub(crate) mount: String,
     pub(crate) token: Option<String>,
+    pub(crate) token_file: Option<PathBuf>,
+    pub(crate) env_json_file: Option<PathBuf>,
+    pub(crate) approle_mount: String,
+    pub(crate) approle_role_id: Option<String>,
+    pub(crate) approle_secret_id: Option<String>,
+    pub(crate) approle_role_id_file: Option<PathBuf>,
+    pub(crate) approle_secret_id_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +61,19 @@ impl fmt::Debug for SecretProviderConfig {
             .field("namespace", &self.namespace)
             .field("mount", &self.mount)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token_file", &self.token_file)
+            .field("env_json_file", &self.env_json_file)
+            .field("approle_mount", &self.approle_mount)
+            .field(
+                "approle_role_id",
+                &self.approle_role_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "approle_secret_id",
+                &self.approle_secret_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field("approle_role_id_file", &self.approle_role_id_file)
+            .field("approle_secret_id_file", &self.approle_secret_id_file)
             .finish()
     }
 }
@@ -119,13 +149,60 @@ impl SecretProviderConfig {
         let token = lookup("MDN_AGENTS_VAULT_TOKEN")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        let token_file = lookup("MDN_AGENTS_VAULT_TOKEN_FILE")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let env_json_file = lookup("MDN_AGENTS_VAULT_ENV_JSON")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let approle_mount = lookup("MDN_AGENTS_VAULT_APPROLE_MOUNT")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "approle".to_string());
+        validate_secret_component("approle mount", approle_mount.trim_matches('/'))?;
+        let approle_role_id = lookup("MDN_AGENTS_VAULT_ROLE_ID")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let approle_secret_id = lookup("MDN_AGENTS_VAULT_SECRET_ID")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let approle_role_id_file = lookup("MDN_AGENTS_VAULT_ROLE_ID_FILE")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let approle_secret_id_file = lookup("MDN_AGENTS_VAULT_SECRET_ID_FILE")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
 
         Ok(Self {
             vault_addr,
             namespace,
             mount,
             token,
+            token_file,
+            env_json_file,
+            approle_mount,
+            approle_role_id,
+            approle_secret_id,
+            approle_role_id_file,
+            approle_secret_id_file,
         })
+    }
+
+    pub(crate) fn has_approle_configured(&self) -> bool {
+        (self.approle_role_id.is_some() || self.approle_role_id_file.is_some())
+            && (self.approle_secret_id.is_some() || self.approle_secret_id_file.is_some())
+    }
+
+    pub(crate) fn has_dynamic_token_source(&self) -> bool {
+        self.token_file.is_some() || self.env_json_file.is_some() || self.has_approle_configured()
+    }
+
+    pub(crate) fn has_auth_configured(&self) -> bool {
+        self.token.is_some() || self.has_dynamic_token_source()
     }
 
     fn normalized_vault_addr(&self) -> String {
@@ -134,6 +211,10 @@ impl SecretProviderConfig {
 
     fn normalized_mount(&self) -> String {
         self.mount.trim_matches('/').to_string()
+    }
+
+    fn normalized_approle_mount(&self) -> String {
+        self.approle_mount.trim_matches('/').to_string()
     }
 }
 
@@ -228,12 +309,10 @@ struct VaultSecretCacheKey {
 }
 
 impl VaultSecretCacheKey {
-    fn new(config: &SecretProviderConfig, secret_ref: &SecretRef) -> Self {
+    fn new(config: &SecretProviderConfig, active_token: &str, secret_ref: &SecretRef) -> Self {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        if let Some(token) = config.token.as_deref() {
-            hasher.update(token.as_bytes());
-        }
+        hasher.update(active_token.as_bytes());
         let digest = hasher.finalize();
         let mut token_fingerprint = [0u8; 32];
         token_fingerprint.copy_from_slice(&digest);
@@ -275,9 +354,111 @@ fn shared_vault_http_client() -> Result<reqwest::Client, AppError> {
     Ok(built)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VaultTokenCacheKey {
+    vault_addr: String,
+    namespace: Option<String>,
+    token_file: Option<PathBuf>,
+    env_json_file: Option<PathBuf>,
+    approle_mount: String,
+    approle_role_id_fingerprint: Option<[u8; 32]>,
+    approle_role_id_file: Option<PathBuf>,
+    approle_secret_id_file: Option<PathBuf>,
+}
+
+impl VaultTokenCacheKey {
+    fn from_config(config: &SecretProviderConfig) -> Self {
+        use sha2::{Digest, Sha256};
+        let approle_role_id_fingerprint = config.approle_role_id.as_deref().map(|role_id| {
+            let digest = Sha256::digest(role_id.as_bytes());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            out
+        });
+        Self {
+            vault_addr: config.normalized_vault_addr(),
+            namespace: config.namespace.clone(),
+            token_file: config.token_file.clone(),
+            env_json_file: config.env_json_file.clone(),
+            approle_mount: config.normalized_approle_mount(),
+            approle_role_id_fingerprint,
+            approle_role_id_file: config.approle_role_id_file.clone(),
+            approle_secret_id_file: config.approle_secret_id_file.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedVaultToken {
+    token: String,
+    source_mtime: Option<SystemTime>,
+}
+
+type VaultTokenStore = Arc<RwLock<HashMap<VaultTokenCacheKey, CachedVaultToken>>>;
+
+fn shared_vault_token_store() -> VaultTokenStore {
+    static STORE: std::sync::OnceLock<VaultTokenStore> = std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| Arc::new(RwLock::new(HashMap::new())))
+        .clone()
+}
+
+fn read_trimmed_file(path: &Path, label: &str) -> Result<String, AppError> {
+    let raw = std::fs::read_to_string(path).map_err(|_| {
+        AppError::forbidden(format!("failed to read {label} from '{}'", path.display()))
+    })?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(AppError::forbidden(format!(
+            "{label} file '{}' is empty",
+            path.display()
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn read_token_from_env_json(path: &Path) -> Result<String, AppError> {
+    let raw = std::fs::read_to_string(path).map_err(|_| {
+        AppError::forbidden(format!(
+            "failed to read MDN_AGENTS_VAULT_ENV_JSON from '{}'",
+            path.display()
+        ))
+    })?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
+        AppError::bad_request(format!(
+            "MDN_AGENTS_VAULT_ENV_JSON file '{}' is not valid JSON",
+            path.display()
+        ))
+    })?;
+    let candidate = parsed
+        .get("MDN_AGENTS_VAULT_TOKEN")
+        .or_else(|| parsed.get("VAULT_TOKEN"))
+        .or_else(|| parsed.get("vault_token"))
+        .or_else(|| parsed.get("client_token"))
+        .or_else(|| parsed.get("token"))
+        .or_else(|| parsed.pointer("/auth/client_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string);
+    candidate.ok_or_else(|| {
+        AppError::forbidden(format!(
+            "MDN_AGENTS_VAULT_ENV_JSON file '{}' does not contain a Vault token",
+            path.display()
+        ))
+    })
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+}
+
 #[allow(dead_code)]
 pub(crate) struct VaultSecretProvider {
     client: reqwest::Client,
+    active_tokens: VaultTokenStore,
 }
 
 #[allow(dead_code)]
@@ -285,11 +466,27 @@ impl VaultSecretProvider {
     pub(crate) fn new() -> Result<Self, AppError> {
         Ok(Self {
             client: shared_vault_http_client()?,
+            active_tokens: shared_vault_token_store(),
         })
     }
 
     fn health_url(config: &SecretProviderConfig) -> String {
         format!("{}/v1/sys/health", config.normalized_vault_addr())
+    }
+
+    fn token_lookup_self_url(config: &SecretProviderConfig) -> String {
+        format!(
+            "{}/v1/auth/token/lookup-self",
+            config.normalized_vault_addr()
+        )
+    }
+
+    fn approle_login_url(config: &SecretProviderConfig) -> String {
+        format!(
+            "{}/v1/auth/{}/login",
+            config.normalized_vault_addr(),
+            config.normalized_approle_mount()
+        )
     }
 
     fn kv_read_url(config: &SecretProviderConfig, secret_ref: &SecretRef) -> String {
@@ -305,11 +502,10 @@ impl VaultSecretProvider {
         Self::kv_read_url(config, secret_ref)
     }
 
-    fn headers(config: &SecretProviderConfig) -> Result<HeaderMap, AppError> {
-        let token = config
-            .token
-            .as_deref()
-            .ok_or_else(|| AppError::forbidden("MDN_AGENTS_VAULT_TOKEN is required"))?;
+    fn headers_for_token(
+        config: &SecretProviderConfig,
+        token: &str,
+    ) -> Result<HeaderMap, AppError> {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Vault-Token",
@@ -324,6 +520,301 @@ impl VaultSecretProvider {
             );
         }
         Ok(headers)
+    }
+
+    fn headers(config: &SecretProviderConfig) -> Result<HeaderMap, AppError> {
+        let token = config
+            .token
+            .as_deref()
+            .ok_or_else(|| AppError::forbidden("MDN_AGENTS_VAULT_TOKEN is required"))?;
+        Self::headers_for_token(config, token)
+    }
+
+    fn load_token_from_configured_file(
+        config: &SecretProviderConfig,
+    ) -> Result<Option<(String, Option<SystemTime>)>, AppError> {
+        if let Some(ref path) = config.token_file {
+            let mtime = file_mtime(path);
+            let token = read_trimmed_file(path, "MDN_AGENTS_VAULT_TOKEN_FILE")?;
+            return Ok(Some((token, mtime)));
+        }
+        if let Some(ref path) = config.env_json_file {
+            let mtime = file_mtime(path);
+            let token = read_token_from_env_json(path)?;
+            return Ok(Some((token, mtime)));
+        }
+        Ok(None)
+    }
+
+    fn configured_file_mtime(config: &SecretProviderConfig) -> Option<SystemTime> {
+        config
+            .token_file
+            .as_deref()
+            .or(config.env_json_file.as_deref())
+            .and_then(file_mtime)
+    }
+
+    async fn login_approle(&self, config: &SecretProviderConfig) -> Result<String, AppError> {
+        let role_id = if let Some(ref path) = config.approle_role_id_file {
+            read_trimmed_file(path, "MDN_AGENTS_VAULT_ROLE_ID_FILE")?
+        } else if let Some(ref role_id) = config.approle_role_id {
+            role_id.clone()
+        } else {
+            return Err(AppError::forbidden(
+                "MDN_AGENTS_VAULT_ROLE_ID is required for Vault AppRole login",
+            ));
+        };
+        let secret_id = if let Some(ref path) = config.approle_secret_id_file {
+            read_trimmed_file(path, "MDN_AGENTS_VAULT_SECRET_ID_FILE")?
+        } else if let Some(ref secret_id) = config.approle_secret_id {
+            secret_id.clone()
+        } else {
+            return Err(AppError::forbidden(
+                "MDN_AGENTS_VAULT_SECRET_ID is required for Vault AppRole login",
+            ));
+        };
+
+        let mut request = self
+            .client
+            .post(Self::approle_login_url(config))
+            .json(&json!({
+                "role_id": role_id,
+                "secret_id": secret_id,
+            }));
+        if let Some(namespace) = config.namespace.as_deref() {
+            request = request.header(
+                "X-Vault-Namespace",
+                HeaderValue::from_str(namespace)
+                    .map_err(|_| AppError::bad_request("invalid MDN_AGENTS_VAULT_NAMESPACE"))?,
+            );
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::forbidden(format!(
+                "vault AppRole login failed with status {status}"
+            )));
+        }
+        let body: Value = response.json().await?;
+        body.pointer("/auth/client_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                AppError::bad_request("vault AppRole login response missing auth.client_token")
+            })
+    }
+
+    async fn resolve_active_token(
+        &self,
+        config: &SecretProviderConfig,
+    ) -> Result<String, AppError> {
+        let key = VaultTokenCacheKey::from_config(config);
+
+        if config.token_file.is_some() || config.env_json_file.is_some() {
+            let current_mtime = Self::configured_file_mtime(config);
+            {
+                let guard = self.active_tokens.read().await;
+                if let Some(entry) = guard.get(&key)
+                    && current_mtime.is_some()
+                    && entry.source_mtime == current_mtime
+                {
+                    return Ok(entry.token.clone());
+                }
+            }
+            let mut guard = self.active_tokens.write().await;
+            let refreshed_mtime = Self::configured_file_mtime(config);
+            if let Some(entry) = guard.get(&key)
+                && refreshed_mtime.is_some()
+                && entry.source_mtime == refreshed_mtime
+            {
+                return Ok(entry.token.clone());
+            }
+            match Self::load_token_from_configured_file(config) {
+                Ok(Some((token, mtime))) => {
+                    guard.insert(
+                        key,
+                        CachedVaultToken {
+                            token: token.clone(),
+                            source_mtime: mtime,
+                        },
+                    );
+                    return Ok(token);
+                }
+                Ok(None) => {}
+                Err(file_err) => {
+                    if config.has_approle_configured() {
+                        let token = self.login_approle(config).await?;
+                        guard.insert(
+                            key,
+                            CachedVaultToken {
+                                token: token.clone(),
+                                source_mtime: None,
+                            },
+                        );
+                        return Ok(token);
+                    }
+                    if let Some(ref static_token) = config.token {
+                        guard.insert(
+                            key,
+                            CachedVaultToken {
+                                token: static_token.clone(),
+                                source_mtime: None,
+                            },
+                        );
+                        return Ok(static_token.clone());
+                    }
+                    return Err(file_err);
+                }
+            }
+        }
+
+        if config.has_approle_configured() {
+            {
+                let guard = self.active_tokens.read().await;
+                if let Some(entry) = guard.get(&key) {
+                    return Ok(entry.token.clone());
+                }
+            }
+            let mut guard = self.active_tokens.write().await;
+            if let Some(entry) = guard.get(&key) {
+                return Ok(entry.token.clone());
+            }
+            let token = self.login_approle(config).await?;
+            guard.insert(
+                key,
+                CachedVaultToken {
+                    token: token.clone(),
+                    source_mtime: None,
+                },
+            );
+            return Ok(token);
+        }
+
+        config
+            .token
+            .clone()
+            .ok_or_else(|| AppError::forbidden("MDN_AGENTS_VAULT_TOKEN is required"))
+    }
+
+    async fn reload_token_after_auth_failure(
+        &self,
+        config: &SecretProviderConfig,
+        failed_token: &str,
+    ) -> Result<Option<String>, AppError> {
+        if !config.has_dynamic_token_source() {
+            return Ok(None);
+        }
+        let key = VaultTokenCacheKey::from_config(config);
+        let mut guard = self.active_tokens.write().await;
+
+        // If another concurrent request already rotated the active token, reuse it immediately.
+        if let Some(entry) = guard.get(&key)
+            && entry.token != failed_token
+        {
+            return Ok(Some(entry.token.clone()));
+        }
+
+        if config.token_file.is_some() || config.env_json_file.is_some() {
+            match Self::load_token_from_configured_file(config) {
+                Ok(Some((token, mtime))) => {
+                    let rotated = token != failed_token;
+                    guard.insert(
+                        key.clone(),
+                        CachedVaultToken {
+                            token: token.clone(),
+                            source_mtime: mtime,
+                        },
+                    );
+                    if rotated {
+                        return Ok(Some(token));
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if !config.has_approle_configured() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if config.has_approle_configured() {
+            let token = self.login_approle(config).await?;
+            guard.insert(
+                key,
+                CachedVaultToken {
+                    token: token.clone(),
+                    source_mtime: None,
+                },
+            );
+            return Ok(Some(token));
+        }
+
+        Ok(None)
+    }
+
+    fn is_auth_retry_status(status: StatusCode) -> bool {
+        status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED
+    }
+
+    pub(crate) async fn verify_readiness(
+        &self,
+        config: &SecretProviderConfig,
+        timeout: Duration,
+    ) -> Result<(), AppError> {
+        let mut active_token = self.resolve_active_token(config).await?;
+
+        // 1. Verify Vault is reachable and unsealed via /v1/sys/health.
+        let health_response = self
+            .client
+            .get(Self::health_url(config))
+            .headers(Self::headers_for_token(config, &active_token)?)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|_| AppError::bad_request("vault health endpoint is unreachable"))?;
+        let health_status = health_response.status();
+        // Vault /v1/sys/health returns 200 (active), 429 (unsealed standby), 472/473 (DR/perf standby),
+        // 501 (uninitialized), 503 (sealed).
+        if !(health_status.is_success() || health_status == StatusCode::TOO_MANY_REQUESTS) {
+            return Err(AppError::bad_request(format!(
+                "vault sys/health check failed with status {health_status}"
+            )));
+        }
+
+        // 2. Verify active Vault token is accepted via /v1/auth/token/lookup-self (with reload-on-403).
+        let mut lookup_response = self
+            .client
+            .get(Self::token_lookup_self_url(config))
+            .headers(Self::headers_for_token(config, &active_token)?)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|_| AppError::bad_request("vault token lookup endpoint is unreachable"))?;
+        if Self::is_auth_retry_status(lookup_response.status())
+            && let Some(refreshed) = self
+                .reload_token_after_auth_failure(config, &active_token)
+                .await?
+        {
+            active_token = refreshed;
+            lookup_response = self
+                .client
+                .get(Self::token_lookup_self_url(config))
+                .headers(Self::headers_for_token(config, &active_token)?)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|_| AppError::bad_request("vault token lookup endpoint is unreachable"))?;
+        }
+        let lookup_status = lookup_response.status();
+        if !lookup_status.is_success() {
+            return Err(AppError::bad_request(format!(
+                "vault token verification failed with status {lookup_status}"
+            )));
+        }
+        Ok(())
     }
 
     fn parse_kv_v2_secret(value: Value, secret_ref: &SecretRef) -> Result<SecretValue, AppError> {
@@ -344,12 +835,25 @@ impl VaultSecretProvider {
 #[async_trait]
 impl SecretProvider for VaultSecretProvider {
     async fn health_check(&self, config: &SecretProviderConfig) -> Result<(), AppError> {
-        let response = self
+        let active_token = self.resolve_active_token(config).await?;
+        let mut response = self
             .client
             .get(Self::health_url(config))
-            .headers(Self::headers(config)?)
+            .headers(Self::headers_for_token(config, &active_token)?)
             .send()
             .await?;
+        if Self::is_auth_retry_status(response.status())
+            && let Some(refreshed) = self
+                .reload_token_after_auth_failure(config, &active_token)
+                .await?
+        {
+            response = self
+                .client
+                .get(Self::health_url(config))
+                .headers(Self::headers_for_token(config, &refreshed)?)
+                .send()
+                .await?;
+        }
         if response.status().is_success() {
             return Ok(());
         }
@@ -364,8 +868,8 @@ impl SecretProvider for VaultSecretProvider {
         config: &SecretProviderConfig,
         secret_ref: &SecretRef,
     ) -> Result<SecretValue, AppError> {
-        let headers = Self::headers(config)?;
-        let cache_key = VaultSecretCacheKey::new(config, secret_ref);
+        let mut active_token = self.resolve_active_token(config).await?;
+        let mut cache_key = VaultSecretCacheKey::new(config, &active_token, secret_ref);
         if let Some(cached_val) = {
             let mut cache = vault_secret_cache()
                 .lock()
@@ -376,19 +880,33 @@ impl SecretProvider for VaultSecretProvider {
             return Ok(SecretValue { value: cached_val });
         }
 
-        let response = self
+        let mut response = self
             .client
             .get(Self::kv_read_url(config, secret_ref))
-            .headers(headers)
+            .headers(Self::headers_for_token(config, &active_token)?)
             .send()
             .await?;
+        if Self::is_auth_retry_status(response.status())
+            && let Some(refreshed) = self
+                .reload_token_after_auth_failure(config, &active_token)
+                .await?
+        {
+            active_token = refreshed;
+            cache_key = VaultSecretCacheKey::new(config, &active_token, secret_ref);
+            response = self
+                .client
+                .get(Self::kv_read_url(config, secret_ref))
+                .headers(Self::headers_for_token(config, &active_token)?)
+                .send()
+                .await?;
+        }
         let status = response.status();
-        let value: Value = response.json().await?;
         if !status.is_success() {
             return Err(AppError::bad_request(format!(
                 "vault secret read failed with status {status}"
             )));
         }
+        let value: Value = response.json().await?;
         let parsed = Self::parse_kv_v2_secret(value, secret_ref)?;
         {
             let mut cache = vault_secret_cache()
@@ -419,18 +937,32 @@ impl SecretProvider for VaultSecretProvider {
         secret_ref: &SecretRef,
         value: &SecretValue,
     ) -> Result<(), AppError> {
-        let headers = Self::headers(config)?;
-        let response = self
+        let active_token = self.resolve_active_token(config).await?;
+        let payload = serde_json::json!({
+            "data": {
+                (secret_ref.key.clone()): value.expose_for_provider_use()
+            }
+        });
+        let mut response = self
             .client
             .post(Self::kv_write_url(config, secret_ref))
-            .headers(headers)
-            .json(&serde_json::json!({
-                "data": {
-                    (secret_ref.key.clone()): value.expose_for_provider_use()
-                }
-            }))
+            .headers(Self::headers_for_token(config, &active_token)?)
+            .json(&payload)
             .send()
             .await?;
+        if Self::is_auth_retry_status(response.status())
+            && let Some(refreshed) = self
+                .reload_token_after_auth_failure(config, &active_token)
+                .await?
+        {
+            response = self
+                .client
+                .post(Self::kv_write_url(config, secret_ref))
+                .headers(Self::headers_for_token(config, &refreshed)?)
+                .json(&payload)
+                .send()
+                .await?;
+        }
         let status = response.status();
         if status.is_success() {
             let mut cache = vault_secret_cache()
@@ -812,5 +1344,302 @@ mod tests {
             .expect("write secret");
 
         server.abort();
+    }
+
+    #[test]
+    fn secret_debug_output_redacts_approle_credentials() {
+        let config = SecretProviderConfig::from_lookup(|key| match key {
+            "MDN_AGENTS_VAULT_ADDR" => Some("http://vault:8200".to_string()),
+            "MDN_AGENTS_VAULT_ROLE_ID" => Some("secret-role-id-123".to_string()),
+            "MDN_AGENTS_VAULT_SECRET_ID" => Some("secret-id-456".to_string()),
+            _ => None,
+        })
+        .expect("vault config");
+
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("secret-role-id-123"));
+        assert!(!rendered.contains("secret-id-456"));
+        assert!(config.has_approle_configured());
+        assert!(config.has_dynamic_token_source());
+        assert!(config.has_auth_configured());
+    }
+
+    #[tokio::test]
+    async fn vault_secret_provider_reloads_rotated_token_file_after_403() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::RwLock;
+
+        #[derive(Clone)]
+        struct RotatingVaultState {
+            accepted_token: Arc<RwLock<String>>,
+            forbidden_count: Arc<AtomicUsize>,
+            success_count: Arc<AtomicUsize>,
+        }
+
+        async fn rotating_kv(
+            State(state): State<RotatingVaultState>,
+            headers: AxumHeaderMap,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            let provided = headers
+                .get("x-vault-token")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let expected = state.accepted_token.read().await.clone();
+            if provided != expected {
+                state.forbidden_count.fetch_add(1, Ordering::SeqCst);
+                return Err(StatusCode::FORBIDDEN);
+            }
+            state.success_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Json(json!({
+                "data": {
+                    "data": {
+                        "api_key": format!("secret-for-{expected}")
+                    }
+                }
+            })))
+        }
+
+        let token_path = std::env::temp_dir().join(format!(
+            "mdn-agents-vault-token-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&token_path, "vault-token-v1\n").expect("write initial token");
+
+        let mock_state = RotatingVaultState {
+            accepted_token: Arc::new(RwLock::new("vault-token-v1".to_string())),
+            forbidden_count: Arc::new(AtomicUsize::new(0)),
+            success_count: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let router = Router::new()
+            .route("/v1/kv/data/providers/openai", get(rotating_kv))
+            .route("/v1/kv/data/providers/anthropic", get(rotating_kv))
+            .with_state(mock_state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("mock vault");
+        });
+
+        let token_file_str = token_path.to_string_lossy().to_string();
+        let config = SecretProviderConfig::from_lookup(|key| match key {
+            "MDN_AGENTS_VAULT_ADDR" => Some(format!("http://{addr}")),
+            "MDN_AGENTS_VAULT_MOUNT" => Some("kv".to_string()),
+            "MDN_AGENTS_VAULT_TOKEN_FILE" => Some(token_file_str.clone()),
+            _ => None,
+        })
+        .expect("vault config");
+
+        let provider = VaultSecretProvider::new().expect("provider");
+        let ref1 = SecretRef::new("providers/openai", "api_key").expect("secret ref 1");
+        let first = provider
+            .read_secret(&config, &ref1)
+            .await
+            .expect("initial read");
+        assert_eq!(first.expose_for_provider_use(), "secret-for-vault-token-v1");
+
+        // Rotate token on Vault and write new token to file WITHOUT advancing mtime by pinning the
+        // cached entry's mtime to match the file, forcing the 403 -> reload -> 200 path!
+        *mock_state.accepted_token.write().await = "vault-token-v2".to_string();
+        std::fs::write(&token_path, "vault-token-v2\n").expect("write rotated token");
+        {
+            let key = super::VaultTokenCacheKey::from_config(&config);
+            let mut guard = provider.active_tokens.write().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.source_mtime = super::file_mtime(&token_path);
+            }
+        }
+
+        let ref2 = SecretRef::new("providers/anthropic", "api_key").expect("secret ref 2");
+        let second = provider
+            .read_secret(&config, &ref2)
+            .await
+            .expect("recovered read after 403");
+        assert_eq!(
+            second.expose_for_provider_use(),
+            "secret-for-vault-token-v2"
+        );
+        assert_eq!(mock_state.forbidden_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.success_count.load(Ordering::SeqCst), 2);
+
+        server.abort();
+        let _ = std::fs::remove_file(&token_path);
+    }
+
+    #[tokio::test]
+    async fn vault_secret_provider_reloads_env_json_and_approle_after_403() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::RwLock;
+
+        // 1. Verify MDN_AGENTS_VAULT_ENV_JSON rotation.
+        let env_json_path = std::env::temp_dir().join(format!(
+            "mdn-agents-vault-env-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &env_json_path,
+            serde_json::to_string(&json!({ "VAULT_TOKEN": "env-token-v1" })).unwrap(),
+        )
+        .expect("write env json v1");
+
+        #[derive(Clone)]
+        struct AppRoleMockState {
+            accepted_token: Arc<RwLock<String>>,
+            approle_logins: Arc<AtomicUsize>,
+            forbidden_count: Arc<AtomicUsize>,
+        }
+
+        async fn mock_approle_login(
+            State(state): State<AppRoleMockState>,
+            Json(body): Json<serde_json::Value>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            if body["role_id"] != "role-1" || body["secret_id"] != "secret-1" {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let n = state.approle_logins.fetch_add(1, Ordering::SeqCst) + 1;
+            let issued = format!("approle-token-v{n}");
+            *state.accepted_token.write().await = issued.clone();
+            Ok(Json(json!({ "auth": { "client_token": issued } })))
+        }
+
+        async fn mock_kv_read(
+            State(state): State<AppRoleMockState>,
+            headers: AxumHeaderMap,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            let provided = headers
+                .get("x-vault-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            let expected = state.accepted_token.read().await.clone();
+            if provided != expected {
+                state.forbidden_count.fetch_add(1, Ordering::SeqCst);
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Ok(Json(json!({
+                "data": { "data": { "api_key": format!("val-{expected}") } }
+            })))
+        }
+
+        async fn mock_sys_health() -> StatusCode {
+            StatusCode::OK
+        }
+
+        async fn mock_lookup_self(
+            State(state): State<AppRoleMockState>,
+            headers: AxumHeaderMap,
+        ) -> StatusCode {
+            let provided = headers
+                .get("x-vault-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if provided == *state.accepted_token.read().await {
+                StatusCode::OK
+            } else {
+                state.forbidden_count.fetch_add(1, Ordering::SeqCst);
+                StatusCode::FORBIDDEN
+            }
+        }
+
+        let mock_state = AppRoleMockState {
+            accepted_token: Arc::new(RwLock::new("env-token-v1".to_string())),
+            approle_logins: Arc::new(AtomicUsize::new(0)),
+            forbidden_count: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let router = Router::new()
+            .route("/v1/auth/approle/login", post(mock_approle_login))
+            .route("/v1/sys/health", get(mock_sys_health))
+            .route("/v1/auth/token/lookup-self", get(mock_lookup_self))
+            .route("/v1/kv/data/providers/p1", get(mock_kv_read))
+            .route("/v1/kv/data/providers/p2", get(mock_kv_read))
+            .with_state(mock_state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("mock vault");
+        });
+
+        let env_json_str = env_json_path.to_string_lossy().to_string();
+        let env_config = SecretProviderConfig::from_lookup(|key| match key {
+            "MDN_AGENTS_VAULT_ADDR" => Some(format!("http://{addr}")),
+            "MDN_AGENTS_VAULT_MOUNT" => Some("kv".to_string()),
+            "MDN_AGENTS_VAULT_ENV_JSON" => Some(env_json_str.clone()),
+            _ => None,
+        })
+        .expect("env json config");
+
+        let provider = VaultSecretProvider::new().expect("provider");
+        let secret1 = provider
+            .read_secret(
+                &env_config,
+                &SecretRef::new("providers/p1", "api_key").unwrap(),
+            )
+            .await
+            .expect("read via env json");
+        assert_eq!(secret1.expose_for_provider_use(), "val-env-token-v1");
+
+        // Rotate env json token and verify verify_readiness recovers cleanly on 403.
+        *mock_state.accepted_token.write().await = "env-token-v2".to_string();
+        std::fs::write(
+            &env_json_path,
+            serde_json::to_string(&json!({ "MDN_AGENTS_VAULT_TOKEN": "env-token-v2" })).unwrap(),
+        )
+        .expect("write env json v2");
+        {
+            let key = super::VaultTokenCacheKey::from_config(&env_config);
+            let mut guard = provider.active_tokens.write().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.source_mtime = super::file_mtime(&env_json_path);
+            }
+        }
+        provider
+            .verify_readiness(&env_config, std::time::Duration::from_secs(2))
+            .await
+            .expect("verify_readiness should recover after env json rotation");
+
+        // 2. Verify AppRole login + re-login on 403.
+        let approle_config = SecretProviderConfig::from_lookup(|key| match key {
+            "MDN_AGENTS_VAULT_ADDR" => Some(format!("http://{addr}")),
+            "MDN_AGENTS_VAULT_MOUNT" => Some("kv".to_string()),
+            "MDN_AGENTS_VAULT_ROLE_ID" => Some("role-1".to_string()),
+            "MDN_AGENTS_VAULT_SECRET_ID" => Some("secret-1".to_string()),
+            _ => None,
+        })
+        .expect("approle config");
+
+        let ar1 = provider
+            .read_secret(
+                &approle_config,
+                &SecretRef::new("providers/p1", "api_key").unwrap(),
+            )
+            .await
+            .expect("initial approle read");
+        assert_eq!(ar1.expose_for_provider_use(), "val-approle-token-v1");
+        assert_eq!(mock_state.approle_logins.load(Ordering::SeqCst), 1);
+
+        // Expire approle-token-v1 on Vault; next read should 403 -> re-login -> 200 with v2.
+        *mock_state.accepted_token.write().await = "expired-placeholder".to_string();
+        let ar2 = provider
+            .read_secret(
+                &approle_config,
+                &SecretRef::new("providers/p2", "api_key").unwrap(),
+            )
+            .await
+            .expect("recovered approle read");
+        assert_eq!(ar2.expose_for_provider_use(), "val-approle-token-v2");
+        assert_eq!(mock_state.approle_logins.load(Ordering::SeqCst), 2);
+
+        server.abort();
+        let _ = std::fs::remove_file(&env_json_path);
     }
 }

@@ -850,6 +850,8 @@ pub struct FoundryImpactMatchedTargetInfo {
     #[serde(default)]
     pub dataset_rid: String,
     #[serde(default)]
+    pub match_sources: Vec<String>,
+    #[serde(default)]
     pub matched_rids: Vec<String>,
     #[serde(default)]
     pub matched_reasons: Vec<String>,
@@ -958,9 +960,27 @@ pub struct FoundryUnifiedBundleReceiptInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FdeProposalAuditEntryInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub actor_type: String,
+    #[serde(default)]
+    pub details: Value,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct FdeChangeProposalReceiptInfo {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub proposal_id: String,
+    #[serde(default)]
+    pub mcp_server_id: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -972,17 +992,76 @@ pub struct FdeChangeProposalReceiptInfo {
     #[serde(default)]
     pub blocking_reasons: Vec<String>,
     #[serde(default)]
+    pub generated_changes: Value,
+    #[serde(default)]
     pub catalog_resource_count: Option<usize>,
     #[serde(default)]
     pub impact_plan: FoundryImpactEvolvePlanInfo,
+    #[serde(default)]
+    pub sample_diff_digest: Option<String>,
     #[serde(default)]
     pub unified_bundle: Option<FoundryUnifiedBundleReceiptInfo>,
     #[serde(default)]
     pub evolve_result: Option<FoundryImpactEvolveResultInfo>,
     #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub approved_at: Option<String>,
+    #[serde(default)]
+    pub approval_comment: Option<String>,
+    #[serde(default)]
+    pub rejected_by: Option<String>,
+    #[serde(default)]
+    pub rejected_at: Option<String>,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub cancelled_by: Option<String>,
+    #[serde(default)]
+    pub cancelled_at: Option<String>,
+    #[serde(default)]
+    pub cancel_reason: Option<String>,
+    #[serde(default)]
+    pub delivery_readback: Option<Value>,
+    #[serde(default)]
     pub created_by: String,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub viewer_subject_id: Option<String>,
+    #[serde(default)]
+    pub viewer_can_approve: Option<bool>,
+    #[serde(default)]
+    pub viewer_approval_block_reason: Option<String>,
+    #[serde(default)]
+    pub audit_history: Vec<FdeProposalAuditEntryInfo>,
+}
+
+impl FdeChangeProposalReceiptInfo {
+    pub fn effective_id(&self) -> &str {
+        if !self.id.trim().is_empty() {
+            self.id.trim()
+        } else {
+            self.proposal_id.trim()
+        }
+    }
+
+    pub fn is_self_approval_blocked(&self) -> bool {
+        if self.status != "awaiting_human_approval" {
+            return false;
+        }
+        if self.viewer_can_approve == Some(false) {
+            return true;
+        }
+        if let Some(viewer) = self.viewer_subject_id.as_deref()
+            && !self.created_by.trim().is_empty()
+        {
+            return viewer.trim().eq_ignore_ascii_case(self.created_by.trim());
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -2285,6 +2364,62 @@ pub fn build_fde_proposal_body(
     Ok(Value::Object(body))
 }
 
+pub fn build_fde_approve_body(comment: &str) -> Value {
+    let trimmed = comment.trim();
+    if trimmed.is_empty() {
+        json!({})
+    } else {
+        json!({ "comment": trimmed })
+    }
+}
+
+pub fn build_fde_reject_body(reason: &str) -> Result<Value, String> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err("Rejection reason is required.".to_string());
+    }
+    if trimmed.len() > 1000 {
+        return Err("Rejection reason must be 1000 characters or fewer.".to_string());
+    }
+    Ok(json!({ "reason": trimmed }))
+}
+
+pub fn build_fde_continue_body(note: &str) -> Value {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        json!({})
+    } else {
+        json!({ "note": trimmed })
+    }
+}
+
+pub fn build_fde_cancel_body(reason: &str) -> Value {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        json!({})
+    } else {
+        json!({ "cancel_reason": trimmed })
+    }
+}
+
+pub fn format_fde_action_error(raw: &str, zh: bool) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("four-eyes") || lower.contains("cannot approve their own proposal") {
+        return if zh {
+            "四眼原则拦截：提案创建者不能自行审批自己的 AI FDE 提案，请由另一名具备审批权限的审核人批准。".to_string()
+        } else {
+            "Four-eyes policy: proposal creator cannot self-approve this AI FDE proposal. Ask an independent reviewer with approval permissions to approve it.".to_string()
+        };
+    }
+    if let Some((_, body)) = raw.split_once(':')
+        && let Ok(parsed) = serde_json::from_str::<Value>(body.trim())
+        && let Some(err_msg) = parsed.get("error").and_then(Value::as_str)
+    {
+        return err_msg.to_string();
+    }
+    raw.to_string()
+}
+
 pub fn render_context_body(
     max_prompt_tokens: usize,
     max_objects: usize,
@@ -3083,5 +3218,68 @@ mod task_flow_tests {
         .unwrap();
         assert!(fde_receipt.approval_required);
         assert_eq!(fde_receipt.status, "awaiting_human_approval");
+
+        let full_proposal: FdeChangeProposalReceiptInfo = serde_json::from_value(json!({
+            "id": "prop-fde-2",
+            "proposal_id": "prop-fde-2",
+            "title": "Status migration",
+            "goal": "Roll out Organization.customerStatus",
+            "approval_required": true,
+            "status": "awaiting_human_approval",
+            "created_by": "author-alice",
+            "viewer_subject_id": "author-alice",
+            "viewer_can_approve": false,
+            "viewer_approval_block_reason": "four-eyes policy: proposal creator cannot self-approve",
+            "audit_history": [{
+                "id": "aud-1",
+                "action": "fde.proposal_synthesized",
+                "actor_type": "user",
+                "details": { "subject": "author-alice" },
+                "created_at": "2026-12-08T12:00:00Z"
+            }],
+            "impact_plan": {
+                "ontology": "CompanyOps",
+                "ontology_release": "rel-v2",
+                "matched_targets": [{
+                    "agent_id": "agent-1",
+                    "agent_name": "Ops Agent",
+                    "dataset_id": "ds-1",
+                    "dataset_name": "Ops Gate",
+                    "match_sources": ["foundry_ontology_dependencies"],
+                    "matched_rids": ["rid.mdn.foundry.main.property.CompanyOps.Organization.customerStatus"],
+                    "matched_reasons": ["foundry_ontology_dependency:direct_dependency:property:Organization.customerStatus"]
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(full_proposal.effective_id(), "prop-fde-2");
+        assert!(full_proposal.is_self_approval_blocked());
+        assert_eq!(full_proposal.audit_history.len(), 1);
+        assert_eq!(
+            full_proposal.impact_plan.matched_targets[0].match_sources,
+            vec!["foundry_ontology_dependencies".to_string()]
+        );
+
+        assert!(build_fde_reject_body("   ").is_err());
+        assert_eq!(
+            build_fde_reject_body("Needs rollback plan").unwrap()["reason"],
+            json!("Needs rollback plan")
+        );
+        assert_eq!(build_fde_approve_body("LGTM")["comment"], json!("LGTM"));
+        assert_eq!(
+            build_fde_continue_body("Proceed to delivery")["note"],
+            json!("Proceed to delivery")
+        );
+        assert_eq!(
+            build_fde_cancel_body("Superseded")["cancel_reason"],
+            json!("Superseded")
+        );
+        assert!(
+            format_fde_action_error(
+                r#"403: {"error":"four-eyes policy violation: FDE proposal creator cannot approve their own proposal"}"#,
+                false
+            )
+            .contains("cannot self-approve")
+        );
     }
 }

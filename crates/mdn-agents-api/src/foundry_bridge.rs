@@ -2979,6 +2979,8 @@ pub(crate) struct FoundryImpactMatchedTarget {
     pub(crate) dataset_rid: String,
     pub(crate) baseline_eval_run_id: Option<Uuid>,
     pub(crate) baseline_eval_run_rid: Option<String>,
+    #[serde(default)]
+    pub(crate) match_sources: Vec<String>,
     pub(crate) matched_rids: Vec<String>,
     pub(crate) matched_reasons: Vec<String>,
 }
@@ -3375,6 +3377,36 @@ fn match_cases_against_impact(
     (matched_rids, matched_reasons)
 }
 
+fn foundry_dependency_resource_rid(
+    ontology: Option<&str>,
+    resource_kind: &str,
+    resource_ref: &str,
+) -> Option<String> {
+    match resource_kind {
+        "property" | "derived_property" => {
+            let (object_type, property) = resource_ref.split_once('.')?;
+            let kind = if resource_kind == "derived_property" {
+                "derived-property"
+            } else {
+                "property"
+            };
+            foundry_property_rid(kind, ontology?, object_type, property)
+        }
+        "object_type" => foundry_scoped_rid("object-type", ontology?, resource_ref),
+        "interface" => foundry_scoped_rid("interface", ontology?, resource_ref),
+        "function" => foundry_scoped_rid("function", ontology?, resource_ref),
+        "action" => foundry_scoped_rid("action", ontology?, resource_ref),
+        "data_source" => foundry_scoped_rid("data-source", ontology?, resource_ref),
+        "process" => foundry_scoped_rid("process", ontology?, resource_ref),
+        "agent_profile" => foundry_scoped_rid("agent-profile", ontology?, resource_ref),
+        "decision_policy" => foundry_scoped_rid("decision-policy", ontology?, resource_ref),
+        "pipeline" => foundry_id_rid("pipeline", resource_ref),
+        "compute_endpoint" => foundry_id_rid("compute-endpoint", resource_ref),
+        "automation_rule" => foundry_id_rid("automation-rule", resource_ref),
+        _ => None,
+    }
+}
+
 pub(crate) async fn plan_foundry_impact_evolve(
     state: &AppState,
     principal: &Principal,
@@ -3429,7 +3461,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
             candidate_agents.push(agent.clone());
         }
     } else {
-        for agent in all_agents {
+        for agent in &all_agents {
             let team_ok = agent.team_id.is_none() || agent.team_id == Some(server.team_id);
             if !team_ok || !agent.mcp_server_ids.contains(&server.id) {
                 continue;
@@ -3443,7 +3475,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
             if state.authorizer.authorize(principal, &req).await.is_ok()
                 && enforce_resource_scope(state, principal, &req).await.is_ok()
             {
-                candidate_agents.push(agent);
+                candidate_agents.push(agent.clone());
             }
         }
     }
@@ -3546,6 +3578,13 @@ pub(crate) async fn plan_foundry_impact_evolve(
     .await?;
 
     let signals = extract_foundry_impact_signals(&response.result, pinned_ontology.as_deref())?;
+    let resolved_deps = crate::foundry_impact::resolve_foundry_dependency_impact(
+        state,
+        server.id,
+        signals.ontology.as_deref(),
+        &response.result,
+    )
+    .await?;
 
     let dataset_filter: Option<HashSet<Uuid>> = input
         .dataset_ids
@@ -3561,8 +3600,178 @@ pub(crate) async fn plan_foundry_impact_evolve(
                 .is_none_or(|allowed| allowed.contains(&ds.id))
         })
         .collect();
+    let datasets_by_id: std::collections::HashMap<Uuid, EvalDataset> =
+        datasets.iter().cloned().map(|ds| (ds.id, ds)).collect();
     let all_runs = state.list_eval_runs(None).await?;
 
+    let mut resolved_agents_by_id: std::collections::HashMap<Uuid, Agent> = candidate_agents
+        .iter()
+        .cloned()
+        .map(|agent| (agent.id, agent))
+        .collect();
+    // If an impacted workflow references a team-aligned, authorized default_agent_id, allow it
+    // as a dependency-resolved agent unless the caller explicitly narrowed target_agent_ids.
+    if explicit_agents.is_none() {
+        for wf in &resolved_deps.impacted_workflows {
+            if resolved_agents_by_id.contains_key(&wf.default_agent_id) {
+                continue;
+            }
+            let Some(agent) = all_agents.iter().find(|a| a.id == wf.default_agent_id) else {
+                continue;
+            };
+            let team_ok = agent.team_id.is_none() || agent.team_id == Some(server.team_id);
+            if !team_ok {
+                continue;
+            }
+            let req = AuthorizationRequest {
+                tenant_id: state.current_tenant_id(),
+                permission: Permission::Admin,
+                resource_type: "agent".to_string(),
+                resource_id: Some(agent.id),
+            };
+            if state.authorizer.authorize(principal, &req).await.is_ok()
+                && enforce_resource_scope(state, principal, &req).await.is_ok()
+            {
+                resolved_agents_by_id.insert(agent.id, agent.clone());
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TargetMatchAccumulator {
+        match_sources: BTreeSet<String>,
+        matched_rids: BTreeSet<String>,
+        matched_reasons: BTreeSet<String>,
+    }
+
+    let mut merged_targets: std::collections::BTreeMap<(Uuid, Uuid), TargetMatchAccumulator> =
+        std::collections::BTreeMap::new();
+
+    let impacted_workflows_by_id: std::collections::HashMap<Uuid, &_> = resolved_deps
+        .impacted_workflows
+        .iter()
+        .map(|wf| (wf.workflow_definition_id, wf))
+        .collect();
+
+    // 1. Primary authoritative blast-radius graph: foundry_ontology_dependencies (direct + transitive).
+    for req_ds in &resolved_deps.required_eval_datasets {
+        if !datasets_by_id.contains_key(&req_ds.dataset_id) {
+            continue;
+        }
+        let mut dep_rids = BTreeSet::new();
+        if let Some(resources) = resolved_deps
+            .dataset_matched_resources
+            .get(&req_ds.dataset_id)
+        {
+            for (kind, rref) in resources {
+                if let Some(rid) =
+                    foundry_dependency_resource_rid(signals.ontology.as_deref(), kind, rref)
+                {
+                    dep_rids.insert(rid);
+                }
+            }
+        }
+        let mut dep_reasons: BTreeSet<String> = req_ds
+            .match_reasons
+            .iter()
+            .map(|reason| format!("foundry_ontology_dependency:{reason}"))
+            .collect();
+
+        let mut paired_agent_ids = BTreeSet::new();
+        // Transitive linkage via impacted workflow default_agent_id
+        for wf_id in &req_ds.via_workflow_ids {
+            if let Some(wf) = impacted_workflows_by_id.get(wf_id)
+                && resolved_agents_by_id.contains_key(&wf.default_agent_id)
+            {
+                paired_agent_ids.insert(wf.default_agent_id);
+                for res in &wf.matched_resources {
+                    dep_reasons.insert(format!(
+                        "foundry_ontology_dependency:impacted_workflow:{wf_id}:{res}"
+                    ));
+                }
+            }
+        }
+        // Any candidate agent that already has a baseline eval run on this required dataset
+        for agent in &candidate_agents {
+            if all_runs
+                .iter()
+                .any(|run| run.dataset_id == req_ds.dataset_id && run.agent_id == agent.id)
+            {
+                paired_agent_ids.insert(agent.id);
+            }
+        }
+        // Explicit target_agent_ids always pair with matched required datasets
+        if explicit_agents.is_some() {
+            for agent in &candidate_agents {
+                paired_agent_ids.insert(agent.id);
+            }
+        }
+        // Direct dependency fallback: when a dataset is explicitly registered in
+        // foundry_ontology_dependencies and has no workflow/baseline agent yet, pair with
+        // authorized candidate agents bound to this Foundry MCP server.
+        if paired_agent_ids.is_empty() && !req_ds.dependency_ids.is_empty() {
+            for agent in &candidate_agents {
+                paired_agent_ids.insert(agent.id);
+            }
+        }
+
+        for agent_id in paired_agent_ids {
+            let acc = merged_targets
+                .entry((agent_id, req_ds.dataset_id))
+                .or_default();
+            acc.match_sources
+                .insert("foundry_ontology_dependencies".to_string());
+            acc.matched_rids.extend(dep_rids.iter().cloned());
+            acc.matched_reasons.extend(dep_reasons.iter().cloned());
+        }
+    }
+
+    // Also link impacted workflow default agents to any datasets where they already have a baseline
+    // (or explicitly filtered dataset_ids), even if the workflow has not yet configured eval_gate_refs.
+    for wf in &resolved_deps.impacted_workflows {
+        if !resolved_agents_by_id.contains_key(&wf.default_agent_id) {
+            continue;
+        }
+        let mut wf_rids = BTreeSet::new();
+        if let Some(resources) = resolved_deps
+            .workflow_matched_resources
+            .get(&wf.workflow_definition_id)
+        {
+            for (kind, rref) in resources {
+                if let Some(rid) =
+                    foundry_dependency_resource_rid(signals.ontology.as_deref(), kind, rref)
+                {
+                    wf_rids.insert(rid);
+                }
+            }
+        }
+        let wf_reasons: BTreeSet<String> = wf
+            .matched_resources
+            .iter()
+            .map(|res| {
+                format!(
+                    "foundry_ontology_dependency:impacted_workflow:{}:{res}",
+                    wf.workflow_definition_id
+                )
+            })
+            .collect();
+        for ds in &datasets {
+            let has_baseline = all_runs
+                .iter()
+                .any(|run| run.dataset_id == ds.id && run.agent_id == wf.default_agent_id);
+            if has_baseline || dataset_filter.is_some() {
+                let acc = merged_targets
+                    .entry((wf.default_agent_id, ds.id))
+                    .or_default();
+                acc.match_sources
+                    .insert("foundry_ontology_dependencies".to_string());
+                acc.matched_rids.extend(wf_rids.iter().cloned());
+                acc.matched_reasons.extend(wf_reasons.iter().cloned());
+            }
+        }
+    }
+
+    // 2. Additive fallback: heuristic scope/tool/eval-case substring & RID matching.
     struct MatchedDatasetCases {
         dataset: EvalDataset,
         case_rids: BTreeSet<String>,
@@ -3584,7 +3793,6 @@ pub(crate) async fn plan_foundry_impact_evolve(
     }
     dataset_cases.sort_by_key(|entry| entry.dataset.id);
 
-    let mut matched_targets = Vec::new();
     for agent in &candidate_agents {
         let (agent_rids, agent_reasons) = match_agent_against_impact(agent, &signals);
         let agent_matched = !agent_reasons.is_empty();
@@ -3613,24 +3821,40 @@ pub(crate) async fn plan_foundry_impact_evolve(
                 continue;
             }
 
-            let mut combined_rids = agent_rids.clone();
-            combined_rids.extend(case_rids.iter().cloned());
-            let mut combined_reasons = agent_reasons.clone();
-            combined_reasons.extend(case_reasons.iter().cloned());
-
-            matched_targets.push(FoundryImpactMatchedTarget {
-                agent_id: agent.id,
-                agent_name: agent.name.clone(),
-                agent_rid: agents_agent_rid(agent.id),
-                dataset_id: ds.id,
-                dataset_name: ds.name.clone(),
-                dataset_rid: agents_eval_dataset_rid(ds.id),
-                baseline_eval_run_id: latest_baseline.map(|r| r.id),
-                baseline_eval_run_rid: latest_baseline.map(|r| agents_eval_run_rid(r.id)),
-                matched_rids: combined_rids.into_iter().collect(),
-                matched_reasons: combined_reasons.into_iter().collect(),
-            });
+            let acc = merged_targets.entry((agent.id, ds.id)).or_default();
+            acc.match_sources.insert("heuristic".to_string());
+            acc.matched_rids.extend(agent_rids.iter().cloned());
+            acc.matched_rids.extend(case_rids.iter().cloned());
+            acc.matched_reasons.extend(agent_reasons.iter().cloned());
+            acc.matched_reasons.extend(case_reasons.iter().cloned());
         }
+    }
+
+    let mut matched_targets = Vec::with_capacity(merged_targets.len());
+    for ((agent_id, dataset_id), acc) in merged_targets {
+        let Some(agent) = resolved_agents_by_id.get(&agent_id) else {
+            continue;
+        };
+        let Some(ds) = datasets_by_id.get(&dataset_id) else {
+            continue;
+        };
+        let latest_baseline: Option<&EvalRun> = all_runs
+            .iter()
+            .filter(|run| run.dataset_id == ds.id && run.agent_id == agent.id)
+            .max_by_key(|run| run.created_at);
+        matched_targets.push(FoundryImpactMatchedTarget {
+            agent_id: agent.id,
+            agent_name: agent.name.clone(),
+            agent_rid: agents_agent_rid(agent.id),
+            dataset_id: ds.id,
+            dataset_name: ds.name.clone(),
+            dataset_rid: agents_eval_dataset_rid(ds.id),
+            baseline_eval_run_id: latest_baseline.map(|r| r.id),
+            baseline_eval_run_rid: latest_baseline.map(|r| agents_eval_run_rid(r.id)),
+            match_sources: acc.match_sources.into_iter().collect(),
+            matched_rids: acc.matched_rids.into_iter().collect(),
+            matched_reasons: acc.matched_reasons.into_iter().collect(),
+        });
     }
 
     Ok(FoundryImpactEvolvePlan {
@@ -4794,6 +5018,10 @@ pub(crate) async fn synthesize_fde_change_proposal(
             created_by: principal.subject_id.clone(),
             created_at,
             updated_at: created_at,
+            viewer_subject_id: None,
+            viewer_can_approve: None,
+            viewer_approval_block_reason: None,
+            audit_history: Vec::new(),
         })
         .await?;
 

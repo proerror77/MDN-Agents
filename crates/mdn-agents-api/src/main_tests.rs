@@ -43015,3 +43015,164 @@ async fn queue_backed_worker_revalidates_task_grant_before_file_write() {
         .join(relative_path);
     assert!(tokio::fs::metadata(workspace_file).await.is_err());
 }
+
+#[tokio::test]
+async fn readyz_endpoint_reports_ready_unauthenticated_and_degraded_on_dependency_failure() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    // 1. Unauthenticated GET /readyz succeeds (200) on healthy in-memory store with reserved secrets.
+    let (status, body) = request_value(
+        app,
+        Request::builder()
+            .method("GET")
+            .uri("/readyz")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], json!("ready"));
+    assert_eq!(body["checks"]["database"]["status"], json!("ok"));
+
+    // 2. When Vault is configured, /readyz verifies both /v1/sys/health and /v1/auth/token/lookup-self
+    // without leaking any Vault token.
+    #[derive(Clone)]
+    struct MockVaultReadyState {
+        sealed: Arc<AtomicBool>,
+        token: String,
+    }
+
+    async fn mock_ready_sys_health(State(st): State<MockVaultReadyState>) -> StatusCode {
+        if st.sealed.load(Ordering::SeqCst) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        }
+    }
+
+    async fn mock_ready_lookup_self(
+        State(st): State<MockVaultReadyState>,
+        headers: HeaderMap,
+    ) -> StatusCode {
+        let provided = headers
+            .get("x-vault-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if provided == st.token {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        }
+    }
+
+    let vault_state = MockVaultReadyState {
+        sealed: Arc::new(AtomicBool::new(false)),
+        token: "super-secret-readyz-token-xyz".to_string(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock vault listener");
+    let vault_addr = listener.local_addr().expect("mock vault addr");
+    let vault_router = Router::new()
+        .route("/v1/sys/health", get(mock_ready_sys_health))
+        .route("/v1/auth/token/lookup-self", get(mock_ready_lookup_self))
+        .with_state(vault_state.clone());
+    let vault_server = tokio::spawn(async move {
+        axum::serve(listener, vault_router)
+            .await
+            .expect("mock vault serve");
+    });
+
+    let vault_url = format!("http://{vault_addr}");
+    let (ok_status, ok_body) = crate::handlers::deployment::evaluate_readiness_with_lookup(
+        &state,
+        &|key| match key {
+            "MDN_AGENTS_SECRET_PROVIDER" => Some("vault".to_string()),
+            "MDN_AGENTS_VAULT_ADDR" => Some(vault_url.clone()),
+            "MDN_AGENTS_VAULT_TOKEN" => Some("super-secret-readyz-token-xyz".to_string()),
+            _ => None,
+        },
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+    assert_eq!(ok_body["status"], json!("ready"));
+    assert_eq!(ok_body["checks"]["secrets"]["status"], json!("ok"));
+    assert!(
+        !ok_body
+            .to_string()
+            .contains("super-secret-readyz-token-xyz"),
+        "readyz must never leak Vault token: {ok_body}"
+    );
+
+    // 3. Degraded (503) when Vault is sealed.
+    vault_state.sealed.store(true, Ordering::SeqCst);
+    let (sealed_status, sealed_body) = crate::handlers::deployment::evaluate_readiness_with_lookup(
+        &state,
+        &|key| match key {
+            "MDN_AGENTS_SECRET_PROVIDER" => Some("vault".to_string()),
+            "MDN_AGENTS_VAULT_ADDR" => Some(vault_url.clone()),
+            "MDN_AGENTS_VAULT_TOKEN" => Some("super-secret-readyz-token-xyz".to_string()),
+            _ => None,
+        },
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(
+        sealed_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{sealed_body}"
+    );
+    assert_eq!(sealed_body["status"], json!("not_ready"));
+    assert_eq!(
+        sealed_body["checks"]["secrets"]["status"],
+        json!("unhealthy")
+    );
+
+    // 4. Degraded (503) when Vault token is rejected (403).
+    vault_state.sealed.store(false, Ordering::SeqCst);
+    let (bad_tok_status, bad_tok_body) =
+        crate::handlers::deployment::evaluate_readiness_with_lookup(
+            &state,
+            &|key| match key {
+                "MDN_AGENTS_SECRET_PROVIDER" => Some("vault".to_string()),
+                "MDN_AGENTS_VAULT_ADDR" => Some(vault_url.clone()),
+                "MDN_AGENTS_VAULT_TOKEN" => Some("wrong-expired-token".to_string()),
+                _ => None,
+            },
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+    assert_eq!(
+        bad_tok_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{bad_tok_body}"
+    );
+    assert_eq!(bad_tok_body["status"], json!("not_ready"));
+    assert!(!bad_tok_body.to_string().contains("wrong-expired-token"));
+
+    // 5. Degraded (503) when PostgreSQL pool is unreachable within bounded timeout.
+    let mut degraded_pg_state = state.clone();
+    let bad_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(250))
+        .connect_lazy("postgres://mdn_agents:mdn_agents@127.0.0.1:1/nonexistent")
+        .expect("lazy pool");
+    degraded_pg_state.store = StoreBackend::Postgres(bad_pool);
+    let (pg_status, pg_body) = crate::handlers::deployment::evaluate_readiness_with_lookup(
+        &degraded_pg_state,
+        &|_| None,
+        std::time::Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(pg_status, StatusCode::SERVICE_UNAVAILABLE, "{pg_body}");
+    assert_eq!(pg_body["status"], json!("not_ready"));
+    assert_eq!(pg_body["checks"]["database"]["status"], json!("unhealthy"));
+
+    vault_server.abort();
+}

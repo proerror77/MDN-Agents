@@ -7,13 +7,16 @@ use crate::api::{
     FoundryOntologyDependencyInfo, FoundryTraceCorrelationReceiptInfo,
     FoundryUnifiedBundleReceiptInfo, McpServerInfo, OrganizationInfo, RuntimeAdapterInfo, TeamInfo,
     WorkflowDefinition, WorkflowRun, WorkflowRunDelegationReadback, api_delete, api_get, api_post,
-    build_eval_compare_body, build_fde_proposal_body, build_foundry_bundle_evaluation_body,
-    build_foundry_dependency_body, build_foundry_impact_analysis_body,
-    build_foundry_impact_evolve_body, build_foundry_impact_plan_body,
-    build_foundry_trace_correlation_body, build_foundry_unified_bundle_body,
-    create_workflow_task_body,
+    build_eval_compare_body, build_fde_approve_body, build_fde_cancel_body,
+    build_fde_continue_body, build_fde_proposal_body, build_fde_reject_body,
+    build_foundry_bundle_evaluation_body, build_foundry_dependency_body,
+    build_foundry_impact_analysis_body, build_foundry_impact_evolve_body,
+    build_foundry_impact_plan_body, build_foundry_trace_correlation_body,
+    build_foundry_unified_bundle_body, create_workflow_task_body, format_fde_action_error,
 };
-use crate::components::{ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows};
+use crate::components::{
+    ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, StatusLogo,
+};
 use crate::state::{ConsoleData, UiLang};
 use crate::{board_column, is_active_status, label_or, short_id, status_tone};
 use serde_json::{Value, json};
@@ -2972,6 +2975,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
     let fde_pending = use_mut_ref(|| false);
     let fde_feedback = use_state(String::new);
     let fde_receipt = use_state(|| None::<FdeChangeProposalReceiptInfo>);
+    let fde_list_refresh_nonce = use_state(|| 0u64);
 
     if admin_denied {
         let retry = {
@@ -2979,15 +2983,22 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
             Callback::from(move |_| polling_enabled.set(true))
         };
         return html! {
-            <Panel title={lang.text("MDN Foundry Impact, Unified Bundle & AI FDE (Admin Required)", "MDN Foundry 影响面、统一 Bundle 与 AI FDE（需要管理员权限）")}>
-                <p role="status">
-                    { lang.text(
-                        "Admin permission is required to manage Foundry ontology dependencies, cross-repo impact analysis, unified CandidateBundles, and AI FDE proposals.",
-                        "管理 Foundry 本体依赖、跨仓影响面分析、统一 CandidateBundle 与 AI FDE 提案需要管理员（Admin）权限。",
-                    ) }
-                </p>
-                <button class="secondary" onclick={retry}>{ lang.text("Retry", "重试") }</button>
-            </Panel>
+            <div class="page-stack">
+                <Panel title={lang.text("MDN Foundry Impact, Unified Bundle & AI FDE (Admin Required)", "MDN Foundry 影响面、统一 Bundle 与 AI FDE（需要管理员权限）")}>
+                    <p role="status">
+                        { lang.text(
+                            "Admin permission is required to manage Foundry ontology dependencies, cross-repo impact analysis, unified CandidateBundles, and synthesize new AI FDE proposals. Reviewers with approval permissions can still inspect and review persisted proposals below.",
+                            "管理 Foundry 本体依赖、跨仓影响面分析、统一 CandidateBundle 与生成新 AI FDE 提案需要管理员（Admin）权限。具备审批权限的审核人仍可在下方查看并审批已持久化的提案。",
+                        ) }
+                    </p>
+                    <button class="secondary" onclick={retry}>{ lang.text("Retry", "重试") }</button>
+                </Panel>
+                <PersistedFdeProposalsPanel
+                    lang={lang}
+                    refresh_nonce={*fde_list_refresh_nonce}
+                    latest_created={(*fde_receipt).clone()}
+                />
+            </div>
         };
     }
 
@@ -3449,6 +3460,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
         let fde_pending = fde_pending.clone();
         let fde_feedback = fde_feedback.clone();
         let fde_receipt = fde_receipt.clone();
+        let fde_list_refresh_nonce = fde_list_refresh_nonce.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
             if *fde_pending.borrow() {
@@ -3514,6 +3526,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
             let fde_pending = fde_pending.clone();
             let fde_feedback = fde_feedback.clone();
             let fde_receipt = fde_receipt.clone();
+            let fde_list_refresh_nonce = fde_list_refresh_nonce.clone();
             spawn_local(async move {
                 match api_post::<FdeChangeProposalReceiptInfo, _>("/api/fde/proposals", &body).await
                 {
@@ -3521,12 +3534,13 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                         fde_feedback.set(format!(
                             "{} {} · status={} · approval_required={} · blockers={}",
                             lang.text("AI FDE proposal synthesized:", "AI FDE 提案已生成："),
-                            short_id(&confirmed.proposal_id),
+                            short_id(confirmed.effective_id()),
                             confirmed.status,
                             confirmed.approval_required,
                             confirmed.blocking_reasons.len(),
                         ));
                         fde_receipt.set(Some(confirmed));
+                        fde_list_refresh_nonce.set(fde_list_refresh_nonce.wrapping_add(1));
                     }
                     Err(error) => fde_feedback.set(format!(
                         "{} {error}",
@@ -4324,6 +4338,771 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                     </form>
                 </Panel>
             </div>
+
+            <PersistedFdeProposalsPanel
+                lang={lang}
+                refresh_nonce={*fde_list_refresh_nonce}
+                latest_created={(*fde_receipt).clone()}
+            />
+        </div>
+    }
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct PersistedFdeProposalsPanelProps {
+    lang: UiLang,
+    refresh_nonce: u64,
+    latest_created: Option<FdeChangeProposalReceiptInfo>,
+}
+
+#[component]
+fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
+    let lang = props.lang;
+    let is_zh = lang == UiLang::Zh;
+    let polling_enabled = use_state(|| true);
+    let proposals_poll = crate::use_polling::<Vec<FdeChangeProposalReceiptInfo>>(
+        "/api/fde/proposals",
+        15_000,
+        *polling_enabled,
+    );
+    let proposals_override = use_state(|| None::<(f64, Vec<FdeChangeProposalReceiptInfo>)>);
+    let status_filter = use_state(|| "all".to_string());
+    let selected_id = use_state(String::new);
+    let selected_detail = use_state(|| None::<FdeChangeProposalReceiptInfo>);
+    let detail_loading = use_state(|| false);
+    let detail_error = use_state(|| None::<String>);
+    let detail_fetch_gen = use_mut_ref(|| 0u64);
+
+    let approve_comment = use_state(String::new);
+    let reject_reason = use_state(String::new);
+    let continue_note = use_state(String::new);
+    let cancel_reason = use_state(String::new);
+    let action_busy = use_state(|| false);
+    let action_pending = use_mut_ref(|| false);
+    let action_feedback = use_state(String::new);
+    let action_is_error = use_state(|| false);
+
+    // Stop polling automatically if caller lacks read permission on /api/fde/proposals.
+    let read_denied = is_admin_auth_error(proposals_poll.error.as_deref());
+    {
+        let polling_enabled = polling_enabled.clone();
+        use_effect_with(read_denied, move |denied| {
+            if *denied {
+                polling_enabled.set(false);
+            }
+            || ()
+        });
+    }
+
+    // Refresh list and auto-select newly synthesized proposals when parent creates one.
+    {
+        let proposals_override = proposals_override.clone();
+        let selected_id = selected_id.clone();
+        let latest_created = props.latest_created.clone();
+        use_effect_with(props.refresh_nonce, move |nonce| {
+            if *nonce > 0 {
+                if let Some(created) = latest_created {
+                    let cid = created.effective_id().to_string();
+                    if !cid.is_empty() {
+                        selected_id.set(cid);
+                    }
+                }
+                spawn_local(async move {
+                    if let Ok(items) =
+                        api_get::<Vec<FdeChangeProposalReceiptInfo>>("/api/fde/proposals").await
+                    {
+                        proposals_override.set(Some((js_sys::Date::now(), items)));
+                    }
+                });
+            }
+            || ()
+        });
+    }
+
+    // Fetch full detail (including audit_history & four-eyes viewer context) whenever selected_id changes.
+    {
+        let selected_detail = selected_detail.clone();
+        let detail_loading = detail_loading.clone();
+        let detail_error = detail_error.clone();
+        let detail_fetch_gen = detail_fetch_gen.clone();
+        use_effect_with((*selected_id).clone(), move |id| {
+            let fetch_gen = {
+                let mut g = detail_fetch_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+                *g
+            };
+            if id.trim().is_empty() {
+                selected_detail.set(None);
+                detail_loading.set(false);
+                detail_error.set(None);
+            } else {
+                let id = id.clone();
+                let selected_detail = selected_detail.clone();
+                let detail_loading = detail_loading.clone();
+                let detail_error = detail_error.clone();
+                let detail_fetch_gen = detail_fetch_gen.clone();
+                detail_loading.set(true);
+                detail_error.set(None);
+                spawn_local(async move {
+                    let path = "/api/fde/proposals/{id}".replace("{id}", &id);
+                    let res = api_get::<FdeChangeProposalReceiptInfo>(&path).await;
+                    if *detail_fetch_gen.borrow() != fetch_gen {
+                        return;
+                    }
+                    match res {
+                        Ok(record) => {
+                            selected_detail.set(Some(record));
+                            detail_error.set(None);
+                        }
+                        Err(err) => {
+                            detail_error.set(Some(format_fde_action_error(&err, is_zh)));
+                        }
+                    }
+                    detail_loading.set(false);
+                });
+            }
+            || ()
+        });
+    }
+
+    let effective_proposals: Vec<FdeChangeProposalReceiptInfo> = match proposals_override.as_ref() {
+        Some((override_ts, items)) if *override_ts >= proposals_poll.last_started_at_ms => {
+            items.clone()
+        }
+        _ => proposals_poll.data.clone(),
+    };
+
+    let filtered_proposals: Vec<FdeChangeProposalReceiptInfo> = effective_proposals
+        .iter()
+        .filter(|item| *status_filter == "all" || item.status == *status_filter)
+        .cloned()
+        .collect();
+
+    let on_refresh_list = {
+        let proposals_override = proposals_override.clone();
+        let polling_enabled = polling_enabled.clone();
+        let selected_id = selected_id.clone();
+        let selected_detail = selected_detail.clone();
+        let action_feedback = action_feedback.clone();
+        let action_is_error = action_is_error.clone();
+        Callback::from(move |_| {
+            polling_enabled.set(true);
+            let proposals_override = proposals_override.clone();
+            let selected_id_val = (*selected_id).clone();
+            let selected_detail = selected_detail.clone();
+            let action_feedback = action_feedback.clone();
+            let action_is_error = action_is_error.clone();
+            spawn_local(async move {
+                match api_get::<Vec<FdeChangeProposalReceiptInfo>>("/api/fde/proposals").await {
+                    Ok(items) => {
+                        proposals_override.set(Some((js_sys::Date::now(), items)));
+                        action_is_error.set(false);
+                        action_feedback.set(
+                            lang.text(
+                                "Refreshed persisted AI FDE proposals.",
+                                "已刷新持久化 AI FDE 提案列表。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        action_is_error.set(true);
+                        action_feedback.set(format_fde_action_error(&err, is_zh));
+                    }
+                }
+                if !selected_id_val.is_empty() {
+                    let path = "/api/fde/proposals/{id}".replace("{id}", &selected_id_val);
+                    if let Ok(detail) = api_get::<FdeChangeProposalReceiptInfo>(&path).await {
+                        selected_detail.set(Some(detail));
+                    }
+                }
+            });
+        })
+    };
+
+    let make_lifecycle_handler = |action_kind: &'static str| {
+        let selected_id = selected_id.clone();
+        let selected_detail = selected_detail.clone();
+        let proposals_override = proposals_override.clone();
+        let approve_comment = approve_comment.clone();
+        let reject_reason = reject_reason.clone();
+        let continue_note = continue_note.clone();
+        let cancel_reason = cancel_reason.clone();
+        let action_busy = action_busy.clone();
+        let action_pending = action_pending.clone();
+        let action_feedback = action_feedback.clone();
+        let action_is_error = action_is_error.clone();
+        Callback::from(move |_: MouseEvent| {
+            if *action_pending.borrow() {
+                return;
+            }
+            let pid = (*selected_id).trim().to_string();
+            if pid.is_empty() {
+                return;
+            }
+            let (path, body) = match action_kind {
+                "approve" => (
+                    "/api/fde/proposals/{id}/approve".replace("{id}", &pid),
+                    build_fde_approve_body(&approve_comment),
+                ),
+                "reject" => match build_fde_reject_body(&reject_reason) {
+                    Ok(body) => ("/api/fde/proposals/{id}/reject".replace("{id}", &pid), body),
+                    Err(err) => {
+                        action_is_error.set(true);
+                        action_feedback.set(err);
+                        return;
+                    }
+                },
+                "continue" => (
+                    "/api/fde/proposals/{id}/continue".replace("{id}", &pid),
+                    build_fde_continue_body(&continue_note),
+                ),
+                "cancel" => (
+                    "/api/fde/proposals/{id}/cancel".replace("{id}", &pid),
+                    build_fde_cancel_body(&cancel_reason),
+                ),
+                _ => return,
+            };
+
+            *action_pending.borrow_mut() = true;
+            action_busy.set(true);
+            action_is_error.set(false);
+            action_feedback.set(
+                lang.text(
+                    "Submitting AI FDE proposal lifecycle action…",
+                    "正在提交 AI FDE 提案生命周期操作…",
+                )
+                .to_string(),
+            );
+
+            let selected_detail = selected_detail.clone();
+            let proposals_override = proposals_override.clone();
+            let approve_comment = approve_comment.clone();
+            let reject_reason = reject_reason.clone();
+            let continue_note = continue_note.clone();
+            let cancel_reason = cancel_reason.clone();
+            let action_busy = action_busy.clone();
+            let action_pending = action_pending.clone();
+            let action_feedback = action_feedback.clone();
+            let action_is_error = action_is_error.clone();
+
+            spawn_local(async move {
+                match api_post::<FdeChangeProposalReceiptInfo, _>(&path, &body).await {
+                    Ok(updated) => {
+                        action_is_error.set(false);
+                        action_feedback.set(format!(
+                            "{} {} · status={}",
+                            lang.text("Proposal updated:", "提案状态已更新："),
+                            short_id(updated.effective_id()),
+                            updated.status
+                        ));
+                        match action_kind {
+                            "approve" => approve_comment.set(String::new()),
+                            "reject" => reject_reason.set(String::new()),
+                            "continue" => continue_note.set(String::new()),
+                            "cancel" => cancel_reason.set(String::new()),
+                            _ => {}
+                        }
+                        // Refresh full detail (with updated audit_history) and persisted list.
+                        let detail_path = "/api/fde/proposals/{id}".replace("{id}", &pid);
+                        match api_get::<FdeChangeProposalReceiptInfo>(&detail_path).await {
+                            Ok(fresh_detail) => selected_detail.set(Some(fresh_detail)),
+                            Err(_) => selected_detail.set(Some(updated)),
+                        }
+                        if let Ok(items) =
+                            api_get::<Vec<FdeChangeProposalReceiptInfo>>("/api/fde/proposals").await
+                        {
+                            proposals_override.set(Some((js_sys::Date::now(), items)));
+                        }
+                    }
+                    Err(err) => {
+                        action_is_error.set(true);
+                        action_feedback.set(format_fde_action_error(&err, is_zh));
+                    }
+                }
+                *action_pending.borrow_mut() = false;
+                action_busy.set(false);
+            });
+        })
+    };
+
+    let on_approve = make_lifecycle_handler("approve");
+    let on_reject = make_lifecycle_handler("reject");
+    let on_continue = make_lifecycle_handler("continue");
+    let on_cancel = make_lifecycle_handler("cancel");
+
+    html! {
+        <Panel title={lang.text("Persisted AI FDE Proposals Lifecycle & Four-Eyes Review", "持久化 AI FDE 提案生命周期与四眼审批")}>
+            <p class="row-action-note">
+                { lang.text(
+                    "Inspect persisted AI FDE proposals, review impact targets and audit history, and execute four-eyes approval, rejection, continuation, or cancellation.",
+                    "查看已持久化的 AI FDE 提案、影响目标与审计记录，并执行四眼审批、驳回、继续交付或取消操作。",
+                ) }
+            </p>
+            <div class="row-actions">
+                <select
+                    aria-label={lang.text("Filter FDE proposals by status", "按状态筛选 FDE 提案")}
+                    value={(*status_filter).clone()}
+                    onchange={{
+                        let status_filter = status_filter.clone();
+                        Callback::from(move |e: Event| {
+                            status_filter.set(e.target_unchecked_into::<HtmlSelectElement>().value());
+                        })
+                    }}
+                >
+                    <option value="all">{ lang.text("All statuses", "全部状态") }</option>
+                    <option value="awaiting_human_approval">{ "awaiting_human_approval" }</option>
+                    <option value="approved">{ "approved" }</option>
+                    <option value="blocked_by_gate">{ "blocked_by_gate" }</option>
+                    <option value="completed">{ "completed" }</option>
+                    <option value="rejected">{ "rejected" }</option>
+                    <option value="cancelled">{ "cancelled" }</option>
+                </select>
+                <button class="secondary" onclick={on_refresh_list}>
+                    { lang.text("Refresh Proposals", "刷新提案列表") }
+                </button>
+            </div>
+            if let Some(err) = proposals_poll.error.as_ref() {
+                <p role="alert">{ format_fde_action_error(err, is_zh) }</p>
+            }
+            if !action_feedback.is_empty() {
+                <p
+                    role={if *action_is_error { "alert" } else { "status" }}
+                    aria-live="polite"
+                >
+                    { &*action_feedback }
+                </p>
+            }
+            <div class="page-grid">
+                <div class="form-stack">
+                    if filtered_proposals.is_empty() {
+                        <p class="empty">
+                            { lang.text(
+                                "No persisted AI FDE proposals match the current filter.",
+                                "当前筛选条件下暂无已持久化的 AI FDE 提案。",
+                            ) }
+                        </p>
+                    } else {
+                        <div class="rows">
+                            { for filtered_proposals.iter().map(|proposal| {
+                                let pid = proposal.effective_id().to_string();
+                                let is_selected = *selected_id == pid;
+                                let ontology_summary = format!(
+                                    "{} / {}",
+                                    proposal.impact_plan.ontology.as_deref().unwrap_or("—"),
+                                    proposal.impact_plan.ontology_release.as_deref().unwrap_or("—"),
+                                );
+                                let impact_summary = format!(
+                                    "{} · by {} · {} · {} {} · {} {}",
+                                    short_id(&pid),
+                                    label_or(&proposal.created_by, "unknown"),
+                                    ontology_summary,
+                                    proposal.impact_plan.matched_targets.len(),
+                                    lang.text("targets", "命中目标"),
+                                    proposal.blocking_reasons.len(),
+                                    lang.text("blockers", "阻塞项"),
+                                );
+                                let on_select = {
+                                    let selected_id = selected_id.clone();
+                                    let action_feedback = action_feedback.clone();
+                                    let pid = pid.clone();
+                                    Callback::from(move |_| {
+                                        action_feedback.set(String::new());
+                                        selected_id.set(pid.clone());
+                                    })
+                                };
+                                let tone = status_tone(&proposal.status);
+                                html! {
+                                    <article
+                                        class={classes!("row", is_selected.then_some("selected"))}
+                                        key={pid.clone()}
+                                        onclick={on_select.clone()}
+                                    >
+                                        <StatusLogo status={proposal.status.clone()} />
+                                        <div>
+                                            <strong>{ label_or(&proposal.title, &pid) }</strong>
+                                            <span>{ impact_summary }</span>
+                                            <span>{ &proposal.goal }</span>
+                                        </div>
+                                        <div class="row-actions">
+                                            <span class={classes!("metric", tone)}>{ &proposal.status }</span>
+                                            <button
+                                                type="button"
+                                                class="secondary"
+                                                onclick={on_select}
+                                            >
+                                                { if is_selected {
+                                                    lang.text("Selected", "已选中")
+                                                } else {
+                                                    lang.text("Inspect", "查看详情")
+                                                } }
+                                            </button>
+                                        </div>
+                                    </article>
+                                }
+                            }) }
+                        </div>
+                    }
+                </div>
+
+                <div class="form-stack">
+                    if selected_id.is_empty() {
+                        <p class="empty">
+                            { lang.text(
+                                "Select a persisted AI FDE proposal on the left to inspect changes, impact targets, audit history, and four-eyes approval controls.",
+                                "在左侧选择一个持久化 AI FDE 提案以查看变更详情、影响目标、审计历史及四眼审批控制。",
+                            ) }
+                        </p>
+                    } else if *detail_loading && selected_detail.is_none() {
+                        <p role="status">
+                            { lang.text("Loading proposal details…", "正在加载提案详情…") }
+                        </p>
+                    } else if let Some(err) = detail_error.as_ref() {
+                        <p role="alert">{ err }</p>
+                    } else if let Some(detail) = selected_detail.as_ref() {
+                        { render_fde_proposal_detail(
+                            detail,
+                            lang,
+                            *action_busy,
+                            &approve_comment,
+                            &reject_reason,
+                            &continue_note,
+                            &cancel_reason,
+                            on_approve,
+                            on_reject,
+                            on_continue,
+                            on_cancel,
+                        ) }
+                    }
+                </div>
+            </div>
+        </Panel>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_fde_proposal_detail(
+    detail: &FdeChangeProposalReceiptInfo,
+    lang: UiLang,
+    busy: bool,
+    approve_comment: &UseStateHandle<String>,
+    reject_reason: &UseStateHandle<String>,
+    continue_note: &UseStateHandle<String>,
+    cancel_reason: &UseStateHandle<String>,
+    on_approve: Callback<MouseEvent>,
+    on_reject: Callback<MouseEvent>,
+    on_continue: Callback<MouseEvent>,
+    on_cancel: Callback<MouseEvent>,
+) -> Html {
+    let self_approval_blocked = detail.is_self_approval_blocked();
+    let can_review = detail.status == "awaiting_human_approval";
+    let can_continue = detail.status == "approved";
+    let can_cancel = matches!(
+        detail.status.as_str(),
+        "blocked_by_gate" | "awaiting_human_approval" | "approved"
+    );
+    let viewer_label = detail
+        .viewer_subject_id
+        .as_deref()
+        .unwrap_or("current principal");
+    let four_eyes_summary = if can_review {
+        if self_approval_blocked {
+            lang.text("Self-approval blocked (four-eyes)", "禁止自审（四眼原则）")
+                .to_string()
+        } else {
+            lang.text("Eligible independent approver", "独立审核人可审批")
+                .to_string()
+        }
+    } else if let Some(approver) = detail.approved_by.as_deref() {
+        format!("{} {approver}", lang.text("Approved by", "审批人："))
+    } else if let Some(rejector) = detail.rejected_by.as_deref() {
+        format!("{} {rejector}", lang.text("Rejected by", "驳回人："))
+    } else if let Some(canceller) = detail.cancelled_by.as_deref() {
+        format!("{} {canceller}", lang.text("Cancelled by", "取消人："))
+    } else {
+        detail.status.clone()
+    };
+
+    let ontology_label = format!(
+        "{} / {}",
+        detail.impact_plan.ontology.as_deref().unwrap_or("—"),
+        detail
+            .impact_plan
+            .ontology_release
+            .as_deref()
+            .unwrap_or("—"),
+    );
+
+    html! {
+        <div class="form-stack">
+            <div class="row-actions">
+                <StatusLogo status={detail.status.clone()} />
+                <strong>{ label_or(&detail.title, detail.effective_id()) }</strong>
+                <small>{ detail.effective_id() }</small>
+            </div>
+            <p class="row-action-note">{ &detail.goal }</p>
+
+            <KeyMetrics values={vec![
+                (lang.text("Status", "状态").to_string(), detail.status.clone()),
+                (lang.text("Created By", "创建人").to_string(), label_or(&detail.created_by, "—").to_string()),
+                (lang.text("Four-Eyes State", "四眼审批状态").to_string(), four_eyes_summary),
+                (lang.text("Ontology / Release", "本体 / 发布版本").to_string(), ontology_label),
+                (lang.text("Matched Targets", "命中目标数").to_string(), detail.impact_plan.matched_targets.len().to_string()),
+                (lang.text("Affected RIDs", "影响 RID 数").to_string(), detail.impact_plan.affected_rids.len().to_string()),
+            ]} />
+
+            if can_review && self_approval_blocked {
+                <p role="alert">
+                    { format!(
+                        "{} ({}) {}",
+                        lang.text(
+                            "Four-eyes approval guard: current principal",
+                            "四眼审批限制：当前身份",
+                        ),
+                        viewer_label,
+                        lang.text(
+                            "created this proposal and cannot self-approve it. Ask a second independent approver to approve (you may still reject or cancel).",
+                            "为本提案创建者，不能自行批准。请由另一名具备审批权限的审核人批准（您仍可执行驳回或取消）。",
+                        ),
+                    ) }
+                </p>
+            } else if can_review {
+                <p class="row-action-note">
+                    { format!(
+                        "{} {} → {} {}",
+                        lang.text("Four-eyes check passed: creator", "四眼校验通过：创建人"),
+                        label_or(&detail.created_by, "—"),
+                        lang.text("reviewer", "当前审核人"),
+                        viewer_label,
+                    ) }
+                </p>
+            }
+
+            if !detail.blocking_reasons.is_empty() {
+                <p role="alert">
+                    { format!(
+                        "{} {}",
+                        lang.text("Blocking reasons:", "阻塞原因："),
+                        detail.blocking_reasons.join(" · ")
+                    ) }
+                </p>
+            }
+
+            if let Some(approver) = detail.approved_by.as_deref() {
+                <p class="row-action-note">
+                    { format!(
+                        "{} {} ({}){}",
+                        lang.text("Approved by", "已由以下人员批准："),
+                        approver,
+                        detail.approved_at.as_deref().unwrap_or("—"),
+                        detail
+                            .approval_comment
+                            .as_deref()
+                            .map(|c| format!(" · {c}"))
+                            .unwrap_or_default(),
+                    ) }
+                </p>
+            }
+            if let Some(rejector) = detail.rejected_by.as_deref() {
+                <p role="alert">
+                    { format!(
+                        "{} {} ({}){}",
+                        lang.text("Rejected by", "已被以下人员驳回："),
+                        rejector,
+                        detail.rejected_at.as_deref().unwrap_or("—"),
+                        detail
+                            .rejection_reason
+                            .as_deref()
+                            .map(|r| format!(" · {r}"))
+                            .unwrap_or_default(),
+                    ) }
+                </p>
+            }
+            if let Some(canceller) = detail.cancelled_by.as_deref() {
+                <p class="row-action-note">
+                    { format!(
+                        "{} {} ({}){}",
+                        lang.text("Cancelled by", "已被以下人员取消："),
+                        canceller,
+                        detail.cancelled_at.as_deref().unwrap_or("—"),
+                        detail
+                            .cancel_reason
+                            .as_deref()
+                            .map(|r| format!(" · {r}"))
+                            .unwrap_or_default(),
+                    ) }
+                </p>
+            }
+
+            if can_review {
+                <div class="form-stack">
+                    <div class="row-actions">
+                        <input
+                            value={(**approve_comment).clone()}
+                            placeholder={lang.text("Approval rationale / comment (optional)", "审批说明 / 备注（可选）")}
+                            oninput={{
+                                let approve_comment = approve_comment.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        approve_comment.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={busy || self_approval_blocked}
+                        />
+                        <button
+                            type="button"
+                            onclick={on_approve}
+                            disabled={busy || self_approval_blocked}
+                            title={if self_approval_blocked {
+                                lang.text(
+                                    "Creator cannot self-approve under four-eyes policy",
+                                    "四眼原则禁止创建者自行审批",
+                                )
+                            } else {
+                                lang.text("Approve proposal", "批准提案")
+                            }}
+                        >
+                            { lang.text("Approve Proposal", "批准提案") }
+                        </button>
+                    </div>
+                    <div class="row-actions">
+                        <input
+                            value={(**reject_reason).clone()}
+                            placeholder={lang.text("Rejection reason (required to reject)", "驳回原因（驳回时必填）")}
+                            oninput={{
+                                let reject_reason = reject_reason.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                        reject_reason.set(el.value());
+                                    }
+                                })
+                            }}
+                            disabled={busy}
+                        />
+                        <button
+                            type="button"
+                            class="action-danger"
+                            onclick={on_reject}
+                            disabled={busy || reject_reason.trim().is_empty()}
+                        >
+                            { lang.text("Reject Proposal", "驳回提案") }
+                        </button>
+                    </div>
+                </div>
+            }
+
+            if can_continue {
+                <div class="row-actions">
+                    <input
+                        value={(**continue_note).clone()}
+                        placeholder={lang.text("Continuation delivery note (optional)", "继续交付备注（可选）")}
+                        oninput={{
+                            let continue_note = continue_note.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    continue_note.set(el.value());
+                                }
+                            })
+                        }}
+                        disabled={busy}
+                    />
+                    <button type="button" onclick={on_continue} disabled={busy}>
+                        { lang.text("Continue Approved Proposal", "继续执行已批提案") }
+                    </button>
+                </div>
+            }
+
+            if can_cancel {
+                <div class="row-actions">
+                    <input
+                        value={(**cancel_reason).clone()}
+                        placeholder={lang.text("Cancellation reason (optional)", "取消原因（可选）")}
+                        oninput={{
+                            let cancel_reason = cancel_reason.clone();
+                            Callback::from(move |e: InputEvent| {
+                                if let Some(el) = e.target_dyn_into::<HtmlInputElement>() {
+                                    cancel_reason.set(el.value());
+                                }
+                            })
+                        }}
+                        disabled={busy}
+                    />
+                    <button type="button" class="secondary" onclick={on_cancel} disabled={busy}>
+                        { lang.text("Cancel Proposal", "取消提案") }
+                    </button>
+                </div>
+            }
+
+            <h3>{ lang.text("Impact Targets", "影响目标") }</h3>
+            if detail.impact_plan.matched_targets.is_empty() {
+                <p class="empty">
+                    { lang.text(
+                        "No matched agent/dataset targets recorded for this proposal.",
+                        "本提案暂无命中的 Agent / 评测集目标。",
+                    ) }
+                </p>
+            } else {
+                <div class="rows">
+                    { for detail.impact_plan.matched_targets.iter().map(|target| {
+                        let sources = if target.match_sources.is_empty() {
+                            "—".to_string()
+                        } else {
+                            target.match_sources.join(", ")
+                        };
+                        let reasons = if target.matched_reasons.is_empty() {
+                            "—".to_string()
+                        } else {
+                            target.matched_reasons.join(" · ")
+                        };
+                        html! {
+                            <article class="row" key={format!("{}-{}", target.agent_id, target.dataset_id)}>
+                                <div>
+                                    <strong>{ format!("{} → {}", label_or(&target.agent_name, &target.agent_id), label_or(&target.dataset_name, &target.dataset_id)) }</strong>
+                                    <span>{ format!("source=[{sources}] · reasons: {reasons}") }</span>
+                                </div>
+                                <small>{ format!("{} RIDs", target.matched_rids.len()) }</small>
+                            </article>
+                        }
+                    }) }
+                </div>
+            }
+
+            if !detail.generated_changes.is_null() {
+                <h3>{ lang.text("Proposed Changes", "拟议变更内容") }</h3>
+                <JsonPreview value={detail.generated_changes.clone()} />
+            }
+
+            if let Some(readback) = detail.delivery_readback.as_ref() {
+                <h3>{ lang.text("Delivery Readback", "交付回读结果") }</h3>
+                <JsonPreview value={readback.clone()} />
+            }
+
+            <h3>{ lang.text("Audit History", "审计历史") }</h3>
+            if detail.audit_history.is_empty() {
+                <p class="empty">
+                    { format!(
+                        "{} {} ({})",
+                        lang.text("Created by", "创建人："),
+                        label_or(&detail.created_by, "—"),
+                        label_or(&detail.created_at, "—"),
+                    ) }
+                </p>
+            } else {
+                <div class="rows">
+                    { for detail.audit_history.iter().map(|entry| {
+                        html! {
+                            <article class="row" key={entry.id.clone()}>
+                                <div>
+                                    <strong>{ &entry.action }</strong>
+                                    <span>{ format!("{} · {}", entry.actor_type, entry.created_at) }</span>
+                                </div>
+                                <small>{ entry.details.to_string() }</small>
+                            </article>
+                        }
+                    }) }
+                </div>
+            }
         </div>
     }
 }
