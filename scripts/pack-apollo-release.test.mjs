@@ -103,7 +103,7 @@ test("each Hub channel is bound to the signed Agents and Pack archives", async (
       for (const [i, release] of catalog.releases.entries()) {
         const { hubRegistration: record, signatureEnvelope } = release;
         const expected = i === 0
-          ? { solution: "mdn-agents", kind: "agent", dependencies: {}, compatibility: { foundry: ">=0.1.0" } }
+          ? { solution: "mdn-agents", kind: "agent", dependencies: {}, compatibility: null }
           : { solution: "mdn-agents-packs", kind: "agent-pack", dependencies: { "mdn-agents": `^${version}` }, compatibility: { agents: ">=1.2.0" } };
         for (const [field, value] of Object.entries({ ...expected, channel, solutionVersion: version, migration: { mode: "online" } })) {
           assert.deepEqual(record[field], value);
@@ -125,4 +125,21 @@ test("each Hub channel is bound to the signed Agents and Pack archives", async (
       });
     });
   }
+});
+
+test("explicit foundryCompat binds compatibility.foundry on the agent artifact", async (t) => {
+  const root = fixture(t);
+  const outDir = join(root, "colocated");
+  await packApolloRelease({
+    repoRoot: root,
+    outDir,
+    version: "0.2.1",
+    channel: "release",
+    foundryCompat: ">=0.17.1",
+  });
+  const catalog = JSON.parse(readFileSync(join(outDir, "release-catalog.json"), "utf8"));
+  const agent = catalog.releases.find((r) => r.solution === "mdn-agents");
+  assert.deepEqual(agent.compatibility, { foundry: ">=0.17.1" });
+  assert.deepEqual(agent.hubRegistration.compatibility, { foundry: ">=0.17.1" });
+  assert.deepEqual(agent.signatureEnvelope.compatibility, { foundry: ">=0.17.1" });
 });

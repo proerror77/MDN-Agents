@@ -10,9 +10,7 @@
       "channel": "${CHANNEL}",
       "foundryVersion": null,
       "dependencies": {},
-      "compatibility": {
-        "foundry": ">=0.1.0"
-      },
+      "compatibility": null,
       "migration": {
         "mode": "online"
       },
@@ -26,9 +24,7 @@
         "channel": "${CHANNEL}",
         "foundryVersion": null,
         "dependencies": {},
-        "compatibility": {
-          "foundry": ">=0.1.0"
-        },
+        "compatibility": null,
         "migration": {
           "mode": "online"
         },

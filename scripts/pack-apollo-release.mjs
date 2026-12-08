@@ -281,7 +281,7 @@ function parseArgs(argv) {
     signingKeyPem: process.env.APOLLO_PUBLISHER_PRIVATE_KEY_PEM || null,
     verifyPublicKeyFile: null,
     keyId: process.env.APOLLO_PUBLISHER_KEY_ID || "publisher-default",
-    foundryCompat: process.env.APOLLO_FOUNDRY_COMPAT || ">=0.1.0",
+    foundryCompat: process.env.APOLLO_FOUNDRY_COMPAT || null,
     agentsCompat: process.env.APOLLO_AGENTS_COMPAT || null,
     signedAt: process.env.APOLLO_SIGNED_AT || new Date().toISOString(),
   };
@@ -321,7 +321,11 @@ export async function packApolloRelease(rawOptions = {}) {
     rawOptions.version ||
     readCargoPackageVersion(join(repoRoot, "crates/mdn-agents-api/Cargo.toml"));
   const channel = releaseChannel(rawOptions.channel);
-  const foundryCompat = rawOptions.foundryCompat || ">=0.1.0";
+  const foundryCompat =
+    typeof rawOptions.foundryCompat === "string" && rawOptions.foundryCompat.trim()
+      ? rawOptions.foundryCompat.trim()
+      : null;
+  const agentCompatibility = foundryCompat ? { foundry: foundryCompat } : null;
   const agentsCompat = rawOptions.agentsCompat || `>=${majorMinorFloor(version)}`;
   const ociImage = normalizeOciImage(rawOptions.ociImage);
   const signedAt = rawOptions.signedAt || new Date().toISOString();
@@ -365,7 +369,7 @@ export async function packApolloRelease(rawOptions = {}) {
         kind: "agent",
         gitRevision,
         ociImage,
-        compatibility: { foundry: foundryCompat },
+        compatibility: agentCompatibility,
         migration: { mode: "online" },
         rolloutDescriptor: "deploy/apollo/rollout-descriptor.yaml",
       },
@@ -423,7 +427,7 @@ export async function packApolloRelease(rawOptions = {}) {
     channel,
     foundryVersion: null,
     dependencies: {},
-    compatibility: { foundry: foundryCompat },
+    compatibility: agentCompatibility,
     migration: { mode: "online" },
     ...(ociImage ? { ociImage } : {}),
     signedAt,
