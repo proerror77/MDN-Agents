@@ -12,7 +12,8 @@
       "dependencies": {},
       "compatibility": null,
       "migration": {
-        "mode": "online"
+        "mode": "online",
+        "reversible": true
       },
       "ociImage": "${OCI_IMAGE_DIGEST}",
       "signatureEnvelope": {
@@ -26,7 +27,8 @@
         "dependencies": {},
         "compatibility": null,
         "migration": {
-          "mode": "online"
+          "mode": "online",
+          "reversible": true
         },
         "ociImage": "${OCI_IMAGE_DIGEST}",
         "signedAt": "${SIGNED_AT}",
@@ -47,7 +49,8 @@
         "agents": ">=${AGENTS_COMPAT_FLOOR}"
       },
       "migration": {
-        "mode": "online"
+        "mode": "online",
+        "reversible": true
       },
       "signatureEnvelope": {
         "format": "mdn-apollo-release-signature-v1",
@@ -64,7 +67,8 @@
           "agents": ">=${AGENTS_COMPAT_FLOOR}"
         },
         "migration": {
-          "mode": "online"
+          "mode": "online",
+          "reversible": true
         },
         "signedAt": "${SIGNED_AT}",
         "signature": null

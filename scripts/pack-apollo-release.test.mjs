@@ -105,7 +105,7 @@ test("each Hub channel is bound to the signed Agents and Pack archives", async (
         const expected = i === 0
           ? { solution: "mdn-agents", kind: "agent", dependencies: {}, compatibility: null }
           : { solution: "mdn-agents-packs", kind: "agent-pack", dependencies: { "mdn-agents": `^${version}` }, compatibility: { agents: ">=1.2.0" } };
-        for (const [field, value] of Object.entries({ ...expected, channel, solutionVersion: version, migration: { mode: "online" } })) {
+        for (const [field, value] of Object.entries({ ...expected, channel, solutionVersion: version, migration: { mode: "online", reversible: true } })) {
           assert.deepEqual(record[field], value);
           assert.deepEqual(signatureEnvelope[field], value);
         }

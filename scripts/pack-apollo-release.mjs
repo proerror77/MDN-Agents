@@ -370,7 +370,7 @@ export async function packApolloRelease(rawOptions = {}) {
         gitRevision,
         ociImage,
         compatibility: agentCompatibility,
-        migration: { mode: "online" },
+        migration: { mode: "online", reversible: true },
         rolloutDescriptor: "deploy/apollo/rollout-descriptor.yaml",
       },
       null,
@@ -428,7 +428,7 @@ export async function packApolloRelease(rawOptions = {}) {
     foundryVersion: null,
     dependencies: {},
     compatibility: agentCompatibility,
-    migration: { mode: "online" },
+    migration: { mode: "online", reversible: true },
     ...(ociImage ? { ociImage } : {}),
     signedAt,
   };
@@ -443,7 +443,7 @@ export async function packApolloRelease(rawOptions = {}) {
     foundryVersion: null,
     dependencies: { "mdn-agents": `^${version}` },
     compatibility: { agents: agentsCompat },
-    migration: { mode: "online" },
+    migration: { mode: "online", reversible: true },
     signedAt,
   };
   const packsEnvelope = buildReleaseEnvelope(packsMetadata, { privateKeyPem, keyId });
