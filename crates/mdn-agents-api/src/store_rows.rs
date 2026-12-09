@@ -338,6 +338,13 @@ pub(crate) fn agent_release_from_row(row: PgRow) -> Result<AgentRelease, AppErro
         automation_policy: row
             .try_get("automation_policy")
             .unwrap_or_else(|_| json!({})),
+        delivery_mode: row
+            .try_get("delivery_mode")
+            .unwrap_or_else(|_| crate::default_evolve_delivery_mode_string()),
+        candidate_digest: row.try_get("candidate_digest").ok().flatten(),
+        apollo_archive_digest: row.try_get("apollo_archive_digest").ok().flatten(),
+        evolve_provenance_json: row.try_get("evolve_provenance_json").ok().flatten(),
+        promotion_readback_json: row.try_get("promotion_readback_json").ok().flatten(),
         created_at: row.try_get("created_at")?,
     })
 }

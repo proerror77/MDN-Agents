@@ -215,7 +215,148 @@ pub(crate) struct EvalEvolvePolicyRevisionDraft {
     pub(crate) applied_blocked_tools: Vec<String>,
 }
 
+pub(crate) fn default_evolve_delivery_mode_string() -> String {
+    EvolveDeliveryMode::BehaviorConfigOnly.as_str().to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EvolveDeliveryMode {
+    #[default]
+    BehaviorConfigOnly,
+    ArtifactBacked,
+}
+
+impl EvolveDeliveryMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::BehaviorConfigOnly => "behavior_config_only",
+            Self::ArtifactBacked => "artifact_backed",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self, crate::AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "behavior_config_only" => Ok(Self::BehaviorConfigOnly),
+            "artifact_backed" => Ok(Self::ArtifactBacked),
+            other => Err(crate::AppError::bad_request(format!(
+                "unsupported delivery_mode '{other}': expected behavior_config_only or artifact_backed"
+            ))),
+        }
+    }
+}
+
+/// Strict 6-key canonical `snake_case` Evolve provenance wire contract aligned 100% with
+/// `MDN-Apollo` PR #14 (`evolve-provenance.mjs` / `signing.mjs` / `spoke-rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApolloEvolveProvenance {
+    pub(crate) candidate_digest: String,
+    pub(crate) proposal_id: String,
+    pub(crate) eval_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) holdout_eval_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_version_id: Option<String>,
+    pub(crate) delivery_mode: String,
+}
+
+impl ApolloEvolveProvenance {
+    pub(crate) fn validate_and_normalize(self) -> Result<Self, crate::AppError> {
+        let candidate_digest = self.candidate_digest.trim().to_string();
+        if candidate_digest.len() != 64
+            || !candidate_digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(crate::AppError::bad_request(
+                "invalid_evolve_provenance: candidate_digest must be a 64-character lowercase hex SHA-256 digest without sha256: prefix",
+            ));
+        }
+        let validate_safe_id = |raw: &str, field: &str| -> Result<String, crate::AppError> {
+            let trimmed = raw.trim();
+            let valid = !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && trimmed
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+            if !valid {
+                return Err(crate::AppError::bad_request(format!(
+                    "invalid_evolve_provenance: {field} must be a safe identifier (1-128 chars matching [a-zA-Z0-9_.:-])"
+                )));
+            }
+            Ok(trimmed.to_string())
+        };
+        let proposal_id = validate_safe_id(&self.proposal_id, "proposal_id")?;
+        let eval_run_id = validate_safe_id(&self.eval_run_id, "eval_run_id")?;
+        let holdout_eval_run_id = match self.holdout_eval_run_id {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                Some(validate_safe_id(raw, "holdout_eval_run_id")?)
+            }
+            _ => None,
+        };
+        let agent_version_id = match self.agent_version_id {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                Some(validate_safe_id(raw, "agent_version_id")?)
+            }
+            _ => None,
+        };
+        let delivery_mode = EvolveDeliveryMode::parse(&self.delivery_mode)?
+            .as_str()
+            .to_string();
+        Ok(Self {
+            candidate_digest,
+            proposal_id,
+            eval_run_id,
+            holdout_eval_run_id,
+            agent_version_id,
+            delivery_mode,
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifyAgentReleaseReadbackRequest {
+    #[serde(default)]
+    pub(crate) session_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) verify_apollo_live: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReleaseIdentityStageCheck {
+    pub(crate) verified: bool,
+    pub(crate) status: String,
+    pub(crate) reasons: Vec<String>,
+    pub(crate) evidence: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReleaseIdentityReadbackReport {
+    pub(crate) release_id: Uuid,
+    pub(crate) agent_id: Uuid,
+    pub(crate) agent_version_id: Uuid,
+    pub(crate) environment: String,
+    pub(crate) delivery_mode: String,
+    pub(crate) candidate_digest: Option<String>,
+    pub(crate) candidate_digest_hex: Option<String>,
+    pub(crate) apollo_archive_digest: Option<String>,
+    pub(crate) identity_verified: bool,
+    pub(crate) blocking_reasons: Vec<String>,
+    pub(crate) evaluation: ReleaseIdentityStageCheck,
+    pub(crate) approval: ReleaseIdentityStageCheck,
+    pub(crate) deployment: ReleaseIdentityStageCheck,
+    pub(crate) live_runtime: ReleaseIdentityStageCheck,
+    pub(crate) verified_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RequestReleaseFromEvolveProposal {
     #[serde(default = "crate::default_release_environment")]
     pub(crate) environment: String,
@@ -225,6 +366,19 @@ pub(crate) struct RequestReleaseFromEvolveProposal {
     pub(crate) approver_subject: Option<String>,
     #[serde(default)]
     pub(crate) reason: Option<String>,
+    #[serde(default)]
+    pub(crate) delivery_mode: Option<EvolveDeliveryMode>,
+    #[serde(default)]
+    pub(crate) apollo: Option<crate::ApolloReleasePolicyInput>,
+    #[serde(
+        default,
+        alias = "archive_digest",
+        alias = "archiveDigest",
+        alias = "artifactDigest"
+    )]
+    pub(crate) artifact_digest: Option<String>,
+    #[serde(default, alias = "expectedCandidateDigest")]
+    pub(crate) expected_candidate_digest: Option<String>,
 }
 
 impl Default for RequestReleaseFromEvolveProposal {
@@ -234,6 +388,10 @@ impl Default for RequestReleaseFromEvolveProposal {
             min_score: None,
             approver_subject: None,
             reason: None,
+            delivery_mode: None,
+            apollo: None,
+            artifact_digest: None,
+            expected_candidate_digest: None,
         }
     }
 }
@@ -447,6 +605,8 @@ pub(crate) struct EvolveJob {
     pub(crate) eval_suite_id: Uuid,
     pub(crate) holdout_eval_suite_id: Option<Uuid>,
     pub(crate) objective: String,
+    #[serde(default = "default_evolve_delivery_mode_string")]
+    pub(crate) delivery_mode: String,
     pub(crate) constraints_json: Value,
     pub(crate) execution_config_json: Value,
     pub(crate) allowed_mutation_fields: Vec<String>,
@@ -515,6 +675,8 @@ pub(crate) struct CreateEvolveJob {
     #[serde(default)]
     pub(crate) holdout_eval_suite_id: Option<Uuid>,
     pub(crate) objective: String,
+    #[serde(default)]
+    pub(crate) delivery_mode: Option<EvolveDeliveryMode>,
     #[serde(default, alias = "constraints_json")]
     pub(crate) constraints: EvolveConstraints,
     #[serde(default)]
@@ -567,6 +729,10 @@ pub(crate) struct ObserveEvolveJobLiveRequest {
     pub(crate) environment: Option<String>,
     #[serde(default)]
     pub(crate) release_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) session_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) verify_apollo_readback: Option<bool>,
     pub(crate) sample_count: i64,
     pub(crate) observed_quality_score: f64,
     pub(crate) observed_safety_compliance_rate: f64,

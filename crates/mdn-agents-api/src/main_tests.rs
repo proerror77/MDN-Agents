@@ -3844,6 +3844,11 @@ async fn seed_promoted_agent_for_test(
         promoted_by: Some("test".to_string()),
         promoted_at: Some(now),
         automation_policy: json!({}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now,
     };
     let StoreBackend::Memory(inner) = &state.store else {
@@ -3882,6 +3887,11 @@ async fn insert_promoted_agent_version_for_test(
         promoted_by: Some("test".to_string()),
         promoted_at: Some(now),
         automation_policy: json!({}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now,
     };
     let StoreBackend::Memory(inner) = &state.store else {
@@ -3935,6 +3945,11 @@ async fn promote_replacement_agent_version_for_test(
         promoted_by: Some("test".to_string()),
         promoted_at: Some(now),
         automation_policy: json!({}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now,
     };
     let StoreBackend::Memory(inner) = &state.store else {
@@ -4281,6 +4296,11 @@ async fn completing_same_target_agent_release_supersedes_previous_promotion() {
         promoted_by: Some("previous-approver".to_string()),
         promoted_at: Some(now),
         automation_policy: json!({}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now,
     };
     let replacement = AgentRelease {
@@ -4312,6 +4332,7 @@ async fn completing_same_target_agent_release_supersedes_previous_promotion() {
             agent.id,
             replacement.id,
             "replacement-approver".to_string(),
+            None,
         )
         .await
         .expect("complete replacement promotion");
@@ -4604,6 +4625,11 @@ async fn production_release_approval_requires_configured_controller() {
         promoted_by: None,
         promoted_at: None,
         automation_policy: json!({}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now,
     };
     let StoreBackend::Memory(inner) = &state.store else {
@@ -21892,6 +21918,11 @@ async fn agent_release_controller_executes_external_rollout_boundary() {
         promoted_by: None,
         promoted_at: None,
         automation_policy: json!({"auto_approve": true}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: Utc::now(),
     };
     let lookup = |key: &str| match key {
@@ -22078,6 +22109,11 @@ async fn agent_release_controller_observes_durable_promotion_state_and_failure_i
             promoted_by: None,
             promoted_at: None,
             automation_policy: json!({}),
+            delivery_mode: crate::default_evolve_delivery_mode_string(),
+            candidate_digest: None,
+            apollo_archive_digest: None,
+            evolve_provenance_json: None,
+            promotion_readback_json: None,
             created_at: now,
         }
     };
@@ -22209,7 +22245,7 @@ async fn agent_release_controller_observes_durable_promotion_state_and_failure_i
         .expect("resume promotion");
     assert_eq!(idempotent_retry.id, retry.id);
     let recovered = state
-        .complete_agent_release_promotion(agent.id, failed.id, "release-approver".to_string())
+        .complete_agent_release_promotion(agent.id, failed.id, "release-approver".to_string(), None)
         .await
         .expect("complete recovered promotion");
     assert_eq!(recovered.status, "promoted");
@@ -22259,6 +22295,11 @@ async fn agent_release_deployment_controller_executes_external_boundary() {
         promoted_by: Some("system".to_string()),
         promoted_at: Some(now - chrono::Duration::minutes(5)),
         automation_policy: json!({"auto_approve": true}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now - chrono::Duration::minutes(10),
     };
     let rollout_summary = build_agent_release_rollout_summary(vec![release.clone()], now);
@@ -22500,6 +22541,11 @@ async fn agent_release_orchestration_controller_executes_external_boundary() {
         promoted_by: Some("system".to_string()),
         promoted_at: Some(now - chrono::Duration::minutes(5)),
         automation_policy: json!({"auto_approve": true}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now - chrono::Duration::minutes(10),
     };
     let rollout_summary = build_agent_release_rollout_summary(vec![release.clone()], now);
@@ -22737,6 +22783,11 @@ async fn agent_release_rollback_controller_executes_external_boundary() {
         promoted_by: Some("system".to_string()),
         promoted_at: Some(now - chrono::Duration::minutes(5)),
         automation_policy: json!({"auto_approve": true}),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: now - chrono::Duration::minutes(10),
     };
     let lookup = |key: &str| match key {

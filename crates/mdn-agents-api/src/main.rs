@@ -398,15 +398,17 @@ pub(crate) use types::deployment::{
     ProductionDeploymentVerifyRequest, Stage2CompletionReadiness, Stage2EvidenceRequirement,
 };
 pub(crate) use types::eval::{
-    BootstrapEvalSuite, CancelEvolveJob, CaptureWorkflowRunEvalCase, CompareEvalCandidates,
-    CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal, CreateEvalJudgeProfile,
-    CreateEvalRun, CreateEvolveJob, DraftPolicyRevisionFromEvolveProposal, EvalCase,
-    EvalComparisonEntry, EvalComparisonMatrix, EvalDataset, EvalDriftDecision,
+    ApolloEvolveProvenance, BootstrapEvalSuite, CancelEvolveJob, CaptureWorkflowRunEvalCase,
+    CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
+    CreateEvalJudgeProfile, CreateEvalRun, CreateEvolveJob, DraftPolicyRevisionFromEvolveProposal,
+    EvalCase, EvalComparisonEntry, EvalComparisonMatrix, EvalDataset, EvalDriftDecision,
     EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest, EvalGateDecision,
     EvalGateRequest, EvalRun, EvalSuiteBootstrap, EvolveAggregateMetrics, EvolveCaseDiagnostic,
-    EvolveConstraints, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveJobRound,
-    EvolveObjective, ObserveEvolveJobLiveRequest, RejectEvalEvolveProposal,
-    RequestReleaseFromEvolveProposal, RunEvolveJobRequest, VerifyEvalEvolveProposal,
+    EvolveConstraints, EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail,
+    EvolveJobRound, EvolveObjective, ObserveEvolveJobLiveRequest, RejectEvalEvolveProposal,
+    ReleaseIdentityReadbackReport, ReleaseIdentityStageCheck, RequestReleaseFromEvolveProposal,
+    RunEvolveJobRequest, VerifyAgentReleaseReadbackRequest, VerifyEvalEvolveProposal,
+    default_evolve_delivery_mode_string,
 };
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{

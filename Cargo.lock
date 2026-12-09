@@ -2846,6 +2846,7 @@ dependencies = [
  "calamine",
  "chrono",
  "csv",
+ "flate2",
  "futures-core",
  "futures-util",
  "hex",
