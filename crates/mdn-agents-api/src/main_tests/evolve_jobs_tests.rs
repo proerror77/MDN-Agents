@@ -1735,9 +1735,11 @@ async fn postgres_evolve_jobs_persist_crash_recovery_and_enforce_tenant_rls() {
     .await;
     assert!(tenant_b_jobs.is_empty());
 
-    // Direct duplicate round insertion must fail with 409 Conflict via UNIQUE(job_id, round_number).
+    // Direct duplicate round insertion (distinct PK id, same (job_id, round_number)) must fail with 409 Conflict via UNIQUE(job_id, round_number).
+    let mut dup_round = step2.rounds[0].clone();
+    dup_round.id = Uuid::new_v4();
     let dup_err = scope_request_tenant_id(tenant_a, async {
-        state.insert_evolve_job_round(step2.rounds[0].clone()).await
+        state.insert_evolve_job_round(dup_round).await
     })
     .await
     .expect_err("duplicate round_number must fail closed");

@@ -464,7 +464,7 @@ impl AppState {
                 let mut tx = pool.begin().await?;
                 sqlx::query(
                     "UPDATE evolve_job_rounds
-                     SET selected_as_best = (id = $3)
+                     SET selected_as_best = COALESCE(id = $3, FALSE)
                      WHERE tenant_id = $1 AND job_id = $2",
                 )
                 .bind(tenant_id)
