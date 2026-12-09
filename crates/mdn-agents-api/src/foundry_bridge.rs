@@ -26,6 +26,7 @@ use crate::{
     store_semantic_kernel::{
         FoundrySyncObjectUpsert, FoundrySyncPersistenceInput, normalize_semantic_object_type,
     },
+    validate_eval_run_release_gate,
 };
 
 pub(crate) const FOUNDRY_TOOL_RECORD_TRACE_CORRELATION: &str = "ontology_record_trace_correlation";
@@ -582,8 +583,8 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         .and_then(Value::as_i64)
         .unwrap_or(0);
 
-    let candidate_completed = candidate.status == "completed";
-    let threshold_passed = gate.failure_reasons.is_empty() && candidate_completed;
+    let release_gate = validate_eval_run_release_gate(&candidate, min_score);
+    let threshold_passed = gate.failure_reasons.is_empty() && release_gate.is_ok();
     let drift_passed = drift.status != "regressed";
     let safety_passed = candidate_safety + 1e-9 >= baseline_safety;
     let coverage_passed = candidate_case_count >= baseline_case_count;
@@ -675,12 +676,13 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
             detail: Some(truncate_clean_text(
                 &if threshold_passed {
                     format!(
-                        "candidate status=completed score={:.4} met min_score {:.4}",
+                        "candidate status={} score={:.4} met min_score {:.4}",
+                        candidate.status,
                         candidate.score.unwrap_or(0.0),
                         min_score
                     )
-                } else if !candidate_completed {
-                    format!("candidate eval run status is '{}'", candidate.status)
+                } else if let Err(reason) = &release_gate {
+                    format!("eval gate failed: {reason}")
                 } else {
                     gate.failure_reasons.join("; ")
                 },
@@ -3984,8 +3986,8 @@ async fn execute_foundry_impact_evolve_with_plan(
 
         let gate = build_eval_threshold_gate_decision(&candidate, min_score);
         let drift = build_eval_drift_decision(&candidate, baseline.as_ref());
-        let candidate_completed = candidate.status == "completed";
-        let threshold_passed = gate.failure_reasons.is_empty() && candidate_completed;
+        let release_gate = validate_eval_run_release_gate(&candidate, min_score);
+        let threshold_passed = gate.failure_reasons.is_empty() && release_gate.is_ok();
         let drift_passed = drift.status != "regressed";
         let candidate_case_count = eval_run_detail_i64(&candidate, "case_count");
         let baseline_case_count = baseline
@@ -4010,14 +4012,15 @@ async fn execute_foundry_impact_evolve_with_plan(
                 detail: Some(truncate_clean_text(
                     &if threshold_passed {
                         format!(
-                            "agent={} dataset={} status=completed score={:.4} >= {:.4}",
+                            "agent={} dataset={} status={} score={:.4} >= {:.4}",
                             target.agent_name,
                             target.dataset_name,
+                            candidate.status,
                             candidate.score.unwrap_or(0.0),
                             min_score
                         )
-                    } else if !candidate_completed {
-                        format!("candidate eval status is '{}'", candidate.status)
+                    } else if let Err(reason) = &release_gate {
+                        format!("eval gate failed: {reason}")
                     } else {
                         gate.failure_reasons.join("; ")
                     },

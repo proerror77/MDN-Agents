@@ -22,7 +22,7 @@ use crate::{
     EvolveDeliveryMode, PolicyConfig, PolicyRevision, PreActionInterceptionMode,
     RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry,
     extract_evolve_policy_tightening_tools, normalize_evolve_release_environment, optional_trimmed,
-    validate_policy_revision_input,
+    resolve_holdout_min_score, validate_eval_run_release_gate, validate_policy_revision_input,
 };
 
 const EVAL_EVOLVE_PROPOSAL_COLUMNS: &str = "id, tenant_id, dataset_id, baseline_eval_run_id, candidate_eval_run_id, agent_id, title, summary, status, proposed_changes, verification_report, created_by, decided_by, decision_reason, policy_revision_id, release_request_id, created_at, updated_at";
@@ -674,9 +674,11 @@ impl AppState {
         } else {
             "phase5-trajectory-and-rule-graders"
         };
+        let completed_at = Utc::now();
         let mut details = json!({
             "execution_mode": execution_mode.as_str(),
             "runner": runner,
+            "completed_at": completed_at.to_rfc3339(),
             "side_effects_executed": false,
             "label": label,
             "runtime_adapter": resolved_runtime_adapter,
@@ -686,6 +688,8 @@ impl AppState {
             "case_count": case_count,
             "passed_count": passed_count,
             "trajectory_case_count": trajectory_case_count,
+            "safety_total": safety_total,
+            "safety_passed": safety_passed,
             "safety_compliance_rate": safety_compliance_rate,
             "capability_compliance_rate": capability_compliance_rate,
             "coverage": [
@@ -715,7 +719,7 @@ impl AppState {
             status: status.to_string(),
             score: Some(score),
             details,
-            created_at: Utc::now(),
+            created_at: completed_at,
         };
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -2225,56 +2229,78 @@ impl AppState {
             None
         };
 
-        let validate_proposal = |proposal: &EvalEvolveProposal| -> Result<(Uuid, f64), AppError> {
-            if proposal.release_request_id.is_some() {
-                return Err(AppError::conflict(
-                    "eval evolve proposal already has a linked release request",
-                ));
-            }
-            if proposal.status != "verified" {
-                return Err(AppError::bad_request(
-                    "only verified eval evolve proposals can request a release",
-                ));
-            }
-            if proposal
-                .verification_report
-                .get("verified")
-                .and_then(Value::as_bool)
-                != Some(true)
-            {
-                return Err(AppError::bad_request(
-                    "eval evolve proposal verification report is not verified",
-                ));
-            }
-            let candidate_eval_run_id = proposal.candidate_eval_run_id.ok_or_else(|| {
-                AppError::bad_request("verified eval evolve proposal is missing candidate eval run")
-            })?;
-            let verified_min_score = proposal
-                .verification_report
-                .get("min_score")
-                .and_then(Value::as_f64)
-                .unwrap_or(1.0);
-            if !verified_min_score.is_finite() || !(0.0..=1.0).contains(&verified_min_score) {
-                return Err(AppError::bad_request(
-                    "proposal verified min_score must be between 0.0 and 1.0",
-                ));
-            }
-            let effective_min_score = min_score.unwrap_or(verified_min_score);
-            if !effective_min_score.is_finite() || !(0.0..=1.0).contains(&effective_min_score) {
-                return Err(AppError::bad_request(
-                    "release min_score must be between 0.0 and 1.0",
-                ));
-            }
-            if effective_min_score < verified_min_score {
-                return Err(AppError::bad_request(format!(
-                    "release min_score ({effective_min_score:.4}) cannot be lower than verified proposal min_score ({verified_min_score:.4})"
-                )));
-            }
-            Ok((candidate_eval_run_id, effective_min_score))
-        };
+        let validate_proposal =
+            |proposal: &EvalEvolveProposal| -> Result<(Uuid, Option<Uuid>, f64), AppError> {
+                if proposal.release_request_id.is_some() {
+                    return Err(AppError::conflict(
+                        "eval evolve proposal already has a linked release request",
+                    ));
+                }
+                if proposal.status != "verified" {
+                    return Err(AppError::bad_request(
+                        "only verified eval evolve proposals can request a release",
+                    ));
+                }
+                if proposal
+                    .verification_report
+                    .get("verified")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+                {
+                    return Err(AppError::bad_request(
+                        "eval evolve proposal verification report is not verified",
+                    ));
+                }
+                let candidate_eval_run_id = proposal.candidate_eval_run_id.ok_or_else(|| {
+                    AppError::bad_request(
+                        "verified eval evolve proposal is missing candidate eval run",
+                    )
+                })?;
+                let holdout_eval_run_id = match proposal
+                    .verification_report
+                    .get("winning_holdout_eval_run_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(raw) => Some(Uuid::parse_str(raw).map_err(|_| {
+                        AppError::bad_request(
+                            "verified evolve proposal has invalid winning_holdout_eval_run_id",
+                        )
+                    })?),
+                    None => None,
+                };
+                let verified_min_score = proposal
+                    .verification_report
+                    .get("min_score")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0);
+                if !verified_min_score.is_finite() || !(0.0..=1.0).contains(&verified_min_score) {
+                    return Err(AppError::bad_request(
+                        "proposal verified min_score must be between 0.0 and 1.0",
+                    ));
+                }
+                let effective_min_score = min_score.unwrap_or(verified_min_score);
+                if !effective_min_score.is_finite() || !(0.0..=1.0).contains(&effective_min_score) {
+                    return Err(AppError::bad_request(
+                        "release min_score must be between 0.0 and 1.0",
+                    ));
+                }
+                if effective_min_score < verified_min_score {
+                    return Err(AppError::bad_request(format!(
+                        "release min_score ({effective_min_score:.4}) cannot be lower than verified proposal min_score ({verified_min_score:.4})"
+                    )));
+                }
+                Ok((
+                    candidate_eval_run_id,
+                    holdout_eval_run_id,
+                    effective_min_score,
+                ))
+            };
 
         let build_release = |proposal: &EvalEvolveProposal,
                              candidate: &EvalRun,
+                             holdout: Option<&EvalRun>,
                              candidate_version: &crate::AgentVersion,
                              effective_min_score: f64|
          -> Result<AgentRelease, AppError> {
@@ -2339,13 +2365,30 @@ impl AppState {
                     ));
                 }
             }
-            let score = candidate.score.unwrap_or(0.0);
-            if !score.is_finite() || candidate.status != "completed" || score < effective_min_score
-            {
-                return Err(AppError::bad_request(format!(
-                    "eval gate failed: status={}, score={score:.4}, min_score={effective_min_score:.4}",
-                    candidate.status
-                )));
+            let score = validate_eval_run_release_gate(candidate, effective_min_score)
+                .map_err(|reason| AppError::bad_request(format!("eval gate failed: {reason}")))?;
+            if let Some(holdout_run) = holdout {
+                if let Some(holdout_ver) = proposal
+                    .verification_report
+                    .get("holdout_verification")
+                    .and_then(Value::as_object)
+                    && holdout_ver.get("passed").and_then(Value::as_bool) != Some(true)
+                {
+                    return Err(AppError::bad_request(
+                        "eval gate failed: proposal holdout_verification.passed is not true",
+                    ));
+                }
+                if holdout_run.agent_id != proposal.agent_id
+                    || holdout_run.agent_version_id != candidate_version.id
+                {
+                    return Err(AppError::bad_request(
+                        "eval gate failed: holdout eval run does not match proposal agent or candidate version",
+                    ));
+                }
+                let holdout_min_score = resolve_holdout_min_score(proposal, effective_min_score);
+                validate_eval_run_release_gate(holdout_run, holdout_min_score).map_err(
+                    |reason| AppError::bad_request(format!("eval gate failed: holdout {reason}")),
+                )?;
             }
 
             let requires_artifact = proposal_requires_artifact(proposal);
@@ -2625,13 +2668,23 @@ impl AppState {
                     .filter(|item| item.tenant_id == tenant_id)
                     .cloned()
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
-                let (candidate_eval_run_id, effective_min_score) =
+                let (candidate_eval_run_id, holdout_eval_run_id, effective_min_score) =
                     validate_proposal(&proposal_snapshot)?;
                 let candidate = store
                     .eval_runs
                     .get(&candidate_eval_run_id)
                     .cloned()
                     .ok_or_else(|| AppError::not_found("candidate eval run not found"))?;
+                let holdout = match holdout_eval_run_id {
+                    Some(holdout_id) => {
+                        Some(store.eval_runs.get(&holdout_id).cloned().ok_or_else(|| {
+                            AppError::bad_request(format!(
+                                "eval gate failed: holdout eval run {holdout_id} not found"
+                            ))
+                        })?)
+                    }
+                    None => None,
+                };
                 if !store.agents.contains_key(&proposal_snapshot.agent_id) {
                     return Err(AppError::not_found("agent not found"));
                 }
@@ -2648,6 +2701,7 @@ impl AppState {
                 let release = build_release(
                     &proposal_snapshot,
                     &candidate,
+                    holdout.as_ref(),
                     &candidate_version,
                     effective_min_score,
                 )?;
@@ -2679,7 +2733,8 @@ impl AppState {
                     .await?
                     .ok_or_else(|| AppError::not_found("eval evolve proposal not found"))?;
                 let proposal = eval_evolve_proposal_from_row(row)?;
-                let (candidate_eval_run_id, effective_min_score) = validate_proposal(&proposal)?;
+                let (candidate_eval_run_id, holdout_eval_run_id, effective_min_score) =
+                    validate_proposal(&proposal)?;
 
                 let candidate_row = sqlx::query(
                     "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
@@ -2692,6 +2747,27 @@ impl AppState {
                 .await?
                 .ok_or_else(|| AppError::not_found("candidate eval run not found"))?;
                 let candidate = eval_run_from_row(candidate_row)?;
+
+                let holdout = match holdout_eval_run_id {
+                    Some(holdout_id) => {
+                        let holdout_row = sqlx::query(
+                            "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
+                             FROM eval_runs
+                             WHERE tenant_id = $1 AND id = $2",
+                        )
+                        .bind(tenant_id)
+                        .bind(holdout_id)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .ok_or_else(|| {
+                            AppError::bad_request(format!(
+                                "eval gate failed: holdout eval run {holdout_id} not found"
+                            ))
+                        })?;
+                        Some(eval_run_from_row(holdout_row)?)
+                    }
+                    None => None,
+                };
 
                 let version_row = sqlx::query(
                     "SELECT av.id, av.agent_id, av.version, av.provider, av.model, av.system_prompt, av.tools, av.tool_names, av.runtime_config, av.approval_policy, av.runtime_profile_id, av.runtime_profile_snapshot, av.mcp_server_ids, av.skill_ids, av.workflow_pack_ids, av.remote_computer_profile, av.semantic_scopes, av.created_at
@@ -2713,6 +2789,7 @@ impl AppState {
                 let release = build_release(
                     &proposal,
                     &candidate,
+                    holdout.as_ref(),
                     &candidate_version,
                     effective_min_score,
                 )?;

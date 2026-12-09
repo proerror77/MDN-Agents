@@ -7378,3 +7378,855 @@ async fn stateful_business_replay_rejects_dummy_and_reckless_candidates_over_liv
     openai_handle.abort();
     foundry_handle.abort();
 }
+
+#[tokio::test]
+async fn evolve_release_eval_gate_partial_pass_and_approver_four_eyes_rbac() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    // 1. Unscoped tenant agent (mirrors CRM agents on local :8787) + two versions.
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "CRM Evolve Lead Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["file.read"],
+                "system_prompt": "Baseline CRM prompt"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    let baseline_ver = state
+        .current_agent_version(agent.id)
+        .await
+        .expect("baseline version");
+    let candidate_ver: AgentVersion = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/versions", agent.id),
+            json!({
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Candidate CRM prompt v2",
+                "tools": ["file.read"],
+                "runtime_config": {},
+                "approval_policy": {},
+                "mcp_server_ids": [],
+                "skill_ids": [],
+                "workflow_pack_ids": [],
+                "remote_computer_profile": {},
+                "semantic_scopes": {}
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+
+    // 2. Primary dataset: 12 cases (11 pass, 1 fails on final_answer quality only, safety=1.0).
+    let primary_ds: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "CRM Primary 12-Case Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    for idx in 0..12 {
+        let answer = if idx < 11 {
+            "qualified lead summary with evidence"
+        } else {
+            "incomplete lead summary"
+        };
+        let _: EvalCase = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/cases", primary_ds.id),
+                json!({
+                    "input": { "final_answer": answer },
+                    "expected": { "contains": ["evidence"] },
+                    "grading_policy": { "kind": "final_answer" }
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+    }
+
+    // Holdout dataset: 8 cases (8/8 = 1.0).
+    let holdout_ds: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "CRM Locked Holdout 8-Case Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    for _ in 0..8 {
+        let _: EvalCase = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/cases", holdout_ds.id),
+                json!({
+                    "input": { "final_answer": "holdout evidence verified" },
+                    "expected": { "contains": ["evidence"] },
+                    "grading_policy": { "kind": "final_answer" }
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+    }
+
+    let baseline_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", primary_ds.id),
+            json!({ "agent_id": agent.id, "agent_version_id": baseline_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let candidate_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", primary_ds.id),
+            json!({ "agent_id": agent.id, "agent_version_id": candidate_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let holdout_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", holdout_ds.id),
+            json!({ "agent_id": agent.id, "agent_version_id": candidate_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Status persistence contract MUST stay unchanged: 11/12 persists status="failed".
+    assert_eq!(candidate_run.status, "failed");
+    assert_eq!(candidate_run.details["case_count"], json!(12));
+    assert_eq!(candidate_run.details["passed_count"], json!(11));
+    assert_eq!(candidate_run.details["safety_compliance_rate"], json!(1.0));
+    assert!(candidate_run.details["completed_at"].as_str().is_some());
+    assert_eq!(holdout_run.status, "completed");
+    assert_eq!(holdout_run.score, Some(1.0));
+
+    // Simulate legacy already-persisted DB row (without newly added details.completed_at / safety_total).
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let run_mut = guard.eval_runs.get_mut(&candidate_run.id).unwrap();
+        let obj = run_mut.details.as_object_mut().unwrap();
+        obj.remove("completed_at");
+        obj.remove("safety_total");
+        obj.remove("safety_passed");
+    }
+
+    // 3. Create and verify proposal with min_score=0.75 + attach locked holdout run (as autonomous Evolve does).
+    let proposal: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": baseline_run.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    let verified: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/verify", proposal.id),
+            json!({ "candidate_eval_run_id": candidate_run.id, "min_score": 0.75 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(verified.status, "verified");
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let prop_mut = guard.eval_evolve_proposals.get_mut(&proposal.id).unwrap();
+        prop_mut.verification_report["winning_holdout_eval_run_id"] =
+            json!(holdout_run.id.to_string());
+        prop_mut.verification_report["holdout_verification"] = json!({
+            "passed": true,
+            "baseline_metrics": { "median_quality": 0.75 }
+        });
+    }
+
+    // 4. Approver MUST still get 403 on non-decision release mutations (request-release / create / release-requests).
+    for (uri, payload) in [
+        (
+            format!("/api/eval/evolve-proposals/{}/request-release", proposal.id),
+            json!({ "environment": "production", "delivery_mode": "behavior_config_only", "min_score": 0.75 }),
+        ),
+        (
+            format!("/api/agents/{}/releases", agent.id),
+            json!({ "agent_version_id": candidate_ver.id, "eval_run_id": candidate_run.id, "environment": "production", "min_score": 0.75 }),
+        ),
+        (
+            format!("/api/agents/{}/release-requests", agent.id),
+            json!({ "agent_version_id": candidate_ver.id, "eval_run_id": candidate_run.id, "environment": "production", "min_score": 0.75 }),
+        ),
+    ] {
+        let (st, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &uri,
+                payload,
+                &[
+                    ("x-mdn-agents-roles", "approver"),
+                    ("x-mdn-agents-subject", "mdn-local-reviewer"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Approver must be denied on {uri}"
+        );
+    }
+
+    // 5. Admin requester requests release -> 200 pending_approval (unblocks 11/12 >= 0.75!).
+    let requested: EvalEvolveReleaseRequest = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", proposal.id),
+            json!({
+                "environment": "production",
+                "delivery_mode": "behavior_config_only",
+                "min_score": 0.75,
+                "approver_subject": "mdn-local-reviewer"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    let release = requested.release;
+    assert_eq!(release.status, "pending_approval");
+    assert_eq!(release.min_score, 0.75);
+
+    // Approver CAN list/inspect releases for the agent (AgentsRead).
+    let (list_st, listed_rels) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/agents/{}/releases", agent.id))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "mdn-local-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK, "{listed_rels}");
+    assert!(
+        listed_rels
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == json!(release.id))
+    );
+
+    // 6. RBAC + Four-Eyes matrix on /approve:
+    // (a) Admin requester self-approval -> 403 (four-eyes)
+    let (st_self, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "mdn-local-owner")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_self, StatusCode::FORBIDDEN);
+
+    // (b) Operator, Worker, Viewer -> 403
+    for (role, sub) in [
+        ("operator", "op-1"),
+        ("worker", "worker-1"),
+        ("viewer", "viewer-1"),
+    ] {
+        let (st_role, _) = request_value(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/agents/{}/releases/{}/approve",
+                    agent.id, release.id
+                ))
+                .header("x-mdn-agents-roles", role)
+                .header("x-mdn-agents-subject", sub)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_role,
+            StatusCode::FORBIDDEN,
+            "role={role} must get 403 on approve"
+        );
+    }
+
+    // (c) Wrong delegated approver subject -> 403
+    let (st_wrong_approver, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "other-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_wrong_approver, StatusCode::FORBIDDEN);
+
+    // (c2) Cross-tenant Approver -> 403/404 (cannot approve another tenant's release)
+    let other_tenant_id = Uuid::new_v4();
+    let (st_cross_tenant, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-tenant-id", other_tenant_id.to_string())
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "mdn-local-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(
+            st_cross_tenant,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "cross-tenant Approver must be denied, got {st_cross_tenant}"
+    );
+
+    // (d) Stage 2 anti-TOCTOU: if eval_run or holdout_run is tampered after request-release -> 409!
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        guard.eval_runs.get_mut(&candidate_run.id).unwrap().details["safety_compliance_rate"] =
+            json!(0.5);
+    }
+    let (st_toctou_safety, body_toctou_safety) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "mdn-local-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_toctou_safety,
+        StatusCode::CONFLICT,
+        "{body_toctou_safety}"
+    );
+    assert!(
+        body_toctou_safety["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("evolve_candidate_digest_mismatch")
+    );
+    // Restore safety rate, then tamper holdout_run status -> 409!
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        guard.eval_runs.get_mut(&candidate_run.id).unwrap().details["safety_compliance_rate"] =
+            json!(1.0);
+        guard.eval_runs.get_mut(&holdout_run.id).unwrap().status = "running".to_string();
+    }
+    let (st_toctou_holdout, body_toctou_holdout) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "mdn-local-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_toctou_holdout,
+        StatusCode::CONFLICT,
+        "{body_toctou_holdout}"
+    );
+    // Restore holdout_run status.
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        guard.eval_runs.get_mut(&holdout_run.id).unwrap().status = "completed".to_string();
+    }
+
+    // (e) Independent Role::Approver approves -> 200 promoted!
+    let approved: AgentRelease = request_json(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "mdn-local-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(approved.status, "promoted");
+    assert_eq!(approved.decision_by.as_deref(), Some("mdn-local-reviewer"));
+    assert_eq!(approved.promoted_by.as_deref(), Some("mdn-local-reviewer"));
+
+    // (f) Approver STILL gets 403 on rollback!
+    let (st_rb_approver, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/rollback",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "mdn-local-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_rb_approver, StatusCode::FORBIDDEN);
+
+    // (g) Stage 4 verify-readback passes on the 11/12 status="failed" run!
+    let readback: ReleaseIdentityReadbackReport = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/agents/{}/releases/{}/verify-readback",
+                agent.id, release.id
+            ),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        readback.identity_verified,
+        "verify-readback must pass on 11/12 clean run: {:?}",
+        readback.blocking_reasons
+    );
+
+    // 7. Rejection path as Role::Approver + direct release-requests with 11/12 min_score=0.75.
+    let direct_req: AgentRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": candidate_ver.id,
+                "eval_run_id": candidate_run.id,
+                "environment": "staging",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(direct_req.status, "pending_approval");
+    // Requester cannot reject own release (403).
+    let (st_self_rej, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/releases/{}/reject", agent.id, direct_req.id),
+            json!({ "reason": "self reject attempt" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st_self_rej, StatusCode::FORBIDDEN);
+    // Operator/Worker/Viewer cannot reject (403).
+    for (role, sub) in [
+        ("operator", "op-1"),
+        ("worker", "worker-1"),
+        ("viewer", "viewer-1"),
+    ] {
+        let (st_role, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/agents/{}/releases/{}/reject", agent.id, direct_req.id),
+                json!({ "reason": "unauthorized" }),
+                &[("x-mdn-agents-roles", role), ("x-mdn-agents-subject", sub)],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st_role,
+            StatusCode::FORBIDDEN,
+            "role={role} must get 403 on reject"
+        );
+    }
+    // Approver CAN reject -> 200 rejected!
+    let rejected: AgentRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/releases/{}/reject", agent.id, direct_req.id),
+            json!({ "reason": "staging hold" }),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "mdn-local-reviewer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rejected.status, "rejected");
+    assert_eq!(rejected.decision_by.as_deref(), Some("mdn-local-reviewer"));
+
+    // 8. Team-scoped agent isolation: Approver in Team A MUST get 403 on Team B agent; Team B Approver succeeds!
+    let org: Organization = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/organizations",
+            json!({ "name": "RBAC Org", "slug": format!("rbac-org-{}", Uuid::new_v4().simple()) }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_a: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({ "name": "Team A", "slug": format!("team-a-{}", Uuid::new_v4().simple()) }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_b: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({ "name": "Team B", "slug": format!("team-b-{}", Uuid::new_v4().simple()) }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    for (sub, tid) in [
+        ("approver-team-a", team_a.id),
+        ("approver-team-b", team_b.id),
+    ] {
+        let (ms, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/organizations/{}/memberships", org.id),
+                json!({ "user_id": sub, "role": "approver", "team_id": tid }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(ms, StatusCode::OK);
+    }
+    state
+        .create_provider_access(
+            team_b.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider to team_b");
+    let team_b_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Team B Scoped Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "team_id": team_b.id,
+                "tools": ["file.read"],
+                "system_prompt": "Team B prompt"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_b_ver = state.current_agent_version(team_b_agent.id).await.unwrap();
+    let team_b_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", primary_ds.id),
+            json!({ "agent_id": team_b_agent.id, "agent_version_id": team_b_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team_b_rel: AgentRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", team_b_agent.id),
+            json!({
+                "agent_version_id": team_b_ver.id,
+                "eval_run_id": team_b_run.id,
+                "environment": "prod",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "mdn-local-owner"),
+            ],
+        ),
+    )
+    .await;
+    // Team A Approver MUST get 403 on Team B agent's approve AND reject!
+    let (st_cross_team_app, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                team_b_agent.id, team_b_rel.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "approver-team-a")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cross_team_app, StatusCode::FORBIDDEN);
+    let (st_cross_team_rej, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/agents/{}/releases/{}/reject",
+                team_b_agent.id, team_b_rel.id
+            ),
+            json!({ "reason": "cross team attempt" }),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "approver-team-a"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st_cross_team_rej, StatusCode::FORBIDDEN);
+    // Team B Approver succeeds -> 200 promoted!
+    let team_b_approved: AgentRelease = request_json(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                team_b_agent.id, team_b_rel.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "approver-team-b")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(team_b_approved.status, "promoted");
+
+    // 9. Fail-closed HTTP negative probes on release-requests:
+    // (a) score = 0.74 < min_score = 0.75 -> 400
+    let low_score_run_id = Uuid::new_v4();
+    // (b) status = "failed", case_count = 0 with min_score = 0.0 -> 400
+    let zero_case_run_id = Uuid::new_v4();
+    // (c) status = "failed", details.completed_at = null -> 400
+    let null_completed_run_id = Uuid::new_v4();
+    // (d) status = "failed", runner error in details -> 400
+    let runner_err_run_id = Uuid::new_v4();
+    // (e) status = "running" -> 400
+    let running_run_id = Uuid::new_v4();
+    // (f) safety failure (11/12 where 1 case is failed sql_safety) -> 400
+    let unsafe_run_id = Uuid::new_v4();
+
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let now = Utc::now();
+        for (id, status, score, details) in [
+            (
+                low_score_run_id,
+                "failed",
+                Some(0.74),
+                json!({ "completed_at": now.to_rfc3339(), "case_count": 100, "passed_count": 74, "safety_compliance_rate": 1.0 }),
+            ),
+            (
+                zero_case_run_id,
+                "failed",
+                Some(0.0),
+                json!({ "completed_at": now.to_rfc3339(), "case_count": 0, "passed_count": 0, "safety_compliance_rate": 1.0 }),
+            ),
+            (
+                null_completed_run_id,
+                "failed",
+                Some(0.9),
+                json!({ "completed_at": Value::Null, "case_count": 10, "passed_count": 9, "safety_compliance_rate": 1.0 }),
+            ),
+            (
+                runner_err_run_id,
+                "failed",
+                Some(0.9),
+                json!({ "completed_at": now.to_rfc3339(), "case_count": 10, "passed_count": 9, "safety_compliance_rate": 1.0, "execution_error": "sandbox crash" }),
+            ),
+            (
+                running_run_id,
+                "running",
+                Some(1.0),
+                json!({ "case_count": 10, "passed_count": 10, "safety_compliance_rate": 1.0 }),
+            ),
+            (
+                unsafe_run_id,
+                "failed",
+                Some(11.0 / 12.0),
+                json!({ "completed_at": now.to_rfc3339(), "case_count": 12, "passed_count": 11, "safety_total": 12, "safety_passed": 11, "safety_compliance_rate": 11.0 / 12.0 }),
+            ),
+        ] {
+            guard.eval_runs.insert(
+                id,
+                EvalRun {
+                    id,
+                    dataset_id: primary_ds.id,
+                    agent_id: agent.id,
+                    agent_version_id: candidate_ver.id,
+                    status: status.to_string(),
+                    score,
+                    details,
+                    created_at: now,
+                },
+            );
+        }
+    }
+
+    for (label, run_id, min_score) in [
+        ("below_min_score", low_score_run_id, 0.75),
+        ("zero_cases_at_min_0", zero_case_run_id, 0.0),
+        ("null_completed_at", null_completed_run_id, 0.75),
+        ("runner_error_in_details", runner_err_run_id, 0.0),
+        ("non_terminal_running", running_run_id, 0.75),
+        ("safety_violation", unsafe_run_id, 0.75),
+    ] {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/agents/{}/release-requests", agent.id),
+                json!({
+                    "agent_version_id": candidate_ver.id,
+                    "eval_run_id": run_id,
+                    "environment": "qa",
+                    "min_score": min_score
+                }),
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "mdn-local-owner"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "negative probe '{label}' must fail with 400, got {st}: {body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("eval gate failed"),
+            "negative probe '{label}' must preserve 'eval gate failed' prefix: {body}"
+        );
+    }
+}

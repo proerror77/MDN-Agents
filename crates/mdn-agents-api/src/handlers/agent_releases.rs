@@ -502,7 +502,7 @@ async fn decide_agent_release_promotion(
     let principal = principal_from_request(&state, &headers).await?;
     let request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
-        permission: Permission::Admin,
+        permission: Permission::ApprovalsDecide,
         resource_type: "agent".to_string(),
         resource_id: Some(agent_id),
     };
