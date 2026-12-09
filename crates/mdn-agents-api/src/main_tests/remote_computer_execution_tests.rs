@@ -12,6 +12,8 @@ async fn execution_cancel_converges_assignment_lease_and_repeated_call() {
         title: "cancel lifecycle".to_string(),
         status: SessionStatus::Running,
         mode: None,
+        mcp_server_id: None,
+        target_ontology: None,
         created_at: now,
         updated_at: now,
     };

@@ -23679,6 +23679,8 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         title: "visible session".to_string(),
         status: SessionStatus::Idle,
         mode: None,
+        mcp_server_id: None,
+        target_ontology: None,
         created_at: now,
         updated_at: now,
     };
@@ -23690,6 +23692,8 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         title: "hidden session".to_string(),
         status: SessionStatus::Idle,
         mode: None,
+        mcp_server_id: None,
+        target_ontology: None,
         created_at: now,
         updated_at: now,
     };
@@ -33362,9 +33366,18 @@ fn session_loop_projection_covers_durable_runtime_events() {
         Some("user.custom_tool_result")
     );
     assert_eq!(
+        session_loop_reason_for_event("session.goal.created"),
+        Some("session.goal.created")
+    );
+    assert_eq!(
         session_loop_reason_for_event("session.goal.updated"),
         Some("session.goal.updated")
     );
+    assert_eq!(
+        session_loop_reason_for_event("session.goal.completed"),
+        None
+    );
+    assert_eq!(session_loop_reason_for_event("session.goal.blocked"), None);
     assert_eq!(
         session_loop_reason_for_event("tool.result"),
         Some("tool.result")

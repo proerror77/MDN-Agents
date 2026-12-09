@@ -16,15 +16,15 @@ use uuid::Uuid;
 use crate::{
     AddMessage, AppError, AppState, Artifact, AuditLog, AuthorizationRequest, ContextPacket,
     CreateSessionRequest, Permission, RenderContextPacketRequest, RenderedExecutionContext,
-    SendSessionEvents, Session, SessionEvent, SessionThread, StreamEventsQuery, ToolCall,
-    append_incoming_session_event_with_idempotency, append_user_message_event,
+    SendSessionEvents, Session, SessionEvent, SessionListFilter, SessionThread, StreamEventsQuery,
+    ToolCall, append_incoming_session_event_with_idempotency, append_user_message_event,
     append_user_message_event_with_mode, authorize_collection_request,
     authorize_foundry_change_wake_ingress, authorize_request, authorize_session_run,
-    enqueue_session_loop, ensure_primary_session_thread, generate_and_persist_context_packet,
-    is_foundry_change_wake_event, principal_from_request, project_session_event_to_loop,
-    render_execution_context_for_packet, session_accepts_worker_execution, store_events,
-    validate_and_canonicalize_foundry_change_wake, validate_fde_mode,
-    visible_session_ids_for_principal,
+    enforce_resource_scope, enqueue_session_loop, ensure_primary_session_thread,
+    generate_and_persist_context_packet, is_foundry_change_wake_event, principal_from_request,
+    project_session_event_to_loop, render_execution_context_for_packet,
+    session_accepts_worker_execution, store_events, validate_and_canonicalize_foundry_change_wake,
+    validate_fde_mode, visible_session_ids_for_principal,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -232,6 +232,7 @@ async fn list_session_audit_logs(
 async fn list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(filter): Query<SessionListFilter>,
 ) -> Result<Json<Vec<Session>>, AppError> {
     let principal = principal_from_request(&state, &headers).await?;
     let request = AuthorizationRequest {
@@ -241,7 +242,29 @@ async fn list_sessions(
         resource_id: None,
     };
     state.authorizer.authorize(&principal, &request).await?;
-    Ok(Json(state.list_sessions_visible_to(&principal).await?))
+    if let Some(agent_id) = filter.agent_id {
+        let agent_req = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::SessionsRead,
+            resource_type: "agent".to_string(),
+            resource_id: Some(agent_id),
+        };
+        enforce_resource_scope(&state, &principal, &agent_req).await?;
+    }
+    if let Some(server_id) = filter.mcp_server_id {
+        let server_req = AuthorizationRequest {
+            tenant_id: state.current_tenant_id(),
+            permission: Permission::SessionsRead,
+            resource_type: "mcp_server".to_string(),
+            resource_id: Some(server_id),
+        };
+        enforce_resource_scope(&state, &principal, &server_req).await?;
+    }
+    Ok(Json(
+        state
+            .list_sessions_visible_to_filtered(&principal, &filter)
+            .await?,
+    ))
 }
 
 async fn create_session(
@@ -257,6 +280,16 @@ async fn create_session(
         None,
     )
     .await?;
+    if let Some(server_id) = input.mcp_server_id {
+        authorize_request(
+            &state,
+            &headers,
+            Permission::SessionsWrite,
+            "mcp_server",
+            Some(server_id),
+        )
+        .await?;
+    }
     if crate::store_entities::agent_release_enforcement_required() {
         return Err(AppError::forbidden(
             "production sessions require a WorkflowRun-issued TaskGrant",
@@ -268,7 +301,12 @@ async fn create_session(
         .as_ref()
         .is_some_and(|message| !message.trim().is_empty());
     let session = state
-        .create_session_with_mode(input.session, input.mode)
+        .create_session_with_scope(
+            input.session,
+            input.mode,
+            input.mcp_server_id,
+            input.target_ontology,
+        )
         .await?;
     ensure_primary_session_thread(&state, session.id).await?;
     if has_initial_message {

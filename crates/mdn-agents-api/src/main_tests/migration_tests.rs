@@ -92,6 +92,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0092_foundry_change_wake_projection.sql"));
     assert!(names.contains(&"0093_fde_modes_and_proposal_artifacts.sql"));
     assert!(names.contains(&"0094_fde_proposal_apply_receipts.sql"));
+    assert!(names.contains(&"0095_aifde_blocked_loop_scoping_and_assistant.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1479,10 +1480,38 @@ fn fde_modes_and_proposal_artifacts_migration_is_additive_and_idempotent() {
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS artifact_digest TEXT NULL"));
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS diff_summary JSONB NULL"));
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS verification_receipt JSONB NULL"));
+    for mode in [
+        "data_integration",
+        "ontology_editing",
+        "governance_triage",
+        "exploration",
+        "functions_editing",
+        "workshop_builder",
+    ] {
+        assert!(
+            migration.contains(&format!("'{mode}'")),
+            "migration 0093 must allow original FDE mode {mode}"
+        );
+    }
+    assert!(!migration.contains("DROP TABLE"));
+    assert!(!migration.contains("DROP COLUMN"));
+}
+
+#[test]
+fn migration_0095_blocked_loop_scoping_and_ontology_assistant_is_additive_and_idempotent() {
+    let migration =
+        include_str!("../../../../db/migrations/0095_aifde_blocked_loop_scoping_and_assistant.sql");
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS mcp_server_id UUID NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS target_ontology TEXT NULL"));
+    assert!(migration.contains("CREATE OR REPLACE FUNCTION project_session_event_to_loop_job()"));
+    assert!(migration.contains("LOWER(COALESCE(NEW.payload ->> 'tool', '')) = 'complete_task'"));
+    assert!(migration.contains("session_status = 'requires_action'"));
+    assert!(!migration.contains("'session.goal.blocked'"));
+    assert!(!migration.contains("'session.goal.completed'"));
     for mode in CANONICAL_FDE_MODE_IDS {
         assert!(
             migration.contains(&format!("'{mode}'")),
-            "migration 0093 must allow canonical FDE mode {mode}"
+            "migration 0095 must allow canonical FDE mode {mode}"
         );
     }
     assert!(!migration.contains("DROP TABLE"));
@@ -2621,4 +2650,421 @@ async fn fde_p2_functions_editing_and_workshop_builder_postgres_roundtrip_and_ap
         ws_rows[0]["execution_receipt"]["installation_id"],
         json!("inst-pg-tower-7")
     );
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_blocked_complete_task_has_zero_runaway_loops_and_isolates_scoped_lists() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _api_key = EnvVarGuard::set("MDN_TEST_PG_BLOCKED_LOOP_KEY", "test-key");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider_calls_srv = provider_calls.clone();
+    let provider_app = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |_body: Json<Value>| {
+            let calls = provider_calls_srv.clone();
+            async move {
+                let turn = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let args = if turn == 1 {
+                    json!({
+                        "status": "blocked",
+                        "summary": "无法在 data_integration 模式下执行，请切换到 ontology_assistant"
+                    })
+                } else {
+                    json!({
+                        "status": "completed",
+                        "summary": "已在 ontology_assistant 模式完成处理"
+                    })
+                };
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": format!("pg_complete_{turn}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "complete_task",
+                                    "arguments": args.to_string()
+                                }
+                            }]
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind pg blocked-loop mock provider");
+    let provider_addr = listener.local_addr().expect("provider addr");
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, provider_app).await;
+    });
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    seed_demo_tenant(&pool, state.tenant_id).await.unwrap();
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state.store = StoreBackend::Postgres(pool.clone());
+    let app = build_router(state.clone());
+
+    let (prov_st, prov_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/providers",
+            json!({
+                "name": format!("pg-blocked-loop-provider-{}", Uuid::new_v4().simple()),
+                "provider_type": "openai_compatible",
+                "base_url": format!("http://{provider_addr}"),
+                "default_model": "mock-pg-blocked",
+                "config": { "api_key_env": "MDN_TEST_PG_BLOCKED_LOOP_KEY" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(prov_st, StatusCode::OK, "{prov_body}");
+    let provider_name = prov_body["name"].as_str().unwrap().to_string();
+
+    let org: Organization = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/organizations",
+            json!({
+                "name": format!("PG Isolation Org {}", Uuid::new_v4().simple()),
+                "slug": format!("pg-iso-org-{}", Uuid::new_v4().simple())
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let team: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", org.id),
+            json!({
+                "name": "PG Isolation Team",
+                "slug": format!("pg-iso-team-{}", Uuid::new_v4().simple())
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    for (prov, model) in [
+        (provider_name.as_str(), "mock-pg-blocked"),
+        ("mock", "mock-1"),
+    ] {
+        let (grant_st, grant_body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/teams/{}/provider-access", team.id),
+                json!({ "provider_name": prov, "model_allowlist": [model] }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(grant_st, StatusCode::OK, "{grant_body}");
+    }
+
+    let personal_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "PG PersonalLife",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": "http://127.0.0.1:4781/mcp",
+                    "pinned_ontology": "PersonalLife"
+                },
+                "tool_allowlist": ["describe_ontology", "query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let company_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "PG MDNCompany",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": "http://127.0.0.1:4782/mcp",
+                    "pinned_ontology": "MDNCompany"
+                },
+                "tool_allowlist": ["describe_ontology", "query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let personal_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("PG PersonalLife Agent {}", Uuid::new_v4().simple()),
+                "team_id": team.id,
+                "provider": provider_name,
+                "model": "mock-pg-blocked",
+                "mcp_server_ids": [personal_server.id],
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let company_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": format!("PG MDNCompany Agent {}", Uuid::new_v4().simple()),
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "mcp_server_ids": [company_server.id],
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Trigger real Postgres AFTER INSERT trigger path with complete_task(status="blocked")
+    let personal_session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": personal_agent.id,
+                "title": "PG PersonalLife Blocked Loop Test",
+                "mode": "data_integration",
+                "mcp_server_id": personal_server.id,
+                "message": "蔡詩穎 这是我妈"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        personal_session.target_ontology.as_deref(),
+        Some("PersonalLife")
+    );
+
+    let turn1_job =
+        run_next_session_loop_job(app.clone(), personal_session.id, "pg-blocked-worker-1").await;
+    assert_eq!(turn1_job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(provider_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        state.get_session(personal_session.id).await.unwrap().status,
+        SessionStatus::RequiresAction
+    );
+    let pg_jobs = state
+        .list_session_loop_jobs_for_session(personal_session.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        pg_jobs.len(),
+        1,
+        "Postgres trigger must enqueue ZERO runaway jobs after complete_task(status=blocked): {pg_jobs:?}"
+    );
+    assert_eq!(pg_jobs[0].status, SessionLoopJobStatus::Completed);
+
+    // 2. Sending a genuinely new user message with mode=ontology_assistant persists & resumes cleanly
+    let (msg_st, msg_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/messages", personal_session.id),
+            json!({
+                "message": "切换为本体助手模式继续",
+                "mode": "ontology_assistant"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(msg_st, StatusCode::OK, "{msg_body}");
+    assert_eq!(
+        state
+            .get_session(personal_session.id)
+            .await
+            .unwrap()
+            .mode
+            .as_deref(),
+        Some("ontology_assistant")
+    );
+    let turn2_job =
+        run_next_session_loop_job(app.clone(), personal_session.id, "pg-blocked-worker-2").await;
+    assert_eq!(turn2_job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(provider_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        state
+            .list_session_loop_jobs_for_session(personal_session.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. Cross-ontology isolation in Postgres for GET /api/sessions & GET /api/fde/proposals
+    let company_session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": company_agent.id,
+                "title": "MDNCompany Machinery Exception-Wake Inbox (Standing)",
+                "mode": "governance_triage"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let (st, personal_sessions) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/sessions?mcp_server_id={}&target_ontology=PersonalLife",
+                personal_server.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{personal_sessions}");
+    let p_sess_arr = personal_sessions.as_array().unwrap();
+    assert_eq!(p_sess_arr.len(), 1);
+    assert_eq!(p_sess_arr[0]["id"], json!(personal_session.id));
+    assert_ne!(p_sess_arr[0]["id"], json!(company_session.id));
+
+    let now = Utc::now();
+    let personal_prop_id = Uuid::new_v4();
+    let company_prop_id = Uuid::new_v4();
+    for (id, server_id, mode, ont) in [
+        (
+            personal_prop_id,
+            personal_server.id,
+            "ontology_assistant",
+            "PersonalLife",
+        ),
+        (
+            company_prop_id,
+            company_server.id,
+            "data_integration",
+            "MDNCompany",
+        ),
+    ] {
+        let artifact = json!({
+            "kind": "read_only_analysis",
+            "target_ontology": ont,
+            "spec": { "ontology": ont }
+        });
+        let digest = compute_artifact_digest(&artifact);
+        state
+            .create_fde_proposal(FdeProposalRecord {
+                id,
+                proposal_id: id,
+                tenant_id: state.tenant_id,
+                team_id: team.id,
+                project_id: None,
+                mcp_server_id: server_id,
+                work_item_id: None,
+                approval_id: None,
+                agent_release_id: None,
+                title: format!("{ont} Proposal"),
+                goal: format!("Scoped goal for {ont}"),
+                status: "awaiting_human_approval".to_string(),
+                approval_required: true,
+                blocking_reasons: vec![],
+                input_samples: json!({}),
+                generated_changes: json!({}),
+                catalog_resource_count: 0,
+                impact_plan: json!({
+                    "ontology": ont,
+                    "impact_digest": "e".repeat(64),
+                    "matched_targets": []
+                }),
+                sample_diff_digest: None,
+                sample_diff_response: None,
+                unified_bundle: None,
+                evolve_result: None,
+                approved_by: None,
+                approved_at: None,
+                approval_comment: None,
+                rejected_by: None,
+                rejected_at: None,
+                rejection_reason: None,
+                cancelled_by: None,
+                cancelled_at: None,
+                cancel_reason: None,
+                delivery_readback: None,
+                applied_by: None,
+                applied_at: None,
+                execution_receipt: None,
+                created_by: "pg-author-alice".to_string(),
+                created_at: now,
+                updated_at: now,
+                mode: Some(mode.to_string()),
+                artifact: Some(artifact),
+                artifact_digest: Some(digest),
+                diff_summary: None,
+                verification_receipt: None,
+                viewer_subject_id: None,
+                viewer_can_approve: None,
+                viewer_approval_block_reason: None,
+                audit_history: vec![],
+            })
+            .await
+            .unwrap();
+    }
+
+    let (st, pg_personal_props) = request_value(
+        app,
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/fde/proposals?mcp_server_id={}&target_ontology=PersonalLife",
+                personal_server.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pg_personal_props}");
+    let prop_arr = pg_personal_props.as_array().unwrap();
+    assert_eq!(prop_arr.len(), 1);
+    assert_eq!(prop_arr[0]["id"], json!(personal_prop_id));
+
+    provider_handle.abort();
 }

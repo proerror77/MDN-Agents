@@ -6693,3 +6693,290 @@ async fn foundry_change_wake_http_router_fails_closed_in_strict_mode_while_prese
     .await;
     assert_eq!(msg2_status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn complete_task_blocked_transitions_to_requires_action_with_zero_runaway_reenqueues() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _api_key = EnvVarGuard::set("MDN_TEST_BLOCKED_LOOP_KEY", "test-key");
+
+    let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_modes = Arc::new(tokio::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let provider_calls_srv = provider_calls.clone();
+    let observed_modes_srv = observed_modes.clone();
+
+    let provider_app = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |Json(body): Json<Value>| {
+            let calls = provider_calls_srv.clone();
+            let modes = observed_modes_srv.clone();
+            async move {
+                let turn = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let system_text = body["messages"]
+                    .as_array()
+                    .and_then(|msgs| msgs.first())
+                    .and_then(|msg| msg["content"].as_str())
+                    .unwrap_or_default();
+                let mode = if system_text.contains("Active AI FDE Mode: ontology_assistant") {
+                    Some("ontology_assistant".to_string())
+                } else if system_text.contains("Active AI FDE Mode: data_integration") {
+                    Some("data_integration".to_string())
+                } else {
+                    None
+                };
+                modes.lock().await.push(mode);
+                let args = if turn == 1 {
+                    json!({
+                        "status": "blocked",
+                        "summary": "无法在 data_integration 模式下执行，请切换到 ontology_assistant 模式"
+                    })
+                } else {
+                    json!({
+                        "status": "completed",
+                        "summary": "已在 ontology_assistant 模式下完成 Person 关系草稿说明"
+                    })
+                };
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": format!("call_complete_{turn}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "complete_task",
+                                    "arguments": args.to_string()
+                                }
+                            }]
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind blocked-loop mock provider");
+    let provider_addr = listener.local_addr().expect("provider addr");
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, provider_app).await;
+    });
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    let (prov_st, prov_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/providers",
+            json!({
+                "name": "blocked-loop-mock-provider",
+                "provider_type": "openai_compatible",
+                "base_url": format!("http://{provider_addr}"),
+                "default_model": "mock-blocked-model",
+                "config": { "api_key_env": "MDN_TEST_BLOCKED_LOOP_KEY" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(prov_st, StatusCode::OK, "{prov_body}");
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Blocked Loop Regression Agent",
+                "provider": "blocked-loop-mock-provider",
+                "model": "mock-blocked-model",
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. User sends 1 message in data_integration mode -> enqueues exactly 1 session loop job
+    let session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "Foundry Workbench · PersonalLife (Data Integration)",
+                "mode": "data_integration",
+                "message": "蔡詩穎 这是我妈"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(session.mode.as_deref(), Some("data_integration"));
+
+    let turn1_job =
+        run_next_session_loop_job(app.clone(), session.id, "blocked-loop-worker-1").await;
+    assert_eq!(turn1_job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(
+        provider_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "blocked completion must run exactly 1 LLM turn"
+    );
+
+    let after_turn1 = state.get_session(session.id).await.unwrap();
+    assert_eq!(after_turn1.status, SessionStatus::RequiresAction);
+
+    let jobs_after_turn1 = state
+        .list_session_loop_jobs_for_session(session.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs_after_turn1.len(),
+        1,
+        "complete_task(status=blocked) must enqueue zero follow-up jobs: {jobs_after_turn1:?}"
+    );
+    assert!(
+        jobs_after_turn1
+            .iter()
+            .all(|job| job.status != SessionLoopJobStatus::Queued),
+        "no queued job should exist after blocked turn: {jobs_after_turn1:?}"
+    );
+
+    // 2. Verify every emitted event (including internal complete_task tool.result & session.goal.blocked)
+    //    never projects a runaway follow-up job.
+    let events_after_turn1 = state.list_events(session.id).await.unwrap();
+    assert!(
+        events_after_turn1
+            .iter()
+            .any(|e| e.event_type == "session.goal.blocked")
+    );
+    assert!(
+        events_after_turn1
+            .iter()
+            .any(|e| e.event_type == "session.status_requires_action")
+    );
+    assert!(events_after_turn1.iter().any(|e| {
+        e.event_type == "session.loop.completed"
+            && e.payload["session_status"] == json!("requires_action")
+    }));
+    for event in &events_after_turn1 {
+        let projected = project_session_event_to_loop(&state, event)
+            .await
+            .expect("projecting post-turn event must not fail");
+        assert!(
+            projected.is_none(),
+            "event {} (seq={}) must not enqueue a runaway follow-up job after blocked turn: {projected:?}",
+            event.event_type,
+            event.seq
+        );
+    }
+
+    // Also verify a synthetic internal session_loop tool.result while parked in requires_action
+    // and an explicit session.goal.blocked event via /events do NOT enqueue jobs.
+    let synthetic_internal_result = state
+        .append_event(
+            "tool",
+            Some(Uuid::new_v4()),
+            session.id,
+            "tool.result",
+            json!({
+                "tool": "query_ontology",
+                "origin": "session_loop",
+                "content": {"items": []}
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        project_session_event_to_loop(&state, &synthetic_internal_result)
+            .await
+            .unwrap()
+            .is_none(),
+        "internal session_loop tool.result while requires_action must not re-enqueue"
+    );
+
+    let (goal_ev_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            json!({
+                "events": [{
+                    "type": "session.goal.blocked",
+                    "payload": {
+                        "objective": "等待用户切换模式",
+                        "reason": "data_integration mode cannot edit personal relationships"
+                    }
+                }]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(goal_ev_st, StatusCode::OK);
+    assert_eq!(
+        state
+            .list_session_loop_jobs_for_session(session.id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "posting session.goal.blocked must not enqueue a new session loop job"
+    );
+
+    // 3. A genuinely new user message (switching to ontology_assistant) DOES enqueue 1 new job and resumes cleanly.
+    let (resume_st, resume_ev) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/messages", session.id),
+            json!({
+                "message": "切换到本体助手模式，帮我查看蔡詩穎的关系草稿",
+                "mode": "ontology_assistant"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(resume_st, StatusCode::OK, "{resume_ev}");
+    let jobs_after_resume_msg = state
+        .list_session_loop_jobs_for_session(session.id)
+        .await
+        .unwrap();
+    assert_eq!(jobs_after_resume_msg.len(), 2);
+    assert_eq!(
+        jobs_after_resume_msg[1].status,
+        SessionLoopJobStatus::Queued
+    );
+    assert_eq!(jobs_after_resume_msg[1].reason, "user.message");
+
+    let turn2_job =
+        run_next_session_loop_job(app.clone(), session.id, "blocked-loop-worker-2").await;
+    assert_eq!(turn2_job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(provider_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        *observed_modes.lock().await,
+        vec![
+            Some("data_integration".to_string()),
+            Some("ontology_assistant".to_string())
+        ]
+    );
+    assert_eq!(
+        state.get_session(session.id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    assert_eq!(
+        state
+            .list_session_loop_jobs_for_session(session.id)
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "completed turn 2 must leave zero extra queued jobs"
+    );
+
+    provider_handle.abort();
+}

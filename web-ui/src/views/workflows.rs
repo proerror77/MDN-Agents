@@ -4696,6 +4696,7 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                                 <option value="exploration">{ "exploration" }</option>
                                 <option value="functions_editing">{ "functions_editing" }</option>
                                 <option value="workshop_builder">{ "workshop_builder" }</option>
+                                <option value="ontology_assistant">{ "ontology_assistant" }</option>
                             </>
                         }
                     } }
@@ -4920,6 +4921,11 @@ fn format_fde_mode_pill(mode: Option<&str>, lang: UiLang) -> Option<(String, &'s
         "exploration" => (
             lang.text("Exploration", "只读探索").to_string(),
             "exploration",
+        ),
+        "ontology_assistant" => (
+            lang.text("Ontology Assistant", "本体业务助手 · 日常查改与动作协作")
+                .to_string(),
+            "assistant",
         ),
         _ => (format!("mode: {trimmed}"), "default"),
     };
@@ -6612,6 +6618,14 @@ mod workflow_view_tests {
         assert_eq!(
             format_fde_mode_pill(Some("workshop_builder"), UiLang::En),
             Some(("Workshop Builder (workshop_view)".to_string(), "workshop"))
+        );
+        assert_eq!(
+            format_fde_mode_pill(Some("ontology_assistant"), UiLang::Zh),
+            Some(("本体业务助手 · 日常查改与动作协作".to_string(), "assistant"))
+        );
+        assert_eq!(
+            format_fde_mode_pill(Some("ontology_assistant"), UiLang::En),
+            Some(("Ontology Assistant".to_string(), "assistant"))
         );
 
         let fn_artifact = FdeProposalArtifactInfo {

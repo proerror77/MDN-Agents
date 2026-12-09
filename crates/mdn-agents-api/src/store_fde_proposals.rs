@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -5,7 +7,7 @@ use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
-use crate::{AppError, AppState};
+use crate::{AppError, AppState, McpServerRecord};
 
 pub(crate) const FDE_PROPOSAL_STATUSES: &[&str] = &[
     "draft",
@@ -124,6 +126,10 @@ pub(crate) struct FdeProposalFilter {
     pub(crate) status: Option<String>,
     #[serde(default)]
     pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) target_ontology: Option<String>,
+    #[serde(default)]
+    pub(crate) ontology: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -311,11 +317,14 @@ impl AppState {
             .map(validate_fde_proposal_status)
             .transpose()?;
         let mode_filter = crate::validate_optional_fde_mode(filter.mode.as_deref())?.map(|m| m.id);
+        let ontology_filter = crate::resolve_ontology_scope_filter(
+            filter.target_ontology.as_deref(),
+            filter.ontology.as_deref(),
+        )?;
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let mut rows: Vec<FdeProposalRecord> = inner
-                    .read()
-                    .await
+                let store = inner.read().await;
+                let mut rows: Vec<FdeProposalRecord> = store
                     .fde_proposals
                     .values()
                     .filter(|p| p.tenant_id == tenant_id)
@@ -331,6 +340,12 @@ impl AppState {
                             .as_deref()
                             .is_none_or(|m| p.mode.as_deref() == Some(m))
                     })
+                    .filter(|p| {
+                        ontology_filter.as_deref().is_none_or(|wanted| {
+                            proposal_effective_ontology(p, &store.mcp_servers)
+                                .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+                        })
+                    })
                     .cloned()
                     .collect();
                 rows.sort_by(|left, right| {
@@ -342,15 +357,31 @@ impl AppState {
                 Ok(rows)
             }
             StoreBackend::Postgres(pool) => {
+                let aliased_columns = FDE_PROPOSAL_COLUMNS
+                    .split(", ")
+                    .map(|col| format!("p.{col}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let sql = format!(
-                    "SELECT {FDE_PROPOSAL_COLUMNS}
-                     FROM fde_proposals
-                     WHERE tenant_id = $1
-                       AND ($2::uuid IS NULL OR team_id = $2)
-                       AND ($3::uuid IS NULL OR mcp_server_id = $3)
-                       AND ($4::text IS NULL OR status = $4)
-                       AND ($5::text IS NULL OR mode = $5)
-                     ORDER BY created_at DESC, id ASC"
+                    "SELECT {aliased_columns}
+                     FROM fde_proposals AS p
+                     LEFT JOIN mcp_servers AS s
+                       ON s.tenant_id = p.tenant_id
+                      AND s.id = p.mcp_server_id
+                     WHERE p.tenant_id = $1
+                       AND ($2::uuid IS NULL OR p.team_id = $2)
+                       AND ($3::uuid IS NULL OR p.mcp_server_id = $3)
+                       AND ($4::text IS NULL OR p.status = $4)
+                       AND ($5::text IS NULL OR p.mode = $5)
+                       AND (
+                           $6::text IS NULL
+                           OR LOWER(COALESCE(
+                               NULLIF(BTRIM(p.artifact ->> 'target_ontology'), ''),
+                               NULLIF(BTRIM(p.impact_plan ->> 'ontology'), ''),
+                               NULLIF(BTRIM(s.config ->> 'pinned_ontology'), '')
+                           )) = LOWER($6)
+                       )
+                     ORDER BY p.created_at DESC, p.id ASC"
                 );
                 let rows = sqlx::query(&sql)
                     .bind(tenant_id)
@@ -358,6 +389,7 @@ impl AppState {
                     .bind(filter.mcp_server_id)
                     .bind(status_filter)
                     .bind(mode_filter)
+                    .bind(ontology_filter)
                     .fetch_all(pool)
                     .await?;
                 rows.into_iter().map(fde_proposal_from_row).collect()
@@ -574,4 +606,33 @@ impl AppState {
             }
         }
     }
+}
+
+fn proposal_effective_ontology<'a>(
+    proposal: &'a FdeProposalRecord,
+    mcp_servers: &'a HashMap<Uuid, McpServerRecord>,
+) -> Option<&'a str> {
+    proposal
+        .artifact
+        .as_ref()
+        .and_then(|artifact| artifact.get("target_ontology"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            proposal
+                .impact_plan
+                .get("ontology")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            mcp_servers
+                .get(&proposal.mcp_server_id)
+                .and_then(|server| server.config.get("pinned_ontology"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
 }
