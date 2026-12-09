@@ -1777,6 +1777,10 @@ async fn create_evolve_job_handler(
                 server.name
             )));
         }
+        crate::foundry_compute_ml::validate_foundry_server_tools_allowed(
+            &server,
+            crate::foundry_compute_ml::FOUNDRY_COMPUTE_ML_LOOP_REQUIRED_TOOLS,
+        )?;
         let team_id = match input.team_id {
             Some(req_team) if req_team != server.team_id => {
                 return Err(AppError::forbidden(
@@ -1852,6 +1856,10 @@ async fn create_evolve_job_handler(
             &exec_value,
             target_kind,
             &allowed_mutation_fields,
+        )?;
+        crate::evolve_compute_ml::validate_compute_training_input_anti_leakage(
+            &parsed_exec_cfg,
+            &holdout_cfg,
         )?;
 
         let now = Utc::now();

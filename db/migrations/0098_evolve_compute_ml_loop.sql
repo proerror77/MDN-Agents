@@ -87,6 +87,10 @@ CREATE INDEX IF NOT EXISTS idx_evolve_jobs_tenant_parent_job
     ON evolve_jobs (tenant_id, parent_job_id)
     WHERE parent_job_id IS NOT NULL;
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_evolve_jobs_active_retrain_child
+    ON evolve_jobs (tenant_id, parent_job_id)
+    WHERE parent_job_id IS NOT NULL AND status IN ('queued', 'running');
+
 ALTER TABLE evolve_job_rounds
     ALTER COLUMN parent_version_id DROP NOT NULL;
 
@@ -219,6 +223,10 @@ CREATE INDEX IF NOT EXISTS idx_evolve_compute_releases_tenant_status
 
 CREATE INDEX IF NOT EXISTS idx_evolve_compute_releases_tenant_endpoint
     ON evolve_compute_releases (tenant_id, inference_compute_endpoint_id, created_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_evolve_compute_releases_active_per_job
+    ON evolve_compute_releases (tenant_id, evolve_job_id)
+    WHERE status IN ('pending_approval', 'promotion_in_progress', 'promoted');
 
 ALTER TABLE evolve_jobs
     DROP CONSTRAINT IF EXISTS fk_evolve_jobs_compute_release;

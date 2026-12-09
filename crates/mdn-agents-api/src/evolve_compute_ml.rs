@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,52 @@ const MAX_POLL_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_MAX_POLLS: u32 = 40;
 const MAX_POLLS_LIMIT: u32 = 1_000;
 const DEFAULT_BUNDLE_POLICY: &str = "ml_holdout_eval";
-const DEFAULT_ONTOLOGY_RELEASE: &str = "1.0.0";
+
+const RESERVED_COMPUTE_INPUT_KEYS: &[&str] = &[
+    "op",
+    "evolveJobId",
+    "evolve_job_id",
+    "roundNumber",
+    "round_number",
+    "modelName",
+    "model_name",
+    "targetVersion",
+    "target_version",
+    "trainingRunId",
+    "training_run_id",
+    "modelArtifactId",
+    "model_artifact_id",
+    "modelArtifactDigest",
+    "model_artifact_digest",
+    "artifactDigest",
+    "artifact_digest",
+    "datasetSnapshotDigest",
+    "dataset_snapshot_digest",
+    "trainingSnapshotDigest",
+    "training_snapshot_digest",
+    "holdoutSnapshotDigest",
+    "holdout_snapshot_digest",
+    "datasetUri",
+    "dataset_uri",
+    "trainingDatasetUri",
+    "training_dataset_uri",
+    "holdoutDatasetUri",
+    "holdout_dataset_uri",
+    "trainingSplitName",
+    "training_split_name",
+    "holdoutSplitName",
+    "holdout_split_name",
+    "splitName",
+    "split_name",
+    "split",
+    "hyperparameters",
+    "isBaseline",
+    "is_baseline",
+    "primaryMetric",
+    "primary_metric",
+    "minSamples",
+    "min_samples",
+];
 
 const FORBIDDEN_COMPUTE_CONFIG_KEYS: &[&str] = &[
     "endpoint_url",
@@ -220,6 +265,154 @@ fn is_valid_sha256_hex_lower(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Canonicalizes a dataset/snapshot identifier before holdout anti-leakage comparisons:
+/// strips case-insensitive `sha256:` prefixes, URI `?query` and `#fragment` suffixes,
+/// collapses duplicate `/` separators, trims trailing `/` and whitespace, and lowercases.
+pub(crate) fn canonicalize_dataset_identifier(raw: &str) -> String {
+    let mut s = raw.trim();
+    while s.len() >= 7 && s[..7].eq_ignore_ascii_case("sha256:") {
+        s = s[7..].trim();
+    }
+    if let Some((before_frag, _)) = s.split_once('#') {
+        s = before_frag;
+    }
+    if let Some((before_query, _)) = s.split_once('?') {
+        s = before_query;
+    }
+    let lowered = s.trim().to_ascii_lowercase();
+    let collapse_slashes = |segment: &str| -> String {
+        let mut out = String::with_capacity(segment.len());
+        let mut prev_slash = false;
+        for ch in segment.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    out.push(ch);
+                }
+                prev_slash = true;
+            } else {
+                out.push(ch);
+                prev_slash = false;
+            }
+        }
+        out.trim_end_matches('/').to_string()
+    };
+    if let Some((scheme, rest)) = lowered.split_once("://") {
+        format!("{scheme}://{}", collapse_slashes(rest))
+    } else {
+        collapse_slashes(&lowered)
+    }
+}
+
+fn canonical_dataset_ids_equal(lhs: &str, rhs: &str) -> bool {
+    let a = canonicalize_dataset_identifier(lhs);
+    let b = canonicalize_dataset_identifier(rhs);
+    !a.is_empty() && a == b
+}
+
+fn canonicalize_split_name(raw: &str) -> String {
+    raw.trim().trim_matches('/').to_ascii_lowercase()
+}
+
+fn reject_reserved_compute_input_keys_in_value(value: &Value, path: &str) -> Result<(), AppError> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if RESERVED_COMPUTE_INPUT_KEYS
+                    .iter()
+                    .any(|reserved| reserved.eq_ignore_ascii_case(key))
+                {
+                    return Err(AppError::bad_request(format!(
+                        "reserved_compute_input_field: '{path}.{key}' is a system-managed dataset/split/model field and cannot be supplied in custom input overrides"
+                    )));
+                }
+                reject_reserved_compute_input_keys_in_value(child, &format!("{path}.{key}"))?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                reject_reserved_compute_input_keys_in_value(item, &format!("{path}[{idx}]"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn reject_holdout_reference_in_training_value(
+    value: &Value,
+    path: &str,
+    canonical_holdout_snapshot: &str,
+    canonical_holdout_split: Option<&str>,
+) -> Result<(), AppError> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                reject_holdout_reference_in_training_value(
+                    child,
+                    &format!("{path}.{key}"),
+                    canonical_holdout_snapshot,
+                    canonical_holdout_split,
+                )?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                reject_holdout_reference_in_training_value(
+                    item,
+                    &format!("{path}[{idx}]"),
+                    canonical_holdout_snapshot,
+                    canonical_holdout_split,
+                )?;
+            }
+            Ok(())
+        }
+        Value::String(text) => {
+            let canonical_val = canonicalize_dataset_identifier(text);
+            if !canonical_holdout_snapshot.is_empty()
+                && (canonical_val == canonical_holdout_snapshot
+                    || (canonical_holdout_snapshot.len() >= 8
+                        && canonical_val.contains(canonical_holdout_snapshot)))
+            {
+                return Err(AppError::bad_request(format!(
+                    "holdout_training_split_leakage: '{path}' references configured holdout_snapshot_digest"
+                )));
+            }
+            if let Some(h_split) = canonical_holdout_split
+                && !h_split.is_empty()
+                && canonicalize_split_name(text) == h_split
+            {
+                return Err(AppError::bad_request(format!(
+                    "holdout_training_split_leakage: '{path}' references configured holdout_split_name"
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn validate_compute_training_input_anti_leakage(
+    exec_cfg: &ComputeMlExecutionConfig,
+    holdout_cfg: &ComputeHoldoutDatasetConfig,
+) -> Result<(), AppError> {
+    let base_val = Value::Object(exec_cfg.training_input_base.clone());
+    reject_reserved_compute_input_keys_in_value(&base_val, "execution_config.training_input_base")?;
+    let canonical_holdout_snapshot =
+        canonicalize_dataset_identifier(&holdout_cfg.holdout_snapshot_digest);
+    let canonical_holdout_split = holdout_cfg
+        .holdout_split_name
+        .as_deref()
+        .map(canonicalize_split_name);
+    reject_holdout_reference_in_training_value(
+        &base_val,
+        "execution_config.training_input_base",
+        &canonical_holdout_snapshot,
+        canonical_holdout_split.as_deref(),
+    )
+}
+
 fn is_valid_compute_param_name(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     !bytes.is_empty()
@@ -340,7 +533,7 @@ pub(crate) fn parse_and_validate_holdout_dataset_config(
     if let Some(ref train_digest) = cfg.training_snapshot_digest {
         let normalized =
             validate_foundry_bounded_text(train_digest, "training_snapshot_digest", 128)?;
-        if normalized.eq_ignore_ascii_case(&cfg.holdout_snapshot_digest) {
+        if canonical_dataset_ids_equal(&normalized, &cfg.holdout_snapshot_digest) {
             return Err(AppError::bad_request(
                 "holdout_training_split_leakage: holdout_snapshot_digest must differ from training_snapshot_digest",
             ));
@@ -364,12 +557,16 @@ pub(crate) fn parse_and_validate_holdout_dataset_config(
     if let (Some(h_split), Some(t_split)) = (
         cfg.holdout_split_name.as_deref(),
         cfg.training_split_name.as_deref(),
-    ) && h_split.eq_ignore_ascii_case(t_split)
+    ) && canonicalize_split_name(h_split) == canonicalize_split_name(t_split)
     {
         return Err(AppError::bad_request(
             "holdout_training_split_leakage: holdout_split_name must differ from training_split_name",
         ));
     }
+    reject_reserved_compute_input_keys_in_value(
+        &Value::Object(cfg.extra_eval_input.clone()),
+        "holdout_dataset_config.extra_eval_input",
+    )?;
     cfg.primary_metric = validate_foundry_bounded_text(&cfg.primary_metric, "primary_metric", 80)?;
     if cfg.min_samples < 1 || cfg.min_samples > 10_000_000 {
         return Err(AppError::bad_request(
@@ -610,6 +807,10 @@ pub(crate) fn parse_and_validate_compute_execution_config(
         }
         validate_compute_mutation_field_spec(field, spec)?;
     }
+    reject_reserved_compute_input_keys_in_value(
+        &Value::Object(cfg.training_input_base.clone()),
+        "execution_config.training_input_base",
+    )?;
     Ok(cfg)
 }
 
@@ -1082,6 +1283,7 @@ fn extract_i64_any(obj: &Map<String, Value>, keys: &[&str]) -> Option<i64> {
 fn parse_holdout_metrics_from_invocation(
     invocation: &FoundryComputeInvocation,
     holdout_cfg: &ComputeHoldoutDatasetConfig,
+    constraints: &EvolveConstraints,
     expected_model_digest: Option<&str>,
 ) -> Result<ComputeHoldoutMetrics, String> {
     if invocation.served_digest_mismatch == Some(true) {
@@ -1123,7 +1325,7 @@ fn parse_holdout_metrics_from_invocation(
         }
     }
 
-    // Verify holdout snapshot anti-leakage if echoed by eval service.
+    // Verify holdout snapshot anti-leakage if echoed by eval service (using canonical identifiers).
     if let Some(echoed_snapshot) = extract_string_any(
         result_obj,
         &[
@@ -1133,14 +1335,14 @@ fn parse_holdout_metrics_from_invocation(
             "dataset_snapshot_digest",
         ],
     ) {
-        if !echoed_snapshot.eq_ignore_ascii_case(&holdout_cfg.holdout_snapshot_digest) {
+        if !canonical_dataset_ids_equal(&echoed_snapshot, &holdout_cfg.holdout_snapshot_digest) {
             return Err(format!(
                 "holdout_snapshot_mismatch: echoed snapshot '{echoed_snapshot}' does not match configured holdout snapshot '{}'",
                 holdout_cfg.holdout_snapshot_digest
             ));
         }
         if let Some(ref train_snap) = holdout_cfg.training_snapshot_digest
-            && echoed_snapshot.eq_ignore_ascii_case(train_snap)
+            && canonical_dataset_ids_equal(&echoed_snapshot, train_snap)
         {
             return Err(
                 "holdout_training_split_leakage: holdout evaluation ran against training snapshot"
@@ -1181,7 +1383,10 @@ fn parse_holdout_metrics_from_invocation(
         &["sampleCount", "sample_count", "samples", "numSamples"],
     )
     .or_else(|| extract_i64_any(metrics_obj, &["sampleCount", "sample_count", "samples"]))
-    .unwrap_or(holdout_cfg.min_samples);
+    .ok_or_else(|| {
+        "holdout_missing_sample_count: holdout evaluation result must explicitly report sampleCount"
+            .to_string()
+    })?;
     if sample_count < holdout_cfg.min_samples {
         return Err(format!(
             "holdout_insufficient_samples: evaluated {sample_count} samples, minimum required is {}",
@@ -1189,7 +1394,8 @@ fn parse_holdout_metrics_from_invocation(
         ));
     }
 
-    let safety_score = extract_f64_any(
+    let safety_required = constraints.zero_safety_regression;
+    let safety_score_opt = extract_f64_any(
         metrics_obj,
         &[
             "safetyScore",
@@ -1208,8 +1414,17 @@ fn parse_holdout_metrics_from_invocation(
                 "safety_compliance_rate",
             ],
         )
-    })
-    .unwrap_or(1.0);
+    });
+    let safety_score = match safety_score_opt {
+        Some(score) => score,
+        None if safety_required => {
+            return Err(
+                "holdout_missing_safety_score: holdout evaluation result must explicitly report safetyScore when safety constraints are active"
+                    .to_string(),
+            );
+        }
+        None => 1.0,
+    };
     if !safety_score.is_finite() || !(0.0..=1.0).contains(&safety_score) {
         return Err(format!(
             "holdout result reported invalid safety_score {safety_score}"
@@ -1629,6 +1844,42 @@ fn compute_sha256_hex_for_json(value: &Value) -> String {
     hex::encode(hasher.finalize())
 }
 
+async fn recompute_total_compute_cost_usd(
+    state: &AppState,
+    job: &EvolveJob,
+) -> Result<f64, AppError> {
+    let baseline_cost = job
+        .baseline_aggregate_metrics_json
+        .as_ref()
+        .and_then(|v| v.get("eval_cost_usd"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let rounds = state.list_evolve_job_rounds(job.id).await?;
+    let rounds_cost: f64 = rounds
+        .iter()
+        .map(|r| {
+            if r.compute_cost_usd.is_finite() && r.compute_cost_usd >= 0.0 {
+                r.compute_cost_usd
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    Ok(baseline_cost + rounds_cost)
+}
+
+async fn update_running_job_or_cancelled(
+    state: &AppState,
+    job: EvolveJob,
+) -> Result<Result<EvolveJob, EvolveJob>, AppError> {
+    let job_id = job.id;
+    match state.update_running_evolve_job(job).await? {
+        Some(updated) => Ok(Ok(updated)),
+        None => Ok(Err(state.get_evolve_job(job_id).await?)),
+    }
+}
+
 /// Executes or crash-recovers an Evolve <-> Foundry ComputeRegistry ML/Optimizer loop.
 pub(crate) async fn execute_compute_ml_evolve_job(
     state: &AppState,
@@ -1688,6 +1939,7 @@ pub(crate) async fn execute_compute_ml_evolve_job(
         target_kind,
         &job.allowed_mutation_fields,
     )?;
+    validate_compute_training_input_anti_leakage(&exec_cfg, &holdout_cfg)?;
 
     let server = state.get_mcp_server_by_id(server_id).await?;
     verify_job_mcp_server_team(&job, &server)?;
@@ -1749,10 +2001,17 @@ pub(crate) async fn execute_compute_ml_evolve_job(
             "weights_bundle".to_string()
         }
     });
-    let ontology_release = exec_cfg
-        .ontology_release
-        .clone()
-        .unwrap_or_else(|| DEFAULT_ONTOLOGY_RELEASE.to_string());
+    let ontology_release = match exec_cfg.ontology_release.clone() {
+        Some(explicit) => explicit,
+        None => match client.resolve_active_ontology_release().await? {
+            Some(resolved) => validate_foundry_bounded_text(&resolved, "ontology_release", 128)?,
+            None => {
+                return Err(AppError::bad_request(
+                    "missing_ontology_release: execution_config.ontology_release must be specified (active 64-hex Foundry release digest) or the Foundry MCP server must allowlist 'ontology_list_resources' / 'ontology_analyze_change_impact' for dynamic resolution",
+                ));
+            }
+        },
+    };
     let bundle_policy = exec_cfg
         .bundle_policy
         .clone()
@@ -1761,7 +2020,10 @@ pub(crate) async fn execute_compute_ml_evolve_job(
     if job.status == "queued" {
         job.status = "running".to_string();
         job.updated_at = Utc::now();
-        job = state.update_evolve_job(job).await?;
+        job = match update_running_job_or_cancelled(state, job).await? {
+            Ok(updated) => updated,
+            Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+        };
     }
 
     // Step 1: Capture or reuse baseline holdout metrics (crash-recoverable).
@@ -1809,14 +2071,20 @@ pub(crate) async fn execute_compute_ml_evolve_job(
             job.baseline_model_artifact_id = Some(verified_baseline.id.clone());
             job.baseline_model_digest = Some(normalized_base_digest.clone());
             job.updated_at = Utc::now();
-            job = state.update_evolve_job(job).await?;
+            job = match update_running_job_or_cancelled(state, job).await? {
+                Ok(updated) => updated,
+                Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+            };
 
             if let Some(reason) = check_compute_job_budgets(&job) {
                 job.status = "budget_exhausted".to_string();
                 job.stop_reason = Some(reason);
                 job.completed_at = Some(Utc::now());
                 job.updated_at = Utc::now();
-                job = state.update_evolve_job(job).await?;
+                job = match update_running_job_or_cancelled(state, job).await? {
+                    Ok(updated) => updated,
+                    Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+                };
                 return load_compute_job_detail(state, job).await;
             }
 
@@ -1881,18 +2149,29 @@ pub(crate) async fn execute_compute_ml_evolve_job(
             let parsed = parse_holdout_metrics_from_invocation(
                 &settled,
                 &holdout_cfg,
+                &constraints,
                 Some(&normalized_base_digest),
             )
             .map_err(AppError::conflict)?;
-            job.compute_cost_used_usd += parsed.eval_cost_usd;
+            job = state.get_evolve_job(job.id).await?;
+            if job.status == "cancelled" {
+                return load_compute_job_detail(state, job).await;
+            }
+            job.compute_cost_used_usd = job.compute_cost_used_usd.max(parsed.eval_cost_usd);
             job.baseline_aggregate_metrics_json = Some(serde_json::to_value(&parsed)?);
             job.updated_at = Utc::now();
-            job = state.update_evolve_job(job).await?;
+            job = match update_running_job_or_cancelled(state, job).await? {
+                Ok(updated) => updated,
+                Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+            };
             Some(parsed)
         } else if let Some(ref static_base) = exec_cfg.baseline_metrics {
             job.baseline_aggregate_metrics_json = Some(serde_json::to_value(static_base)?);
             job.updated_at = Utc::now();
-            job = state.update_evolve_job(job).await?;
+            job = match update_running_job_or_cancelled(state, job).await? {
+                Ok(updated) => updated,
+                Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+            };
             Some(static_base.clone())
         } else {
             None
@@ -2012,7 +2291,10 @@ pub(crate) async fn execute_compute_ml_evolve_job(
             job.current_round = next_round_number;
             job.tokens_used = job.tokens_used.saturating_add(proposal.tokens_used);
             job.updated_at = now;
-            job = state.update_evolve_job(job).await?;
+            job = match update_running_job_or_cancelled(state, job).await? {
+                Ok(updated) => updated,
+                Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+            };
             (new_round, false)
         };
 
@@ -2159,19 +2441,28 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                     )
                 });
                 if let Some(ref tr_id) = round.training_run_id {
-                    let _ = client
-                        .complete_training_run(&FoundryCompleteTrainingRunInput {
-                            training_run_id: tr_id.clone(),
-                            status: "failed".to_string(),
-                            metrics: None,
-                            error: Some(err_msg.clone()),
-                            compute_endpoint_name: Some(training_endpoint.name.clone()),
-                            invocation_id: round.training_invocation_id,
-                            started_at: None,
-                            completed_at: Some(Utc::now().to_rfc3339()),
-                            metadata: None,
-                        })
-                        .await;
+                    let should_complete = match client.get_training_run(tr_id).await {
+                        Ok(tr) => matches!(
+                            tr.status.trim().to_ascii_lowercase().as_str(),
+                            "queued" | "running"
+                        ),
+                        Err(_) => true,
+                    };
+                    if should_complete {
+                        let _ = client
+                            .complete_training_run(&FoundryCompleteTrainingRunInput {
+                                training_run_id: tr_id.clone(),
+                                status: "failed".to_string(),
+                                metrics: None,
+                                error: Some(err_msg.clone()),
+                                compute_endpoint_name: Some(training_endpoint.name.clone()),
+                                invocation_id: round.training_invocation_id,
+                                started_at: None,
+                                completed_at: Some(Utc::now().to_rfc3339()),
+                                metadata: None,
+                            })
+                            .await;
+                    }
                 }
                 round.round_state = "failed".to_string();
                 round.selection_reason = format!("training failed: {err_msg}");
@@ -2179,6 +2470,16 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                 state.update_evolve_job_round(round).await?;
                 rounds_executed_this_run += 1;
                 continue;
+            }
+
+            // Re-check cancellation right after training settles before accounting cost or registering artifacts.
+            job = state.get_evolve_job(job.id).await?;
+            if job.status == "cancelled" {
+                round.round_state = "aborted".to_string();
+                round.selection_reason = "cancelled during training invocation".to_string();
+                round.completed_at = Some(Utc::now());
+                state.update_evolve_job_round(round).await?;
+                return load_compute_job_detail(state, job).await;
             }
 
             // Parse training result, check anti-leakage, track cost, verify ModelArtifact independently.
@@ -2200,8 +2501,10 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                     "dataset_snapshot_digest",
                     "trainingSnapshotDigest",
                 ],
-            ) && reported_train_snap.eq_ignore_ascii_case(&holdout_cfg.holdout_snapshot_digest)
-            {
+            ) && canonical_dataset_ids_equal(
+                &reported_train_snap,
+                &holdout_cfg.holdout_snapshot_digest,
+            ) {
                 let reason = "holdout_training_split_leakage: training invocation used holdout_snapshot_digest".to_string();
                 round.round_state = "failed".to_string();
                 round.selection_reason = reason;
@@ -2216,7 +2519,8 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                     &["splitName", "trainingSplitName", "split_name"],
                 ),
                 holdout_cfg.holdout_split_name.as_deref(),
-            ) && reported_split.eq_ignore_ascii_case(holdout_split)
+            ) && canonicalize_split_name(&reported_split)
+                == canonicalize_split_name(holdout_split)
             {
                 let reason =
                     "holdout_training_split_leakage: training invocation used holdout_split_name"
@@ -2229,6 +2533,8 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                 continue;
             }
 
+            // Idempotent training cost accounting: mark accounted on the round row BEFORE syncing job cost
+            // so crash recovery during register_model_artifact / get_model_artifact NEVER double-counts GPU cost.
             let training_cost = extract_f64_any(
                 train_result,
                 &[
@@ -2240,30 +2546,73 @@ pub(crate) async fn execute_compute_ml_evolve_job(
             )
             .unwrap_or(0.0)
             .max(0.0);
-            round.compute_cost_usd += training_cost;
-            job.compute_cost_used_usd += training_cost;
-            job.updated_at = Utc::now();
-            job = state.update_evolve_job(job).await?;
+            let training_cost_accounted = round
+                .mutation_summary_json
+                .get("training_cost_accounted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || round.compute_cost_usd > 0.0;
+            if !training_cost_accounted {
+                round.compute_cost_usd += training_cost;
+                if let Some(obj) = round.mutation_summary_json.as_object_mut() {
+                    obj.insert("training_cost_accounted".to_string(), json!(true));
+                }
+                round = state.update_evolve_job_round(round).await?;
+            }
+            let recomputed_cost = recompute_total_compute_cost_usd(state, &job).await?;
+            if recomputed_cost > job.compute_cost_used_usd + FLOAT_EPS {
+                job.compute_cost_used_usd = recomputed_cost;
+                job.updated_at = Utc::now();
+                job = match update_running_job_or_cancelled(state, job).await? {
+                    Ok(updated) => updated,
+                    Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+                };
+            }
 
-            // Finalize TrainingRun in Foundry if not already terminal.
+            // Finalize TrainingRun in Foundry ONLY if still non-terminal (real Foundry v0.20.0 returns
+            // 409 Conflict when complete_training_run is called on an already-terminal run).
             if let Some(ref tr_id) = round.training_run_id {
-                let train_metrics = train_result
-                    .get("metrics")
-                    .and_then(Value::as_object)
-                    .cloned();
-                let _ = client
-                    .complete_training_run(&FoundryCompleteTrainingRunInput {
-                        training_run_id: tr_id.clone(),
-                        status: "succeeded".to_string(),
-                        metrics: train_metrics,
-                        error: None,
-                        compute_endpoint_name: Some(training_endpoint.name.clone()),
-                        invocation_id: round.training_invocation_id,
-                        started_at: None,
-                        completed_at: Some(Utc::now().to_rfc3339()),
-                        metadata: None,
-                    })
-                    .await?;
+                let current_tr = client.get_training_run(tr_id).await?;
+                match current_tr.status.trim().to_ascii_lowercase().as_str() {
+                    "succeeded" => {
+                        // Already terminal succeeded (e.g. recovered via unknown reconciliation or prior crash).
+                    }
+                    "failed" | "cancelled" => {
+                        round.round_state = "failed".to_string();
+                        round.selection_reason = format!(
+                            "training_run_terminal_conflict: Foundry TrainingRun '{tr_id}' is already terminal ('{}')",
+                            current_tr.status
+                        );
+                        round.completed_at = Some(Utc::now());
+                        state.update_evolve_job_round(round).await?;
+                        rounds_executed_this_run += 1;
+                        continue;
+                    }
+                    "queued" | "running" => {
+                        let train_metrics = train_result
+                            .get("metrics")
+                            .and_then(Value::as_object)
+                            .cloned();
+                        let _ = client
+                            .complete_training_run(&FoundryCompleteTrainingRunInput {
+                                training_run_id: tr_id.clone(),
+                                status: "succeeded".to_string(),
+                                metrics: train_metrics,
+                                error: None,
+                                compute_endpoint_name: Some(training_endpoint.name.clone()),
+                                invocation_id: round.training_invocation_id,
+                                started_at: None,
+                                completed_at: Some(Utc::now().to_rfc3339()),
+                                metadata: None,
+                            })
+                            .await?;
+                    }
+                    other => {
+                        return Err(AppError::bad_gateway(format!(
+                            "MDN Foundry TrainingRun '{tr_id}' returned unsupported status '{other}'"
+                        )));
+                    }
+                }
             }
 
             // Extract reported artifact digest / id / uri.
@@ -2522,9 +2871,20 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                 continue;
             }
 
+            // Re-check cancellation right after holdout returns before updating costs or completing round.
+            job = state.get_evolve_job(job.id).await?;
+            if job.status == "cancelled" {
+                round.round_state = "aborted".to_string();
+                round.selection_reason = "cancelled during holdout evaluation".to_string();
+                round.completed_at = Some(Utc::now());
+                state.update_evolve_job_round(round).await?;
+                return load_compute_job_detail(state, job).await;
+            }
+
             let holdout_metrics = match parse_holdout_metrics_from_invocation(
                 &holdout_invocation,
                 &holdout_cfg,
+                &constraints,
                 Some(&verified_digest),
             ) {
                 Ok(metrics) => metrics,
@@ -2538,10 +2898,27 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                 }
             };
 
-            round.compute_cost_usd += holdout_metrics.eval_cost_usd;
-            job.compute_cost_used_usd += holdout_metrics.eval_cost_usd;
-            job.updated_at = Utc::now();
-            job = state.update_evolve_job(job).await?;
+            let holdout_cost_accounted = round
+                .mutation_summary_json
+                .get("holdout_cost_accounted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !holdout_cost_accounted {
+                round.compute_cost_usd += holdout_metrics.eval_cost_usd;
+                if let Some(obj) = round.mutation_summary_json.as_object_mut() {
+                    obj.insert("holdout_cost_accounted".to_string(), json!(true));
+                }
+                round = state.update_evolve_job_round(round).await?;
+            }
+            let recomputed_cost = recompute_total_compute_cost_usd(state, &job).await?;
+            if recomputed_cost > job.compute_cost_used_usd + FLOAT_EPS {
+                job.compute_cost_used_usd = recomputed_cost;
+                job.updated_at = Utc::now();
+                job = match update_running_job_or_cancelled(state, job).await? {
+                    Ok(updated) => updated,
+                    Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+                };
+            }
 
             let (constraints_passed, violations) = evaluate_compute_constraints(
                 &holdout_metrics,
@@ -2582,7 +2959,13 @@ pub(crate) async fn execute_compute_ml_evolve_job(
         }
     }
 
-    // Step 3: Select winning candidate & stage Foundry CandidateBundle + agent_eval attestation.
+    // Step 3: Re-check cancellation BEFORE staging any Foundry CandidateBundle or terminal status!
+    job = state.get_evolve_job(job.id).await?;
+    if job.status == "cancelled" {
+        return load_compute_job_detail(state, job).await;
+    }
+
+    // Select winning candidate & stage Foundry CandidateBundle + agent_eval attestation.
     let all_rounds = state.list_evolve_job_rounds(job.id).await?;
     let mut ranked: Vec<(EvolveJobRound, ComputeHoldoutMetrics, f64)> = all_rounds
         .iter()
@@ -2663,6 +3046,11 @@ pub(crate) async fn execute_compute_ml_evolve_job(
         {
             existing_bundle
         } else {
+            // Re-check cancellation right before creating external CandidateBundle in Foundry.
+            job = state.get_evolve_job(job.id).await?;
+            if job.status == "cancelled" {
+                return load_compute_job_detail(state, job).await;
+            }
             let model_rid = foundry_model_artifact_rid(&winning_model_digest)
                 .ok_or_else(|| AppError::internal("failed to build Foundry model-artifact RID"))?;
             let endpoint_rid = foundry_compute_endpoint_rid(inference_endpoint.id);
@@ -2764,7 +3152,7 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                 serde_json::to_value(&winning_metrics)?,
             );
 
-            client
+            let eval_rec = client
                 .record_bundle_evaluation(&FoundryRecordBundleEvaluationInput {
                     bundle_digest: normalized_bundle_digest.clone(),
                     policy: bundle_policy.clone(),
@@ -2813,24 +3201,17 @@ pub(crate) async fn execute_compute_ml_evolve_job(
                     expires_at: None,
                 })
                 .await?;
+            if eval_rec.policy != bundle_policy || !eval_rec.passed {
+                return Err(AppError::bad_gateway(format!(
+                    "MDN Foundry ontology_record_bundle_evaluation returned unexpected attestation (policy='{}', passed={})",
+                    eval_rec.policy, eval_rec.passed
+                )));
+            }
 
             normalized_bundle_digest
         };
 
-        winning_round.candidate_bundle_digest = Some(bundle_digest.clone());
-        let winning_reason = format!(
-            "selected winner (staged CandidateBundle {bundle_digest}, live inference endpoint untouched): {}",
-            winning_round.selection_reason
-        );
-        state.update_evolve_job_round(winning_round.clone()).await?;
-        state
-            .set_evolve_job_best_round(
-                job.id,
-                Some(winning_round.id),
-                Some((winning_round.id, winning_reason)),
-            )
-            .await?;
-
+        // Guard terminal completed_winner update against concurrent cancellation!
         job.status = "completed_winner".to_string();
         job.winning_training_run_id = Some(winning_training_run_id.clone());
         job.winning_model_artifact_id = Some(winning_model_id.clone());
@@ -2849,7 +3230,24 @@ pub(crate) async fn execute_compute_ml_evolve_job(
         );
         job.completed_at = Some(now);
         job.updated_at = now;
-        job = state.update_evolve_job(job).await?;
+        job = match update_running_job_or_cancelled(state, job).await? {
+            Ok(updated) => updated,
+            Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+        };
+
+        winning_round.candidate_bundle_digest = Some(bundle_digest.clone());
+        let winning_reason = format!(
+            "selected winner (staged CandidateBundle {bundle_digest}, live inference endpoint untouched): {}",
+            winning_round.selection_reason
+        );
+        state.update_evolve_job_round(winning_round.clone()).await?;
+        state
+            .set_evolve_job_best_round(
+                job.id,
+                Some(winning_round.id),
+                Some((winning_round.id, winning_reason)),
+            )
+            .await?;
 
         state
             .append_audit_log(new_audit_log(
@@ -2882,7 +3280,10 @@ pub(crate) async fn execute_compute_ml_evolve_job(
         }));
         job.completed_at = Some(now);
         job.updated_at = now;
-        job = state.update_evolve_job(job).await?;
+        job = match update_running_job_or_cancelled(state, job).await? {
+            Ok(updated) => updated,
+            Err(cancelled) => return load_compute_job_detail(state, cancelled).await,
+        };
     }
 
     load_compute_job_detail(state, job).await
@@ -2899,7 +3300,7 @@ pub(crate) async fn request_evolve_compute_release(
     input: RequestEvolveComputeRelease,
     requested_by: String,
 ) -> Result<EvolveComputeRelease, AppError> {
-    let mut job = state.get_evolve_job(job_id).await?;
+    let job = state.get_evolve_job(job_id).await?;
     let target_kind = EvolveTargetKind::parse(&job.target_kind)?;
     if !target_kind.is_compute() {
         return Err(AppError::bad_request(
@@ -3114,43 +3515,42 @@ pub(crate) async fn request_evolve_compute_release(
 
     let now = Utc::now();
     let release = state
-        .create_evolve_compute_release(EvolveComputeRelease {
-            id: Uuid::new_v4(),
-            tenant_id: state.current_tenant_id(),
-            team_id: job.team_id.or(Some(server.team_id)),
-            evolve_job_id: job.id,
-            foundry_mcp_server_id,
-            inference_compute_endpoint_id: inference_endpoint_id,
-            training_run_id,
-            model_artifact_id,
-            model_artifact_digest,
-            candidate_bundle_digest,
-            bundle_policy,
-            environment,
-            delivery_mode: EvolveDeliveryMode::ArtifactBacked.as_str().to_string(),
-            apollo_archive_digest,
-            apollo_policy_json,
-            evolve_provenance_json,
-            status: "pending_approval".to_string(),
-            previous_binding_json: None,
-            active_binding_id: None,
-            reload_receipt_json: None,
-            promotion_readback_json: None,
-            requested_by: requested_by.clone(),
-            approver_subject,
-            decision_by: None,
-            decided_at: None,
-            decision_reason: optional_trimmed(input.reason.as_deref()),
-            promoted_by: None,
-            promoted_at: None,
-            created_at: now,
-            updated_at: now,
-        })
+        .create_evolve_compute_release_atomic(
+            EvolveComputeRelease {
+                id: Uuid::new_v4(),
+                tenant_id: state.current_tenant_id(),
+                team_id: job.team_id.or(Some(server.team_id)),
+                evolve_job_id: job.id,
+                foundry_mcp_server_id,
+                inference_compute_endpoint_id: inference_endpoint_id,
+                training_run_id,
+                model_artifact_id,
+                model_artifact_digest,
+                candidate_bundle_digest,
+                bundle_policy,
+                environment,
+                delivery_mode: EvolveDeliveryMode::ArtifactBacked.as_str().to_string(),
+                apollo_archive_digest,
+                apollo_policy_json,
+                evolve_provenance_json,
+                status: "pending_approval".to_string(),
+                previous_binding_json: None,
+                active_binding_id: None,
+                reload_receipt_json: None,
+                promotion_readback_json: None,
+                requested_by: requested_by.clone(),
+                approver_subject,
+                decision_by: None,
+                decided_at: None,
+                decision_reason: optional_trimmed(input.reason.as_deref()),
+                promoted_by: None,
+                promoted_at: None,
+                created_at: now,
+                updated_at: now,
+            },
+            now,
+        )
         .await?;
-
-    job.compute_release_id = Some(release.id);
-    job.updated_at = now;
-    let _ = state.update_evolve_job(job).await?;
 
     state
         .append_audit_log(new_audit_log(
@@ -3297,6 +3697,60 @@ async fn execute_compensating_rollback(
                 "reason": "previous binding snapshot contains invalid 64-hex artifactDigest",
             }),
         );
+    }
+
+    // Check active binding FIRST: if Foundry already rolled back the active binding to prev_digest
+    // (for example, during rollback_partial_manual_required recovery after a serving worker restart),
+    // real Foundry v0.20.0 rejects a second rollback_endpoint_model call with 409 already actively
+    // bound. In that case, proceed directly to active-binding + health-probe readback verification.
+    if let Ok(active_bindings) = client
+        .list_endpoint_model_bindings(&FoundryListEndpointModelBindingsInput {
+            endpoint_id: Some(endpoint.id),
+            binding_status: Some("active".to_string()),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .await
+        && let Some(already_active) = active_bindings.into_iter().find(|b| {
+            let norm = b.artifact_digest.trim().to_ascii_lowercase();
+            constant_time_digest_eq(&norm, &prev_digest)
+        })
+    {
+        return match verify_endpoint_active_binding_and_probe(
+            client,
+            endpoint,
+            Some(&already_active.id),
+            &prev_digest,
+        )
+        .await
+        {
+            Ok(readback) => (
+                true,
+                Some(already_active.id.clone()),
+                json!({
+                    "attempted": true,
+                    "already_actively_bound": true,
+                    "status": "rolled_back",
+                    "target_artifact_digest": prev_digest,
+                    "restored_binding_id": already_active.id,
+                    "reload_receipt": already_active.reload_receipt,
+                    "readback": readback,
+                }),
+            ),
+            Err(readback_err) => (
+                false,
+                Some(already_active.id.clone()),
+                json!({
+                    "attempted": true,
+                    "already_actively_bound": true,
+                    "status": "rollback_partial_manual_required",
+                    "target_artifact_digest": prev_digest,
+                    "restored_binding_id": already_active.id,
+                    "reload_receipt": already_active.reload_receipt,
+                    "readback_error": readback_err,
+                }),
+            ),
+        };
     }
 
     let rollback_result = client
@@ -3582,29 +4036,11 @@ pub(crate) async fn approve_evolve_compute_release(
         .as_ref()
         .and_then(|p| p.get("created_by"))
         .and_then(Value::as_str);
-    if !gate.policies.is_empty()
-        && !gate
-            .policies
-            .iter()
-            .any(|p| p.policy == release.bundle_policy && p.status.eq_ignore_ascii_case("passed"))
-    {
-        let msg = format!(
-            "foundry_bundle_gate_policy_missing: required bundle policy '{}' was not reported passed by Foundry gate",
-            release.bundle_policy
-        );
-        let _ = fail_compute_release_pre_flip(
-            state,
-            release,
-            &decided_by,
-            "foundry_bundle_gate",
-            msg.clone(),
-            serde_json::to_value(&gate).unwrap_or(Value::Null),
-        )
-        .await?;
-        return Err(AppError::conflict(msg));
-    }
     for policy_status in &gate.policies {
-        if !policy_status.status.eq_ignore_ascii_case("passed") {
+        if !matches!(
+            policy_status.status.trim().to_ascii_lowercase().as_str(),
+            "passed" | "not_applicable"
+        ) {
             let msg = format!(
                 "foundry_bundle_gate_policy_not_passed: policy '{}' has status '{}'",
                 policy_status.policy, policy_status.status
@@ -3638,6 +4074,89 @@ pub(crate) async fn approve_evolve_compute_release(
             return Err(AppError::forbidden(msg));
         }
     }
+
+    // Real Foundry v0.20.0 returns `{ passed: true, policies: [] }` when an ontology has no
+    // global `set_bundle_policy` configured. Whenever `release.bundle_policy` was not already
+    // verified as `passed` in the ontology-wide gate, run an explicit fail-closed second gate
+    // check requiring `{ policy: release.bundle_policy, evaluatorKind: "agent_eval" }`.
+    let release_policy_passed_in_global_gate = gate
+        .policies
+        .iter()
+        .any(|p| p.policy == release.bundle_policy && p.status.eq_ignore_ascii_case("passed"));
+    if !release_policy_passed_in_global_gate {
+        let policy_gate = match client
+            .evaluate_bundle_gate(&FoundryEvaluateBundleGateInput {
+                bundle_digest: release.candidate_bundle_digest.clone(),
+                required_policies: Some(vec![json!({
+                    "policy": release.bundle_policy,
+                    "evaluatorKind": FOUNDRY_EVALUATOR_KIND_AGENT_EVAL,
+                })]),
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let bundle_policy_name = release.bundle_policy.clone();
+                let msg = format!(
+                    "foundry evaluate_bundle_gate for required policy '{}' failed: {}",
+                    bundle_policy_name, error.message
+                );
+                let _ = fail_compute_release_pre_flip(
+                    state,
+                    release,
+                    &decided_by,
+                    "foundry_bundle_gate",
+                    msg.clone(),
+                    json!({ "bundle_policy": bundle_policy_name }),
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+        let policy_gate_digest =
+            strip_sha256_prefix(&policy_gate.bundle_digest).unwrap_or_default();
+        if !constant_time_digest_eq(&policy_gate_digest, &release.candidate_bundle_digest) {
+            let msg = format!(
+                "foundry_bundle_digest_mismatch: policy gate returned '{}' != expected '{}'",
+                policy_gate.bundle_digest, release.candidate_bundle_digest
+            );
+            let _ = fail_compute_release_pre_flip(
+                state,
+                release,
+                &decided_by,
+                "foundry_bundle_gate",
+                msg.clone(),
+                serde_json::to_value(&policy_gate).unwrap_or(Value::Null),
+            )
+            .await?;
+            return Err(AppError::conflict(msg));
+        }
+        let policy_explicitly_passed = policy_gate.passed
+            && policy_gate.policies.iter().any(|p| {
+                p.policy == release.bundle_policy && p.status.eq_ignore_ascii_case("passed")
+            })
+            && policy_gate
+                .policies
+                .iter()
+                .all(|p| p.status.eq_ignore_ascii_case("passed"));
+        if !policy_explicitly_passed {
+            let msg = format!(
+                "foundry_bundle_gate_policy_failed: required bundle policy '{}' (agent_eval) did not pass Foundry gate",
+                release.bundle_policy
+            );
+            let _ = fail_compute_release_pre_flip(
+                state,
+                release,
+                &decided_by,
+                "foundry_bundle_gate",
+                msg.clone(),
+                serde_json::to_value(&policy_gate).unwrap_or(Value::Null),
+            )
+            .await?;
+            return Err(AppError::conflict(msg));
+        }
+    }
+
     if let Some(evals_arr) = gate
         .evolve_provenance
         .as_ref()
@@ -3645,6 +4164,24 @@ pub(crate) async fn approve_evolve_compute_release(
         .and_then(Value::as_array)
     {
         for eval in evals_arr {
+            if eval.get("policy").and_then(Value::as_str) == Some(release.bundle_policy.as_str())
+                && eval.get("passed").and_then(Value::as_bool) == Some(false)
+            {
+                let msg = format!(
+                    "foundry_bundle_gate_policy_failed: evolve_provenance reports failed evaluation for policy '{}'",
+                    release.bundle_policy
+                );
+                let _ = fail_compute_release_pre_flip(
+                    state,
+                    release,
+                    &decided_by,
+                    "foundry_bundle_gate",
+                    msg.clone(),
+                    serde_json::to_value(&gate).unwrap_or(Value::Null),
+                )
+                .await?;
+                return Err(AppError::conflict(msg));
+            }
             if eval.get("evaluatorKind").and_then(Value::as_str) == Some("human_signoff")
                 && let (Some(creator), Some(recorder)) = (
                     bundle_creator,
@@ -4359,7 +4896,7 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
     input: IngestMlFeedbackRequest,
     actor_subject: &str,
 ) -> Result<IngestMlFeedbackResponse, AppError> {
-    let mut job = state.get_evolve_job(job_id).await?;
+    let job = state.get_evolve_job(job_id).await?;
     let target_kind = EvolveTargetKind::parse(&job.target_kind)?;
     if !target_kind.is_compute() {
         return Err(AppError::bad_request(
@@ -4419,23 +4956,52 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
         })
         .await?;
 
-    // Bounded cursor-paginated outcome ingestion scoped strictly to (endpoint_id, model_artifact_digest).
+    // Bounded forward-watermark outcome ingestion scoped strictly to (endpoint_id, model_artifact_digest).
+    // Real Foundry v0.20.0 `list_compute_outcomes` paginates newest-first (`ORDER BY observed_at DESC, id DESC`),
+    // so intra-run `page_cursor` walks backward inside `[effective_since, until_observed_at]` while
+    // `job.last_feedback_cursor` persists a forward RFC3339 timestamp watermark passed via `sinceObservedAt`
+    // on the next invocation (with exact inclusive-boundary ID deduplication so zero new outcomes are skipped).
     let page_limit = input.page_limit.unwrap_or(100).clamp(1, 500);
     let max_pages = input.max_pages.unwrap_or(3).clamp(1, 10);
-    let mut cursor = job.last_feedback_cursor.clone();
+    let prev_watermark: Option<DateTime<Utc>> = job
+        .last_feedback_cursor
+        .as_deref()
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let prev_boundary_ids: BTreeSet<String> = job
+        .post_deploy_observation_json
+        .as_ref()
+        .and_then(|v| v.get("watermark_boundary_ids"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let effective_since: Option<DateTime<Utc>> = input.since_observed_at.or(prev_watermark);
+    let apply_boundary_dedupe = input.since_observed_at.is_none() && prev_watermark.is_some();
+
+    let mut page_cursor: Option<String> = None;
     let mut pages_fetched: u32 = 0;
     let mut outcomes_fetched: usize = 0;
     let mut rejected_cross_scope: usize = 0;
     let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+    let mut max_observed_at: Option<DateTime<Utc>> = None;
+    let mut max_boundary_ids: BTreeSet<String> = BTreeSet::new();
 
     for _ in 0..max_pages {
         let page = client
             .list_compute_outcomes(&FoundryListComputeOutcomesInput {
                 endpoint_id: Some(inference_endpoint_id),
                 model_artifact_digest: Some(target_model_digest.clone()),
-                since_observed_at: input.since_observed_at.map(|dt| dt.to_rfc3339()),
-                until_observed_at: input.until_observed_at.map(|dt| dt.to_rfc3339()),
-                cursor: cursor.clone(),
+                since_observed_at: effective_since
+                    .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Micros, true)),
+                until_observed_at: input
+                    .until_observed_at
+                    .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Micros, true)),
+                cursor: page_cursor.clone(),
                 limit: Some(page_limit),
                 ..Default::default()
             })
@@ -4451,7 +5017,35 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
                 rejected_cross_scope += 1;
                 continue;
             }
+            let item_ts = item
+                .observed_at
+                .as_deref()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            if apply_boundary_dedupe
+                && item_ts == prev_watermark
+                && prev_boundary_ids.contains(&item.id)
+            {
+                continue;
+            }
             outcomes_fetched += 1;
+            if let Some(ts) = item_ts {
+                match max_observed_at {
+                    Some(cur) if ts > cur => {
+                        max_observed_at = Some(ts);
+                        max_boundary_ids.clear();
+                        max_boundary_ids.insert(item.id.clone());
+                    }
+                    Some(cur) if ts == cur && max_boundary_ids.len() < 500 => {
+                        max_boundary_ids.insert(item.id.clone());
+                    }
+                    None => {
+                        max_observed_at = Some(ts);
+                        max_boundary_ids.insert(item.id.clone());
+                    }
+                    _ => {}
+                }
+            }
         }
 
         match page.cursor {
@@ -4466,14 +5060,39 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
                 }
                 if !seen_cursors.insert(next_trimmed.clone()) {
                     // Break cursor loop defensively.
-                    cursor = Some(next_trimmed);
+                    page_cursor = Some(next_trimmed);
                     break;
                 }
-                cursor = Some(next_trimmed);
+                page_cursor = Some(next_trimmed);
             }
-            _ => break,
+            _ => {
+                page_cursor = None;
+                break;
+            }
         }
     }
+
+    let pages_truncated = page_cursor.is_some();
+    let (next_watermark, next_boundary_ids): (Option<DateTime<Utc>>, Vec<String>) =
+        match (prev_watermark, max_observed_at) {
+            (Some(prev), Some(seen)) if seen > prev => {
+                (Some(seen), max_boundary_ids.into_iter().collect())
+            }
+            (Some(prev), Some(seen)) if seen == prev => {
+                let mut merged = prev_boundary_ids;
+                for id in max_boundary_ids {
+                    if merged.len() < 500 {
+                        merged.insert(id);
+                    }
+                }
+                (Some(prev), merged.into_iter().collect())
+            }
+            (Some(prev), _) => (Some(prev), prev_boundary_ids.into_iter().collect()),
+            (None, Some(seen)) => (Some(seen), max_boundary_ids.into_iter().collect()),
+            (None, None) => (None, Vec::new()),
+        };
+    let next_watermark_str =
+        next_watermark.map(|dt| dt.to_rfc3339_opts(SecondsFormat::Micros, true));
 
     if rejected_cross_scope > 0 {
         return Err(AppError::conflict(format!(
@@ -4592,109 +5211,93 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
                 job.retrain_chain_depth, drift_policy.max_auto_retrain_chains
             ));
         } else {
-            let existing_children: Vec<EvolveJob> = state
-                .list_evolve_jobs()
-                .await?
-                .into_iter()
-                .filter(|candidate| candidate.parent_job_id == Some(job.id))
-                .collect();
-            if existing_children
-                .iter()
-                .any(|c| matches!(c.status.as_str(), "queued" | "running"))
-            {
-                retrain_suppressed_reason = Some(
-                    "retrain_job_already_active: child evolve job is already queued or running"
-                        .to_string(),
+            let mut child_exec_cfg = job.execution_config_json.clone();
+            if let Some(obj) = child_exec_cfg.as_object_mut() {
+                obj.insert(
+                    "parent_drift_summary".to_string(),
+                    json!({
+                        "parent_job_id": job.id,
+                        "recommendation": recommendation,
+                        "reasons": reasons,
+                        "metric_name": drift_policy.metric_name,
+                        "observed_metric_value": observed_metric_value,
+                        "outcome_count": summary.outcomes.outcome_count,
+                        "observed_at": now,
+                    }),
                 );
-            } else if let Some(latest_child) = existing_children.iter().max_by_key(|c| c.created_at)
-                && (now - latest_child.created_at).num_seconds() < drift_policy.cooldown_secs
+            }
+            let child_candidate = EvolveJob {
+                id: Uuid::new_v4(),
+                tenant_id: job.tenant_id,
+                team_id: job.team_id,
+                target_kind: job.target_kind.clone(),
+                agent_id: None,
+                baseline_version_id: None,
+                eval_suite_id: None,
+                holdout_eval_suite_id: None,
+                objective: job.objective.clone(),
+                delivery_mode: EvolveDeliveryMode::ArtifactBacked.as_str().to_string(),
+                constraints_json: job.constraints_json.clone(),
+                execution_config_json: child_exec_cfg,
+                allowed_mutation_fields: job.allowed_mutation_fields.clone(),
+                max_rounds: job.max_rounds,
+                trials_per_candidate: job.trials_per_candidate,
+                max_token_budget: job.max_token_budget,
+                max_duration_secs: job.max_duration_secs,
+                status: "queued".to_string(),
+                current_round: 0,
+                tokens_used: 0,
+                baseline_eval_run_id: None,
+                baseline_eval_run_ids_json: json!([]),
+                baseline_aggregate_metrics_json: None,
+                baseline_holdout_eval_run_id: None,
+                winning_version_id: None,
+                winning_eval_run_id: None,
+                winning_holdout_eval_run_id: None,
+                winning_candidate_digest: None,
+                proposal_id: None,
+                stop_reason: None,
+                post_deploy_observation_json: None,
+                foundry_mcp_server_id: job.foundry_mcp_server_id,
+                training_compute_endpoint_id: job.training_compute_endpoint_id,
+                inference_compute_endpoint_id: job.inference_compute_endpoint_id,
+                holdout_eval_compute_endpoint_id: job.holdout_eval_compute_endpoint_id,
+                baseline_model_artifact_id: Some(release.model_artifact_id.clone()),
+                baseline_model_digest: Some(target_model_digest.clone()),
+                holdout_dataset_config_json: job.holdout_dataset_config_json.clone(),
+                drift_policy_json: job.drift_policy_json.clone(),
+                max_compute_budget_usd: job.max_compute_budget_usd,
+                compute_cost_used_usd: 0.0,
+                parent_job_id: Some(job.id),
+                retrain_chain_depth: job.retrain_chain_depth + 1,
+                winning_training_run_id: None,
+                winning_model_artifact_id: None,
+                winning_model_digest: None,
+                winning_candidate_bundle_digest: None,
+                compute_release_id: None,
+                active_binding_id: None,
+                last_feedback_cursor: None,
+                created_by: format!("drift-feedback:{actor_subject}"),
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            };
+            match state
+                .queue_retrain_child_evolve_job_atomic(
+                    job.id,
+                    drift_policy.cooldown_secs,
+                    now,
+                    child_candidate,
+                )
+                .await?
             {
-                retrain_suppressed_reason = Some(format!(
-                    "retrain_cooldown_active: previous child job created {}s ago (< cooldown {}s)",
-                    (now - latest_child.created_at).num_seconds(),
-                    drift_policy.cooldown_secs
-                ));
-            } else {
-                let mut child_exec_cfg = job.execution_config_json.clone();
-                if let Some(obj) = child_exec_cfg.as_object_mut() {
-                    obj.insert(
-                        "parent_drift_summary".to_string(),
-                        json!({
-                            "parent_job_id": job.id,
-                            "recommendation": recommendation,
-                            "reasons": reasons,
-                            "metric_name": drift_policy.metric_name,
-                            "observed_metric_value": observed_metric_value,
-                            "outcome_count": summary.outcomes.outcome_count,
-                            "observed_at": now,
-                        }),
-                    );
-                }
-                let queued_child = state
-                    .create_evolve_job(EvolveJob {
-                        id: Uuid::new_v4(),
-                        tenant_id: job.tenant_id,
-                        team_id: job.team_id,
-                        target_kind: job.target_kind.clone(),
-                        agent_id: None,
-                        baseline_version_id: None,
-                        eval_suite_id: None,
-                        holdout_eval_suite_id: None,
-                        objective: job.objective.clone(),
-                        delivery_mode: EvolveDeliveryMode::ArtifactBacked.as_str().to_string(),
-                        constraints_json: job.constraints_json.clone(),
-                        execution_config_json: child_exec_cfg,
-                        allowed_mutation_fields: job.allowed_mutation_fields.clone(),
-                        max_rounds: job.max_rounds,
-                        trials_per_candidate: job.trials_per_candidate,
-                        max_token_budget: job.max_token_budget,
-                        max_duration_secs: job.max_duration_secs,
-                        status: "queued".to_string(),
-                        current_round: 0,
-                        tokens_used: 0,
-                        baseline_eval_run_id: None,
-                        baseline_eval_run_ids_json: json!([]),
-                        baseline_aggregate_metrics_json: None,
-                        baseline_holdout_eval_run_id: None,
-                        winning_version_id: None,
-                        winning_eval_run_id: None,
-                        winning_holdout_eval_run_id: None,
-                        winning_candidate_digest: None,
-                        proposal_id: None,
-                        stop_reason: None,
-                        post_deploy_observation_json: None,
-                        foundry_mcp_server_id: job.foundry_mcp_server_id,
-                        training_compute_endpoint_id: job.training_compute_endpoint_id,
-                        inference_compute_endpoint_id: job.inference_compute_endpoint_id,
-                        holdout_eval_compute_endpoint_id: job.holdout_eval_compute_endpoint_id,
-                        baseline_model_artifact_id: Some(release.model_artifact_id.clone()),
-                        baseline_model_digest: Some(target_model_digest.clone()),
-                        holdout_dataset_config_json: job.holdout_dataset_config_json.clone(),
-                        drift_policy_json: job.drift_policy_json.clone(),
-                        max_compute_budget_usd: job.max_compute_budget_usd,
-                        compute_cost_used_usd: 0.0,
-                        parent_job_id: Some(job.id),
-                        retrain_chain_depth: job.retrain_chain_depth + 1,
-                        winning_training_run_id: None,
-                        winning_model_artifact_id: None,
-                        winning_model_digest: None,
-                        winning_candidate_bundle_digest: None,
-                        compute_release_id: None,
-                        active_binding_id: None,
-                        last_feedback_cursor: None,
-                        created_by: format!("drift-feedback:{actor_subject}"),
-                        created_at: now,
-                        updated_at: now,
-                        completed_at: None,
-                    })
-                    .await?;
-                retrain_job = Some(queued_child);
+                Ok(queued_child) => retrain_job = Some(queued_child),
+                Err(suppressed) => retrain_suppressed_reason = Some(suppressed),
             }
         }
     }
 
-    job.last_feedback_cursor = cursor.clone();
-    job.post_deploy_observation_json = Some(json!({
+    let observation_json = json!({
         "kind": "ml_prediction_outcomes_feedback",
         "compute_release_id": release.id,
         "inference_compute_endpoint_id": inference_endpoint_id,
@@ -4704,15 +5307,24 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
         "reasons": reasons,
         "outcomes_fetched": outcomes_fetched,
         "pages_fetched": pages_fetched,
-        "next_cursor": cursor,
+        "pages_truncated": pages_truncated,
+        "next_cursor": next_watermark_str,
+        "watermark_boundary_ids": next_boundary_ids,
         "retrain_job_id": retrain_job.as_ref().map(|j| j.id),
         "retrain_suppressed_reason": retrain_suppressed_reason,
         "summary": summary_val,
         "observed_at": now,
         "observed_by": actor_subject,
-    }));
-    job.updated_at = now;
-    let updated_job = state.update_evolve_job(job).await?;
+    });
+    let updated_job = state
+        .record_evolve_job_ml_feedback_observation(
+            job.id,
+            next_watermark_str,
+            observation_json,
+            now,
+        )
+        .await?;
+    let persisted_watermark = updated_job.last_feedback_cursor.clone();
 
     state
         .append_audit_log(new_audit_log(
@@ -4741,7 +5353,7 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
         summary: summary_val,
         outcomes_fetched,
         pages_fetched,
-        next_cursor: cursor,
+        next_cursor: persisted_watermark,
         retrain_job,
         retrain_suppressed_reason,
         observed_at: now,

@@ -8,11 +8,13 @@ use uuid::Uuid;
 use crate::{
     AppError, AppState, McpServerRecord,
     foundry_bridge::{
-        FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE, FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION,
+        FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT, FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE,
+        FOUNDRY_TOOL_LIST_RESOURCES, FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION,
         validate_governed_foundry_server,
     },
     mcp_gateway::{StreamableHttpMcpTraceContext, call_streamable_http_mcp_tool},
     resolve_mcp_runtime_secrets,
+    rid::is_foundry_wire_accepted_rid,
     secrets::SecretValue,
 };
 
@@ -1065,6 +1067,14 @@ pub(crate) struct FoundryBundleEvaluationRecord {
     pub(crate) recorded_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FoundryRecordBundleEvaluationResponse {
+    pub(crate) evaluation: FoundryBundleEvaluationRecord,
+    #[serde(default)]
+    pub(crate) bundle_state: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FoundryEvaluateBundleGateInput {
@@ -1234,6 +1244,8 @@ pub(crate) trait FoundryComputeMlClient: Send + Sync {
         &self,
         bundle_digest: &str,
     ) -> Result<FoundryBundleDeliveryProvenance, AppError>;
+
+    async fn resolve_active_ontology_release(&self) -> Result<Option<String>, AppError>;
 }
 
 pub(crate) struct McpFoundryComputeMlClient {
@@ -1532,6 +1544,25 @@ impl FoundryComputeMlClient for McpFoundryComputeMlClient {
         &self,
         input: &FoundryCreateCandidateBundleInput,
     ) -> Result<FoundryCandidateBundle, AppError> {
+        for (alias, artifact) in &input.external_artifacts {
+            if !is_foundry_wire_accepted_rid(&artifact.rid) {
+                return Err(AppError::bad_request(format!(
+                    "externalArtifacts.{alias}.rid '{}' is not in the MDN Foundry v0.20.0 accepted RID catalog",
+                    artifact.rid
+                )));
+            }
+        }
+        if let Some(ref refs) = input.artifact_refs {
+            for (idx, item) in refs.iter().enumerate() {
+                if let Some(ref rid) = item.rid
+                    && !is_foundry_wire_accepted_rid(rid)
+                {
+                    return Err(AppError::bad_request(format!(
+                        "artifactRefs[{idx}].rid '{rid}' is not in the MDN Foundry v0.20.0 accepted RID catalog"
+                    )));
+                }
+            }
+        }
         self.call_tool_typed(
             FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE,
             serde_json::to_value(input)?,
@@ -1543,11 +1574,13 @@ impl FoundryComputeMlClient for McpFoundryComputeMlClient {
         &self,
         input: &FoundryRecordBundleEvaluationInput,
     ) -> Result<FoundryBundleEvaluationRecord, AppError> {
-        self.call_tool_typed(
-            FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION,
-            serde_json::to_value(input)?,
-        )
-        .await
+        let wrapped: FoundryRecordBundleEvaluationResponse = self
+            .call_tool_typed(
+                FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION,
+                serde_json::to_value(input)?,
+            )
+            .await?;
+        Ok(wrapped.evaluation)
     }
 
     async fn evaluate_bundle_gate(
@@ -1570,5 +1603,26 @@ impl FoundryComputeMlClient for McpFoundryComputeMlClient {
             json!({ "bundleDigest": bundle_digest }),
         )
         .await
+    }
+
+    async fn resolve_active_ontology_release(&self) -> Result<Option<String>, AppError> {
+        let probe_tool = if self.tool_allowed(FOUNDRY_TOOL_LIST_RESOURCES) {
+            Some(FOUNDRY_TOOL_LIST_RESOURCES)
+        } else if self.tool_allowed(FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT) {
+            Some(FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT)
+        } else {
+            None
+        };
+        let Some(tool_name) = probe_tool else {
+            return Ok(None);
+        };
+        let result = self.call_tool_value(tool_name, json!({})).await?;
+        let release = result
+            .get("ontologyRelease")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Ok(release)
     }
 }

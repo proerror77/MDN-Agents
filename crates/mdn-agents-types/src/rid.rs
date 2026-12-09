@@ -16,6 +16,8 @@ pub const FOUNDRY_RID_TYPES: &[&str] = &[
     "compute-endpoint",
     "training-run",
     "model-artifact",
+    // Agents-extended Foundry RID type (not accepted in Foundry v0.20.0 CandidateBundle
+    // externalArtifacts/artifactRefs; see FOUNDRY_WIRE_ACCEPTED_FOUNDRY_RID_TYPES).
     "endpoint-model-binding",
     "function",
     "action",
@@ -33,8 +35,47 @@ pub const AGENTS_RID_TYPES: &[&str] = &[
     "eval-dataset",
     "eval-run",
     "evolve-proposal",
+    // Agents-extended RID types (not accepted in Foundry v0.20.0 CandidateBundle
+    // externalArtifacts/artifactRefs; see FOUNDRY_WIRE_ACCEPTED_AGENTS_RID_TYPES).
     "evolve-job",
     "workflow-definition",
+    "workflow-run",
+    "mcp-server",
+    "policy-revision",
+];
+
+/// Exact Foundry RID types accepted by `MDN-Foundry v0.20.0` `packages/core/rid.ts`
+/// inside `isValidMdnRid` (used for CandidateBundle `externalArtifacts` and `artifactRefs`).
+pub const FOUNDRY_WIRE_ACCEPTED_FOUNDRY_RID_TYPES: &[&str] = &[
+    "ontology",
+    "object-type",
+    "property",
+    "derived-property",
+    "interface",
+    "data-source",
+    "data-connection",
+    "pipeline",
+    "compute-endpoint",
+    "training-run",
+    "model-artifact",
+    "function",
+    "action",
+    "agent-profile",
+    "process",
+    "decision-policy",
+    "automation-rule",
+    "candidate-bundle",
+    "solution-installation",
+];
+
+/// Exact Agents RID types accepted by `MDN-Foundry v0.20.0` `packages/core/rid.ts`
+/// inside `isValidMdnRid`.
+pub const FOUNDRY_WIRE_ACCEPTED_AGENTS_RID_TYPES: &[&str] = &[
+    "agent",
+    "agent-version",
+    "eval-dataset",
+    "eval-run",
+    "evolve-proposal",
     "workflow-run",
     "mcp-server",
     "policy-revision",
@@ -155,6 +196,24 @@ pub fn parse_mdn_rid(raw: &str) -> Option<ParsedMdnRid> {
 
 pub fn is_valid_mdn_rid(raw: &str) -> bool {
     parse_mdn_rid(raw).is_some()
+}
+
+/// Returns true only when `raw` is a valid MDN RID accepted by `MDN-Foundry v0.20.0`
+/// `packages/core/rid.ts` (`isValidMdnRid`), preventing Agents-extended RIDs
+/// (`evolve-job`, `workflow-definition`, `endpoint-model-binding`) from being sent
+/// inside Foundry `externalArtifacts` / `artifactRefs` fields.
+pub fn is_foundry_wire_accepted_rid(raw: &str) -> bool {
+    let Some(parsed) = parse_mdn_rid(raw) else {
+        return false;
+    };
+    match parsed.service {
+        MdnRidService::Foundry => {
+            FOUNDRY_WIRE_ACCEPTED_FOUNDRY_RID_TYPES.contains(&parsed.resource_type.as_str())
+        }
+        MdnRidService::Agents => {
+            FOUNDRY_WIRE_ACCEPTED_AGENTS_RID_TYPES.contains(&parsed.resource_type.as_str())
+        }
+    }
 }
 
 pub fn agents_agent_rid(agent_id: Uuid) -> String {
@@ -306,6 +365,7 @@ mod tests {
             "rid.mdn.agents.main.evolve-job.00000000-0000-4000-8000-000000000009"
         );
         assert!(is_valid_mdn_rid(&job_rid));
+        assert!(!is_foundry_wire_accepted_rid(&job_rid));
 
         let ep_id = Uuid::parse_str("00000000-0000-4000-8000-000000000010").unwrap();
         let ep_rid = foundry_compute_endpoint_rid(ep_id);
@@ -314,6 +374,7 @@ mod tests {
             "rid.mdn.foundry.main.compute-endpoint.00000000-0000-4000-8000-000000000010"
         );
         assert!(is_valid_mdn_rid(&ep_rid));
+        assert!(is_foundry_wire_accepted_rid(&ep_rid));
 
         let digest_hex = "a".repeat(64);
         let model_rid = foundry_model_artifact_rid(&digest_hex).unwrap();
@@ -322,10 +383,12 @@ mod tests {
             format!("rid.mdn.foundry.main.model-artifact.{digest_hex}")
         );
         assert!(is_valid_mdn_rid(&model_rid));
+        assert!(is_foundry_wire_accepted_rid(&model_rid));
 
         let tr_rid = foundry_training_run_rid("tr-123").unwrap();
         assert_eq!(tr_rid, "rid.mdn.foundry.main.training-run.tr-123");
         assert!(is_valid_mdn_rid(&tr_rid));
+        assert!(is_foundry_wire_accepted_rid(&tr_rid));
 
         let binding_rid = foundry_endpoint_model_binding_rid("bind-456").unwrap();
         assert_eq!(
@@ -333,5 +396,6 @@ mod tests {
             "rid.mdn.foundry.main.endpoint-model-binding.bind-456"
         );
         assert!(is_valid_mdn_rid(&binding_rid));
+        assert!(!is_foundry_wire_accepted_rid(&binding_rid));
     }
 }

@@ -188,6 +188,8 @@ fn evolve_compute_ml_loop_migration_enforces_polymorphic_checks_four_eyes_and_rl
     assert!(migration.contains("ALTER COLUMN agent_id DROP NOT NULL"));
     assert!(migration.contains("chk_evolve_jobs_target_kind"));
     assert!(migration.contains("chk_evolve_jobs_polymorphic_target"));
+    assert!(migration.contains("uq_evolve_jobs_active_retrain_child"));
+    assert!(migration.contains("uq_evolve_compute_releases_active_per_job"));
     assert!(migration.contains("delivery_mode = 'artifact_backed'"));
     assert!(migration.contains("ALTER TABLE evolve_job_rounds"));
     assert!(migration.contains("ALTER COLUMN parent_version_id DROP NOT NULL"));

@@ -13,7 +13,13 @@ use super::*;
 const MOCK_FOUNDRY_BEARER: &str = "foundry-compute-ml-test-token-v020";
 
 fn all_compute_ml_tool_allowlist() -> Value {
-    json!(crate::foundry_compute_ml::FOUNDRY_COMPUTE_ML_ALL_TOOLS)
+    let mut tools: Vec<&str> = crate::foundry_compute_ml::FOUNDRY_COMPUTE_ML_ALL_TOOLS.to_vec();
+    tools.push(crate::foundry_bridge::FOUNDRY_TOOL_LIST_RESOURCES);
+    json!(tools)
+}
+
+fn mock_active_ontology_release_digest() -> String {
+    "4".repeat(64)
 }
 
 fn build_test_ustar_gzip_archive(entries: &[(&str, &[u8])]) -> (Vec<u8>, String) {
@@ -49,11 +55,15 @@ fn build_test_ustar_gzip_archive(entries: &[(&str, &[u8])]) -> (Vec<u8>, String)
     (gz_bytes, digest)
 }
 
+type HoldoutPauseHook =
+    Arc<tokio::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
 #[derive(Clone)]
 struct MockFoundryComputeState {
     expected_bearer: String,
     expected_ontology: String,
     expected_org: String,
+    active_ontology_release: String,
     inference_ep_id: Uuid,
     endpoints: Arc<tokio::sync::Mutex<Vec<Value>>>,
     training_runs: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
@@ -62,6 +72,7 @@ struct MockFoundryComputeState {
     idempotency_index: Arc<tokio::sync::Mutex<HashMap<String, Uuid>>>,
     bundles: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
     bundle_evaluations: Arc<tokio::sync::Mutex<HashMap<String, Vec<Value>>>>,
+    ontology_required_policies: Arc<tokio::sync::Mutex<Vec<Value>>>,
     bindings: Arc<tokio::sync::Mutex<Vec<Value>>>,
     outcomes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     outcome_summary_override: Arc<tokio::sync::Mutex<Option<Value>>>,
@@ -71,16 +82,20 @@ struct MockFoundryComputeState {
     // Fault injection toggles for crash-recovery & negative adversarial tests
     fail_next_get_training_invocation: Arc<AtomicBool>,
     fail_next_get_holdout_invocation: Arc<AtomicBool>,
+    fail_next_register_model_artifact: Arc<AtomicBool>,
     return_unknown_for_training_once: Arc<AtomicBool>,
     reconcile_via_training_run: Arc<AtomicBool>,
     spoof_model_artifact_digest_on_readback: Arc<AtomicBool>,
     spoof_holdout_echo_digest: Arc<AtomicBool>,
+    omit_holdout_sample_count: Arc<AtomicBool>,
+    omit_holdout_safety_score: Arc<AtomicBool>,
     force_training_split_leakage: Arc<AtomicBool>,
     fail_bundle_gate: Arc<AtomicBool>,
     probe_reported_digest_override: Arc<tokio::sync::Mutex<Option<String>>>,
     fail_rollback_probe: Arc<AtomicBool>,
     inject_cross_scope_outcome: Arc<AtomicBool>,
     optimizer_mode: Arc<AtomicBool>,
+    pause_on_holdout: HoldoutPauseHook,
 }
 
 impl MockFoundryComputeState {
@@ -194,6 +209,7 @@ impl MockFoundryComputeState {
             expected_bearer: MOCK_FOUNDRY_BEARER.to_string(),
             expected_ontology: "RiskOps".to_string(),
             expected_org: "org-alpha".to_string(),
+            active_ontology_release: mock_active_ontology_release_digest(),
             inference_ep_id,
             endpoints: Arc::new(tokio::sync::Mutex::new(endpoints)),
             training_runs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -202,6 +218,8 @@ impl MockFoundryComputeState {
             idempotency_index: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             bundles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             bundle_evaluations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            // Default to empty ontology-wide policies, matching real MDN-Foundry v0.20.0!
+            ontology_required_policies: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             bindings: Arc::new(tokio::sync::Mutex::new(vec![initial_binding])),
             outcomes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             outcome_summary_override: Arc::new(tokio::sync::Mutex::new(None)),
@@ -210,16 +228,20 @@ impl MockFoundryComputeState {
             holdout_invoke_count: Arc::new(AtomicUsize::new(0)),
             fail_next_get_training_invocation: Arc::new(AtomicBool::new(false)),
             fail_next_get_holdout_invocation: Arc::new(AtomicBool::new(false)),
+            fail_next_register_model_artifact: Arc::new(AtomicBool::new(false)),
             return_unknown_for_training_once: Arc::new(AtomicBool::new(false)),
             reconcile_via_training_run: Arc::new(AtomicBool::new(false)),
             spoof_model_artifact_digest_on_readback: Arc::new(AtomicBool::new(false)),
             spoof_holdout_echo_digest: Arc::new(AtomicBool::new(false)),
+            omit_holdout_sample_count: Arc::new(AtomicBool::new(false)),
+            omit_holdout_safety_score: Arc::new(AtomicBool::new(false)),
             force_training_split_leakage: Arc::new(AtomicBool::new(false)),
             fail_bundle_gate: Arc::new(AtomicBool::new(false)),
             probe_reported_digest_override: Arc::new(tokio::sync::Mutex::new(None)),
             fail_rollback_probe: Arc::new(AtomicBool::new(false)),
             inject_cross_scope_outcome: Arc::new(AtomicBool::new(false)),
             optimizer_mode: Arc::new(AtomicBool::new(optimizer_mode)),
+            pause_on_holdout: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -301,6 +323,11 @@ async fn mock_foundry_compute_mcp(
             st.calls.lock().await.push((tool.clone(), args.clone()));
 
             let tool_result: Result<Value, String> = match tool.as_str() {
+                "ontology_list_resources" => Ok(json!({
+                    "ontology": st.expected_ontology,
+                    "ontologyRelease": st.active_ontology_release,
+                    "items": []
+                })),
                 "ontology_list_compute_endpoints" => {
                     Ok(json!({ "items": st.endpoints.lock().await.clone() }))
                 }
@@ -332,14 +359,21 @@ async fn mock_foundry_compute_mcp(
                     let tr_id = args["trainingRunId"].as_str().unwrap().to_string();
                     let mut runs = st.training_runs.lock().await;
                     let entry = runs.get_mut(&tr_id).expect("training run exists");
-                    entry["status"] = args["status"].clone();
-                    if let Some(m) = args.get("metrics") {
-                        entry["metrics"] = m.clone();
+                    let cur_status = entry["status"].as_str().unwrap_or("running");
+                    if matches!(cur_status, "succeeded" | "failed" | "cancelled") {
+                        Err(format!(
+                            "Conflict: Training run \"{tr_id}\" is already terminal ({cur_status})"
+                        ))
+                    } else {
+                        entry["status"] = args["status"].clone();
+                        if let Some(m) = args.get("metrics") {
+                            entry["metrics"] = m.clone();
+                        }
+                        if let Some(e) = args.get("error") {
+                            entry["error"] = e.clone();
+                        }
+                        Ok(entry.clone())
                     }
-                    if let Some(e) = args.get("error") {
-                        entry["error"] = e.clone();
-                    }
-                    Ok(entry.clone())
                 }
                 "ontology_get_training_run" => {
                     let tr_id = args["trainingRunId"].as_str().unwrap();
@@ -463,6 +497,13 @@ async fn mock_foundry_compute_mcp(
                             .get("isBaseline")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        if !is_baseline {
+                            let pause_pair = st.pause_on_holdout.lock().await.take();
+                            if let Some((entered, proceed)) = pause_pair {
+                                entered.notify_one();
+                                proceed.notified().await;
+                            }
+                        }
                         let round_num = input
                             .get("roundNumber")
                             .and_then(Value::as_i64)
@@ -482,7 +523,7 @@ async fn mock_foundry_compute_mcp(
                             .as_str()
                             .unwrap_or("snap-holdout-frozen-001");
                         let opt_mode = st.optimizer_mode.load(Ordering::SeqCst);
-                        let result_payload = if opt_mode {
+                        let mut result_payload = if opt_mode {
                             let route_cost = if is_baseline {
                                 120.0
                             } else {
@@ -524,6 +565,18 @@ async fn mock_foundry_compute_mcp(
                                 }
                             })
                         };
+                        if !is_baseline && st.omit_holdout_sample_count.load(Ordering::SeqCst) {
+                            result_payload
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("sampleCount");
+                        }
+                        if !is_baseline && st.omit_holdout_safety_score.load(Ordering::SeqCst) {
+                            result_payload["metrics"]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("safetyScore");
+                        }
                         let settled_inv = json!({
                             "id": inv_id,
                             "invocationId": inv_id,
@@ -607,6 +660,16 @@ async fn mock_foundry_compute_mcp(
                     Ok(entry.clone())
                 }
                 "ontology_register_model_artifact" => {
+                    if st
+                        .fail_next_register_model_artifact
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "simulated transient 503 at register_model_artifact" })),
+                        )
+                            .into_response();
+                    }
                     let art_id = Uuid::new_v4().to_string();
                     let digest = args["artifactDigest"]
                         .as_str()
@@ -664,25 +727,36 @@ async fn mock_foundry_compute_mcp(
                     }
                 }
                 "ontology_create_candidate_bundle" => {
-                    let digest = hex::encode(Sha256::digest(args.to_string().as_bytes()));
-                    let model_digest = args
-                        .pointer("/externalArtifacts/model_artifact/digest")
+                    let requested_release = args
+                        .get("ontologyRelease")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let rec = json!({
-                        "bundleDigest": digest,
-                        "sequence": 1,
-                        "name": args["name"],
-                        "ontologyRelease": args["ontologyRelease"],
-                        "state": "draft",
-                        "createdBy": "evolve-worker",
-                        "createdAt": Utc::now().to_rfc3339(),
-                        "modelDigest": model_digest,
-                        "duplicate": false
-                    });
-                    st.bundles.lock().await.insert(digest.clone(), rec.clone());
-                    Ok(rec)
+                        .unwrap_or_default();
+                    if requested_release != st.active_ontology_release {
+                        Err(format!(
+                            "NotFound: Ontology release '{requested_release}' is unavailable (expected active release '{}')",
+                            st.active_ontology_release
+                        ))
+                    } else {
+                        let digest = hex::encode(Sha256::digest(args.to_string().as_bytes()));
+                        let model_digest = args
+                            .pointer("/externalArtifacts/model_artifact/digest")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let rec = json!({
+                            "bundleDigest": digest,
+                            "sequence": 1,
+                            "name": args["name"],
+                            "ontologyRelease": requested_release,
+                            "state": "draft",
+                            "createdBy": "evolve-worker",
+                            "createdAt": Utc::now().to_rfc3339(),
+                            "modelDigest": model_digest,
+                            "duplicate": false
+                        });
+                        st.bundles.lock().await.insert(digest.clone(), rec.clone());
+                        Ok(rec)
+                    }
                 }
                 "ontology_record_bundle_evaluation" => {
                     let bundle_digest = args["bundleDigest"].as_str().unwrap().to_string();
@@ -705,7 +779,11 @@ async fn mock_foundry_compute_mcp(
                         .entry(bundle_digest)
                         .or_default()
                         .push(eval_rec.clone());
-                    Ok(eval_rec)
+                    // Contract-exact MDN-Foundry v0.20.0 wrapper envelope!
+                    Ok(json!({
+                        "evaluation": eval_rec,
+                        "bundleState": "evaluated"
+                    }))
                 }
                 "ontology_evaluate_bundle_gate" => {
                     let bundle_digest = args["bundleDigest"].as_str().unwrap().to_string();
@@ -725,27 +803,57 @@ async fn mock_foundry_compute_mcp(
                         .cloned()
                         .unwrap_or_default();
                     let model_digest = bundle["modelDigest"].as_str().unwrap_or_default();
-                    let gate_passed = !st.fail_bundle_gate.load(Ordering::SeqCst);
-                    let mut policies: Vec<Value> = evals
-                        .iter()
-                        .map(|e| {
-                            json!({
-                                "policy": e["policy"],
-                                "status": if gate_passed { "passed" } else { "failed" },
-                                "evaluation": e
-                            })
-                        })
-                        .collect();
-                    policies.push(json!({
-                        "policy": "human_four_eyes_signoff",
-                        "status": if gate_passed { "passed" } else { "missing" },
-                        "evaluation": {
-                            "policy": "human_four_eyes_signoff",
-                            "evaluatorKind": "human_signoff",
-                            "passed": gate_passed,
-                            "recordedBy": "approver-bob"
+                    let req_policies: Vec<Value> = if let Some(override_reqs) =
+                        args.get("requiredPolicies").and_then(Value::as_array)
+                    {
+                        override_reqs.clone()
+                    } else {
+                        st.ontology_required_policies.lock().await.clone()
+                    };
+                    let force_fail = st.fail_bundle_gate.load(Ordering::SeqCst);
+                    let mut policies: Vec<Value> = Vec::new();
+                    for req in &req_policies {
+                        let (policy_name, req_kind) = match req {
+                            Value::String(s) => (s.as_str(), None),
+                            Value::Object(m) => (
+                                m.get("policy").and_then(Value::as_str).unwrap_or_default(),
+                                m.get("evaluatorKind").and_then(Value::as_str),
+                            ),
+                            _ => ("", None),
+                        };
+                        let latest = evals
+                            .iter()
+                            .rev()
+                            .find(|e| e.get("policy").and_then(Value::as_str) == Some(policy_name));
+                        let (status, eval_val) = if force_fail {
+                            ("failed", latest.cloned())
+                        } else if let Some(ev) = latest {
+                            let kind_ok = req_kind.is_none_or(|k| {
+                                ev.get("evaluatorKind").and_then(Value::as_str) == Some(k)
+                            });
+                            if !kind_ok {
+                                ("untrusted", Some(ev.clone()))
+                            } else if ev.get("passed").and_then(Value::as_bool) == Some(true) {
+                                ("passed", Some(ev.clone()))
+                            } else {
+                                ("failed", Some(ev.clone()))
+                            }
+                        } else {
+                            ("missing", None)
+                        };
+                        let mut entry = json!({ "policy": policy_name, "status": status });
+                        if let Some(ev) = eval_val {
+                            entry["evaluation"] = ev;
                         }
-                    }));
+                        policies.push(entry);
+                    }
+                    let gate_passed = !force_fail
+                        && policies.iter().all(|p| {
+                            matches!(
+                                p.get("status").and_then(Value::as_str),
+                                Some("passed" | "not_applicable")
+                            )
+                        });
                     Ok(json!({
                         "bundleDigest": bundle_digest,
                         "candidate_digest": model_digest,
@@ -759,7 +867,8 @@ async fn mock_foundry_compute_mcp(
                             "model_artifact_digests": [model_digest],
                             "created_by": "evolve-worker",
                             "created_at": bundle["createdAt"],
-                            "gate_passed": gate_passed
+                            "gate_passed": gate_passed,
+                            "evaluations": evals
                         }
                     }))
                 }
@@ -902,56 +1011,69 @@ async fn mock_foundry_compute_mcp(
                         .unwrap_or("rollback-key")
                         .to_string();
                     let mut bindings = st.bindings.lock().await;
-                    let mut prev_binding: Option<Value> = None;
-                    for b in bindings.iter_mut() {
-                        if b.get("bindingStatus").and_then(Value::as_str) == Some("active") {
-                            b["bindingStatus"] = json!("rolled_back");
-                            prev_binding = Some(b.clone());
-                        }
-                    }
-                    let restored_id = format!("bind-rollback-{}", Uuid::new_v4().simple());
-                    let restored = json!({
-                        "id": restored_id,
-                        "sequence": bindings.len() + 1,
-                        "endpointId": endpoint_id,
-                        "endpointRid": foundry_compute_endpoint_rid(endpoint_id),
-                        "endpointName": "infer-prod",
-                        "endpointVersion": "1.0.0",
-                        "modelArtifactId": "art-baseline-v0",
-                        "modelArtifactRid": foundry_model_artifact_rid(&target_digest).unwrap(),
-                        "artifactDigest": target_digest,
-                        "modelName": "fwa-risk-scorer",
-                        "modelVersion": "0.9.0",
-                        "bindingStatus": "active",
-                        "previousBindingId": prev_binding.as_ref().and_then(|p| p.get("id")).cloned().unwrap_or(Value::Null),
-                        "reloadReceipt": {
-                            "reloadUrl": "https://infer-prod.internal/reload",
-                            "reloadStatusCode": 200,
-                            "reloadDurationMs": 9.1,
-                            "reloadIdempotencyKey": idem,
-                            "reloadReportedDigest": target_digest,
-                            "healthUrl": "https://infer-prod.internal/health",
-                            "healthChecked": true,
-                            "healthStatusCode": 200,
-                            "healthDurationMs": 3.0,
-                            "healthReportedDigest": target_digest,
-                            "verifiedDigest": target_digest,
-                            "verifiedAt": Utc::now().to_rfc3339()
-                        },
-                        "reason": args.get("reason").cloned().unwrap_or(Value::Null),
-                        "boundBy": "rollback-controller",
-                        "boundAt": Utc::now().to_rfc3339()
+                    // Real MDN-Foundry v0.20.0 rejects rollback when already actively bound!
+                    let already_active_same = bindings.iter().any(|b| {
+                        b.get("bindingStatus").and_then(Value::as_str) == Some("active")
+                            && b.get("artifactDigest").and_then(Value::as_str)
+                                == Some(target_digest.as_str())
                     });
-                    bindings.push(restored.clone());
-                    // Clear single-shot probe mismatch override unless fail_rollback_probe is set!
-                    if !st.fail_rollback_probe.load(Ordering::SeqCst) {
-                        *st.probe_reported_digest_override.lock().await = None;
+                    if already_active_same {
+                        Err(format!(
+                            "Conflict: Compute endpoint \"infer-prod@1.0.0\" is already actively bound to {}",
+                            &target_digest[..12]
+                        ))
+                    } else {
+                        let mut prev_binding: Option<Value> = None;
+                        for b in bindings.iter_mut() {
+                            if b.get("bindingStatus").and_then(Value::as_str) == Some("active") {
+                                b["bindingStatus"] = json!("rolled_back");
+                                prev_binding = Some(b.clone());
+                            }
+                        }
+                        let restored_id = format!("bind-rollback-{}", Uuid::new_v4().simple());
+                        let restored = json!({
+                            "id": restored_id,
+                            "sequence": bindings.len() + 1,
+                            "endpointId": endpoint_id,
+                            "endpointRid": foundry_compute_endpoint_rid(endpoint_id),
+                            "endpointName": "infer-prod",
+                            "endpointVersion": "1.0.0",
+                            "modelArtifactId": "art-baseline-v0",
+                            "modelArtifactRid": foundry_model_artifact_rid(&target_digest).unwrap(),
+                            "artifactDigest": target_digest,
+                            "modelName": "fwa-risk-scorer",
+                            "modelVersion": "0.9.0",
+                            "bindingStatus": "active",
+                            "previousBindingId": prev_binding.as_ref().and_then(|p| p.get("id")).cloned().unwrap_or(Value::Null),
+                            "reloadReceipt": {
+                                "reloadUrl": "https://infer-prod.internal/reload",
+                                "reloadStatusCode": 200,
+                                "reloadDurationMs": 9.1,
+                                "reloadIdempotencyKey": idem,
+                                "reloadReportedDigest": target_digest,
+                                "healthUrl": "https://infer-prod.internal/health",
+                                "healthChecked": true,
+                                "healthStatusCode": 200,
+                                "healthDurationMs": 3.0,
+                                "healthReportedDigest": target_digest,
+                                "verifiedDigest": target_digest,
+                                "verifiedAt": Utc::now().to_rfc3339()
+                            },
+                            "reason": args.get("reason").cloned().unwrap_or(Value::Null),
+                            "boundBy": "rollback-controller",
+                            "boundAt": Utc::now().to_rfc3339()
+                        });
+                        bindings.push(restored.clone());
+                        // Clear single-shot probe mismatch override unless fail_rollback_probe is set!
+                        if !st.fail_rollback_probe.load(Ordering::SeqCst) {
+                            *st.probe_reported_digest_override.lock().await = None;
+                        }
+                        Ok(json!({
+                            "binding": restored,
+                            "previousBinding": prev_binding,
+                            "unchanged": false
+                        }))
                     }
-                    Ok(json!({
-                        "binding": restored,
-                        "previousBinding": prev_binding,
-                        "unchanged": false
-                    }))
                 }
                 "ontology_probe_compute_endpoint" => {
                     let endpoint_id =
@@ -1018,22 +1140,91 @@ async fn mock_foundry_compute_mcp(
                     }
                 }
                 "ontology_list_compute_outcomes" => {
-                    let mut items = st.outcomes.lock().await.clone();
+                    // Contract-exact MDN-Foundry v0.20.0 DESC keyset pagination:
+                    // ORDER BY observed_at DESC, id DESC with observed_at >= sinceObservedAt,
+                    // observed_at <= untilObservedAt, and (observed_at, id) < cursor.
+                    let mut all_items = st.outcomes.lock().await.clone();
                     if st.inject_cross_scope_outcome.load(Ordering::SeqCst) {
-                        items.push(json!({
+                        all_items.push(json!({
                             "id": "out-poisoned",
                             "invocationId": Uuid::new_v4(),
                             "endpointId": Uuid::new_v4(),
                             "modelArtifactDigest": "0".repeat(64),
+                            "observedAt": "2026-12-09T12:00:00.000000Z",
                             "errorMetrics": { "mae": 0.99 }
                         }));
                     }
-                    let cursor = if args.get("cursor").is_none() {
-                        Some("cursor-page-2")
+                    let since_dt = args
+                        .get("sinceObservedAt")
+                        .and_then(Value::as_str)
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc));
+                    let until_dt = args
+                        .get("untilObservedAt")
+                        .and_then(Value::as_str)
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc));
+                    let cursor_pair: Option<(chrono::DateTime<Utc>, String)> = args
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .and_then(|c| c.split_once('|'))
+                        .and_then(|(ts_str, id_str)| {
+                            chrono::DateTime::parse_from_rfc3339(ts_str)
+                                .ok()
+                                .map(|dt| (dt.with_timezone(&Utc), id_str.to_string()))
+                        });
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+                    let item_key = |v: &Value| -> (chrono::DateTime<Utc>, String) {
+                        let ts = v
+                            .get("observedAt")
+                            .and_then(Value::as_str)
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.with_timezone(&Utc))
+                            .unwrap_or_else(Utc::now);
+                        let id = v
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        (ts, id)
+                    };
+                    all_items.sort_by_key(|b| std::cmp::Reverse(item_key(b)));
+                    let filtered: Vec<Value> = all_items
+                        .into_iter()
+                        .filter(|item| {
+                            let (ts, id) = item_key(item);
+                            if since_dt.is_some_and(|s| ts < s) {
+                                return false;
+                            }
+                            if until_dt.is_some_and(|u| ts > u) {
+                                return false;
+                            }
+                            if let Some((ref c_ts, ref c_id)) = cursor_pair
+                                && (ts, id) >= (*c_ts, c_id.clone())
+                            {
+                                return false;
+                            }
+                            true
+                        })
+                        .collect();
+                    let has_more = filtered.len() > limit;
+                    let page_items: Vec<Value> = filtered.into_iter().take(limit).collect();
+                    let next_cursor = if has_more {
+                        page_items.last().map(|last| {
+                            let (ts, id) = item_key(last);
+                            format!(
+                                "{}|{id}",
+                                ts.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                            )
+                        })
                     } else {
                         None
                     };
-                    Ok(json!({ "items": items, "cursor": cursor }))
+                    let mut resp = json!({ "items": page_items });
+                    if let Some(c) = next_cursor {
+                        resp["cursor"] = json!(c);
+                    }
+                    Ok(resp)
                 }
                 other => Err(format!("unexpected Foundry MCP tool call '{other}'")),
             };
@@ -1363,7 +1554,7 @@ async fn compute_ml_e2e_closed_loop_apollo_verified_reload_and_drift_retrain() {
                 },
                 "baseline_hyperparams": { "learning_rate": 0.1, "max_depth": 6 },
                 "model_name": "fwa-risk-scorer",
-                "ontology_release": "1.2.0",
+                "ontology_release": mock_active_ontology_release_digest(),
                 "bundle_policy": "ml_holdout_eval",
                 "holdout_dataset_config": {
                     "holdout_snapshot_digest": "snap-holdout-frozen-001",
@@ -1565,20 +1756,40 @@ async fn compute_ml_e2e_closed_loop_apollo_verified_reload_and_drift_retrain() {
     .await;
     assert_eq!(fetched_rel.status, "promoted");
 
-    // 6. Healthy ML feedback -> healthy_keep_promoted, cursor advances, no retrain queued.
-    *foundry_state.outcomes.lock().await = vec![json!({
-        "id": "out-healthy-1",
-        "invocationId": Uuid::new_v4(),
-        "endpointId": inference_ep_id,
-        "modelArtifactDigest": winner_digest,
-        "errorMetrics": { "mae": 0.08 }
-    })];
+    // 6. Healthy ML feedback with real Foundry DESC pagination -> forward RFC3339 watermark advances
+    //    and captures newly arrived T4, T5 (and same-timestamp T3b) without skipping or re-counting T3!
+    *foundry_state.outcomes.lock().await = vec![
+        json!({
+            "id": "00000000-0000-4000-8000-000000000001",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": inference_ep_id,
+            "modelArtifactDigest": winner_digest,
+            "observedAt": "2026-12-09T10:00:01.000000Z",
+            "errorMetrics": { "mae": 0.08 }
+        }),
+        json!({
+            "id": "00000000-0000-4000-8000-000000000002",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": inference_ep_id,
+            "modelArtifactDigest": winner_digest,
+            "observedAt": "2026-12-09T10:00:02.000000Z",
+            "errorMetrics": { "mae": 0.07 }
+        }),
+        json!({
+            "id": "00000000-0000-4000-8000-000000000003",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": inference_ep_id,
+            "modelArtifactDigest": winner_digest,
+            "observedAt": "2026-12-09T10:00:03.000000Z",
+            "errorMetrics": { "mae": 0.09 }
+        }),
+    ];
     let healthy_fb: IngestMlFeedbackResponse = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
             &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
-            json!({ "page_limit": 50, "max_pages": 2 }),
+            json!({ "page_limit": 2, "max_pages": 5 }),
             &[
                 ("x-mdn-agents-roles", "admin"),
                 ("x-mdn-agents-subject", "ops-carol"),
@@ -1588,7 +1799,80 @@ async fn compute_ml_e2e_closed_loop_apollo_verified_reload_and_drift_retrain() {
     .await;
     assert_eq!(healthy_fb.recommendation, "healthy_keep_promoted");
     assert!(healthy_fb.retrain_job.is_none());
-    assert_eq!(healthy_fb.next_cursor.as_deref(), Some("cursor-page-2"));
+    assert_eq!(healthy_fb.outcomes_fetched, 3);
+    assert_eq!(healthy_fb.pages_fetched, 2);
+    assert_eq!(
+        healthy_fb.next_cursor.as_deref(),
+        Some("2026-12-09T10:00:03.000000Z")
+    );
+
+    // Append NEW outcomes T4, T5 AND a same-microsecond boundary outcome T3b -> Call 2 MUST capture
+    // all 3 new outcomes (skipping already-ingested T3, never skipping T4/T5!).
+    {
+        let mut outcomes = foundry_state.outcomes.lock().await;
+        outcomes.push(json!({
+            "id": "00000000-0000-4000-8000-00000000003b",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": inference_ep_id,
+            "modelArtifactDigest": winner_digest,
+            "observedAt": "2026-12-09T10:00:03.000000Z",
+            "errorMetrics": { "mae": 0.08 }
+        }));
+        outcomes.push(json!({
+            "id": "00000000-0000-4000-8000-000000000004",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": inference_ep_id,
+            "modelArtifactDigest": winner_digest,
+            "observedAt": "2026-12-09T10:00:04.000000Z",
+            "errorMetrics": { "mae": 0.08 }
+        }));
+        outcomes.push(json!({
+            "id": "00000000-0000-4000-8000-000000000005",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": inference_ep_id,
+            "modelArtifactDigest": winner_digest,
+            "observedAt": "2026-12-09T10:00:05.000000Z",
+            "errorMetrics": { "mae": 0.08 }
+        }));
+    }
+    let healthy_fb2: IngestMlFeedbackResponse = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
+            json!({ "page_limit": 2, "max_pages": 5 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "ops-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(healthy_fb2.outcomes_fetched, 3, "{healthy_fb2:?}");
+    assert_eq!(
+        healthy_fb2.next_cursor.as_deref(),
+        Some("2026-12-09T10:00:05.000000Z")
+    );
+
+    // Call 3 with no new outcomes -> 0 outcomes fetched and watermark stays at T5!
+    let healthy_fb3: IngestMlFeedbackResponse = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
+            json!({ "page_limit": 2, "max_pages": 5 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "ops-carol"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(healthy_fb3.outcomes_fetched, 0, "{healthy_fb3:?}");
+    assert_eq!(
+        healthy_fb3.next_cursor.as_deref(),
+        Some("2026-12-09T10:00:05.000000Z")
+    );
 
     // 7. Drifted ML feedback -> retrain_recommended -> queues ONE child job (never auto-promoted!).
     *foundry_state.outcome_summary_override.lock().await = Some(json!({
@@ -2093,7 +2377,7 @@ async fn compute_ml_crash_restart_mid_training_and_holdout_zero_duplicate_gpu_in
         .reconcile_via_training_run
         .store(true, Ordering::SeqCst);
     let unknown_recovered: EvolveJobDetail = request_json(
-        app,
+        app.clone(),
         json_request_with_headers(
             "POST",
             &format!("/api/evolve/jobs/{}/run", job_c.job.id),
@@ -2106,13 +2390,95 @@ async fn compute_ml_crash_restart_mid_training_and_holdout_zero_duplicate_gpu_in
         unknown_recovered.job.status, "completed_winner",
         "{unknown_recovered:?}"
     );
+    foundry_state
+        .reconcile_via_training_run
+        .store(false, Ordering::SeqCst);
+
+    // F-02 regression: crash AFTER complete_training_run succeeds (503 at register_model_artifact)
+    // MUST recover cleanly without hitting real Foundry 409 on terminal TrainingRun AND MUST NOT
+    // double-count GPU training cost ($0.25 baseline + $1.25 train + $0.25 holdout = $1.75).
+    let job_d: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            json!({
+                "target_kind": "compute_ml",
+                "team_id": team.id,
+                "foundry_mcp_server_id": server.id,
+                "training_compute_endpoint_id": training_ep_id,
+                "inference_compute_endpoint_id": inference_ep_id,
+                "baseline_model_artifact_id": "art-baseline-v0",
+                "baseline_model_digest": baseline_digest,
+                "objective": "maximize_quality",
+                "max_rounds": 1,
+                "allowed_mutation_fields": ["learning_rate"],
+                "parameter_bounds": {
+                    "learning_rate": { "kind": "float", "min": 0.01, "max": 0.3, "step": 0.05, "default": 0.1 }
+                },
+                "baseline_hyperparams": { "learning_rate": 0.1 },
+                "holdout_dataset_config": {
+                    "holdout_snapshot_digest": "snap-holdout-frozen-001",
+                    "training_snapshot_digest": "snap-train-001",
+                    "primary_metric": "auc",
+                    "higher_is_better": true,
+                    "min_samples": 100
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    foundry_state
+        .fail_next_register_model_artifact
+        .store(true, Ordering::SeqCst);
+    let (st_reg_crash, body_reg_crash) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", job_d.job.id),
+            json!({}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert!(
+        !st_reg_crash.is_success(),
+        "expected crash at register_model_artifact, got {st_reg_crash}: {body_reg_crash}"
+    );
+    let after_reg_crash = state.get_evolve_job(job_d.job.id).await.unwrap();
+    assert!(
+        (after_reg_crash.compute_cost_used_usd - 1.50).abs() < 1e-6,
+        "expected baseline $0.25 + training $1.25 = $1.50, got {}",
+        after_reg_crash.compute_cost_used_usd
+    );
+
+    let recovered_d: EvolveJobDetail = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", job_d.job.id),
+            json!({}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        recovered_d.job.status, "completed_winner",
+        "{recovered_d:?}"
+    );
+    assert!(
+        (recovered_d.job.compute_cost_used_usd - 1.75).abs() < 1e-6,
+        "GPU training cost was double-counted on crash retry! expected $1.75, got {}",
+        recovered_d.job.compute_cost_used_usd
+    );
 
     mcp_handle.abort();
     vault_handle.abort();
 }
 
 #[tokio::test]
-async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
+async fn compute_ml_negative_creation_preflight_leakage_and_holdout_fail_closed() {
     let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (vault_url, vault_handle) =
         spawn_mock_compute_vault("vault-compute-neg-token", MOCK_FOUNDRY_BEARER).await;
@@ -2242,7 +2608,8 @@ async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 4. Holdout == training split leakage at creation rejected (400).
+    // 4. Holdout == training split leakage at creation rejected (400), including F-05 canonicalization
+    //    tricks (sha256: prefix, s3:// query/fragment/trailing-slash) and training_input_base injection!
     let mut leak = base_job_payload();
     leak["holdout_dataset_config"]["training_snapshot_digest"] = json!("snap-holdout-frozen-001");
     let (st, _) = request_value(
@@ -2256,6 +2623,153 @@ async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4a. F-05: sha256:<hex> vs <hex> leakage rejected (400).
+    let mut leak_sha = base_job_payload();
+    let hex_snap = "a".repeat(64);
+    leak_sha["holdout_dataset_config"]["holdout_snapshot_digest"] = json!(hex_snap);
+    leak_sha["holdout_dataset_config"]["training_snapshot_digest"] =
+        json!(format!("SHA256:{}", "A".repeat(64)));
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            leak_sha,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 4b. F-05: s3:// trailing-slash + query + fragment leakage rejected (400).
+    let mut leak_uri = base_job_payload();
+    leak_uri["holdout_dataset_config"]["holdout_snapshot_digest"] =
+        json!("s3://ml-bucket/datasets/fwa-v1");
+    leak_uri["holdout_dataset_config"]["training_snapshot_digest"] =
+        json!("S3://ML-Bucket/datasets/fwa-v1/?part=all#top");
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            leak_uri,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 4c. F-05: execution_config.training_input_base reserved key injection rejected (400).
+    let mut leak_reserved = base_job_payload();
+    leak_reserved["holdout_dataset_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("training_snapshot_digest");
+    leak_reserved["execution_config"] = json!({
+        "training_input_base": {
+            "datasetSnapshotDigest": "snap-holdout-frozen-001",
+            "trainingSplitName": "holdout_gold"
+        }
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            leak_reserved,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 4d. F-05: execution_config.training_input_base custom key referencing holdout snapshot/split rejected (400).
+    let mut leak_custom = base_job_payload();
+    leak_custom["holdout_dataset_config"]["holdout_snapshot_digest"] =
+        json!("s3://ml-bucket/datasets/fwa-v1");
+    leak_custom["holdout_dataset_config"]["holdout_split_name"] = json!("holdout_gold");
+    leak_custom["execution_config"] = json!({
+        "training_input_base": {
+            "custom_ref": "s3://ml-bucket/datasets/fwa-v1/?part=all#frag"
+        }
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            leak_custom,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 4e. P2-4: MCP server missing required loop tools fails closed at job creation (403).
+    let (_, restricted_server) = setup_team_and_foundry_mcp_server(
+        &app,
+        &mcp_url,
+        json!(["ontology_list_compute_endpoints"]),
+    )
+    .await;
+    let mut bad_tools_job = base_job_payload();
+    bad_tools_job["team_id"] = json!(restricted_server.team_id);
+    bad_tools_job["foundry_mcp_server_id"] = json!(restricted_server.id);
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            bad_tools_job,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // 4f. P2-2: omitting ontology_release when server lacks ontology_list_resources fails closed (400)
+    //     BEFORE running any GPU training invocation (never falls back to "1.0.0")!
+    let (_, no_res_server) = setup_team_and_foundry_mcp_server(
+        &app,
+        &mcp_url,
+        json!(crate::foundry_compute_ml::FOUNDRY_COMPUTE_ML_ALL_TOOLS),
+    )
+    .await;
+    let mut no_rel_payload = base_job_payload();
+    no_rel_payload["team_id"] = json!(no_res_server.team_id);
+    no_rel_payload["foundry_mcp_server_id"] = json!(no_res_server.id);
+    let no_rel_job: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            no_rel_payload,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let train_before_no_rel = foundry_state.training_invoke_count.load(Ordering::SeqCst);
+    let (st_no_rel, body_no_rel) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", no_rel_job.job.id),
+            json!({}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_no_rel, StatusCode::BAD_REQUEST, "{body_no_rel}");
+    assert!(
+        body_no_rel.to_string().contains("missing_ontology_release"),
+        "{body_no_rel}"
+    );
+    assert_eq!(
+        foundry_state.training_invoke_count.load(Ordering::SeqCst),
+        train_before_no_rel,
+        "must fail closed before invoking training GPU when ontology_release cannot be resolved"
+    );
 
     // 5. Wrong endpoint kind (ml_model used as training endpoint) rejected at run (400).
     let mut wrong_kind = base_job_payload();
@@ -2405,8 +2919,149 @@ async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
         .spoof_holdout_echo_digest
         .store(false, Ordering::SeqCst);
 
+    // 9a. P2-3: Holdout omitting sampleCount MUST fail closed (never silently default to min_samples)!
+    foundry_state
+        .omit_holdout_sample_count
+        .store(true, Ordering::SeqCst);
+    let no_samples_job: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            base_job_payload(),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let no_samples_res: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", no_samples_job.job.id),
+            json!({}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(no_samples_res.job.status, "completed_no_better_candidate");
+    assert!(
+        no_samples_res.rounds[0]
+            .selection_reason
+            .contains("holdout_missing_sample_count"),
+        "{:?}",
+        no_samples_res.rounds[0].selection_reason
+    );
+    foundry_state
+        .omit_holdout_sample_count
+        .store(false, Ordering::SeqCst);
+
+    // 9b. P2-3: Holdout omitting safetyScore under zero_safety_regression=true MUST fail closed!
+    foundry_state
+        .omit_holdout_safety_score
+        .store(true, Ordering::SeqCst);
+    let no_safety_job: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            base_job_payload(),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let no_safety_res: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", no_safety_job.job.id),
+            json!({}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(no_safety_res.job.status, "completed_no_better_candidate");
+    assert!(
+        no_safety_res.rounds[0]
+            .selection_reason
+            .contains("holdout_missing_safety_score"),
+        "{:?}",
+        no_safety_res.rounds[0].selection_reason
+    );
+    foundry_state
+        .omit_holdout_safety_score
+        .store(false, Ordering::SeqCst);
+
+    mcp_handle.abort();
+    vault_handle.abort();
+}
+
+#[tokio::test]
+async fn compute_ml_negative_four_eyes_bundle_gate_compensating_rollback_and_feedback() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (vault_url, vault_handle) =
+        spawn_mock_compute_vault("vault-compute-neg2-token", MOCK_FOUNDRY_BEARER).await;
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_vaddr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &vault_url);
+    let _g_vmount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_vtok = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-compute-neg2-token");
+
+    let training_ep_id = Uuid::new_v4();
+    let inference_ep_id = Uuid::new_v4();
+    let baseline_digest = "d".repeat(64);
+    let foundry_state = MockFoundryComputeState::new(
+        training_ep_id,
+        inference_ep_id,
+        "art-baseline-v0",
+        &baseline_digest,
+        false,
+    );
+    let (mcp_url, mcp_handle) = spawn_mock_foundry_compute_mcp(foundry_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (team, server) =
+        setup_team_and_foundry_mcp_server(&app, &mcp_url, all_compute_ml_tool_allowlist()).await;
+
+    let base_job_payload = || {
+        json!({
+            "target_kind": "compute_ml",
+            "team_id": team.id,
+            "foundry_mcp_server_id": server.id,
+            "training_compute_endpoint_id": training_ep_id,
+            "inference_compute_endpoint_id": inference_ep_id,
+            "baseline_model_artifact_id": "art-baseline-v0",
+            "baseline_model_digest": baseline_digest,
+            "objective": "maximize_quality",
+            "max_rounds": 1,
+            "allowed_mutation_fields": ["learning_rate"],
+            "parameter_bounds": {
+                "learning_rate": { "kind": "float", "min": 0.01, "max": 0.3, "step": 0.05, "default": 0.1 }
+            },
+            "baseline_hyperparams": { "learning_rate": 0.1 },
+            "holdout_dataset_config": {
+                "holdout_snapshot_digest": "snap-holdout-frozen-001",
+                "training_snapshot_digest": "snap-train-001",
+                "primary_metric": "auc",
+                "higher_is_better": true,
+                "min_samples": 100
+            },
+            "drift_policy": {
+                "min_sample_count": 20,
+                "metric_name": "mae",
+                "direction": "higher_is_worse",
+                "retrain_threshold": 0.15,
+                "cooldown_secs": 0,
+                "max_auto_retrain_chains": 0,
+                "auto_queue_retrain": true
+            }
+        })
+    };
+
     // 10. Create a clean winner job to test self-approval (initial + retry), Apollo provenance mismatch,
-    // compensating rollback (rolled_back + rollback_partial_manual_required), poisoned feedback, and retrain depth cap!
+    // compensating rollback (rolled_back + rollback_partial_manual_required), F-03 recovery, F-08 gate,
+    // poisoned feedback, and retrain depth cap!
     let good_job: EvolveJobDetail = request_json(
         app.clone(),
         json_request_with_headers(
@@ -2686,12 +3341,22 @@ async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
         "rollback_partial_manual_required"
     );
 
-    // Clear probe fault, finish manual rollback, then promote cleanly to test retrain_chain_depth cap & poisoned outcomes!
+    // Clear probe fault, recover from rollback_partial_manual_required via /rollback (F-03!):
+    // Foundry's active binding ALREADY equals baseline_digest, so real Foundry v0.20.0 returns
+    // 409 Conflict if rollback_endpoint_model is called again — recovery MUST detect already-active
+    // binding, verify live probe readback, and transition rollback_partial_manual_required -> rolled_back!
     foundry_state
         .fail_rollback_probe
         .store(false, Ordering::SeqCst);
     *foundry_state.probe_reported_digest_override.lock().await = None;
-    let _: EvolveComputeRelease = request_json(
+    let rollback_calls_before_recovery = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|(t, _)| t == "ontology_rollback_endpoint_model")
+        .count();
+    let recovered_rollback: EvolveComputeRelease = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
@@ -2704,8 +3369,44 @@ async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
         ),
     )
     .await;
+    assert_eq!(recovered_rollback.status, "rolled_back");
+    assert_eq!(
+        recovered_rollback
+            .promotion_readback_json
+            .as_ref()
+            .and_then(|v| v.pointer("/manual_rollback/already_actively_bound"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let rollback_calls_after_recovery = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|(t, _)| t == "ontology_rollback_endpoint_model")
+        .count();
+    assert_eq!(
+        rollback_calls_after_recovery, rollback_calls_before_recovery,
+        "F-03: must skip redundant rollback_endpoint_model when Foundry is already actively bound to target digest"
+    );
 
-    let rel_ok: EvolveComputeRelease = request_json(
+    // 12b. F-08 regression: with ontology_required_policies=[] (real Foundry default) AND recorded
+    //      ml_holdout_eval marked passed=false, approve MUST fail closed via second evaluate_bundle_gate
+    //      call with requiredPolicies=[{policy, evaluatorKind: 'agent_eval'}] and 0 bind calls!
+    let winner_bundle_digest = winner_job
+        .job
+        .winning_candidate_bundle_digest
+        .clone()
+        .unwrap();
+    {
+        let mut evals_map = foundry_state.bundle_evaluations.lock().await;
+        if let Some(list) = evals_map.get_mut(&winner_bundle_digest)
+            && let Some(first) = list.last_mut()
+        {
+            first["passed"] = json!(false);
+        }
+    }
+    let rel_f08: EvolveComputeRelease = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
@@ -2729,11 +3430,58 @@ async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
         ),
     )
     .await;
+    let bind_calls_before_f08 = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|(t, _)| t == "ontology_bind_endpoint_model")
+        .count();
+    let (st_f08, body_f08) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/compute-releases/{}/approve", rel_f08.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "approver-bob"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st_f08, StatusCode::CONFLICT, "{body_f08}");
+    assert!(
+        body_f08
+            .to_string()
+            .contains("foundry_bundle_gate_policy_failed"),
+        "{body_f08}"
+    );
+    let bind_calls_after_f08 = foundry_state
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|(t, _)| t == "ontology_bind_endpoint_model")
+        .count();
+    assert_eq!(
+        bind_calls_after_f08, bind_calls_before_f08,
+        "F-08: must never bind live endpoint when release.bundle_policy failed despite gate.policies=[]"
+    );
+    // Restore passed=true on ml_holdout_eval and retry approving rel_f08 -> succeeds cleanly!
+    {
+        let mut evals_map = foundry_state.bundle_evaluations.lock().await;
+        if let Some(list) = evals_map.get_mut(&winner_bundle_digest)
+            && let Some(first) = list.last_mut()
+        {
+            first["passed"] = json!(true);
+        }
+    }
     let promoted_ok: EvolveComputeRelease = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
-            &format!("/api/evolve/compute-releases/{}/approve", rel_ok.id),
+            &format!("/api/evolve/compute-releases/{}/approve", rel_f08.id),
             json!({}),
             &[
                 ("x-mdn-agents-roles", "admin"),
@@ -2798,6 +3546,181 @@ async fn compute_ml_negative_fail_closed_security_and_compensating_rollback() {
     good_apollo_handle.abort();
     mcp_handle.abort();
     vault_handle.abort();
+}
+
+/// F-07 regression: cancelling a compute_ml evolve job while holdout evaluation is strictly in
+/// flight MUST preserve `status = "cancelled"`, abort the round, and NEVER stage a Foundry
+/// `CandidateBundle` or overwrite status back to `completed_winner`.
+#[tokio::test]
+async fn compute_ml_mid_holdout_cancellation_preserves_cancelled_and_skips_bundle_staging() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (vault_url, vault_handle) =
+        spawn_mock_compute_vault("vault-compute-cancel-token", MOCK_FOUNDRY_BEARER).await;
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_vaddr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &vault_url);
+    let _g_vmount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_vtok = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-compute-cancel-token");
+
+    let training_ep_id = Uuid::new_v4();
+    let inference_ep_id = Uuid::new_v4();
+    let baseline_digest = "f".repeat(64);
+    let foundry_state = MockFoundryComputeState::new(
+        training_ep_id,
+        inference_ep_id,
+        "art-baseline-v0",
+        &baseline_digest,
+        false,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    *foundry_state.pause_on_holdout.lock().await = Some((entered.clone(), proceed.clone()));
+    let (mcp_url, mcp_handle) = spawn_mock_foundry_compute_mcp(foundry_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (team, server) =
+        setup_team_and_foundry_mcp_server(&app, &mcp_url, all_compute_ml_tool_allowlist()).await;
+
+    let created: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            json!({
+                "target_kind": "compute_ml",
+                "team_id": team.id,
+                "foundry_mcp_server_id": server.id,
+                "training_compute_endpoint_id": training_ep_id,
+                "inference_compute_endpoint_id": inference_ep_id,
+                "baseline_model_artifact_id": "art-baseline-v0",
+                "baseline_model_digest": baseline_digest,
+                "objective": "maximize_quality",
+                "max_rounds": 1,
+                "allowed_mutation_fields": ["learning_rate"],
+                "parameter_bounds": {
+                    "learning_rate": { "kind": "float", "min": 0.01, "max": 0.3, "step": 0.05, "default": 0.1 }
+                },
+                "baseline_hyperparams": { "learning_rate": 0.1 },
+                "holdout_dataset_config": {
+                    "holdout_snapshot_digest": "snap-holdout-frozen-001",
+                    "training_snapshot_digest": "snap-train-001",
+                    "primary_metric": "auc",
+                    "higher_is_better": true,
+                    "min_samples": 100
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let app_run = app.clone();
+    let job_id = created.job.id;
+    let run_task = tokio::spawn(async move {
+        request_json::<EvolveJobDetail>(
+            app_run,
+            json_request_with_headers(
+                "POST",
+                &format!("/api/evolve/jobs/{job_id}/run"),
+                json!({}),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await
+    });
+
+    // Wait until candidate holdout evaluation is strictly in flight, then cancel!
+    entered.notified().await;
+    let cancelled: EvolveJob = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{job_id}/cancel"),
+            json!({ "reason": "operator aborted mid-holdout" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(cancelled.status, "cancelled");
+
+    // Release holdout response and confirm /run does NOT clobber cancelled or create a CandidateBundle!
+    proceed.notify_one();
+    let run_result = run_task.await.expect("run task finished");
+    assert_eq!(run_result.job.status, "cancelled", "{run_result:?}");
+    let persisted = state.get_evolve_job(job_id).await.unwrap();
+    assert_eq!(persisted.status, "cancelled");
+    assert!(persisted.winning_candidate_bundle_digest.is_none());
+    assert!(
+        foundry_state.bundles.lock().await.is_empty(),
+        "F-07: cancelled job must NEVER create a Foundry CandidateBundle"
+    );
+
+    mcp_handle.abort();
+    vault_handle.abort();
+}
+
+/// P2-4 regression: `resource_scope("evolve_compute_release")` MUST NOT fail open when
+/// `release.team_id` is `None` and the referenced MCP server lookup fails; it propagates the
+/// error cleanly instead of falling back to `TeamProject { team_id: None, project_id: None }`.
+#[tokio::test]
+async fn evolve_compute_release_resource_scope_fails_closed_when_team_and_server_missing() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let now = Utc::now();
+    let release_id = Uuid::new_v4();
+    let missing_server_id = Uuid::new_v4();
+    state
+        .create_evolve_compute_release(EvolveComputeRelease {
+            id: release_id,
+            tenant_id: state.current_tenant_id(),
+            team_id: None,
+            evolve_job_id: Uuid::new_v4(),
+            foundry_mcp_server_id: missing_server_id,
+            inference_compute_endpoint_id: Uuid::new_v4(),
+            training_run_id: "tr-scope-test".to_string(),
+            model_artifact_id: "art-scope-test".to_string(),
+            model_artifact_digest: "a".repeat(64),
+            candidate_bundle_digest: "b".repeat(64),
+            bundle_policy: "ml_holdout_eval".to_string(),
+            environment: "production".to_string(),
+            delivery_mode: "artifact_backed".to_string(),
+            apollo_archive_digest: "c".repeat(64),
+            apollo_policy_json: json!({}),
+            evolve_provenance_json: json!({}),
+            status: "pending_approval".to_string(),
+            previous_binding_json: None,
+            active_binding_id: None,
+            reload_receipt_json: None,
+            promotion_readback_json: None,
+            requested_by: "alice".to_string(),
+            approver_subject: None,
+            decision_by: None,
+            decided_at: None,
+            decision_reason: None,
+            promoted_by: None,
+            promoted_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let operator = Principal {
+        tenant_id: state.current_tenant_id(),
+        subject_id: "scoped-operator-bob".to_string(),
+        roles: vec![Role::Operator],
+    };
+    let auth_req = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission: Permission::Admin,
+        resource_type: "evolve_compute_release".to_string(),
+        resource_id: Some(release_id),
+    };
+    let scope_err = enforce_resource_scope(&state, &operator, &auth_req)
+        .await
+        .expect_err("missing team_id + missing MCP server MUST fail closed instead of TeamProject(None, None)");
+    assert_eq!(scope_err.status, StatusCode::NOT_FOUND);
 }
 
 /// Live Postgres 17 migration `0098_evolve_compute_ml_loop.sql` constraint, idempotency,
@@ -3045,6 +3968,15 @@ async fn postgres_evolve_compute_ml_migration_0098_constraints_and_forced_tenant
                     "primary_metric": "auc",
                     "higher_is_better": true,
                     "min_samples": 100
+                },
+                "drift_policy": {
+                    "min_sample_count": 20,
+                    "metric_name": "mae",
+                    "direction": "higher_is_worse",
+                    "retrain_threshold": 0.15,
+                    "cooldown_secs": 3600,
+                    "max_auto_retrain_chains": 3,
+                    "auto_queue_retrain": true
                 }
             }),
         ),
@@ -3063,29 +3995,73 @@ async fn postgres_evolve_compute_ml_migration_0098_constraints_and_forced_tenant
     .await;
     assert_eq!(finished_a.job.status, "completed_winner");
 
-    let archive_digest = "e".repeat(64);
-    let release_a: EvolveComputeRelease = request_json(
-        app.clone(),
-        tenant_req(
-            "POST",
-            &format!(
-                "/api/evolve/jobs/{}/request-compute-release",
-                finished_a.job.id
-            ),
-            tenant_a,
-            "pg-author-a",
-            json!({
-                "environment": "production",
-                "artifact_digest": archive_digest,
-                "apollo": {
-                    "solution": "ml-risk-runtime",
-                    "solution_version": "2.0.0",
-                    "installation_id": "prod-ml-spoke-1"
-                }
-            }),
-        ),
-    )
-    .await;
+    let winner_digest_a = finished_a.job.winning_model_digest.clone().unwrap();
+    let winner_tr_a = finished_a.job.winning_training_run_id.clone().unwrap();
+    let holdout_inv_a = finished_a
+        .rounds
+        .iter()
+        .find(|r| r.selected_as_best)
+        .and_then(|r| r.holdout_invocation_id)
+        .map(|u| u.to_string());
+    let prov_a = ApolloEvolveProvenance {
+        candidate_digest: winner_digest_a.clone(),
+        proposal_id: finished_a.job.id.to_string(),
+        eval_run_id: winner_tr_a,
+        holdout_eval_run_id: holdout_inv_a,
+        agent_version_id: None,
+        delivery_mode: "artifact_backed".to_string(),
+    };
+    let manifest_a = serde_json::to_vec(&json!({ "evolve_provenance": prov_a })).unwrap();
+    let (archive_bytes_a, archive_digest) =
+        build_test_ustar_gzip_archive(&[("release.json", &manifest_a)]);
+    let (apollo_url_a, _apollo_hub_a, apollo_handle_a) =
+        spawn_mock_compute_apollo_hub(&archive_digest, archive_bytes_a, &prov_a).await;
+    let _g_apollo_mode = EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE", "apollo");
+    let _g_apollo_url = EnvVarGuard::set("MDN_AGENTS_APOLLO_HUB_URL", &apollo_url_a);
+
+    // P2-1 regression on live Postgres 17: 4x concurrent request-compute-release MUST create
+    // strictly 1 pending_approval release (200) and reject the other 3 with 409 Conflict!
+    let mut release_futs = Vec::new();
+    for _ in 0..4 {
+        let app_c = app.clone();
+        let uri = format!(
+            "/api/evolve/jobs/{}/request-compute-release",
+            finished_a.job.id
+        );
+        let body = json!({
+            "environment": "production",
+            "artifact_digest": archive_digest,
+            "apollo": {
+                "solution": "ml-risk-runtime",
+                "solution_version": "2.0.0",
+                "installation_id": "prod-ml-spoke-1"
+            }
+        });
+        release_futs.push(async move {
+            request_value(
+                app_c,
+                tenant_req("POST", &uri, tenant_a, "pg-author-a", body),
+            )
+            .await
+        });
+    }
+    let release_results = futures_util::future::join_all(release_futs).await;
+    let created_releases: Vec<EvolveComputeRelease> = release_results
+        .iter()
+        .filter(|(st, _)| *st == StatusCode::OK)
+        .map(|(_, body)| serde_json::from_value(body.clone()).expect("valid release JSON"))
+        .collect();
+    let conflict_releases = release_results
+        .iter()
+        .filter(|(st, _)| *st == StatusCode::CONFLICT)
+        .count();
+    assert_eq!(
+        created_releases.len(),
+        1,
+        "P2-1: expected strictly 1 release created under 4x concurrency, got {release_results:?}"
+    );
+    assert_eq!(conflict_releases, 3, "{release_results:?}");
+    let release_a = created_releases.into_iter().next().unwrap();
     assert_eq!(release_a.status, "pending_approval");
 
     // Verify Tenant B CANNOT read Tenant A's evolve_job or evolve_compute_release via REST API!
@@ -3203,6 +4179,109 @@ async fn postgres_evolve_compute_ml_migration_0098_constraints_and_forced_tenant
         Some("23514")
     );
 
+    // F-04 regression on live Postgres 17: promote release_a, inject drifted summary, and fire
+    // 6x CONCURRENT POST /api/evolve/jobs/{id}/ingest-ml-feedback requests! Strictly 1 child
+    // retrain job MUST be created and 5 MUST be suppressed (with DB partial unique index enforced).
+    let promoted_a: EvolveComputeRelease = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/evolve/compute-releases/{}/approve", release_a.id),
+            tenant_a,
+            "pg-approver-a",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(promoted_a.status, "promoted");
+
+    *foundry_state.outcome_summary_override.lock().await = Some(json!({
+        "owner": "org-alpha",
+        "ontology": "RiskOps",
+        "endpoint": { "id": inference_ep_id, "name": "infer-prod", "version": "1.0.0" },
+        "modelArtifactDigest": winner_digest_a,
+        "invocations": { "total": 200, "succeeded": 198, "failed": 2, "errorRate": 0.01, "truncated": false },
+        "outcomes": { "outcomeCount": 80, "labeledOutcomeCount": 80, "distinctInvocationCount": 80, "truncated": false },
+        "errorMetrics": {
+            "mae": { "count": 80, "mean": 0.25, "min": 0.12, "max": 0.35, "p50": 0.24, "p95": 0.34 }
+        },
+        "baselineComparison": { "source": "baseline_artifact", "deltas": {} }
+    }));
+    let mut fb_futs = Vec::new();
+    for _ in 0..6 {
+        let app_c = app.clone();
+        let uri = format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished_a.job.id);
+        fb_futs.push(async move {
+            request_json::<IngestMlFeedbackResponse>(
+                app_c,
+                tenant_req("POST", &uri, tenant_a, "pg-ops-a", json!({})),
+            )
+            .await
+        });
+    }
+    let fb_results = futures_util::future::join_all(fb_futs).await;
+    let created_children: Vec<Uuid> = fb_results
+        .iter()
+        .filter_map(|r| r.retrain_job.as_ref().map(|j| j.id))
+        .collect();
+    let suppressed_children = fb_results
+        .iter()
+        .filter(|r| {
+            r.retrain_job.is_none()
+                && r.retrain_suppressed_reason
+                    .as_deref()
+                    .is_some_and(|s| s.contains("retrain_job_already_active"))
+        })
+        .count();
+    assert_eq!(
+        created_children.len(),
+        1,
+        "F-04: concurrent 6x ingest-ml-feedback MUST create strictly 1 child retrain job, got {created_children:?}"
+    );
+    assert_eq!(
+        suppressed_children, 5,
+        "F-04: expected 5 suppressed responses with retrain_job_already_active, got {fb_results:?}"
+    );
+    let persisted_children: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM evolve_jobs WHERE tenant_id = $1 AND parent_job_id = $2",
+    )
+    .bind(tenant_a)
+    .bind(finished_a.job.id)
+    .fetch_one(&mut *conn_b)
+    .await
+    .expect("count children");
+    assert_eq!(persisted_children, 1);
+
+    // (d) Direct SQL verify partial unique index uq_evolve_jobs_active_retrain_child rejects duplicate active child (23505).
+    let dup_child_err = sqlx::query(
+        "INSERT INTO evolve_jobs (
+            id, tenant_id, target_kind, objective, delivery_mode, allowed_mutation_fields,
+            max_rounds, trials_per_candidate, max_token_budget, max_duration_secs, status,
+            foundry_mcp_server_id, training_compute_endpoint_id, inference_compute_endpoint_id,
+            holdout_dataset_config_json, parent_job_id, retrain_chain_depth, created_by
+         ) VALUES (
+            $1, $2, 'compute_ml', 'maximize_quality', 'artifact_backed', '[\"lr\"]'::jsonb,
+            1, 1, 1000, 60, 'queued', $3, $4, $5, '{}'::jsonb, $6, 1, 'sql-dup-check'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_a)
+    .bind(server_a.id)
+    .bind(training_ep_id)
+    .bind(inference_ep_id)
+    .bind(finished_a.job.id)
+    .execute(&mut *conn_b)
+    .await
+    .expect_err("uq_evolve_jobs_active_retrain_child must reject second active child");
+    assert_eq!(
+        dup_child_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23505")
+    );
+
+    apollo_handle_a.abort();
     drop(conn_b);
     pool.close().await;
     // Cleanup temporary RLS test role cleanly.
