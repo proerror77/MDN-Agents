@@ -955,6 +955,14 @@ async fn resource_scope(
                 project_id: proposal.project_id,
             })
         }
+        "evolve_job" => {
+            let job = state.get_evolve_job(resource_id).await?;
+            let agent = state.get_agent(job.agent_id).await?;
+            Ok(ResourceScope::TeamProject {
+                team_id: job.team_id.or(agent.team_id),
+                project_id: agent.project_id,
+            })
+        }
         "execution_job" => {
             let job = state.execution_queue.get(resource_id).await?;
             Ok(ResourceScope::Session(job.session_id))

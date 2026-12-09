@@ -93,6 +93,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0093_fde_modes_and_proposal_artifacts.sql"));
     assert!(names.contains(&"0094_fde_proposal_apply_receipts.sql"));
     assert!(names.contains(&"0095_aifde_blocked_loop_scoping_and_assistant.sql"));
+    assert!(names.contains(&"0096_evolve_jobs.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -174,6 +175,26 @@ fn eval_evolve_proposal_links_migration_adds_nullable_governance_fks() {
     ));
     assert!(migration.contains("uq_eval_evolve_proposals_policy_revision"));
     assert!(migration.contains("uq_eval_evolve_proposals_release_request"));
+}
+
+#[test]
+fn evolve_jobs_migration_enforces_rls_constraints_and_unique_rounds() {
+    let migration = include_str!("../../../../db/migrations/0096_evolve_jobs.sql");
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS evolve_jobs"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS evolve_job_rounds"));
+    assert!(migration.contains(
+        "objective IN ('minimize_cost', 'minimize_latency', 'maximize_quality', 'balanced')"
+    ));
+    assert!(migration.contains("'completed_winner'"));
+    assert!(migration.contains("'completed_no_better_candidate'"));
+    assert!(migration.contains("'budget_exhausted'"));
+    assert!(
+        migration
+            .contains("CONSTRAINT uq_evolve_job_rounds_job_round UNIQUE (job_id, round_number)")
+    );
+    assert!(migration.contains("tenant_isolation_evolve_jobs"));
+    assert!(migration.contains("tenant_isolation_evolve_job_rounds"));
+    assert!(migration.contains("FORCE ROW LEVEL SECURITY"));
 }
 
 #[test]
@@ -1278,6 +1299,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0088_tenant_policy_runtime_state.sql"),
         include_str!("../../../../db/migrations/0089_foundry_ontology_dependencies.sql"),
         include_str!("../../../../db/migrations/0090_fde_proposals.sql"),
+        include_str!("../../../../db/migrations/0096_evolve_jobs.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

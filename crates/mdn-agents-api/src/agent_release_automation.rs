@@ -4376,6 +4376,7 @@ mod tests {
             codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
             eval_judge_config: None,
             eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+            evolve_synthesizer: None,
             cost_alert_webhook_url: None,
             cost_alert_email_relay_url: None,
             cost_alert_smtp_config: None,

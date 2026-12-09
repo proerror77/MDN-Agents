@@ -12,7 +12,9 @@ use crate::eval_live_replay::{
 };
 use crate::policy::{agent_version_tool_enabled, ensure_read_only_sql_with_policy};
 use crate::store_backend::StoreBackend;
-use crate::store_rows::{eval_case_from_row, eval_dataset_from_row, eval_run_from_row};
+use crate::store_rows::{
+    agent_version_from_row, eval_case_from_row, eval_dataset_from_row, eval_run_from_row,
+};
 use crate::{
     AgentRelease, AppError, AppState, CreateEvalCase, CreateEvalDataset, CreateEvalRun,
     CreatePolicyRevision, EvalCase, EvalDataset, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
@@ -2092,6 +2094,7 @@ impl AppState {
 
         let build_release = |proposal: &EvalEvolveProposal,
                              candidate: &EvalRun,
+                             candidate_version: &crate::AgentVersion,
                              effective_min_score: f64|
          -> Result<AgentRelease, AppError> {
             if candidate.agent_id != proposal.agent_id
@@ -2100,6 +2103,34 @@ impl AppState {
                 return Err(AppError::bad_request(
                     "candidate eval run does not match proposal agent or dataset",
                 ));
+            }
+            if let Some(expected_version_raw) = proposal
+                .verification_report
+                .get("winning_version_id")
+                .and_then(Value::as_str)
+            {
+                let expected_version_id = Uuid::parse_str(expected_version_raw).map_err(|_| {
+                    AppError::bad_request("verified evolve proposal has invalid winning_version_id")
+                })?;
+                if expected_version_id != candidate_version.id {
+                    return Err(AppError::conflict(
+                        "candidate agent version does not match verified evolve proposal winning_version_id",
+                    ));
+                }
+            }
+            if let Some(expected_digest) = proposal
+                .verification_report
+                .get("winning_candidate_digest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let actual_digest = crate::compute_agent_version_digest(candidate_version);
+                if !crate::constant_time_digest_eq(&actual_digest, expected_digest) {
+                    return Err(AppError::conflict(
+                        "candidate agent version digest mismatch against verified evolve proposal",
+                    ));
+                }
             }
             let score = candidate.score.unwrap_or(0.0);
             if !score.is_finite() || candidate.status != "completed" || score < effective_min_score
@@ -2116,7 +2147,7 @@ impl AppState {
                     proposal.id, proposal.baseline_eval_run_id, candidate.id
                 )
             });
-            let automation_policy = json!({
+            let mut automation_policy = json!({
                 "auto_approve": false,
                 "activate_after": Value::Null,
                 "expires_at": Value::Null,
@@ -2126,6 +2157,19 @@ impl AppState {
                 "candidate_eval_run_id": candidate.id,
                 "policy_revision_id": proposal.policy_revision_id,
             });
+            if let Some(policy_obj) = automation_policy.as_object_mut() {
+                for key in [
+                    "evolve_job_id",
+                    "winning_candidate_digest",
+                    "winning_holdout_eval_run_id",
+                ] {
+                    if let Some(val) = proposal.verification_report.get(key)
+                        && !val.is_null()
+                    {
+                        policy_obj.insert(key.to_string(), val.clone());
+                    }
+                }
+            }
             Ok(AgentRelease {
                 id: Uuid::new_v4(),
                 agent_id: proposal.agent_id,
@@ -2168,18 +2212,22 @@ impl AppState {
                 if !store.agents.contains_key(&proposal_snapshot.agent_id) {
                     return Err(AppError::not_found("agent not found"));
                 }
-                let version_exists = store
+                let candidate_version = store
                     .agent_versions
                     .get(&proposal_snapshot.agent_id)
-                    .is_some_and(|versions| {
+                    .and_then(|versions| {
                         versions
                             .iter()
-                            .any(|version| version.id == candidate.agent_version_id)
-                    });
-                if !version_exists {
-                    return Err(AppError::not_found("agent version not found"));
-                }
-                let release = build_release(&proposal_snapshot, &candidate, effective_min_score)?;
+                            .find(|version| version.id == candidate.agent_version_id)
+                            .cloned()
+                    })
+                    .ok_or_else(|| AppError::not_found("agent version not found"))?;
+                let release = build_release(
+                    &proposal_snapshot,
+                    &candidate,
+                    &candidate_version,
+                    effective_min_score,
+                )?;
                 let updated_at = Utc::now();
                 store.agent_releases.insert(release.id, release.clone());
                 let stored_proposal = store
@@ -2222,8 +2270,8 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("candidate eval run not found"))?;
                 let candidate = eval_run_from_row(candidate_row)?;
 
-                let version_exists: Option<Uuid> = sqlx::query_scalar(
-                    "SELECT av.id
+                let version_row = sqlx::query(
+                    "SELECT av.id, av.agent_id, av.version, av.provider, av.model, av.system_prompt, av.tools, av.tool_names, av.runtime_config, av.approval_policy, av.runtime_profile_id, av.runtime_profile_snapshot, av.mcp_server_ids, av.skill_ids, av.workflow_pack_ids, av.remote_computer_profile, av.semantic_scopes, av.created_at
                      FROM agent_versions av
                      JOIN agents a ON a.id = av.agent_id
                      WHERE a.tenant_id = $1
@@ -2235,12 +2283,16 @@ impl AppState {
                 .bind(proposal.agent_id)
                 .bind(candidate.agent_version_id)
                 .fetch_optional(&mut *tx)
-                .await?;
-                if version_exists.is_none() {
-                    return Err(AppError::not_found("agent version not found"));
-                }
+                .await?
+                .ok_or_else(|| AppError::not_found("agent version not found"))?;
+                let candidate_version = agent_version_from_row(version_row)?;
 
-                let release = build_release(&proposal, &candidate, effective_min_score)?;
+                let release = build_release(
+                    &proposal,
+                    &candidate,
+                    &candidate_version,
+                    effective_min_score,
+                )?;
                 sqlx::query(
                     "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",

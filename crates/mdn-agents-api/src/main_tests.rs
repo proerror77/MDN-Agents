@@ -66,6 +66,8 @@ mod codex_app_server_tests;
 mod environment_tests;
 #[path = "main_tests/eval_evolve_tests.rs"]
 mod eval_evolve_tests;
+#[path = "main_tests/evolve_jobs_tests.rs"]
+mod evolve_jobs_tests;
 #[path = "main_tests/execution_queue_tests.rs"]
 mod execution_queue_tests;
 #[path = "main_tests/finance_controller_tests.rs"]
@@ -23194,6 +23196,7 @@ fn test_state_with_worker(execution_worker: Arc<dyn ExecutionWorker>) -> AppStat
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -24289,6 +24292,7 @@ async fn test_app_with_approval_webhook(approval_webhook_url: String) -> Router 
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -25294,6 +25298,7 @@ async fn vault_kms_rotation_executes_external_endpoint_and_updates_catalog_metad
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -25724,6 +25729,7 @@ async fn appended_session_events_export_telemetry_when_enabled() {
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -25849,6 +25855,7 @@ async fn codex_app_server_routes_require_admin_and_call_adapter() {
         codex_app_server_client: codex_client.clone(),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -26249,6 +26256,7 @@ async fn approved_codex_exec_can_use_app_server_strategy() {
         codex_app_server_client: codex_client.clone(),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -26391,6 +26399,7 @@ async fn queue_backed_worker_runs_codex_app_server_polling() {
         codex_app_server_client: codex_client.clone(),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -26637,6 +26646,7 @@ async fn queue_backed_worker_does_not_replay_uncertain_codex_app_server_turn() {
         codex_app_server_client: codex_client.clone(),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -30334,6 +30344,7 @@ async fn cost_alert_delivery_posts_budget_alerts_to_webhook() {
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: Some(format!("http://{addr}/alerts")),
         cost_alert_email_relay_url: Some(format!("http://{addr}/email")),
         cost_alert_smtp_config: None,
@@ -30608,6 +30619,7 @@ async fn cost_alert_email_route_can_deliver_through_direct_smtp() {
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: Some(CostAlertSmtpConfig {
@@ -30789,6 +30801,7 @@ async fn mcp_call_executes_through_tool_router_and_gateway_policy() {
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,
@@ -31606,6 +31619,7 @@ async fn mcp_commit_write_uses_approval_commit_token_exact_binding() {
         codex_app_server_client: Arc::new(ReservedCodexAppServerClient),
         eval_judge_config: None,
         eval_judge_client: Arc::new(ReservedEvalJudgeClient),
+        evolve_synthesizer: None,
         cost_alert_webhook_url: None,
         cost_alert_email_relay_url: None,
         cost_alert_smtp_config: None,

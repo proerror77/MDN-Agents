@@ -67,6 +67,7 @@ mod error;
 mod eval_judge;
 mod eval_live_replay;
 mod eval_runtime;
+mod evolve_engine;
 mod execution;
 mod execution_queue;
 mod fde_modes;
@@ -127,6 +128,7 @@ mod store_entities;
 mod store_environments;
 mod store_eval;
 mod store_events;
+mod store_evolve_jobs;
 mod store_fde_proposals;
 mod store_foundry_dependencies;
 mod store_github_bindings;
@@ -207,6 +209,7 @@ use eval_judge::{EvalJudgeClient, EvalJudgeConfig, HttpEvalJudgeClient};
 #[cfg(test)]
 use eval_judge::{EvalJudgeRequest, EvalJudgeResponse, ReservedEvalJudgeClient};
 pub(crate) use eval_runtime::*;
+pub(crate) use evolve_engine::*;
 use execution::{
     AgentCliExecutionOptions, AgentCliRequest, AgentCliStreamingOutcome, ExecutionWorker,
     ExecutionWorkerOutcome, InlineExecutionWorker, QueueBackedExecutionWorker, claim_execution_job,
@@ -395,12 +398,15 @@ pub(crate) use types::deployment::{
     ProductionDeploymentVerifyRequest, Stage2CompletionReadiness, Stage2EvidenceRequirement,
 };
 pub(crate) use types::eval::{
-    BootstrapEvalSuite, CaptureWorkflowRunEvalCase, CompareEvalCandidates, CreateEvalCase,
-    CreateEvalDataset, CreateEvalEvolveProposal, CreateEvalJudgeProfile, CreateEvalRun,
-    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonEntry, EvalComparisonMatrix,
-    EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
-    EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap,
-    RejectEvalEvolveProposal, RequestReleaseFromEvolveProposal, VerifyEvalEvolveProposal,
+    BootstrapEvalSuite, CancelEvolveJob, CaptureWorkflowRunEvalCase, CompareEvalCandidates,
+    CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal, CreateEvalJudgeProfile,
+    CreateEvalRun, CreateEvolveJob, DraftPolicyRevisionFromEvolveProposal, EvalCase,
+    EvalComparisonEntry, EvalComparisonMatrix, EvalDataset, EvalDriftDecision,
+    EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest, EvalGateDecision,
+    EvalGateRequest, EvalRun, EvalSuiteBootstrap, EvolveAggregateMetrics, EvolveCaseDiagnostic,
+    EvolveConstraints, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveJobRound,
+    EvolveObjective, ObserveEvolveJobLiveRequest, RejectEvalEvolveProposal,
+    RequestReleaseFromEvolveProposal, RunEvolveJobRequest, VerifyEvalEvolveProposal,
 };
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{
@@ -693,6 +699,7 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
         codex_app_server_client: codex_app_server_client_from_env()?,
         eval_judge_config: eval_judge_config_from_env()?,
         eval_judge_client: eval_judge_client_from_env()?,
+        evolve_synthesizer: None,
         cost_alert_webhook_url: cost_alert_webhook_url_from_env(),
         cost_alert_email_relay_url: cost_alert_email_relay_url_from_env(),
         cost_alert_smtp_config: cost_alert_smtp_config_from_env(),
