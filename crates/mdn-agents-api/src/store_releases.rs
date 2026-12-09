@@ -544,18 +544,15 @@ impl AppState {
         let (agent_version_id, environment, eval_run_id, score, min_score) =
             self.validate_agent_release_input(agent_id, &input).await?;
         let now = Utc::now();
+        let lookup = |key: &str| std::env::var(key).ok();
+        let delivery_mode_enum =
+            crate::classify_and_validate_agent_release_request_mode(&automation_policy, &lookup)?;
         let apollo_archive_digest = automation_policy
             .pointer("/apollo/archive_digest")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let delivery_mode = if apollo_archive_digest.is_some() {
-            crate::EvolveDeliveryMode::ArtifactBacked
-                .as_str()
-                .to_string()
-        } else {
-            crate::default_evolve_delivery_mode_string()
-        };
+        let delivery_mode = delivery_mode_enum.as_str().to_string();
         let candidate_digest = automation_policy
             .pointer("/apollo/candidate_digest")
             .and_then(Value::as_str)
@@ -1049,6 +1046,9 @@ impl AppState {
                     .agent_releases
                     .get_mut(&release_id)
                     .ok_or_else(|| AppError::not_found("agent release not found"))?;
+                if release.agent_id != agent_id {
+                    return Err(AppError::not_found("agent release not found"));
+                }
                 validate_agent_release_decision(release, &decided_by)?;
                 let now = Utc::now();
                 release.status = next_status.to_string();

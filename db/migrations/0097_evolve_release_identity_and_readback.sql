@@ -18,7 +18,10 @@ ALTER TABLE agent_releases
     DROP CONSTRAINT IF EXISTS chk_agent_releases_artifact_backed_digest;
 ALTER TABLE agent_releases
     ADD CONSTRAINT chk_agent_releases_artifact_backed_digest
-        CHECK (delivery_mode <> 'artifact_backed' OR apollo_archive_digest IS NOT NULL);
+        CHECK (
+            (apollo_archive_digest IS NULL OR apollo_archive_digest ~ '^[0-9a-f]{64}$')
+            AND (delivery_mode <> 'artifact_backed' OR apollo_archive_digest IS NOT NULL)
+        );
 
 CREATE INDEX IF NOT EXISTS idx_agent_releases_tenant_candidate_digest
     ON agent_releases (tenant_id, candidate_digest)

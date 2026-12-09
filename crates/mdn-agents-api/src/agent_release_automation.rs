@@ -1,8 +1,9 @@
-use std::io::Read;
+use std::collections::HashSet;
+use std::io::{Cursor, Read};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -118,15 +119,26 @@ where
                             continue;
                         }
                     };
-                if release.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
-                    && !controller_configured
+                if let Err(error) =
+                    validate_apollo_release_promotion_gate(&release, &lookup, controller_configured)
                 {
                     skipped_count += 1;
+                    let reason_code = if error.message.contains("artifact_backed_delivery_required")
+                    {
+                        "artifact_backed_delivery_required"
+                    } else if error.message.contains("conflicting_rollout_scope") {
+                        "conflicting_rollout_scope"
+                    } else if error.message.contains("missing_apollo_artifact_digest") {
+                        "missing_apollo_artifact_digest"
+                    } else {
+                        "artifact_backed_controller_not_configured"
+                    };
                     results.push(json!({
                         "release_id": release.id,
                         "agent_id": release.agent_id,
                         "status": "skipped",
-                        "reason": "artifact_backed_controller_not_configured",
+                        "reason": reason_code,
+                        "error": error.message,
                         "controller_execution": controller_execution,
                     }));
                     continue;
@@ -731,10 +743,12 @@ struct ApolloHubRelease {
     signed: bool,
     recalled: bool,
     recall_reason: Option<String>,
-    raw_evolve_provenance_present: bool,
+    raw_top_evolve_provenance_present: bool,
+    top_evolve_provenance: Option<ApolloEvolveProvenance>,
+    raw_signature_evolve_provenance_present: bool,
+    signature_evolve_provenance: Option<ApolloEvolveProvenance>,
     evolve_provenance: Option<ApolloEvolveProvenance>,
     has_signature_object: bool,
-    signature_evolve_provenance: Option<ApolloEvolveProvenance>,
 }
 
 #[derive(Debug, Clone)]
@@ -1075,11 +1089,14 @@ fn json_bool_any(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Opti
 }
 
 fn parse_apollo_policy_binding(release: &AgentRelease) -> ApolloPolicyBinding {
-    let Some(apollo) = release
-        .automation_policy
-        .get("apollo")
-        .and_then(Value::as_object)
-    else {
+    parse_apollo_policy_binding_from_policy(&release.automation_policy, &release.environment)
+}
+
+fn parse_apollo_policy_binding_from_policy(
+    automation_policy: &Value,
+    environment: &str,
+) -> ApolloPolicyBinding {
+    let Some(apollo) = automation_policy.get("apollo").and_then(Value::as_object) else {
         return ApolloPolicyBinding::default();
     };
     let env_installation_map = [
@@ -1100,7 +1117,7 @@ fn parse_apollo_policy_binding(release: &AgentRelease) -> ApolloPolicyBinding {
         })
     });
     let env_mapped_installation = env_installation_map.and_then(|map| {
-        map.get(&release.environment)
+        map.get(environment)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1216,7 +1233,9 @@ fn classify_apollo_rollout(
         || binding.require_signature.is_some()
         || binding.verify_wave == Some(true)
         || binding.sync_desired == Some(true)
-        || binding.create_wave == Some(true);
+        || binding.create_wave == Some(true)
+        || binding.candidate_digest.is_some()
+        || binding.evolve_provenance.is_some();
 
     if let Some(raw_scope) = binding.rollout_scope.as_deref() {
         return match raw_scope.to_ascii_lowercase().as_str() {
@@ -1284,6 +1303,123 @@ fn classify_apollo_rollout(
     .to_string();
 
     ApolloRolloutClassification::RuntimeArtifact { rollout_scope }
+}
+
+/// Validates and classifies a release request's Apollo policy at request-creation time,
+/// returning the canonical `EvolveDeliveryMode` and failing closed if runtime rollout is
+/// required without a valid 64-hex `archive_digest` or if rollout policy conflicts.
+pub(crate) fn classify_and_validate_agent_release_request_mode<F>(
+    automation_policy: &Value,
+    lookup: &F,
+) -> Result<EvolveDeliveryMode, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let binding = parse_apollo_policy_binding_from_policy(automation_policy, "");
+    let default_require_runtime_rollout = apollo_require_runtime_rollout_default(lookup);
+    match classify_apollo_rollout(&binding, default_require_runtime_rollout) {
+        ApolloRolloutClassification::BehaviorOnly => Ok(EvolveDeliveryMode::BehaviorConfigOnly),
+        ApolloRolloutClassification::Conflict {
+            blocked_reason,
+            reason,
+        } => {
+            if default_require_runtime_rollout {
+                Err(AppError::conflict(format!("{blocked_reason}: {reason}")))
+            } else {
+                Err(AppError::bad_request(format!("{blocked_reason}: {reason}")))
+            }
+        }
+        ApolloRolloutClassification::RuntimeArtifact { .. } => {
+            let Some(archive_digest) = binding.archive_digest.as_deref() else {
+                return Err(AppError::bad_request(
+                    "missing_apollo_artifact_digest: runtime/artifact release request requires a 64-character lowercase hex apollo.archive_digest",
+                ));
+            };
+            if !is_valid_sha256_hex(archive_digest) {
+                return Err(AppError::bad_request(
+                    "invalid_apollo_artifact_digest: apollo.archive_digest must be a 64-character lowercase hex SHA-256 digest",
+                ));
+            }
+            Ok(EvolveDeliveryMode::ArtifactBacked)
+        }
+    }
+}
+
+/// Pre-promotion defense-in-depth gate enforced on BOTH manual `/approve` AND scheduled
+/// `execute_due_agent_release_promotions_with_lookup` BEFORE `begin_agent_release_promotion`.
+/// Prevents silent downgrade when `MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true`,
+/// `apollo.require_runtime_rollout=true`, or `delivery_mode=artifact_backed` is active,
+/// including when no Apollo controller URL is configured or for legacy pre-flag releases.
+pub(crate) fn validate_apollo_release_promotion_gate<F>(
+    release: &AgentRelease,
+    lookup: &F,
+    controller_configured: bool,
+) -> Result<(), AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let binding = parse_apollo_policy_binding(release);
+    let default_require_runtime_rollout = apollo_require_runtime_rollout_default(lookup);
+    let classification = classify_apollo_rollout(&binding, default_require_runtime_rollout);
+    match classification {
+        ApolloRolloutClassification::Conflict {
+            blocked_reason,
+            reason,
+        } => {
+            if default_require_runtime_rollout {
+                return Err(AppError::conflict(format!("{blocked_reason}: {reason}")));
+            }
+            return Err(AppError::bad_request(format!("{blocked_reason}: {reason}")));
+        }
+        ApolloRolloutClassification::RuntimeArtifact { .. } => {
+            let effective_digest = release
+                .apollo_archive_digest
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(binding.archive_digest.as_deref());
+            match effective_digest {
+                None => {
+                    if release.delivery_mode != EvolveDeliveryMode::ArtifactBacked.as_str()
+                        && default_require_runtime_rollout
+                    {
+                        return Err(AppError::conflict(
+                            "artifact_backed_delivery_required: MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true forbids promoting a behavior_config_only release",
+                        ));
+                    }
+                    return Err(AppError::bad_request(
+                        "missing_apollo_artifact_digest: runtime/artifact release requires a 64-character lowercase hex apollo_archive_digest",
+                    ));
+                }
+                Some(digest) if !is_valid_sha256_hex(digest) => {
+                    return Err(AppError::bad_request(
+                        "invalid_apollo_artifact_digest: apollo_archive_digest must be a 64-character lowercase hex SHA-256 digest",
+                    ));
+                }
+                Some(_) => {}
+            }
+            if !controller_configured {
+                return Err(AppError::bad_request(
+                    "artifact_backed agent release requires a configured Apollo release controller",
+                ));
+            }
+        }
+        ApolloRolloutClassification::BehaviorOnly => {
+            if default_require_runtime_rollout {
+                return Err(AppError::conflict(
+                    "artifact_backed_delivery_required: MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true forbids behavior_config_only promotion",
+                ));
+            }
+            if release.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
+                && !controller_configured
+            {
+                return Err(AppError::bad_request(
+                    "artifact_backed agent release requires a configured Apollo release controller",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_apollo_addon_kind(kind: &str) -> bool {
@@ -1449,10 +1585,12 @@ fn parse_apollo_hub_release(value: &Value) -> Option<ApolloHubRelease> {
         signed,
         recalled,
         recall_reason,
-        raw_evolve_provenance_present: raw_prov_top || raw_prov_sig,
-        evolve_provenance: prov_top.or_else(|| prov_sig.clone()),
+        raw_top_evolve_provenance_present: raw_prov_top,
+        top_evolve_provenance: prov_top.clone(),
+        raw_signature_evolve_provenance_present: raw_prov_sig,
+        signature_evolve_provenance: prov_sig.clone(),
+        evolve_provenance: prov_top.or(prov_sig),
         has_signature_object,
-        signature_evolve_provenance: prov_sig,
     })
 }
 
@@ -1766,25 +1904,21 @@ fn verify_evolve_provenance_matches(
             ),
         ));
     }
-    if let Some(expected_holdout) = expected.holdout_eval_run_id.as_deref()
-        && observed.holdout_eval_run_id.as_deref() != Some(expected_holdout)
-    {
+    if observed.holdout_eval_run_id != expected.holdout_eval_run_id {
         return Err((
             "evolve_provenance_mismatch",
             format!(
-                "{label} holdout_eval_run_id '{:?}' does not match expected '{expected_holdout}'",
-                observed.holdout_eval_run_id
+                "{label} holdout_eval_run_id '{:?}' does not match expected '{:?}'",
+                observed.holdout_eval_run_id, expected.holdout_eval_run_id
             ),
         ));
     }
-    if let Some(expected_ver) = expected.agent_version_id.as_deref()
-        && observed.agent_version_id.as_deref() != Some(expected_ver)
-    {
+    if observed.agent_version_id != expected.agent_version_id {
         return Err((
             "evolve_provenance_mismatch",
             format!(
-                "{label} agent_version_id '{:?}' does not match expected '{expected_ver}'",
-                observed.agent_version_id
+                "{label} agent_version_id '{:?}' does not match expected '{:?}'",
+                observed.agent_version_id, expected.agent_version_id
             ),
         ));
     }
@@ -1846,41 +1980,85 @@ fn parse_tar_cstr(field: &[u8]) -> Result<String, (&'static str, String)> {
         })
 }
 
-fn validate_safe_tar_entry_path(raw: &str) -> Result<String, (&'static str, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
+/// Normalizes a USTAR entry path strictly and fail-closed.
+/// Returns `(canonical_full_path, manifest_relative_path)` where:
+/// - Leading `/`, backslashes, NUL/ASCII control chars, and `..` segments are rejected.
+/// - Repeated `.` and empty slash segments (e.g. `././release.json`) are collapsed so
+///   shadowed manifest paths can never bypass provenance inspection.
+/// - An optional single leading `package/` prefix is stripped in `manifest_relative_path`.
+fn validate_safe_tar_entry_path(
+    raw: &str,
+    is_dir: bool,
+) -> Result<(String, String), (&'static str, String)> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err((
             "archive_path_traversal",
-            format!("refusing unsafe tar archive entry path '{trimmed}'"),
+            format!("refusing unsafe tar archive entry path '{raw}'"),
         ));
     }
-    for segment in trimmed.split('/') {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
         if segment == ".." {
             return Err((
                 "archive_path_traversal",
-                format!("refusing tar archive path traversal entry '{trimmed}'"),
+                format!("refusing tar archive path traversal entry '{raw}'"),
             ));
         }
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        segments.push(segment);
     }
-    let normalized = trimmed
-        .strip_prefix("./")
-        .unwrap_or(trimmed)
-        .strip_prefix("package/")
-        .unwrap_or(trimmed.strip_prefix("./").unwrap_or(trimmed));
-    Ok(normalized.to_string())
+    if segments.is_empty() {
+        if is_dir {
+            return Ok((String::new(), String::new()));
+        }
+        return Err((
+            "archive_path_traversal",
+            format!("refusing empty/root regular tar entry path '{raw}'"),
+        ));
+    }
+    let canonical_full = segments.join("/");
+    let manifest_relative = if segments.first().copied() == Some("package") && segments.len() > 1 {
+        segments[1..].join("/")
+    } else {
+        canonical_full.clone()
+    };
+    Ok((canonical_full, manifest_relative))
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveProvenanceExpectation<'a> {
+    Full(&'a ApolloEvolveProvenance),
+    CandidateDigestOnly(&'a str),
 }
 
 /// Verifies a `.tar.gz` archive's SHA-256 digest and safely extracts/validates its inner
 /// Evolve provenance manifest (`release.json`, `release-descriptor.json`, `manifest.json`, etc.)
-/// with strict compressed/decompressed size caps and path-traversal / symlink rejection.
+/// with strict compressed/decompressed size caps, multi-member gzip + trailing byte integrity,
+/// strict typeflag allowlist (`b'0' | 0` files and `b'5'` directories only), linkname rejection,
+/// canonical path normalization, and duplicate-entry rejection.
+#[cfg(test)]
 pub(crate) fn verify_archive_bytes_evolve_provenance(
     archive_bytes: &[u8],
     expected_archive_digest: &str,
     expected_prov: &ApolloEvolveProvenance,
+) -> Result<Value, (&'static str, String)> {
+    verify_archive_bytes_provenance_inner(
+        archive_bytes,
+        expected_archive_digest,
+        ArchiveProvenanceExpectation::Full(expected_prov),
+    )
+}
+
+fn verify_archive_bytes_provenance_inner(
+    archive_bytes: &[u8],
+    expected_archive_digest: &str,
+    expectation: ArchiveProvenanceExpectation<'_>,
 ) -> Result<Value, (&'static str, String)> {
     if archive_bytes.len() > MAX_APOLLO_ARCHIVE_COMPRESSED_BYTES {
         return Err((
@@ -1902,9 +2080,10 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
         ));
     }
 
-    let decoder = GzDecoder::new(archive_bytes);
+    let mut decoder = MultiGzDecoder::new(Cursor::new(archive_bytes));
     let mut tar_bytes = Vec::new();
     decoder
+        .by_ref()
         .take((MAX_APOLLO_ARCHIVE_DECOMPRESSED_BYTES + 1) as u64)
         .read_to_end(&mut tar_bytes)
         .map_err(|error| {
@@ -1922,15 +2101,41 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
             ),
         ));
     }
+    let consumed = decoder.into_inner().position() as usize;
+    if consumed != archive_bytes.len() {
+        return Err((
+            "invalid_archive",
+            format!(
+                "Apollo release archive contains {} trailing unconsumed bytes after gzip stream",
+                archive_bytes.len().saturating_sub(consumed)
+            ),
+        ));
+    }
+    if tar_bytes.len() % 512 != 0 {
+        return Err((
+            "invalid_archive",
+            "decompressed Apollo release tar stream length is not a multiple of 512 bytes"
+                .to_string(),
+        ));
+    }
 
     let mut cursor = 0usize;
     let mut best_manifest: Option<(usize, String, Value)> = None;
     let mut all_manifests: Vec<(String, Value)> = Vec::new();
+    let mut seen_file_paths: HashSet<String> = HashSet::new();
+    let mut seen_manifest_paths: HashSet<String> = HashSet::new();
 
     while cursor + 512 <= tar_bytes.len() {
         let header: [u8; 512] = tar_bytes[cursor..cursor + 512].try_into().unwrap();
         cursor += 512;
         if header.iter().all(|&b| b == 0) {
+            if tar_bytes[cursor..].iter().any(|&b| b != 0) {
+                return Err((
+                    "invalid_archive",
+                    "tar archive contains unexpected non-zero trailing data after EOF marker"
+                        .to_string(),
+                ));
+            }
             break;
         }
         if !tar_header_checksum_valid(&header) {
@@ -1939,6 +2144,7 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
                 "tar archive header checksum verification failed".to_string(),
             ));
         }
+        let typeflag = header[156];
         let name = parse_tar_cstr(&header[0..100])?;
         let prefix = parse_tar_cstr(&header[345..500])?;
         let full_name = if prefix.is_empty() {
@@ -1946,9 +2152,32 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
         } else {
             format!("{prefix}/{name}")
         };
-        let normalized_name = validate_safe_tar_entry_path(&full_name)?;
-        let typeflag = header[156];
+        let is_dir = match typeflag {
+            b'0' | 0 => false,
+            b'5' => true,
+            other => {
+                return Err((
+                    "archive_unsafe_entry_type",
+                    format!(
+                        "refusing unsupported tar entry typeflag 0x{other:02x} for '{full_name}'"
+                    ),
+                ));
+            }
+        };
+        if header[157..257].iter().any(|&b| b != 0) {
+            return Err((
+                "archive_unsafe_entry_type",
+                format!("refusing tar entry '{full_name}' with non-empty linkname"),
+            ));
+        }
+        let (canonical_path, normalized_name) = validate_safe_tar_entry_path(&full_name, is_dir)?;
         let size = parse_tar_octal(&header[124..136])? as usize;
+        if is_dir && size != 0 {
+            return Err((
+                "invalid_archive",
+                format!("tar directory entry '{full_name}' must have zero size (got {size})"),
+            ));
+        }
         let padded_size = size
             .checked_add(511)
             .map(|v| (v / 512) * 512)
@@ -1965,16 +2194,24 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
         let entry_bytes = &tar_bytes[cursor..cursor + size];
         cursor += padded_size;
 
+        if is_dir {
+            continue;
+        }
+        if !seen_file_paths.insert(canonical_path.clone()) {
+            return Err((
+                "archive_duplicate_entry",
+                format!("tar archive contains duplicate regular file entry '{canonical_path}'"),
+            ));
+        }
+
         if let Some(priority) = APOLLO_MANIFEST_CANDIDATE_NAMES
             .iter()
             .position(|candidate| *candidate == normalized_name)
         {
-            if !matches!(typeflag, b'0' | 0) {
+            if !seen_manifest_paths.insert(normalized_name.clone()) {
                 return Err((
-                    "archive_non_regular_manifest",
-                    format!(
-                        "refusing non-regular manifest entry '{full_name}' (typeflag={typeflag})"
-                    ),
+                    "archive_duplicate_entry",
+                    format!("tar archive contains duplicate manifest entry '{normalized_name}'"),
                 ));
             }
             if size > MAX_APOLLO_MANIFEST_BYTES {
@@ -2002,7 +2239,13 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
         }
     }
 
+    let expected_cand_hex = match expectation {
+        ArchiveProvenanceExpectation::Full(prov) => prov.candidate_digest.as_str(),
+        ArchiveProvenanceExpectation::CandidateDigestOnly(cand_hex) => cand_hex,
+    };
+
     let mut matched_manifest_file: Option<String> = None;
+    let mut matched_provenance: Option<ApolloEvolveProvenance> = None;
     for (manifest_file, manifest_val) in &all_manifests {
         let raw_prov = if manifest_file == "evolve-provenance.json" {
             Some(manifest_val)
@@ -2017,36 +2260,64 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
                 .map_err(|error| {
                     (
                         "invalid_evolve_provenance",
-                        format!("invalid evolve_provenance in archive manifest '{manifest_file}': {error}"),
+                        format!(
+                            "invalid evolve_provenance in archive manifest '{manifest_file}': {error}"
+                        ),
                     )
                 })?
                 .validate_and_normalize()
                 .map_err(|error| ("invalid_evolve_provenance", error.message))?;
-            verify_evolve_provenance_matches(
-                &parsed,
-                expected_prov,
-                &format!("archive manifest '{manifest_file}'"),
-            )?;
+            match expectation {
+                ArchiveProvenanceExpectation::Full(expected_prov) => {
+                    verify_evolve_provenance_matches(
+                        &parsed,
+                        expected_prov,
+                        &format!("archive manifest '{manifest_file}'"),
+                    )?;
+                }
+                ArchiveProvenanceExpectation::CandidateDigestOnly(cand_hex) => {
+                    if !constant_time_digest_eq(&parsed.candidate_digest, cand_hex) {
+                        return Err((
+                            "evolve_provenance_mismatch",
+                            format!(
+                                "archive manifest '{manifest_file}' candidate_digest '{}' does not match expected '{cand_hex}'",
+                                parsed.candidate_digest
+                            ),
+                        ));
+                    }
+                }
+            }
             if matched_manifest_file.is_none()
                 || best_manifest
                     .as_ref()
                     .is_some_and(|(_, best_name, _)| best_name == manifest_file)
             {
                 matched_manifest_file = Some(manifest_file.clone());
+                matched_provenance = Some(parsed);
             }
         } else if let Some(explicit_cand) = manifest_val
             .get("candidate_digest")
             .or_else(|| manifest_val.get("candidateDigest"))
             .and_then(Value::as_str)
-            && !constant_time_candidate_digest_eq(explicit_cand, &expected_prov.candidate_digest)
         {
-            return Err((
-                "evolve_provenance_mismatch",
-                format!(
-                    "archive manifest '{manifest_file}' candidate_digest '{explicit_cand}' does not match expected '{}'",
-                    expected_prov.candidate_digest
-                ),
-            ));
+            if !constant_time_candidate_digest_eq(explicit_cand, expected_cand_hex) {
+                return Err((
+                    "evolve_provenance_mismatch",
+                    format!(
+                        "archive manifest '{manifest_file}' candidate_digest '{explicit_cand}' does not match expected '{expected_cand_hex}'"
+                    ),
+                ));
+            }
+            if matches!(
+                expectation,
+                ArchiveProvenanceExpectation::CandidateDigestOnly(_)
+            ) && (matched_manifest_file.is_none()
+                || best_manifest
+                    .as_ref()
+                    .is_some_and(|(_, best_name, _)| best_name == manifest_file))
+            {
+                matched_manifest_file = Some(manifest_file.clone());
+            }
         }
     }
 
@@ -2063,7 +2334,8 @@ pub(crate) fn verify_archive_bytes_evolve_provenance(
         "manifest_file": manifest_file,
         "compressed_bytes": archive_bytes.len(),
         "decompressed_bytes": tar_bytes.len(),
-        "evolve_provenance": expected_prov,
+        "candidate_digest": expected_cand_hex,
+        "evolve_provenance": matched_provenance,
     }))
 }
 
@@ -2494,53 +2766,79 @@ where
         }),
     );
 
-    // Step 1b: Verify Evolve candidate provenance on Hub catalog & archive manifest (fail-closed)
-    if let Some(expected_prov) = expected_provenance {
-        if hub_release.raw_evolve_provenance_present && hub_release.evolve_provenance.is_none() {
+    // Step 1b: Verify Evolve candidate provenance on Hub catalog, signature envelope & archive manifest (fail-closed)
+    let provenance_expectation = if let Some(expected_prov) = expected_provenance {
+        Some(ArchiveProvenanceExpectation::Full(expected_prov))
+    } else {
+        expected_candidate_hex
+            .as_deref()
+            .map(ArchiveProvenanceExpectation::CandidateDigestOnly)
+    };
+    if let Some(expectation) = provenance_expectation {
+        if hub_release.raw_top_evolve_provenance_present
+            && hub_release.top_evolve_provenance.is_none()
+        {
             ctx.record_step(
                 "verify_evolve_provenance",
                 "blocked",
-                json!({ "reason": "invalid_evolve_provenance" }),
+                json!({ "source": "hub_catalog", "blocked_reason": "invalid_evolve_provenance" }),
             );
             return Ok(ctx.into_blocked(
                 "invalid_evolve_provenance",
                 format!(
-                    "Apollo Hub release '{expected_digest}' contains malformed evolve_provenance"
+                    "Apollo Hub release '{expected_digest}' contains malformed top-level evolve_provenance"
                 ),
             ));
         }
-        let mut hub_provenance_verified = false;
-        if let Some(hub_prov) = hub_release.evolve_provenance.as_ref() {
-            if let Err((code, msg)) =
-                verify_evolve_provenance_matches(hub_prov, expected_prov, "Apollo Hub release")
-            {
-                ctx.record_step(
-                    "verify_evolve_provenance",
-                    "blocked",
-                    json!({ "source": "hub_catalog", "blocked_reason": code, "detail": msg }),
-                );
-                return Ok(ctx.into_blocked(code, msg));
-            }
-            if let Some(sig_prov) = hub_release.signature_evolve_provenance.as_ref() {
-                if let Err((code, msg)) = verify_evolve_provenance_matches(
-                    sig_prov,
-                    expected_prov,
-                    "Apollo Hub signed attestation",
-                ) {
-                    ctx.record_step(
-                        "verify_evolve_provenance",
-                        "blocked",
-                        json!({ "source": "hub_signature", "blocked_reason": code, "detail": msg }),
-                    );
-                    return Ok(ctx.into_blocked(code, msg));
+        if hub_release.raw_signature_evolve_provenance_present
+            && hub_release.signature_evolve_provenance.is_none()
+        {
+            ctx.record_step(
+                "verify_evolve_provenance",
+                "blocked",
+                json!({ "source": "hub_signature", "blocked_reason": "invalid_evolve_provenance" }),
+            );
+            return Ok(ctx.into_blocked(
+                "invalid_evolve_provenance",
+                format!(
+                    "Apollo Hub release '{expected_digest}' signature envelope contains malformed evolve_provenance"
+                ),
+            ));
+        }
+
+        let verify_prov = |observed: &ApolloEvolveProvenance,
+                           label: &str|
+         -> Result<(), (&'static str, String)> {
+            match expectation {
+                ArchiveProvenanceExpectation::Full(expected_prov) => {
+                    verify_evolve_provenance_matches(observed, expected_prov, label)
                 }
-            } else if require_signature && hub_release.has_signature_object {
+                ArchiveProvenanceExpectation::CandidateDigestOnly(expected_cand_hex) => {
+                    if !constant_time_digest_eq(&observed.candidate_digest, expected_cand_hex) {
+                        return Err((
+                            "evolve_provenance_mismatch",
+                            format!(
+                                "{label} candidate_digest '{}' does not match expected '{expected_cand_hex}'",
+                                observed.candidate_digest
+                            ),
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+        };
+
+        // Unconditionally enforce signed `evolve_provenance` whenever `require_signature=true`:
+        // NEVER fall back to an unsigned catalog or unsigned archive manifest!
+        if require_signature {
+            let Some(sig_prov) = hub_release.signature_evolve_provenance.as_ref() else {
                 ctx.record_step(
                     "verify_evolve_provenance",
                     "blocked",
                     json!({
                         "source": "hub_signature",
-                        "blocked_reason": "evolve_provenance_unsigned"
+                        "blocked_reason": "evolve_provenance_unsigned",
+                        "has_signature_object": hub_release.has_signature_object,
                     }),
                 );
                 return Ok(ctx.into_blocked(
@@ -2549,12 +2847,43 @@ where
                         "Apollo Hub release '{expected_digest}' signature envelope does not sign evolve_provenance"
                     ),
                 ));
+            };
+            if let Err((code, msg)) = verify_prov(sig_prov, "Apollo Hub signed attestation") {
+                ctx.record_step(
+                    "verify_evolve_provenance",
+                    "blocked",
+                    json!({ "source": "hub_signature", "blocked_reason": code, "detail": msg }),
+                );
+                return Ok(ctx.into_blocked(code, msg));
             }
-            hub_provenance_verified = true;
+        } else if let Some(sig_prov) = hub_release.signature_evolve_provenance.as_ref()
+            && let Err((code, msg)) = verify_prov(sig_prov, "Apollo Hub signed attestation")
+        {
+            ctx.record_step(
+                "verify_evolve_provenance",
+                "blocked",
+                json!({ "source": "hub_signature", "blocked_reason": code, "detail": msg }),
+            );
+            return Ok(ctx.into_blocked(code, msg));
         }
 
+        if let Some(top_prov) = hub_release.top_evolve_provenance.as_ref()
+            && let Err((code, msg)) = verify_prov(top_prov, "Apollo Hub release")
+        {
+            ctx.record_step(
+                "verify_evolve_provenance",
+                "blocked",
+                json!({ "source": "hub_catalog", "blocked_reason": code, "detail": msg }),
+            );
+            return Ok(ctx.into_blocked(code, msg));
+        }
+
+        let hub_provenance_verified = hub_release.top_evolve_provenance.is_some()
+            || hub_release.signature_evolve_provenance.is_some();
+
         // Probe `GET /api/v1/artifacts/{expected_digest}` when available to independently verify
-        // the archive tarball's inner manifest with strict bounded size & path-traversal checks.
+        // the archive tarball's inner manifest with strict bounded size, multi-member gzip,
+        // typeflag allowlist, and path-traversal checks.
         let artifact_url =
             apollo_url_with_segments(&hub_base, &["api", "v1", "artifacts", &expected_digest])?;
         let artifact_resp = apollo_auth_request(client.get(artifact_url), token.as_deref())
@@ -2572,17 +2901,17 @@ where
                 Ok(bytes) => bytes,
                 Err((code, msg)) => {
                     ctx.record_step(
-                            "verify_evolve_provenance",
-                            "blocked",
-                            json!({ "source": "archive_download", "blocked_reason": code, "detail": msg }),
-                        );
+                        "verify_evolve_provenance",
+                        "blocked",
+                        json!({ "source": "archive_download", "blocked_reason": code, "detail": msg }),
+                    );
                     return Ok(ctx.into_blocked(code, msg));
                 }
             };
-            match verify_archive_bytes_evolve_provenance(
+            match verify_archive_bytes_provenance_inner(
                 &archive_bytes,
                 &expected_digest,
-                expected_prov,
+                expectation,
             ) {
                 Ok(evidence) => {
                     archive_manifest_evidence = evidence;
@@ -2609,7 +2938,7 @@ where
             };
             let msg = if !hub_provenance_verified {
                 format!(
-                    "Apollo Hub release '{expected_digest}' lacks signed evolve_provenance and GET /api/v1/artifacts/{expected_digest} returned HTTP {artifact_status}"
+                    "Apollo Hub release '{expected_digest}' lacks evolve_provenance and GET /api/v1/artifacts/{expected_digest} returned HTTP {artifact_status}"
                 )
             } else {
                 format!(
@@ -2625,51 +2954,27 @@ where
         }
 
         ctx.provenance_verified = true;
+        let (cand_digest_out, prop_out, eval_out) = match expectation {
+            ArchiveProvenanceExpectation::Full(expected_prov) => (
+                expected_prov.candidate_digest.as_str(),
+                Some(expected_prov.proposal_id.as_str()),
+                Some(expected_prov.eval_run_id.as_str()),
+            ),
+            ArchiveProvenanceExpectation::CandidateDigestOnly(cand_hex) => (cand_hex, None, None),
+        };
         ctx.record_step(
             "verify_evolve_provenance",
             "ok",
             json!({
                 "hub_provenance_verified": hub_provenance_verified,
+                "hub_signature_provenance_verified": hub_release.signature_evolve_provenance.is_some(),
                 "archive_manifest_verified": !archive_manifest_evidence.is_null(),
                 "archive_manifest": archive_manifest_evidence,
-                "candidate_digest": expected_prov.candidate_digest,
-                "proposal_id": expected_prov.proposal_id,
-                "eval_run_id": expected_prov.eval_run_id,
+                "candidate_digest": cand_digest_out,
+                "proposal_id": prop_out,
+                "eval_run_id": eval_out,
             }),
         );
-    } else if let Some(expected_cand_hex) = expected_candidate_hex.as_deref() {
-        let Some(hub_prov) = hub_release.evolve_provenance.as_ref() else {
-            ctx.record_step(
-                "verify_evolve_provenance",
-                "blocked",
-                json!({ "blocked_reason": "evolve_provenance_missing" }),
-            );
-            return Ok(ctx.into_blocked(
-                "evolve_provenance_missing",
-                format!(
-                    "Apollo Hub release '{expected_digest}' does not carry evolve_provenance for expected candidate_digest '{expected_cand_hex}'"
-                ),
-            ));
-        };
-        if !constant_time_digest_eq(&hub_prov.candidate_digest, expected_cand_hex) {
-            ctx.record_step(
-                "verify_evolve_provenance",
-                "blocked",
-                json!({
-                    "blocked_reason": "evolve_provenance_mismatch",
-                    "hub_candidate_digest": hub_prov.candidate_digest,
-                    "expected_candidate_digest": expected_cand_hex,
-                }),
-            );
-            return Ok(ctx.into_blocked(
-                "evolve_provenance_mismatch",
-                format!(
-                    "Apollo Hub release '{expected_digest}' candidate_digest '{}' does not match expected '{expected_cand_hex}'",
-                    hub_prov.candidate_digest
-                ),
-            ));
-        }
-        ctx.provenance_verified = true;
     }
 
     if create_wave
@@ -4142,7 +4447,9 @@ fn release_requires_evolve_identity(release: &AgentRelease) -> bool {
             .is_some()
 }
 
-fn extract_release_proposal_id(release: &AgentRelease) -> Result<Option<Uuid>, AppError> {
+pub(crate) fn extract_release_proposal_id(
+    release: &AgentRelease,
+) -> Result<Option<Uuid>, AppError> {
     let from_prov = release
         .evolve_provenance_json
         .as_ref()
@@ -4886,6 +5193,44 @@ where
     if let Some(sid) = session_id {
         match state.get_session(sid).await {
             Ok(session) => {
+                let mut session_release_env: Option<String> = None;
+                if let Some(env_id) = session.environment_id {
+                    match state.get_environment(env_id).await {
+                        Ok(env) => {
+                            session_release_env = env
+                                .worker_queue_binding
+                                .get("release_environment")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_string);
+                            if let Some(ref rel_env) = session_release_env {
+                                if !rel_env.eq_ignore_ascii_case(&release.environment) {
+                                    live_reasons.push(format!(
+                                        "live session {sid} environment '{env_id}' targets release_environment '{rel_env}', expected '{}'",
+                                        release.environment
+                                    ));
+                                }
+                            } else if crate::store_entities::agent_release_enforcement_required() {
+                                live_reasons.push(format!(
+                                    "live session {sid} environment '{env_id}' is missing worker_queue_binding.release_environment"
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            live_reasons.push(format!(
+                                "live session {sid} environment '{env_id}' not found: {}",
+                                error.message
+                            ));
+                        }
+                    }
+                } else if crate::store_entities::agent_release_enforcement_required() {
+                    live_reasons.push(format!(
+                        "live session {sid} has no bound environment_id under release enforcement for environment '{}'",
+                        release.environment
+                    ));
+                }
+
                 if session.agent_id != release.agent_id {
                     live_reasons.push(format!(
                         "session {sid} belongs to agent {}, expected {}",
@@ -4915,6 +5260,8 @@ where
                                 "session_id": session.id,
                                 "agent_id": session.agent_id,
                                 "agent_version_id": session.agent_version_id,
+                                "environment_id": session.environment_id,
+                                "release_environment": session_release_env,
                                 "status": session.status,
                                 "candidate_digest": session_digest,
                                 "candidate_digest_hex": strip_sha256_prefix(&session_digest),
@@ -8974,8 +9321,9 @@ mod tests {
                 crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT", "true");
             let _g6 = crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE", "true");
 
-            // 1. Omitting `apollo` under REQUIRE_RUNTIME_ROLLOUT=true blocks with `missing_apollo_artifact_digest`
-            let (omitted_status, omitted_req) = http_json_call(
+            // 1. Omitting `apollo` under REQUIRE_RUNTIME_ROLLOUT=true is IMMEDIATELY rejected at request time
+            //    with `missing_apollo_artifact_digest` (no silent downgrade to behavior_config_only)!
+            let (omitted_status, omitted_err) = http_json_call(
                 app.clone(),
                 "POST",
                 &format!("/api/agents/{agent_id}/release-requests"),
@@ -8989,28 +9337,18 @@ mod tests {
                 })),
             )
             .await;
-            assert_eq!(omitted_status, StatusCode::OK);
-            let omitted_id = omitted_req["id"].as_str().expect("omitted id");
-
-            let (run_status, run_body) = http_json_call(
-                app.clone(),
-                "POST",
-                "/api/agents/releases/run-due",
-                "release-operator",
-                None,
-            )
-            .await;
-            assert_eq!(run_status, StatusCode::OK);
-            assert_eq!(run_body["promoted_count"], 0);
-            assert_eq!(run_body["skipped_count"], 1);
-            assert_eq!(run_body["results"][0]["release_id"], omitted_id);
-            assert_eq!(
-                run_body["results"][0]["controller_execution"]["apollo_blocked_reason"],
-                "missing_apollo_artifact_digest"
+            assert_eq!(omitted_status, StatusCode::BAD_REQUEST, "{omitted_err}");
+            assert!(
+                omitted_err["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("missing_apollo_artifact_digest"),
+                "expected missing_apollo_artifact_digest at request time, got: {omitted_err}"
             );
 
-            // 2. Attempting `behavior_only` downgrade under REQUIRE_RUNTIME_ROLLOUT=true is rejected via manual `/approve` with propagated reason!
-            let (downgrade_status, downgrade_req) = http_json_call(
+            // 2. Attempting `behavior_only` downgrade under REQUIRE_RUNTIME_ROLLOUT=true is IMMEDIATELY rejected
+            //    at request time with 409 `conflicting_rollout_scope`!
+            let (downgrade_status, downgrade_err) = http_json_call(
                 app.clone(),
                 "POST",
                 &format!("/api/agents/{agent_id}/release-requests"),
@@ -9026,22 +9364,12 @@ mod tests {
                 })),
             )
             .await;
-            assert_eq!(downgrade_status, StatusCode::OK);
-            let downgrade_id = downgrade_req["id"].as_str().expect("downgrade id");
-            let (approve_downgrade_status, approve_downgrade_err) = http_json_call(
-                app.clone(),
-                "POST",
-                &format!("/api/agents/{agent_id}/releases/{downgrade_id}/approve"),
-                "release-approver",
-                None,
-            )
-            .await;
-            assert_eq!(approve_downgrade_status, StatusCode::BAD_REQUEST);
-            let err_text = approve_downgrade_err["error"].as_str().unwrap_or_default();
+            assert_eq!(downgrade_status, StatusCode::CONFLICT, "{downgrade_err}");
+            let err_text = downgrade_err["error"].as_str().unwrap_or_default();
             assert!(
                 err_text.contains("conflicting_rollout_scope")
                     && err_text.contains("MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true"),
-                "manual approve must propagate Apollo downgrade reason: {approve_downgrade_err}"
+                "request-time downgrade check must propagate Apollo downgrade reason: {downgrade_err}"
             );
 
             // 3. Attempting `require_signature: false` downgrade under REQUIRE_SIGNATURE=true is rejected via `/approve`!
@@ -9241,9 +9569,9 @@ mod tests {
             }
         });
 
-        // 1. Manual `/approve` on partial flag-only `apollo` payload MUST fail closed with `missing_apollo_artifact_digest`
-        //    instead of promoting silently as `behavior_only`.
-        let (manual_req_status, manual_req) = http_json_call(
+        // 1. Partial flag-only `apollo` payload without `archive_digest` MUST fail closed immediately
+        //    at `POST /release-requests` with `missing_apollo_artifact_digest` (never persisted as behavior_config_only).
+        let (manual_req_status, manual_err) = http_json_call(
             app.clone(),
             "POST",
             &format!("/api/agents/{agent_id}/release-requests"),
@@ -9259,96 +9587,25 @@ mod tests {
         .await;
         assert_eq!(
             manual_req_status,
-            StatusCode::OK,
-            "create partial request failed: {manual_req}"
-        );
-        let manual_id = manual_req["id"].as_str().expect("manual release id");
-
-        let (approve_status, approve_err) = http_json_call(
-            app.clone(),
-            "POST",
-            &format!("/api/agents/{agent_id}/releases/{manual_id}/approve"),
-            "release-approver",
-            None,
-        )
-        .await;
-        assert_eq!(
-            approve_status,
             StatusCode::BAD_REQUEST,
-            "partial flag-only apollo payload must not promote: {approve_err}"
+            "partial flag-only apollo payload must be rejected at request time: {manual_err}"
         );
-        let approve_err_text = approve_err["error"].as_str().unwrap_or_default();
         assert!(
-            approve_err_text.contains("missing_apollo_artifact_digest"),
-            "expected missing_apollo_artifact_digest, got: {approve_err}"
-        );
-        let manual_uuid = Uuid::parse_str(manual_id).expect("uuid");
-        let stored_manual = state
-            .list_all_agent_releases()
-            .await
-            .expect("list releases")
-            .into_iter()
-            .find(|r| r.id == manual_uuid)
-            .expect("stored release");
-        assert_eq!(stored_manual.status, "promotion_failed");
-
-        // 2. Automated `/run-due` on the same partial payload MUST skip with `missing_apollo_artifact_digest`.
-        let (auto_req_status, auto_req) = http_json_call(
-            app.clone(),
-            "POST",
-            &format!("/api/agents/{agent_id}/release-requests"),
-            "release-requester",
-            Some(json!({
-                "eval_run_id": eval_run_id,
-                "environment": "prod",
-                "min_score": 0.0,
-                "approver_subject": "system",
-                "auto_approve": true,
-                "apollo": partial_apollo.clone()
-            })),
-        )
-        .await;
-        assert_eq!(auto_req_status, StatusCode::OK);
-        let auto_id = auto_req["id"].as_str().expect("auto release id");
-
-        let (run_status, run_body) = http_json_call(
-            app.clone(),
-            "POST",
-            "/api/agents/releases/run-due",
-            "release-operator",
-            None,
-        )
-        .await;
-        assert_eq!(run_status, StatusCode::OK);
-        assert_eq!(run_body["promoted_count"], 0, "run-due body: {run_body}");
-        assert_eq!(
-            run_body["controller_execution_count"], 1,
-            "run-due body: {run_body}"
-        );
-        assert_eq!(
-            run_body["controller_failed_count"], 1,
-            "run-due body: {run_body}"
-        );
-        let auto_entry = run_body["results"]
-            .as_array()
-            .expect("results array")
-            .iter()
-            .find(|item| item["release_id"] == auto_id)
-            .expect("auto release result");
-        assert_eq!(auto_entry["status"], "skipped");
-        assert_eq!(
-            auto_entry["controller_execution"]["apollo_blocked_reason"],
-            "missing_apollo_artifact_digest"
+            manual_err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing_apollo_artifact_digest"),
+            "expected missing_apollo_artifact_digest, got: {manual_err}"
         );
 
-        // 3. Combining the partial payload with `rollout_scope: "behavior_only"` MUST conflict fail-closed.
+        // 2. Combining the partial payload with `rollout_scope: "behavior_only"` MUST conflict fail-closed at request time.
         let mut conflicting_apollo = partial_apollo;
         conflicting_apollo
             .as_object_mut()
             .expect("object")
             .insert("rollout_scope".to_string(), json!("behavior_only"));
-        let (conflict_req_status, conflict_req) = http_json_call(
-            app.clone(),
+        let (conflict_req_status, conflict_err) = http_json_call(
+            app,
             "POST",
             &format!("/api/agents/{agent_id}/release-requests"),
             "release-requester",
@@ -9361,23 +9618,17 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(conflict_req_status, StatusCode::OK);
-        let conflict_id = conflict_req["id"].as_str().expect("conflict release id");
-        let (conflict_approve_status, conflict_approve_err) = http_json_call(
-            app,
-            "POST",
-            &format!("/api/agents/{agent_id}/releases/{conflict_id}/approve"),
-            "release-approver",
-            None,
-        )
-        .await;
-        assert_eq!(conflict_approve_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            conflict_req_status,
+            StatusCode::BAD_REQUEST,
+            "{conflict_err}"
+        );
         assert!(
-            conflict_approve_err["error"]
+            conflict_err["error"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("conflicting_rollout_scope"),
-            "expected conflicting_rollout_scope, got: {conflict_approve_err}"
+            "expected conflicting_rollout_scope, got: {conflict_err}"
         );
     }
 
@@ -9463,9 +9714,9 @@ mod tests {
             let (agent_id, eval_run_id) = seed_agent_with_passing_eval(&state).await;
             let app = crate::build_router(state.clone());
 
-            // 1. Standalone `require_signature: true` under default REQUIRE_RUNTIME_ROLLOUT=false
-            //    MUST classify as RuntimeArtifact and fail closed with `missing_apollo_artifact_digest` (NOT HTTP 200).
-            let (req_status, req_body) = http_json_call(
+            // 1. Standalone `require_signature: true` without `archive_digest` MUST fail closed immediately
+            //    with `missing_apollo_artifact_digest`.
+            let (req_status, req_err) = http_json_call(
                 app.clone(),
                 "POST",
                 &format!("/api/agents/{agent_id}/release-requests"),
@@ -9479,31 +9730,17 @@ mod tests {
                 })),
             )
             .await;
-            assert_eq!(req_status, StatusCode::OK);
-            let req_id = req_body["id"].as_str().expect("release id");
-            let (approve_status, approve_err) = http_json_call(
-                app.clone(),
-                "POST",
-                &format!("/api/agents/{agent_id}/releases/{req_id}/approve"),
-                "release-approver",
-                None,
-            )
-            .await;
-            assert_eq!(
-                approve_status,
-                StatusCode::BAD_REQUEST,
-                "standalone require_signature:true must fail closed: {approve_err}"
-            );
+            assert_eq!(req_status, StatusCode::BAD_REQUEST, "{req_err}");
             assert!(
-                approve_err["error"]
+                req_err["error"]
                     .as_str()
                     .unwrap_or_default()
                     .contains("missing_apollo_artifact_digest"),
-                "expected missing_apollo_artifact_digest, got: {approve_err}"
+                "expected missing_apollo_artifact_digest, got: {req_err}"
             );
 
-            // 2. Standalone `require_signature: false` under REQUIRE_SIGNATURE=true
-            //    MUST fail closed with `conflicting_signature_policy`.
+            // 2. `require_signature: false` WITH valid archive_digest under REQUIRE_SIGNATURE=true
+            //    MUST fail closed on `/approve` with `conflicting_signature_policy`.
             let (sig_false_status, sig_false_req) = http_json_call(
                 app.clone(),
                 "POST",
@@ -9514,11 +9751,15 @@ mod tests {
                     "environment": "prod",
                     "min_score": 0.0,
                     "approver_subject": "release-approver",
-                    "apollo": { "require_signature": false }
+                    "apollo": {
+                        "solution": "mdn-agents",
+                        "archive_digest": AGENT_DIGEST_V2,
+                        "require_signature": false
+                    }
                 })),
             )
             .await;
-            assert_eq!(sig_false_status, StatusCode::OK);
+            assert_eq!(sig_false_status, StatusCode::OK, "{sig_false_req}");
             let sig_false_id = sig_false_req["id"].as_str().expect("sig false id");
             let (sig_false_approve_status, sig_false_approve_err) = http_json_call(
                 app.clone(),
@@ -9537,33 +9778,39 @@ mod tests {
                 "expected conflicting_signature_policy, got: {sig_false_approve_err}"
             );
 
-            // 3. Standalone `require_signature: false` under REQUIRE_SIGNATURE=false
-            //    MUST still classify as RuntimeArtifact and fail closed with `missing_apollo_artifact_digest`.
+            // 3. Standalone `require_signature: false` (no archive_digest) under REQUIRE_SIGNATURE=false
+            //    MUST still fail closed with `missing_apollo_artifact_digest`.
             {
                 let _g_sig_off =
                     crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE", "false");
-                let (sig_off_approve_status, sig_off_approve_err) = http_json_call(
+                let (sig_off_req_status, sig_off_req_err) = http_json_call(
                     app.clone(),
                     "POST",
-                    &format!("/api/agents/{agent_id}/releases/{sig_false_id}/approve"),
-                    "release-approver",
-                    None,
+                    &format!("/api/agents/{agent_id}/release-requests"),
+                    "release-requester",
+                    Some(json!({
+                        "eval_run_id": eval_run_id,
+                        "environment": "prod",
+                        "min_score": 0.0,
+                        "approver_subject": "release-approver",
+                        "apollo": { "require_signature": false }
+                    })),
                 )
                 .await;
-                assert_eq!(sig_off_approve_status, StatusCode::BAD_REQUEST);
+                assert_eq!(sig_off_req_status, StatusCode::BAD_REQUEST);
                 assert!(
-                    sig_off_approve_err["error"]
+                    sig_off_req_err["error"]
                         .as_str()
                         .unwrap_or_default()
                         .contains("missing_apollo_artifact_digest"),
-                    "expected missing_apollo_artifact_digest under REQUIRE_SIGNATURE=false, got: {sig_off_approve_err}"
+                    "expected missing_apollo_artifact_digest under REQUIRE_SIGNATURE=false, got: {sig_off_req_err}"
                 );
             }
 
             // 4. `rollout_scope: "behavior_only"` combined with `require_signature: true|false`
-            //    MUST fail closed with `conflicting_rollout_scope`.
+            //    MUST fail closed at request time with `conflicting_rollout_scope`.
             for flag in [true, false] {
-                let (conflict_status, conflict_req) = http_json_call(
+                let (conflict_status, conflict_err) = http_json_call(
                     app.clone(),
                     "POST",
                     &format!("/api/agents/{agent_id}/release-requests"),
@@ -9580,23 +9827,13 @@ mod tests {
                     })),
                 )
                 .await;
-                assert_eq!(conflict_status, StatusCode::OK);
-                let conflict_id = conflict_req["id"].as_str().expect("conflict id");
-                let (conflict_approve_status, conflict_approve_err) = http_json_call(
-                    app.clone(),
-                    "POST",
-                    &format!("/api/agents/{agent_id}/releases/{conflict_id}/approve"),
-                    "release-approver",
-                    None,
-                )
-                .await;
-                assert_eq!(conflict_approve_status, StatusCode::BAD_REQUEST);
+                assert_eq!(conflict_status, StatusCode::BAD_REQUEST);
                 assert!(
-                    conflict_approve_err["error"]
+                    conflict_err["error"]
                         .as_str()
                         .unwrap_or_default()
                         .contains("conflicting_rollout_scope"),
-                    "behavior_only + require_signature={flag} must conflict: {conflict_approve_err}"
+                    "behavior_only + require_signature={flag} must conflict: {conflict_err}"
                 );
             }
 
@@ -9830,15 +10067,229 @@ mod tests {
         .expect_err("path traversal must fail closed");
         assert_eq!(trav_err.0, "archive_path_traversal");
 
-        // 6. Symlink manifest entry (`typeflag = b'2'`) fails closed.
+        // 6. Symlink manifest entry (`typeflag = b'2'`) fails closed with `archive_unsafe_entry_type`.
         let symlink_gz = build_test_ustar_gz(&[("release.json", b'2', b"")]);
         let symlink_digest = hex::encode(Sha256::digest(&symlink_gz));
         let sym_err =
             verify_archive_bytes_evolve_provenance(&symlink_gz, &symlink_digest, &expected_prov)
                 .expect_err("symlink manifest must fail closed");
-        assert_eq!(sym_err.0, "archive_non_regular_manifest");
+        assert_eq!(sym_err.0, "archive_unsafe_entry_type");
 
-        // 7. Gzip decompression bomb (> 64 MiB decompressed) fails closed.
+        // 7. P1-1a: Multi-member gzip (Member 1 valid without EOF + Member 2 `../pwned.txt` + tampered manifest) fails closed!
+        {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            use std::io::Write;
+            let build_raw_tar = |entries: &[(&str, u8, &[u8])], with_eof: bool| -> Vec<u8> {
+                let mut tar = Vec::new();
+                for (name, typeflag, data) in entries {
+                    let mut header = [0u8; 512];
+                    let nb = name.as_bytes();
+                    header[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+                    header[100..108].copy_from_slice(b"0000644\0");
+                    header[108..116].copy_from_slice(b"0000000\0");
+                    header[116..124].copy_from_slice(b"0000000\0");
+                    let size_oct = format!("{:011o}\0", data.len());
+                    header[124..136].copy_from_slice(size_oct.as_bytes());
+                    header[136..148].copy_from_slice(b"00000000000\0");
+                    header[148..156].fill(b' ');
+                    header[156] = *typeflag;
+                    header[257..263].copy_from_slice(b"ustar\0");
+                    header[263..265].copy_from_slice(b"00");
+                    let sum: u32 = header.iter().map(|&b| b as u32).sum();
+                    let chk = format!("{sum:06o}\0 ");
+                    header[148..156].copy_from_slice(chk.as_bytes());
+                    tar.extend_from_slice(&header);
+                    tar.extend_from_slice(data);
+                    let rem = data.len() % 512;
+                    if rem != 0 {
+                        tar.resize(tar.len() + (512 - rem), 0);
+                    }
+                }
+                if with_eof {
+                    tar.extend_from_slice(&[0u8; 1024]);
+                }
+                tar
+            };
+            let gz_member = |bytes: &[u8]| -> Vec<u8> {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(bytes).unwrap();
+                enc.finish().unwrap()
+            };
+            // Case 1a-i: Member 1 without EOF + Member 2 with traversal
+            let mut multi = gz_member(&build_raw_tar(
+                &[("release.json", b'0', &valid_manifest)],
+                false,
+            ));
+            multi.extend_from_slice(&gz_member(&build_raw_tar(
+                &[("../pwned.txt", b'0', b"pwned")],
+                true,
+            )));
+            let multi_digest = hex::encode(Sha256::digest(&multi));
+            let multi_err =
+                verify_archive_bytes_evolve_provenance(&multi, &multi_digest, &expected_prov)
+                    .expect_err("multi-member gzip traversal must fail closed");
+            assert_eq!(multi_err.0, "archive_path_traversal");
+
+            // Case 1a-ii: Member 1 WITH EOF + Member 2 carrying extra tar payload
+            let mut multi_after_eof = gz_member(&build_raw_tar(
+                &[("release.json", b'0', &valid_manifest)],
+                true,
+            ));
+            multi_after_eof.extend_from_slice(&gz_member(&build_raw_tar(
+                &[("sneaky.txt", b'0', b"hidden")],
+                true,
+            )));
+            let eof_digest = hex::encode(Sha256::digest(&multi_after_eof));
+            let eof_err = verify_archive_bytes_evolve_provenance(
+                &multi_after_eof,
+                &eof_digest,
+                &expected_prov,
+            )
+            .expect_err("non-zero bytes after EOF block must fail closed");
+            assert_eq!(eof_err.0, "invalid_archive");
+
+            // Case 1a-iii: Trailing non-gzip garbage after valid gzip member
+            let mut trailing = valid_gz.clone();
+            trailing.extend_from_slice(b"TRAILING_GARBAGE");
+            let trail_digest = hex::encode(Sha256::digest(&trailing));
+            let trail_err =
+                verify_archive_bytes_evolve_provenance(&trailing, &trail_digest, &expected_prov)
+                    .expect_err("trailing garbage bytes after gzip stream must fail closed");
+            assert_eq!(trail_err.0, "invalid_archive");
+        }
+
+        // 8. P1-1b & P1-1c: PAX (`x`), GNU LongName (`L`), non-manifest symlink (`2`), hardlink (`1`), FIFO (`6`),
+        //    and regular file with non-empty `linkname` ALL fail closed with `archive_unsafe_entry_type`!
+        for (label, entries) in [
+            (
+                "pax_header",
+                vec![
+                    ("release.json", b'0', valid_manifest.as_slice()),
+                    ("PaxHeaders/t1", b'x', b"20 path=../pwned\n"),
+                ],
+            ),
+            (
+                "gnu_longname",
+                vec![
+                    ("release.json", b'0', valid_manifest.as_slice()),
+                    ("././@LongLink", b'L', b"../pwned\0"),
+                ],
+            ),
+            (
+                "non_manifest_symlink",
+                vec![
+                    ("release.json", b'0', valid_manifest.as_slice()),
+                    ("bin/evil-symlink", b'2', b""),
+                ],
+            ),
+            (
+                "non_manifest_hardlink",
+                vec![
+                    ("release.json", b'0', valid_manifest.as_slice()),
+                    ("bin/evil-hardlink", b'1', b""),
+                ],
+            ),
+            (
+                "fifo_node",
+                vec![
+                    ("release.json", b'0', valid_manifest.as_slice()),
+                    ("dev/evil-fifo", b'6', b""),
+                ],
+            ),
+        ] {
+            let gz = build_test_ustar_gz(&entries);
+            let digest = hex::encode(Sha256::digest(&gz));
+            let err = verify_archive_bytes_evolve_provenance(&gz, &digest, &expected_prov)
+                .expect_err(&format!("{label} must fail closed"));
+            assert_eq!(err.0, "archive_unsafe_entry_type", "{label}: {err:?}");
+        }
+        // Non-empty linkname on regular file header[157..257] must also fail closed!
+        {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            use std::io::Write;
+            let mut tar = Vec::new();
+            let mut header = [0u8; 512];
+            header[..12].copy_from_slice(b"release.json");
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", valid_manifest.len());
+            header[124..136].copy_from_slice(size_oct.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].fill(b' ');
+            header[156] = b'0';
+            header[157..168].copy_from_slice(b"/etc/passwd");
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let sum: u32 = header.iter().map(|&b| b as u32).sum();
+            let chk = format!("{sum:06o}\0 ");
+            header[148..156].copy_from_slice(chk.as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(&valid_manifest);
+            let rem = valid_manifest.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+            tar.extend_from_slice(&[0u8; 1024]);
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&tar).unwrap();
+            let link_gz = enc.finish().unwrap();
+            let link_digest = hex::encode(Sha256::digest(&link_gz));
+            let err =
+                verify_archive_bytes_evolve_provenance(&link_gz, &link_digest, &expected_prov)
+                    .expect_err("non-empty linkname must fail closed");
+            assert_eq!(err.0, "archive_unsafe_entry_type");
+        }
+
+        // 9. P1-1d: Canonical path normalization catches `././release.json` shadowing & duplicates!
+        let valid_prov_only = serde_json::to_vec(&expected_prov).unwrap();
+        let shadow_gz = build_test_ustar_gz(&[
+            ("evolve-provenance.json", b'0', &valid_prov_only),
+            ("././release.json", b'0', &wrong_manifest),
+        ]);
+        let shadow_digest = hex::encode(Sha256::digest(&shadow_gz));
+        let shadow_err =
+            verify_archive_bytes_evolve_provenance(&shadow_gz, &shadow_digest, &expected_prov)
+                .expect_err("././release.json manifest shadowing must fail closed");
+        assert_eq!(shadow_err.0, "evolve_provenance_mismatch");
+
+        let dup_gz = build_test_ustar_gz(&[
+            ("release.json", b'0', &valid_manifest),
+            ("././release.json", b'0', &valid_manifest),
+        ]);
+        let dup_digest = hex::encode(Sha256::digest(&dup_gz));
+        let dup_err = verify_archive_bytes_evolve_provenance(&dup_gz, &dup_digest, &expected_prov)
+            .expect_err("duplicate canonical manifest path must fail closed");
+        assert_eq!(dup_err.0, "archive_duplicate_entry");
+
+        // 10. P2-4: Unsolicited optional `holdout_eval_run_id` / `agent_version_id` when expected is None fails closed!
+        let mut expected_no_opt = expected_prov.clone();
+        expected_no_opt.holdout_eval_run_id = None;
+        expected_no_opt.agent_version_id = None;
+        let injected_opt_manifest = serde_json::to_vec(&json!({
+            "solution": "mdn-agents",
+            "evolve_provenance": {
+                "candidate_digest": expected_prov.candidate_digest,
+                "proposal_id": "prop-evolve-001",
+                "eval_run_id": "eval-evolve-001",
+                "holdout_eval_run_id": "injected-holdout-id",
+                "delivery_mode": "artifact_backed",
+            }
+        }))
+        .unwrap();
+        let injected_gz = build_test_ustar_gz(&[("release.json", b'0', &injected_opt_manifest)]);
+        let injected_digest = hex::encode(Sha256::digest(&injected_gz));
+        let injected_err = verify_archive_bytes_evolve_provenance(
+            &injected_gz,
+            &injected_digest,
+            &expected_no_opt,
+        )
+        .expect_err("unsolicited optional provenance fields must fail closed");
+        assert_eq!(injected_err.0, "evolve_provenance_mismatch");
+
+        // 11. Gzip decompression bomb (> 64 MiB decompressed) fails closed.
         {
             use flate2::Compression;
             use flate2::write::GzEncoder;
@@ -10137,6 +10588,290 @@ mod tests {
         assert_eq!(last_conv["expected_eval_run_id"], eval_run_id);
         assert_eq!(last_conv["expected_archive_digest"], AGENT_DIGEST_V2);
 
+        // 5. P1-2: Under REQUIRE_SIGNATURE=true, Hub release signed WITHOUT `evolve_provenance`
+        //    (and omitting top-level `evolve_provenance`) MUST fail closed with `evolve_provenance_unsigned`
+        //    EVEN WHEN `GET /api/v1/artifacts/{digest}` serves an unsigned tarball with matching `release.json`!
+        let valid_tar_manifest = serde_json::to_vec(&json!({
+            "solution": "mdn-agents",
+            "evolve_provenance": expected_prov,
+        }))
+        .unwrap();
+        let valid_tar_gz = build_test_ustar_gz(&[("release.json", b'0', &valid_tar_manifest)]);
+        let valid_tar_digest = hex::encode(Sha256::digest(&valid_tar_gz));
+        *hub.artifact_override.lock().await = Some(valid_tar_gz.clone());
+        *hub.releases.lock().await = vec![json!({
+            "archiveDigest": valid_tar_digest,
+            "solution": "mdn-agents",
+            "solutionVersion": "2.1.0",
+            "kind": "agent",
+            "channel": "release",
+            "signed": true,
+            "recalled": false,
+            "signature": {
+                "format": "mdn-apollo-release-signature-v1",
+                "signature": { "algorithm": "ed25519", "keyId": "k1", "value": "c2ln" }
+            }
+        })];
+        let mut unsigned_spec = make_spec();
+        unsigned_spec.apollo_archive_digest = Some(valid_tar_digest.clone());
+        unsigned_spec.binding.archive_digest = Some(valid_tar_digest.clone());
+        let unsigned_res =
+            execute_apollo_artifact_delivery_controller(&lookup, &unsigned_spec, Utc::now())
+                .await
+                .unwrap();
+        assert_eq!(unsigned_res["status"], "blocked", "{unsigned_res}");
+        assert_eq!(
+            unsigned_res["apollo_blocked_reason"], "evolve_provenance_unsigned",
+            "unsigned provenance must NOT fall back to archive manifest: {unsigned_res}"
+        );
+
+        // 6. P1-2: Malformed top-level `evolve_provenance` MUST fail closed with `invalid_evolve_provenance`
+        //    even when `signature.evolve_provenance` parses validly!
+        *hub.releases.lock().await = vec![json!({
+            "archiveDigest": valid_tar_digest,
+            "solution": "mdn-agents",
+            "solutionVersion": "2.1.0",
+            "kind": "agent",
+            "channel": "release",
+            "signed": true,
+            "recalled": false,
+            "evolve_provenance": { "candidate_digest": "NOT-VALID-HEX", "extra_field": true },
+            "signature": {
+                "format": "mdn-apollo-release-signature-v1",
+                "evolve_provenance": expected_prov,
+                "signature": { "algorithm": "ed25519", "keyId": "k1", "value": "c2ln" }
+            }
+        })];
+        let malformed_top =
+            execute_apollo_artifact_delivery_controller(&lookup, &unsigned_spec, Utc::now())
+                .await
+                .unwrap();
+        assert_eq!(malformed_top["status"], "blocked", "{malformed_top}");
+        assert_eq!(
+            malformed_top["apollo_blocked_reason"],
+            "invalid_evolve_provenance"
+        );
+
+        // 7. P1-2: Candidate-digest-only branch (`evolve_provenance = None`) MUST also enforce
+        //    `evolve_provenance_unsigned` under REQUIRE_SIGNATURE=true AND archive manifest verification!
+        let mut cand_only_spec = unsigned_spec.clone();
+        cand_only_spec.evolve_provenance = None;
+        cand_only_spec.binding.evolve_provenance = None;
+        *hub.releases.lock().await = vec![json!({
+            "archiveDigest": valid_tar_digest,
+            "solution": "mdn-agents",
+            "solutionVersion": "2.1.0",
+            "kind": "agent",
+            "channel": "release",
+            "signed": true,
+            "recalled": false,
+            "evolve_provenance": expected_prov,
+            "signature": {
+                "format": "mdn-apollo-release-signature-v1",
+                "signature": { "algorithm": "ed25519", "keyId": "k1", "value": "c2ln" }
+            }
+        })];
+        let cand_unsigned =
+            execute_apollo_artifact_delivery_controller(&lookup, &cand_only_spec, Utc::now())
+                .await
+                .unwrap();
+        assert_eq!(cand_unsigned["status"], "blocked", "{cand_unsigned}");
+        assert_eq!(
+            cand_unsigned["apollo_blocked_reason"],
+            "evolve_provenance_unsigned"
+        );
+
+        // Candidate-digest-only branch with signed Hub provenance STILL checks downloaded archive manifest!
+        let bad_tar_gz = build_test_ustar_gz(&[("release.json", b'0', br#"{"solution":"mdn-agents","candidate_digest":"0000000000000000000000000000000000000000000000000000000000000000"}"#)]);
+        let bad_tar_digest = hex::encode(Sha256::digest(&bad_tar_gz));
+        *hub.artifact_override.lock().await = Some(bad_tar_gz);
+        *hub.releases.lock().await = vec![json!({
+            "archiveDigest": bad_tar_digest,
+            "solution": "mdn-agents",
+            "solutionVersion": "2.1.0",
+            "kind": "agent",
+            "channel": "release",
+            "signed": true,
+            "recalled": false,
+            "evolve_provenance": expected_prov,
+            "signature": {
+                "format": "mdn-apollo-release-signature-v1",
+                "evolve_provenance": expected_prov,
+                "signature": { "algorithm": "ed25519", "keyId": "k1", "value": "c2ln" }
+            }
+        })];
+        cand_only_spec.apollo_archive_digest = Some(bad_tar_digest.clone());
+        cand_only_spec.binding.archive_digest = Some(bad_tar_digest);
+        let cand_bad_archive =
+            execute_apollo_artifact_delivery_controller(&lookup, &cand_only_spec, Utc::now())
+                .await
+                .unwrap();
+        assert_eq!(cand_bad_archive["status"], "blocked", "{cand_bad_archive}");
+        assert_eq!(
+            cand_bad_archive["apollo_blocked_reason"],
+            "evolve_provenance_mismatch"
+        );
+
         server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn apollo_require_runtime_rollout_blocks_silent_downgrade_without_controller() {
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _dev_auth = crate::tests::EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+        let _g_mode = crate::tests::EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE");
+        let _g_req =
+            crate::tests::EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED");
+        let _g_url = crate::tests::EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL");
+        let _g_hub = crate::tests::EnvVarGuard::remove("MDN_AGENTS_APOLLO_HUB_URL");
+        let _g_rollout_off =
+            crate::tests::EnvVarGuard::remove("MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT");
+
+        let state = test_app_state();
+        let (agent_id, eval_run_id) = seed_agent_with_passing_eval(&state).await;
+        let app = crate::build_router(state.clone());
+
+        // Pre-create a legacy `behavior_config_only` release BEFORE REQUIRE_RUNTIME_ROLLOUT=true is enabled.
+        let (pre_status, pre_req) = http_json_call(
+            app.clone(),
+            "POST",
+            &format!("/api/agents/{agent_id}/release-requests"),
+            "release-requester",
+            Some(json!({
+                "eval_run_id": eval_run_id,
+                "environment": "production",
+                "min_score": 0.0,
+                "approver_subject": "release-approver"
+            })),
+        )
+        .await;
+        assert_eq!(pre_status, StatusCode::OK, "{pre_req}");
+        let pre_id = pre_req["id"].as_str().expect("pre release id");
+
+        let (pre_auto_status, pre_auto_req) = http_json_call(
+            app.clone(),
+            "POST",
+            &format!("/api/agents/{agent_id}/release-requests"),
+            "release-requester",
+            Some(json!({
+                "eval_run_id": eval_run_id,
+                "environment": "production",
+                "min_score": 0.0,
+                "approver_subject": "system",
+                "auto_approve": true
+            })),
+        )
+        .await;
+        assert_eq!(pre_auto_status, StatusCode::OK, "{pre_auto_req}");
+        let pre_auto_id = pre_auto_req["id"].as_str().expect("pre auto id");
+
+        // Now enable MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true with NO controller URL configured!
+        let _g_rollout_on =
+            crate::tests::EnvVarGuard::set("MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT", "true");
+
+        // 1. POST /release-requests with runtime_artifact & require_runtime_rollout=true (missing archive_digest)
+        //    MUST fail closed with 400 (never persisting behavior_config_only).
+        let (bad_req_status, bad_req_err) = http_json_call(
+            app.clone(),
+            "POST",
+            &format!("/api/agents/{agent_id}/release-requests"),
+            "release-requester",
+            Some(json!({
+                "eval_run_id": eval_run_id,
+                "environment": "production",
+                "min_score": 0.0,
+                "approver_subject": "release-approver",
+                "apollo": {
+                    "rollout_scope": "runtime_artifact",
+                    "require_runtime_rollout": true,
+                    "solution": "mdn-agents"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(bad_req_status, StatusCode::BAD_REQUEST, "{bad_req_err}");
+        assert!(
+            bad_req_err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing_apollo_artifact_digest")
+        );
+
+        // 2. Manual `/approve` on pre-existing `behavior_config_only` release MUST fail closed with 409!
+        let (approve_status, approve_err) = http_json_call(
+            app.clone(),
+            "POST",
+            &format!("/api/agents/{agent_id}/releases/{pre_id}/approve"),
+            "release-approver",
+            None,
+        )
+        .await;
+        assert_eq!(approve_status, StatusCode::CONFLICT, "{approve_err}");
+        assert!(
+            approve_err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("artifact_backed_delivery_required"),
+            "got: {approve_err}"
+        );
+
+        // 3. Scheduled `execute_due_agent_release_promotions` MUST also skip the legacy release fail-closed!
+        let run = execute_due_agent_release_promotions(&state)
+            .await
+            .expect("run due");
+        assert_eq!(run.promoted_count, 0, "{run:?}");
+        let auto_entry = run
+            .results
+            .iter()
+            .find(|item| item["release_id"] == pre_auto_id)
+            .expect("pre_auto result");
+        assert_eq!(auto_entry["status"], "skipped");
+        assert_eq!(auto_entry["reason"], "artifact_backed_delivery_required");
+
+        // 4. Valid `artifact_backed` release WITHOUT configured controller MUST fail closed on `/approve` AND `run-due`!
+        let (art_status, art_req) = http_json_call(
+            app.clone(),
+            "POST",
+            &format!("/api/agents/{agent_id}/release-requests"),
+            "release-requester",
+            Some(json!({
+                "eval_run_id": eval_run_id,
+                "environment": "production",
+                "min_score": 0.0,
+                "approver_subject": "release-approver",
+                "apollo": {
+                    "rollout_scope": "runtime_artifact",
+                    "require_runtime_rollout": true,
+                    "solution": "mdn-agents",
+                    "archive_digest": AGENT_DIGEST_V2
+                }
+            })),
+        )
+        .await;
+        assert_eq!(art_status, StatusCode::OK, "{art_req}");
+        assert_eq!(art_req["delivery_mode"], "artifact_backed");
+        let art_id = art_req["id"].as_str().expect("art id");
+        let (art_approve_status, art_approve_err) = http_json_call(
+            app,
+            "POST",
+            &format!("/api/agents/{agent_id}/releases/{art_id}/approve"),
+            "release-approver",
+            None,
+        )
+        .await;
+        assert_eq!(
+            art_approve_status,
+            StatusCode::BAD_REQUEST,
+            "{art_approve_err}"
+        );
+        assert!(
+            art_approve_err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("configured Apollo release controller")
+        );
     }
 }

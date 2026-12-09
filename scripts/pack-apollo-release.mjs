@@ -17,11 +17,11 @@ import {
   cpSync,
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
@@ -67,7 +67,8 @@ export function validateEvolveProvenance(raw) {
       throw new Error(`invalid_evolve_provenance: unknown field '${key}' (only canonical 6-key snake_case allowlist is permitted)`);
     }
   }
-  const candidateDigest = raw.candidate_digest;
+  const own = (key) => (Object.hasOwn(raw, key) ? raw[key] : undefined);
+  const candidateDigest = own("candidate_digest");
   if (typeof candidateDigest !== "string" || !SHA256_REGEX.test(candidateDigest)) {
     throw new Error(
       "invalid_evolve_provenance: candidate_digest must be a 64-character lowercase hex SHA-256 digest without sha256: prefix",
@@ -87,11 +88,11 @@ export function validateEvolveProvenance(raw) {
     }
     return requireSafeId(value, label);
   };
-  const proposalId = requireSafeId(raw.proposal_id, "proposal_id");
-  const evalRunId = requireSafeId(raw.eval_run_id, "eval_run_id");
-  const holdoutEvalRunId = optionalSafeId(raw.holdout_eval_run_id, "holdout_eval_run_id");
-  const agentVersionId = optionalSafeId(raw.agent_version_id, "agent_version_id");
-  const deliveryMode = raw.delivery_mode;
+  const proposalId = requireSafeId(own("proposal_id"), "proposal_id");
+  const evalRunId = requireSafeId(own("eval_run_id"), "eval_run_id");
+  const holdoutEvalRunId = optionalSafeId(own("holdout_eval_run_id"), "holdout_eval_run_id");
+  const agentVersionId = optionalSafeId(own("agent_version_id"), "agent_version_id");
+  const deliveryMode = own("delivery_mode");
   if (typeof deliveryMode !== "string" || !EVOLVE_DELIVERY_MODES.has(deliveryMode)) {
     throw new Error(
       'invalid_evolve_provenance: delivery_mode must be "artifact_backed" or "behavior_config_only"',
@@ -242,7 +243,11 @@ function collectPackCatalog(packsRoot) {
   const entries = [];
   for (const name of readdirSync(packsRoot).sort()) {
     const packDir = join(packsRoot, name);
-    if (!statSync(packDir).isDirectory()) continue;
+    const st = lstatSync(packDir);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink pack directory in packs/: ${name}`);
+    }
+    if (!st.isDirectory()) continue;
     const manifestJson = join(packDir, "pack.json");
     const manifestToml = join(packDir, "pack.toml");
     const manifestYaml = join(packDir, "pack.yaml");
@@ -304,13 +309,18 @@ function walkStageSorted(rootDir, relPrefix = "") {
   for (const entry of readdirSync(rootDir).sort()) {
     const absPath = join(rootDir, entry);
     const relPath = relPrefix ? `${relPrefix}/${entry}` : entry;
-    const st = statSync(absPath);
+    const st = lstatSync(absPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to pack symlink into Apollo release archive: ${relPath}`);
+    }
     if (st.isDirectory()) {
       items.push({ relPath: `${relPath}/`, absPath, isDir: true, mode: 0o755 });
       items.push(...walkStageSorted(absPath, relPath));
     } else if (st.isFile()) {
       const isExec = (st.mode & 0o111) !== 0;
       items.push({ relPath, absPath, isDir: false, mode: isExec ? 0o755 : 0o644 });
+    } else {
+      throw new Error(`Refusing to pack non-regular entry into Apollo release archive: ${relPath}`);
     }
   }
   return items;
@@ -445,7 +455,7 @@ export async function packApolloRelease(rawOptions = {}) {
     if (existsSync(src)) {
       const dst = join(agentStage, relPath);
       mkdirSync(resolve(dst, ".."), { recursive: true });
-      cpSync(src, dst, { recursive: true });
+      cpSync(src, dst, { recursive: true, dereference: false, verbatimSymlinks: true });
     }
   }
   writeFileSync(
@@ -496,7 +506,7 @@ export async function packApolloRelease(rawOptions = {}) {
   for (const relPath of ["packs", "schemas"]) {
     const src = join(repoRoot, relPath);
     if (existsSync(src)) {
-      cpSync(src, join(packsStage, relPath), { recursive: true });
+      cpSync(src, join(packsStage, relPath), { recursive: true, dereference: false, verbatimSymlinks: true });
     }
   }
   const packCatalog = collectPackCatalog(join(repoRoot, "packs"));

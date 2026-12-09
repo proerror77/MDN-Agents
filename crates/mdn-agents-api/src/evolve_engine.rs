@@ -3141,6 +3141,11 @@ pub(crate) async fn record_live_observation_for_evolve_job(
         .and_then(|val| serde_json::from_value(val.clone()).ok())
         .ok_or_else(|| AppError::bad_request("evolve job is missing baseline_aggregate_metrics"))?;
 
+    let requested_env = input
+        .environment
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     let releases = state.list_agent_releases(job.agent_id).await?;
     let matched_release = if let Some(release_id) = input.release_id {
         let release = releases
@@ -3152,16 +3157,40 @@ pub(crate) async fn record_live_observation_for_evolve_job(
                 "referenced release does not target this evolve job's winning_version_id",
             ));
         }
+        if let Some(env) = requested_env
+            && !release.environment.eq_ignore_ascii_case(env)
+        {
+            return Err(AppError::bad_request(format!(
+                "referenced release '{}' targets environment '{}', which does not match requested environment '{env}'",
+                release.id, release.environment
+            )));
+        }
         Some(release)
     } else {
-        releases.into_iter().find(|r| {
-            r.agent_version_id == winning_version_id
-                && r.status == "promoted"
-                && input
-                    .environment
-                    .as_deref()
-                    .is_none_or(|env| r.environment.eq_ignore_ascii_case(env.trim()))
-        })
+        let matching_promoted: Vec<crate::AgentRelease> = releases
+            .into_iter()
+            .filter(|r| {
+                r.agent_version_id == winning_version_id
+                    && r.status == "promoted"
+                    && requested_env.is_none_or(|env| r.environment.eq_ignore_ascii_case(env))
+            })
+            .collect();
+        // Prefer a promoted release linked to this job's proposal and matching delivery_mode;
+        // fall back to another matching promoted release so downgrade/unlinked checks still
+        // emit explicit fail-closed blocking reasons.
+        matching_promoted
+            .iter()
+            .find(|r| {
+                r.delivery_mode == job.delivery_mode
+                    && job.proposal_id.is_none_or(|pid| {
+                        crate::extract_release_proposal_id(r)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|rp| rp == pid)
+                    })
+            })
+            .cloned()
+            .or_else(|| matching_promoted.into_iter().next())
     };
 
     let promoted_release_verified = matched_release
@@ -3172,8 +3201,56 @@ pub(crate) async fn record_live_observation_for_evolve_job(
     let mut identity_blocking_reasons = Vec::new();
     let mut identity_readback_report = None;
     let identity_verified = if let Some(ref release) = matched_release {
+        if release.delivery_mode != job.delivery_mode {
+            identity_blocking_reasons.push(format!(
+                "evolve job requires delivery_mode '{}', but matched release '{}' has delivery_mode '{}'",
+                job.delivery_mode, release.id, release.delivery_mode
+            ));
+        }
+        if let Some(job_prop_id) = job.proposal_id {
+            match crate::extract_release_proposal_id(release) {
+                Ok(Some(rel_prop_id)) if rel_prop_id == job_prop_id => {}
+                Ok(Some(other_prop_id)) => {
+                    identity_blocking_reasons.push(format!(
+                        "matched release '{}' is linked to proposal '{other_prop_id}', expected evolve job proposal '{job_prop_id}'",
+                        release.id
+                    ));
+                }
+                Ok(None) => {
+                    identity_blocking_reasons.push(format!(
+                        "matched release '{}' is not linked to evolve job proposal '{job_prop_id}'",
+                        release.id
+                    ));
+                }
+                Err(error) => {
+                    identity_blocking_reasons.push(format!(
+                        "matched release '{}' has invalid proposal linkage: {}",
+                        release.id, error.message
+                    ));
+                }
+            }
+            match state.get_eval_evolve_proposal(job_prop_id).await {
+                Ok(proposal) => {
+                    if proposal.release_request_id != Some(release.id) {
+                        identity_blocking_reasons.push(format!(
+                            "evolve proposal '{job_prop_id}' release_request_id '{:?}' does not match observed release '{}'",
+                            proposal.release_request_id, release.id
+                        ));
+                    }
+                }
+                Err(error) => {
+                    identity_blocking_reasons.push(format!(
+                        "evolve proposal '{job_prop_id}' could not be loaded: {}",
+                        error.message
+                    ));
+                }
+            }
+        }
+        let job_requires_artifact =
+            job.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str();
         let should_verify_apollo = input.verify_apollo_readback.unwrap_or_else(|| {
-            release.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
+            job_requires_artifact
+                || release.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
         });
         match crate::verify_agent_release_identity_readback(
             state,
@@ -3258,7 +3335,7 @@ pub(crate) async fn record_live_observation_for_evolve_job(
     let entry = json!({
         "observed_at": now,
         "observed_by": actor_subject,
-        "environment": input.environment.as_deref().map(str::trim).filter(|v| !v.is_empty()).or_else(|| matched_release.as_ref().map(|r| r.environment.as_str())),
+        "environment": matched_release.as_ref().map(|r| r.environment.as_str()).or(requested_env),
         "release_id": matched_release.as_ref().map(|r| r.id),
         "session_id": input.session_id,
         "promoted_release_verified": promoted_release_verified,

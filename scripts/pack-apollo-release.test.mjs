@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -314,4 +314,31 @@ test("evolve_provenance enforces strict 6-key snake_case allowlist and embeds de
       }
     },
   );
+
+  await t.test("P2-5: rejects prototype-inherited provenance and symlinks in staged directories", async () => {
+    const inherited = Object.create(validProvenance);
+    assert.throws(
+      () => validateEvolveProvenance(inherited),
+      /invalid_evolve_provenance/,
+      "prototype-inherited evolve_provenance fields must be rejected via Object.hasOwn",
+    );
+
+    const symRoot = fixture(t);
+    const secretFile = join(symRoot, "outside-secret.txt");
+    writeFileSync(secretFile, "DO-NOT-PACK-SECRET\n");
+    symlinkSync(secretFile, join(symRoot, "packs", "example", "linked-secret.txt"));
+    await assert.rejects(
+      () =>
+        packApolloRelease({
+          repoRoot: symRoot,
+          outDir: join(symRoot, "out-sym"),
+          version: "0.9.1",
+          channel: "dev",
+          ociImage: image,
+          signedAt: "2026-04-12T00:00:00.000Z",
+        }),
+      /Refusing to pack symlink/,
+      "packer must reject symlinks fail-closed instead of dereferencing them",
+    );
+  });
 });

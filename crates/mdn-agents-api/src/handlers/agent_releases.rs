@@ -12,7 +12,7 @@ use crate::{
     AgentRelease, AgentReleaseAutomationRun, AgentReleaseAutomationRunSummary,
     AgentReleaseDeploymentValidationRun, AgentReleaseOrchestrationValidationRun,
     AgentReleaseRolloutSummary, AppError, AppState, AuthorizationRequest, CreateAgentRelease,
-    EvolveDeliveryMode, Permission, RejectAgentReleasePromotion, ReleaseIdentityReadbackReport,
+    Permission, RejectAgentReleasePromotion, ReleaseIdentityReadbackReport,
     RequestAgentReleasePromotion, VerifyAgentReleaseReadbackRequest,
     agent_release_controller_blocked_reason, agent_release_controller_configured,
     agent_release_controller_required, agent_release_deployment_controller_configured,
@@ -21,11 +21,12 @@ use crate::{
     agent_release_orchestration_controller_required, agent_release_rollback_controller_configured,
     agent_release_rollback_controller_required, authorize_request,
     build_agent_release_automation_run_summary, build_agent_release_rollout_summary,
-    build_promotion_readback_receipt, dedupe_strings, enforce_resource_scope,
-    execute_agent_release_controller, execute_agent_release_deployment_controller,
-    execute_agent_release_orchestration_controller, execute_agent_release_rollback_controller,
-    execute_due_agent_release_promotions, new_audit_log, normalize_release_automation_policy,
-    optional_trimmed, principal_from_request, verify_agent_release_identity_readback,
+    build_promotion_readback_receipt, classify_and_validate_agent_release_request_mode,
+    dedupe_strings, enforce_resource_scope, execute_agent_release_controller,
+    execute_agent_release_deployment_controller, execute_agent_release_orchestration_controller,
+    execute_agent_release_rollback_controller, execute_due_agent_release_promotions, new_audit_log,
+    normalize_release_automation_policy, optional_trimmed, principal_from_request,
+    validate_apollo_release_promotion_gate, verify_agent_release_identity_readback,
     verify_evolve_release_approval_identity,
 };
 
@@ -425,6 +426,14 @@ async fn request_agent_release_promotion(
     state.authorizer.authorize(&principal, &request).await?;
     enforce_resource_scope(&state, &principal, &request).await?;
     let resolved = input.into_parts()?;
+    let automation_policy = normalize_release_automation_policy(
+        resolved.auto_approve,
+        resolved.activate_after.as_deref(),
+        resolved.expires_at.as_deref(),
+        resolved.apollo.as_ref(),
+    )?;
+    let lookup = |key: &str| std::env::var(key).ok();
+    classify_and_validate_agent_release_request_mode(&automation_policy, &lookup)?;
     let release = state
         .request_agent_release_promotion(
             id,
@@ -432,12 +441,7 @@ async fn request_agent_release_promotion(
             principal.subject_id.clone(),
             optional_trimmed(resolved.approver_subject.as_deref()),
             optional_trimmed(resolved.reason.as_deref()),
-            normalize_release_automation_policy(
-                resolved.auto_approve,
-                resolved.activate_after.as_deref(),
-                resolved.expires_at.as_deref(),
-                resolved.apollo.as_ref(),
-            )?,
+            automation_policy,
         )
         .await?;
     state
@@ -546,13 +550,7 @@ async fn decide_agent_release_promotion(
                     &principal.subject_id,
                 )?;
             }
-            if existing.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
-                && !controller_configured
-            {
-                return Err(AppError::bad_request(
-                    "artifact_backed agent release requires a configured Apollo release controller",
-                ));
-            }
+            validate_apollo_release_promotion_gate(&existing, &lookup, controller_configured)?;
             // Stage 2 anti-TOCTOU gate: recompute AgentVersion digest and verify proposal + eval run
             // BEFORE mutating release state or touching Apollo.
             let stage2_identity =

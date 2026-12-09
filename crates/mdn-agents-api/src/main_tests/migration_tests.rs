@@ -168,9 +168,15 @@ fn evolve_release_identity_and_readback_migration_enforces_artifact_digest_check
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS evolve_provenance_json JSONB NULL"));
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS promotion_readback_json JSONB NULL"));
     assert!(migration.contains("chk_agent_releases_artifact_backed_digest"));
-    assert!(migration.contains(
-        "CHECK (delivery_mode <> 'artifact_backed' OR apollo_archive_digest IS NOT NULL)"
-    ));
+    assert!(
+        migration.contains(
+            "(apollo_archive_digest IS NULL OR apollo_archive_digest ~ '^[0-9a-f]{64}$')"
+        )
+    );
+    assert!(
+        migration
+            .contains("(delivery_mode <> 'artifact_backed' OR apollo_archive_digest IS NOT NULL)")
+    );
     assert!(migration.contains("idx_agent_releases_tenant_candidate_digest"));
 }
 

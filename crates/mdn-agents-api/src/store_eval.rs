@@ -2139,6 +2139,11 @@ impl AppState {
                 || apollo.verify_wave == Some(true)
                 || apollo.sync_desired == Some(true)
                 || apollo.create_wave == Some(true)
+                || apollo
+                    .candidate_digest
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo.evolve_provenance.is_some()
         };
         let proposal_requires_artifact = |proposal: &EvalEvolveProposal| -> bool {
             if proposal
@@ -2189,19 +2194,33 @@ impl AppState {
                     return Some(val.to_string());
                 }
             }
-            if let Some(items) = proposal.proposed_changes.as_array() {
-                for item in items {
-                    for key in ["apollo_archive_digest", "archive_digest", "artifact_digest"] {
-                        if let Some(val) = item
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            return Some(val.to_string());
+            let extract_digest_from_obj = |obj: &serde_json::Map<String, Value>| -> Option<String> {
+                for key in ["apollo_archive_digest", "archive_digest", "artifact_digest"] {
+                    if let Some(val) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(val.to_string());
+                    }
+                }
+                None
+            };
+            match &proposal.proposed_changes {
+                Value::Object(obj) => {
+                    if let Some(val) = extract_digest_from_obj(obj) {
+                        return Some(val);
+                    }
+                }
+                Value::Array(items) => {
+                    for obj in items.iter().filter_map(Value::as_object) {
+                        if let Some(val) = extract_digest_from_obj(obj) {
+                            return Some(val);
                         }
                     }
                 }
+                _ => {}
             }
             None
         };

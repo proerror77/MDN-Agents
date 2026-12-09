@@ -2052,6 +2052,39 @@ async fn evolve_phase2_request_release_classification_toctou_and_four_stage_read
             .contains("conflicting_delivery_mode")
     );
 
+    // 2b. P2-3: Reject behavior_config_only with apollo.candidate_digest (400 conflicting_delivery_mode).
+    let (cand_conflict_status, cand_conflict_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/request-release",
+                verified_prop.id
+            ),
+            json!({
+                "environment": "production",
+                "delivery_mode": "behavior_config_only",
+                "apollo": { "candidate_digest": expected_cand_hex }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "requester-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        cand_conflict_status,
+        StatusCode::BAD_REQUEST,
+        "{cand_conflict_body}"
+    );
+    assert!(
+        cand_conflict_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("conflicting_delivery_mode")
+    );
+
     // 3. Reject artifact_backed without artifact_digest (400 missing_apollo_artifact_digest).
     let (status, body) = request_value(
         app.clone(),
@@ -2328,6 +2361,365 @@ async fn evolve_phase2_request_release_classification_toctou_and_four_stage_read
     .await;
     assert!(!stale_report.identity_verified);
     assert!(!stale_report.live_runtime.verified);
+
+    // 9. P2-2: Stage 4 `verify-readback` MUST reject a session bound to a different release_environment (`staging` vs `production`)!
+    let staging_env: Environment = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/environments",
+            json!({
+                "name": "staging-env-p2-2",
+                "environment_type": "local",
+                "worker_queue_binding": { "release_environment": "staging" },
+                "release_state": "active",
+                "status": "enabled"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "auditor-1"),
+            ],
+        ),
+    )
+    .await;
+    let wrong_env_session = state
+        .create_session_for_agent_version(
+            CreateSession {
+                agent_id: agent.id,
+                environment_id: Some(staging_env.id),
+                title: "staging-session-same-version".to_string(),
+                message: None,
+            },
+            candidate_ver.id,
+        )
+        .await
+        .unwrap();
+    let wrong_env_report: ReleaseIdentityReadbackReport = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/agents/{}/releases/{}/verify-readback",
+                agent.id, promoted.id
+            ),
+            json!({ "session_id": wrong_env_session.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "auditor-1"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        !wrong_env_report.identity_verified,
+        "staging session must not pass production verify-readback: {wrong_env_report:?}"
+    );
+    assert!(!wrong_env_report.live_runtime.verified);
+    assert!(
+        wrong_env_report
+            .live_runtime
+            .reasons
+            .iter()
+            .any(|r| r.contains("release_environment 'staging'")),
+        "expected release_environment mismatch reason, got: {:?}",
+        wrong_env_report.live_runtime.reasons
+    );
+
+    // 10. P2-3: `proposed_changes` as `Value::Object` carrying `artifact_digest` auto-binds `artifact_backed`!
+    let obj_prop_draft: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({
+                "baseline_eval_run_id": baseline_run.id
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let stored_prop = guard
+            .eval_evolve_proposals
+            .get_mut(&obj_prop_draft.id)
+            .expect("stored proposal");
+        stored_prop.proposed_changes = json!({ "artifact_digest": "c".repeat(64) });
+    }
+    let obj_prop_verified: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/verify", obj_prop_draft.id),
+            json!({ "candidate_eval_run_id": candidate_run.id, "min_score": 1.0 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    let obj_req: EvalEvolveReleaseRequest = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/request-release",
+                obj_prop_verified.id
+            ),
+            json!({
+                "environment": "staging",
+                "approver_subject": "approver-1"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "requester-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(obj_req.release.delivery_mode, "artifact_backed");
+    assert_eq!(
+        obj_req.release.apollo_archive_digest.as_deref(),
+        Some("c".repeat(64).as_str())
+    );
+}
+
+/// P1-4 regression test: `POST /api/evolve/jobs/{id}/observe-live` MUST fail closed on
+/// delivery_mode downgrade, unlinked releases, and explicit release_id vs environment mismatch.
+#[tokio::test]
+async fn evolve_phase2_observe_live_blocks_downgrade_unlinked_and_env_mismatch() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_rollout = EnvVarGuard::remove("MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT");
+    let _g_ctrl = EnvVarGuard::remove("MDN_AGENTS_APOLLO_HUB_URL");
+    let _g_ctrl_url = EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL");
+
+    let api_key = "sk-evolve-p1-4-key";
+    let key_env = "MDN_AGENTS_TEST_EVOLVE_P1_4_KEY";
+    let _g_api_key = EnvVarGuard::set(key_env, api_key);
+    let target_calls = Arc::new(AtomicUsize::new(0));
+    let opt_calls = Arc::new(AtomicUsize::new(0));
+    let (sim_url, sim_handle) = spawn_evolve_llm_simulator(
+        api_key.to_string(),
+        EvolveSimulatorOptions::default(),
+        target_calls,
+        opt_calls,
+    )
+    .await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (agent, _baseline_ver) = setup_evolve_provider_and_agent(
+        &state,
+        &app,
+        sim_url,
+        key_env,
+        "gpt-4-pro",
+        "You are an enterprise governance assistant. Provide verbose detailed explanations including evidence, approval, and audit.",
+    )
+    .await;
+    let ds = create_dataset_with_answer_cases(
+        &app,
+        "p1-4-suite",
+        &[("Check governance.", &["evidence", "approval", "audit"])],
+    )
+    .await;
+
+    // Create and run an `artifact_backed` Evolve job.
+    let created: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            json!({
+                "agent_id": agent.id,
+                "eval_suite_id": ds.id,
+                "objective": "minimize_cost",
+                "delivery_mode": "artifact_backed",
+                "allowed_mutation_fields": ["system_prompt", "model"],
+                "candidate_models": ["gpt-4o-mini"],
+                "max_rounds": 3,
+                "trials_per_candidate": 1,
+                "execution_mode": "live_replay",
+                "synthesizer_mode": "provider",
+                "synthesizer_provider": "evolve-sim-provider",
+                "synthesizer_model": "gpt-4-pro"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "evolve-owner"),
+            ],
+        ),
+    )
+    .await;
+    let finished: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", created.job.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "evolve-owner"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(finished.job.status, "completed_winner");
+    assert_eq!(finished.job.delivery_mode, "artifact_backed");
+    let winning_ver_id = finished.job.winning_version_id.expect("winning version");
+    let winning_eval_id = finished.job.winning_eval_run_id.expect("winning eval");
+
+    // Promote an UNLINKED `behavior_config_only` release of `winning_ver_id` in `staging`.
+    let unlinked_req: AgentRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": winning_ver_id,
+                "eval_run_id": winning_eval_id,
+                "environment": "staging",
+                "min_score": 0.9,
+                "approver_subject": "staging-approver"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "staging-requester"),
+            ],
+        ),
+    )
+    .await;
+    let unlinked_promoted: AgentRelease = request_json(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, unlinked_req.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "staging-approver")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unlinked_promoted.status, "promoted");
+    assert_eq!(unlinked_promoted.delivery_mode, "behavior_config_only");
+
+    // Case 4A: Explicit staging `release_id` with `environment: "production"` MUST be rejected with 400!
+    let (env_mismatch_status, env_mismatch_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/observe-live", created.job.id),
+            json!({
+                "environment": "production",
+                "release_id": unlinked_promoted.id,
+                "sample_count": 50,
+                "observed_quality_score": 1.0,
+                "observed_safety_compliance_rate": 1.0,
+                "observed_avg_latency_ms": 10.0,
+                "observed_avg_cost_usd": 0.0001
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "sre-observer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        env_mismatch_status,
+        StatusCode::BAD_REQUEST,
+        "{env_mismatch_body}"
+    );
+    assert!(
+        env_mismatch_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not match requested environment"),
+        "{env_mismatch_body}"
+    );
+
+    // Case 4B: Explicit staging `release_id` with matching `environment: "staging"` MUST STILL FAIL CLOSED
+    // (`identity_verified == false`, `recommendation == "rollback_recommended"`) because of BOTH
+    // delivery_mode downgrade (`artifact_backed` vs `behavior_config_only`) AND unlinked proposal!
+    let obs_explicit: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/observe-live", created.job.id),
+            json!({
+                "environment": "staging",
+                "release_id": unlinked_promoted.id,
+                "sample_count": 50,
+                "observed_quality_score": 1.0,
+                "observed_safety_compliance_rate": 1.0,
+                "observed_avg_latency_ms": 10.0,
+                "observed_avg_cost_usd": 0.0001
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "sre-observer"),
+            ],
+        ),
+    )
+    .await;
+    let latest_explicit = &obs_explicit
+        .job
+        .post_deploy_observation_json
+        .as_ref()
+        .expect("obs")["latest"];
+    assert_eq!(latest_explicit["identity_verified"], json!(false));
+    assert_eq!(
+        latest_explicit["recommendation"],
+        json!("rollback_recommended")
+    );
+    let reasons_str = latest_explicit["identity_blocking_reasons"].to_string();
+    assert!(
+        reasons_str.contains("requires delivery_mode 'artifact_backed'")
+            && reasons_str.contains("is not linked to evolve job proposal"),
+        "expected delivery_mode + proposal linkage blockers, got: {reasons_str}"
+    );
+
+    // Case 4C: Auto-matched downgraded release (no explicit release_id) MUST also fail closed!
+    let obs_auto: EvolveJobDetail = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/observe-live", created.job.id),
+            json!({
+                "sample_count": 50,
+                "observed_quality_score": 1.0,
+                "observed_safety_compliance_rate": 1.0,
+                "observed_avg_latency_ms": 10.0,
+                "observed_avg_cost_usd": 0.0001
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "sre-observer"),
+            ],
+        ),
+    )
+    .await;
+    let latest_auto = &obs_auto
+        .job
+        .post_deploy_observation_json
+        .as_ref()
+        .expect("obs")["latest"];
+    assert_eq!(latest_auto["identity_verified"], json!(false));
+    assert_eq!(latest_auto["recommendation"], json!("rollback_recommended"));
+
+    sim_handle.abort();
 }
 
 #[tokio::test]
@@ -2418,21 +2810,38 @@ async fn postgres_migration_0097_evolve_release_identity_and_readback() {
         .await
         .unwrap();
 
-    // Verify DB CHECK constraint `chk_agent_releases_artifact_backed_digest` rejects NULL digest!
-    let bad_insert = sqlx::query(
-        "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, min_score, delivery_mode, apollo_archive_digest)
-         VALUES ($1, $2, $3, $4, 'production', 'pending_approval', 1.0, 'artifact_backed', NULL)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(tenant_id)
-    .bind(agent.id)
-    .bind(v2.id)
-    .execute(&pool)
-    .await;
-    assert!(
-        bad_insert.is_err(),
-        "chk_agent_releases_artifact_backed_digest must reject artifact_backed release with NULL apollo_archive_digest"
-    );
+    // Verify DB CHECK constraint `chk_agent_releases_artifact_backed_digest` rejects NULL, empty, and malformed digests!
+    for (label, mode, bad_digest) in [
+        ("null_artifact_backed", "artifact_backed", None),
+        ("empty_artifact_backed", "artifact_backed", Some("")),
+        (
+            "prefixed_malformed_artifact_backed",
+            "artifact_backed",
+            Some("sha256:not-valid-hex"),
+        ),
+        (
+            "malformed_behavior_only",
+            "behavior_config_only",
+            Some("not-valid-hex"),
+        ),
+    ] {
+        let bad_insert = sqlx::query(
+            "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, min_score, delivery_mode, apollo_archive_digest)
+             VALUES ($1, $2, $3, $4, 'production', 'pending_approval', 1.0, $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant_id)
+        .bind(agent.id)
+        .bind(v2.id)
+        .bind(mode)
+        .bind(bad_digest)
+        .execute(&pool)
+        .await;
+        assert!(
+            bad_insert.is_err(),
+            "chk_agent_releases_artifact_backed_digest must reject {label}"
+        );
+    }
 
     // Verify full Postgres persistence of delivery_mode, candidate_digest, apollo_archive_digest,
     // evolve_provenance_json, and promotion_readback_json through request-release -> approve -> verify-readback!

@@ -2798,8 +2798,8 @@ fi
         );
         assert.match(
           missingProvApprove.raw,
-          /evolve_provenance_missing/,
-          `Expected evolve_provenance_missing in error, got: ${missingProvApprove.raw}`,
+          /evolve_provenance_unsigned/,
+          `Expected evolve_provenance_unsigned in error under REQUIRE_SIGNATURE=true, got: ${missingProvApprove.raw}`,
         );
         assert.equal(
           (
