@@ -2513,6 +2513,22 @@ fi
         assert.equal(agentRes.status, 200, `create evolve agent failed: ${agentRes.raw}`);
         const agent = agentRes.json;
 
+        const wfDefRes = await evolveReq("POST", "/api/workflow-definitions", {
+          name: "Evolve Production Compliance Workflow",
+          entrypoint: `evolve-prod-compliance-${runSuffix}`,
+          trigger_type: "manual",
+          default_agent_id: agent.id,
+          default_environment_id: prodEnv.id,
+          handoff_rules: {
+            root_task_grant: {
+              tool_scope: { read: [], write: [], external_write: [] },
+            },
+          },
+          release_state: "released",
+        });
+        assert.equal(wfDefRes.status, 200, `create evolve workflow def failed: ${wfDefRes.raw}`);
+        const evolveWfDef = wfDefRes.json;
+
         const primaryDsRes = await evolveReq("POST", "/api/eval/datasets", {
           name: "evolve-gate-primary-suite",
           description: "Primary live replay eval suite for Scenario #9",
@@ -2607,20 +2623,31 @@ fi
           `Expected >= 25% cost reduction, got ${costReductionPct.toFixed(2)}% (base=${baselineCost}, win=${winnerCost})`,
         );
 
-        // Live runtime MUST NOT be promoted yet (`MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT=required` -> 403).
-        const prePromoSession = await evolveReq("POST", "/api/sessions", {
+        // Live runtime MUST NOT be promoted yet (`MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT=required`):
+        // - Direct ungoverned `POST /api/sessions` is blocked with 403 (`WorkflowRun-issued TaskGrant`).
+        // - Governed `POST /api/workflow-runs` is blocked with 403 (`no promoted release`).
+        const directSessionRes = await evolveReq("POST", "/api/sessions", {
           agent_id: agent.id,
           environment_id: prodEnv.id,
         });
         assert.equal(
-          prePromoSession.status,
+          directSessionRes.status,
           403,
-          `Unpromoted winning version must NOT be runnable before release approval: ${prePromoSession.raw}`,
+          `Direct ungoverned production session must be blocked with 403: ${directSessionRes.raw}`,
+        );
+        const prePromoWfRun = await evolveReq("POST", "/api/workflow-runs", {
+          workflow_definition_id: evolveWfDef.id,
+          environment_id: prodEnv.id,
+        });
+        assert.equal(
+          prePromoWfRun.status,
+          403,
+          `Unpromoted winning version must NOT be runnable before release approval: ${prePromoWfRun.raw}`,
         );
         assert.match(
-          prePromoSession.raw,
+          prePromoWfRun.raw,
           /no promoted release/i,
-          `Expected missing promoted release rejection, got: ${prePromoSession.raw}`,
+          `Expected missing promoted release rejection, got: ${prePromoWfRun.raw}`,
         );
 
         // 6. Negative fail-closed check #1: `behavior_config_only` downgrade blocked (`409`).
@@ -2947,14 +2974,18 @@ fi
         );
 
         // 13. Stage 4 Live Runtime Readback:
-        //     - `POST /api/sessions` binds `winning_version_id` under release enforcement!
+        //     - Governed `POST /api/workflow-runs` creates a production session bound to `winning_version_id`!
         //     - `POST /api/agents/{id}/releases/{release_id}/verify-readback` passes all 4 stages!
         //     - `POST /api/evolve/jobs/{id}/observe-live` returns `identity_verified == true` & `healthy_keep_promoted`!
-        const liveSessionRes = await evolveReq("POST", "/api/sessions", {
-          agent_id: agent.id,
+        const liveWfRunRes = await evolveReq("POST", "/api/workflow-runs", {
+          workflow_definition_id: evolveWfDef.id,
           environment_id: prodEnv.id,
         });
-        assert.equal(liveSessionRes.status, 200, `Create live session failed: ${liveSessionRes.raw}`);
+        assert.equal(liveWfRunRes.status, 200, `Create governed live workflow run failed: ${liveWfRunRes.raw}`);
+        const liveSessionId = liveWfRunRes.json.primary_session_id;
+        assert.ok(liveSessionId, `Expected primary_session_id on workflow run: ${liveWfRunRes.raw}`);
+        const liveSessionRes = await evolveReq("GET", `/api/sessions/${liveSessionId}`);
+        assert.equal(liveSessionRes.status, 200, `Read back live session failed: ${liveSessionRes.raw}`);
         const liveSession = liveSessionRes.json;
         assert.equal(
           liveSession.agent_version_id,
