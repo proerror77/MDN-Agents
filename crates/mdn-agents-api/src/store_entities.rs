@@ -338,9 +338,11 @@ impl AppState {
                         .all(|existing| existing.version < agent_version.version);
                     versions.push(agent_version);
                     versions.sort_by_key(|version| version.version);
-                    if advances_current && let Some(stored_agent) = store.agents.get_mut(&agent.id)
-                    {
-                        apply_agent_version_behavior(stored_agent, agent);
+                    if advances_current {
+                        store.agent_current_versions.insert(agent.id, version);
+                        if let Some(stored_agent) = store.agents.get_mut(&agent.id) {
+                            apply_agent_version_behavior(stored_agent, agent);
+                        }
                     }
                 }
             }
@@ -516,6 +518,9 @@ impl AppState {
                 };
                 versions.push(agent_version.clone());
                 versions.sort_by_key(|version| version.version);
+                store
+                    .agent_current_versions
+                    .insert(agent_id, agent_version.version);
                 let stored_agent = store
                     .agents
                     .get_mut(&agent_id)
@@ -628,6 +633,167 @@ impl AppState {
         }
     }
 
+    /// Persist a candidate `AgentVersion` (e.g., synthesized by an autonomous Evolve job)
+    /// without advancing `agents.current_version` or mutating the live active agent config.
+    /// Promotion to live traffic remains strictly approval-gated via `AgentRelease`.
+    pub(crate) async fn create_candidate_agent_version(
+        &self,
+        agent_id: Uuid,
+        input: CreateAgentVersion,
+    ) -> Result<AgentVersion, AppError> {
+        let agent = self.get_agent(agent_id).await?;
+        let provider = input.provider.trim();
+        let model = input.model.trim();
+        if provider.is_empty() {
+            return Err(AppError::bad_request(
+                "agent version provider must be non-empty",
+            ));
+        }
+        if model.is_empty() {
+            return Err(AppError::bad_request(
+                "agent version model must be non-empty",
+            ));
+        }
+        validate_agent_version_json(&input.runtime_config, "runtime_config")?;
+        crate::session_interaction::InteractionContract::from_config(&input.runtime_config)?;
+        validate_agent_version_json(&input.approval_policy, "approval_policy")?;
+        validate_agent_version_json(&input.remote_computer_profile, "remote_computer_profile")?;
+        validate_agent_version_json(&input.semantic_scopes, "semantic_scopes")?;
+        if let Some(team_id) = agent.team_id {
+            self.ensure_provider_model_allowed(team_id, provider, model)
+                .await?;
+        }
+        let runtime_profile_snapshot = self
+            .agent_runtime_profile_snapshot(input.runtime_profile_id)
+            .await?;
+
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                if !store.agents.contains_key(&agent_id) {
+                    return Err(AppError::not_found("agent not found"));
+                }
+                let existing_max = store
+                    .agent_versions
+                    .get(&agent_id)
+                    .and_then(|versions| versions.iter().map(|version| version.version).max())
+                    .unwrap_or(0);
+                // Preserve the active version pointer so candidate creation never hijacks live traffic.
+                if existing_max > 0 {
+                    store
+                        .agent_current_versions
+                        .entry(agent_id)
+                        .or_insert(existing_max);
+                }
+                let next_version = existing_max + 1;
+                let agent_version = AgentVersion {
+                    id: Uuid::new_v4(),
+                    agent_id,
+                    version: next_version,
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    system_prompt: input.system_prompt,
+                    tools: input.tools.clone(),
+                    tool_names: input.tools,
+                    runtime_config: input.runtime_config,
+                    approval_policy: input.approval_policy,
+                    runtime_profile_id: input.runtime_profile_id,
+                    runtime_profile_snapshot,
+                    mcp_server_ids: input.mcp_server_ids,
+                    skill_ids: input.skill_ids,
+                    workflow_pack_ids: input.workflow_pack_ids,
+                    remote_computer_profile: input.remote_computer_profile,
+                    semantic_scopes: input.semantic_scopes,
+                    created_at: Utc::now(),
+                };
+                let versions = store.agent_versions.entry(agent_id).or_default();
+                versions.push(agent_version.clone());
+                versions.sort_by_key(|version| version.version);
+                Ok(agent_version)
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let current_version: i32 = sqlx::query_scalar(
+                    "SELECT current_version
+                     FROM agents
+                     WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL
+                     FOR UPDATE",
+                )
+                .bind(self.current_tenant_id())
+                .bind(agent_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("agent not found"))?;
+                let max_version: Option<i32> = sqlx::query_scalar(
+                    "SELECT MAX(version) FROM agent_versions WHERE agent_id = $1",
+                )
+                .bind(agent_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let next_version = current_version.max(max_version.unwrap_or(0)) + 1;
+                let agent_version = AgentVersion {
+                    id: Uuid::new_v4(),
+                    agent_id,
+                    version: next_version,
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    system_prompt: input.system_prompt,
+                    tools: input.tools.clone(),
+                    tool_names: input.tools,
+                    runtime_config: input.runtime_config,
+                    approval_policy: input.approval_policy,
+                    runtime_profile_id: input.runtime_profile_id,
+                    runtime_profile_snapshot,
+                    mcp_server_ids: input.mcp_server_ids,
+                    skill_ids: input.skill_ids,
+                    workflow_pack_ids: input.workflow_pack_ids,
+                    remote_computer_profile: input.remote_computer_profile,
+                    semantic_scopes: input.semantic_scopes,
+                    created_at: Utc::now(),
+                };
+                sqlx::query(
+                    "INSERT INTO agent_versions
+                        (id, agent_id, version, provider, model, system_prompt, tools, tool_names, runtime_config, approval_policy, runtime_profile_id, runtime_profile_snapshot, mcp_server_ids, skill_ids, workflow_pack_ids, remote_computer_profile, semantic_scopes, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+                )
+                .bind(agent_version.id)
+                .bind(agent_version.agent_id)
+                .bind(agent_version.version)
+                .bind(&agent_version.provider)
+                .bind(&agent_version.model)
+                .bind(&agent_version.system_prompt)
+                .bind(json!(&agent_version.tools))
+                .bind(json!(&agent_version.tool_names))
+                .bind(&agent_version.runtime_config)
+                .bind(&agent_version.approval_policy)
+                .bind(agent_version.runtime_profile_id)
+                .bind(&agent_version.runtime_profile_snapshot)
+                .bind(json!(&agent_version.mcp_server_ids))
+                .bind(json!(&agent_version.skill_ids))
+                .bind(json!(&agent_version.workflow_pack_ids))
+                .bind(&agent_version.remote_computer_profile)
+                .bind(&agent_version.semantic_scopes)
+                .bind(agent_version.created_at)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(agent_version)
+            }
+        }
+    }
+
+    pub(crate) async fn get_agent_version_by_id(
+        &self,
+        agent_id: Uuid,
+        version_id: Uuid,
+    ) -> Result<AgentVersion, AppError> {
+        self.list_agent_versions(agent_id)
+            .await?
+            .into_iter()
+            .find(|version| version.id == version_id)
+            .ok_or_else(|| AppError::not_found("agent version not found"))
+    }
+
     pub(crate) async fn list_agent_versions(
         &self,
         agent_id: Uuid,
@@ -710,10 +876,20 @@ impl AppState {
                 if !store.agents.contains_key(&agent_id) {
                     return Err(AppError::not_found("agent not found"));
                 }
-                store
+                let versions = store
                     .agent_versions
                     .get(&agent_id)
-                    .and_then(|versions| versions.iter().max_by_key(|version| version.version))
+                    .ok_or_else(|| AppError::not_found("agent version not found"))?;
+                if let Some(&current_version) = store.agent_current_versions.get(&agent_id)
+                    && let Some(found) = versions
+                        .iter()
+                        .find(|version| version.version == current_version)
+                {
+                    return Ok(found.clone());
+                }
+                versions
+                    .iter()
+                    .max_by_key(|version| version.version)
                     .cloned()
                     .ok_or_else(|| AppError::not_found("agent version not found"))
             }
@@ -754,10 +930,20 @@ impl AppState {
                         .cloned()
                         .ok_or_else(|| AppError::not_found("agent version not found"));
                 }
-                store
+                let versions = store
                     .agent_versions
                     .get(&session.agent_id)
-                    .and_then(|versions| versions.iter().max_by_key(|version| version.version))
+                    .ok_or_else(|| AppError::not_found("agent version not found"))?;
+                if let Some(&current_version) = store.agent_current_versions.get(&session.agent_id)
+                    && let Some(found) = versions
+                        .iter()
+                        .find(|version| version.version == current_version)
+                {
+                    return Ok(found.clone());
+                }
+                versions
+                    .iter()
+                    .max_by_key(|version| version.version)
                     .cloned()
                     .ok_or_else(|| AppError::not_found("agent version not found"))
             }

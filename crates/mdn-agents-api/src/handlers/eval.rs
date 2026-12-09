@@ -11,25 +11,28 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CaptureWorkflowRunEvalCase,
-    CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
-    CreateEvalJudgeProfile, CreateEvalRun, CreateFoundryUnifiedBundleRequest, CreateProviderRecord,
-    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonMatrix, EvalDataset,
-    EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest,
-    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, FoundryBundleEvaluationReceipt,
-    FoundryImpactEvolvePlan, FoundryImpactEvolveResult, FoundryImpactQueryInput,
-    FoundryUnifiedBundleReceipt, Permission, PreActionInterceptionMode, Principal, ProviderRecord,
-    RecordFoundryBundleEvaluationRequest, RejectEvalEvolveProposal,
-    RequestReleaseFromEvolveProposal, RunFoundryImpactEvolveRequest, RuntimeAdapterRegistry,
-    RuntimeCapabilityContract, VerifyEvalEvolveProposal, authorize_request,
-    build_eval_comparison_matrix, build_eval_drift_decision, build_eval_gate_decision,
-    build_eval_threshold_gate_decision, create_foundry_unified_candidate_bundle,
-    enforce_resource_scope, eval_run_detail_f64, eval_run_detail_i64,
-    execute_foundry_impact_evolve, new_audit_log, normalize_provider_api_key_ref, optional_trimmed,
-    plan_foundry_impact_evolve, principal_from_request,
-    record_evolve_proposal_foundry_bundle_evaluation, redact_bridge_secret_fragments,
-    required_trimmed, stage2_regression_suite_cases, stateful_business_replay_suite_cases,
-    synthesize_evolve_proposed_changes,
+    AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CancelEvolveJob,
+    CaptureWorkflowRunEvalCase, CompareEvalCandidates, CreateEvalCase, CreateEvalDataset,
+    CreateEvalEvolveProposal, CreateEvalJudgeProfile, CreateEvalRun, CreateEvolveJob,
+    CreateFoundryUnifiedBundleRequest, CreateProviderRecord, DraftPolicyRevisionFromEvolveProposal,
+    EvalCase, EvalComparisonMatrix, EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft,
+    EvalEvolveProposal, EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun,
+    EvalSuiteBootstrap, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveObjective,
+    FoundryBundleEvaluationReceipt, FoundryImpactEvolvePlan, FoundryImpactEvolveResult,
+    FoundryImpactQueryInput, FoundryUnifiedBundleReceipt, ObserveEvolveJobLiveRequest, Permission,
+    PreActionInterceptionMode, Principal, ProviderRecord, RecordFoundryBundleEvaluationRequest,
+    RejectEvalEvolveProposal, RequestReleaseFromEvolveProposal, RunEvolveJobRequest,
+    RunFoundryImpactEvolveRequest, RuntimeAdapterRegistry, RuntimeCapabilityContract,
+    VerifyEvalEvolveProposal, authorize_request, build_eval_comparison_matrix,
+    build_eval_drift_decision, build_eval_gate_decision, build_eval_threshold_gate_decision,
+    create_foundry_unified_candidate_bundle, enforce_resource_scope, eval_run_detail_f64,
+    eval_run_detail_i64, execute_evolve_job, execute_foundry_impact_evolve, get_evolve_job_detail,
+    new_audit_log, normalize_allowed_mutation_fields, normalize_provider_api_key_ref,
+    optional_trimmed, plan_foundry_impact_evolve, principal_from_request,
+    record_evolve_proposal_foundry_bundle_evaluation, record_live_observation_for_evolve_job,
+    redact_bridge_secret_fragments, required_trimmed, stage2_regression_suite_cases,
+    stateful_business_replay_suite_cases, synthesize_evolve_proposed_changes,
+    validate_evolve_constraints,
 };
 
 async fn authorize_eval_admin(
@@ -174,6 +177,20 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/eval/foundry-unified-bundle",
             post(create_foundry_unified_bundle_handler),
+        )
+        .route(
+            "/api/evolve/jobs",
+            get(list_evolve_jobs_handler).post(create_evolve_job_handler),
+        )
+        .route("/api/evolve/jobs/{id}", get(get_evolve_job_handler))
+        .route(
+            "/api/evolve/jobs/{id}/cancel",
+            post(cancel_evolve_job_handler),
+        )
+        .route("/api/evolve/jobs/{id}/run", post(run_evolve_job_handler))
+        .route(
+            "/api/evolve/jobs/{id}/observe-live",
+            post(observe_evolve_job_live_handler),
         )
 }
 
@@ -1647,4 +1664,263 @@ async fn create_foundry_unified_bundle_handler(
     let receipt =
         create_foundry_unified_candidate_bundle(&state, &principal, &server, input).await?;
     Ok(Json(receipt))
+}
+
+async fn create_evolve_job_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateEvolveJob>,
+) -> Result<Json<EvolveJobDetail>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "evolve_jobs", None).await?;
+    authorize_eval_admin(&state, &headers, "agent", Some(input.agent_id)).await?;
+    authorize_eval_admin(&state, &headers, "eval_dataset", Some(input.eval_suite_id)).await?;
+    if let Some(holdout_id) = input.holdout_eval_suite_id {
+        authorize_eval_admin(&state, &headers, "eval_dataset", Some(holdout_id)).await?;
+    }
+
+    let objective = EvolveObjective::parse(&input.objective)?;
+    validate_evolve_constraints(&input.constraints)?;
+    let allowed_mutation_fields = normalize_allowed_mutation_fields(input.allowed_mutation_fields)?;
+
+    let max_rounds = input.max_rounds.unwrap_or(3);
+    if !(1..=50).contains(&max_rounds) {
+        return Err(AppError::bad_request("max_rounds must be between 1 and 50"));
+    }
+    let trials_per_candidate = input.trials_per_candidate.unwrap_or(1);
+    if !(1..=10).contains(&trials_per_candidate) {
+        return Err(AppError::bad_request(
+            "trials_per_candidate must be between 1 and 10",
+        ));
+    }
+    let max_token_budget = input.max_token_budget.unwrap_or(100_000);
+    if !(1..=10_000_000).contains(&max_token_budget) {
+        return Err(AppError::bad_request(
+            "max_token_budget must be between 1 and 10000000",
+        ));
+    }
+    let max_duration_secs = input.max_duration_secs.unwrap_or(600);
+    if !(1..=86_400).contains(&max_duration_secs) {
+        return Err(AppError::bad_request(
+            "max_duration_secs must be between 1 and 86400",
+        ));
+    }
+
+    let agent = state.get_agent(input.agent_id).await?;
+    let team_id = match (input.team_id, agent.team_id) {
+        (Some(req_team), Some(agent_team)) if req_team != agent_team => {
+            return Err(AppError::bad_request(
+                "team_id does not match target agent's team_id",
+            ));
+        }
+        (Some(req_team), _) => {
+            state.get_team(req_team).await?;
+            Some(req_team)
+        }
+        (None, agent_team) => agent_team,
+    };
+
+    let baseline_version = match input.baseline_version_id {
+        Some(version_id) => state
+            .get_agent_version_by_id(input.agent_id, version_id)
+            .await
+            .map_err(|_| {
+                AppError::bad_request("baseline_version_id does not belong to agent_id")
+            })?,
+        None => state.current_agent_version(input.agent_id).await?,
+    };
+
+    let primary_cases = state.list_eval_cases(input.eval_suite_id).await?;
+    if primary_cases.is_empty() {
+        return Err(AppError::bad_request(
+            "eval_suite_id must contain at least one eval case",
+        ));
+    }
+    if let Some(holdout_id) = input.holdout_eval_suite_id {
+        if holdout_id == input.eval_suite_id {
+            return Err(AppError::bad_request(
+                "holdout_eval_suite_id must differ from eval_suite_id",
+            ));
+        }
+        let holdout_cases = state.list_eval_cases(holdout_id).await?;
+        if holdout_cases.is_empty() {
+            return Err(AppError::bad_request(
+                "holdout_eval_suite_id must contain at least one eval case",
+            ));
+        }
+    }
+
+    let execution_mode = optional_trimmed(input.execution_mode.as_deref())
+        .unwrap_or_else(|| "live_replay".to_string());
+    let _ = crate::eval_live_replay::parse_eval_execution_mode(Some(&execution_mode))?;
+
+    let synthesizer_mode =
+        optional_trimmed(input.synthesizer_mode.as_deref()).map(|s| s.to_ascii_lowercase());
+    if let Some(ref mode) = synthesizer_mode
+        && !matches!(mode.as_str(), "auto" | "provider" | "deterministic")
+    {
+        return Err(AppError::bad_request(format!(
+            "unsupported synthesizer_mode '{mode}': expected auto, provider, or deterministic"
+        )));
+    }
+
+    let candidate_models: Vec<String> = input
+        .candidate_models
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+
+    let execution_config = EvolveExecutionConfig {
+        execution_mode: Some(execution_mode),
+        synthesizer_mode,
+        synthesizer_provider: optional_trimmed(input.synthesizer_provider.as_deref()),
+        synthesizer_model: optional_trimmed(input.synthesizer_model.as_deref()),
+        candidate_models,
+        live_timeout_seconds: input.live_timeout_seconds,
+        max_live_cases: input.max_live_cases,
+        max_live_total_tokens: input.max_live_total_tokens,
+        use_judge: input.use_judge,
+        judge_profile: optional_trimmed(input.judge_profile.as_deref()),
+    };
+
+    let now = Utc::now();
+    let job = state
+        .create_evolve_job(EvolveJob {
+            id: Uuid::new_v4(),
+            tenant_id: state.current_tenant_id(),
+            team_id,
+            agent_id: input.agent_id,
+            baseline_version_id: baseline_version.id,
+            eval_suite_id: input.eval_suite_id,
+            holdout_eval_suite_id: input.holdout_eval_suite_id,
+            objective: objective.as_str().to_string(),
+            constraints_json: serde_json::to_value(&input.constraints)?,
+            execution_config_json: serde_json::to_value(&execution_config)?,
+            allowed_mutation_fields,
+            max_rounds,
+            trials_per_candidate,
+            max_token_budget,
+            max_duration_secs,
+            status: "queued".to_string(),
+            current_round: 0,
+            tokens_used: 0,
+            baseline_eval_run_id: None,
+            baseline_eval_run_ids_json: json!([]),
+            baseline_aggregate_metrics_json: None,
+            baseline_holdout_eval_run_id: None,
+            winning_version_id: None,
+            winning_eval_run_id: None,
+            winning_holdout_eval_run_id: None,
+            winning_candidate_digest: None,
+            proposal_id: None,
+            stop_reason: None,
+            post_deploy_observation_json: None,
+            created_by: principal.subject_id.clone(),
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        })
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.evolve_job_created",
+            "evolve_job",
+            Some(job.id),
+            json!({
+                "subject": principal.subject_id,
+                "agent_id": job.agent_id,
+                "baseline_version_id": job.baseline_version_id,
+                "eval_suite_id": job.eval_suite_id,
+                "holdout_eval_suite_id": job.holdout_eval_suite_id,
+                "objective": job.objective,
+                "allowed_mutation_fields": job.allowed_mutation_fields,
+                "max_rounds": job.max_rounds,
+                "trials_per_candidate": job.trials_per_candidate,
+                "max_token_budget": job.max_token_budget,
+                "max_duration_secs": job.max_duration_secs,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(EvolveJobDetail {
+        job,
+        rounds: Vec::new(),
+        proposal: None,
+    }))
+}
+
+async fn list_evolve_jobs_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<EvolveJob>>, AppError> {
+    authorize_eval_admin(&state, &headers, "evolve_jobs", None).await?;
+    Ok(Json(state.list_evolve_jobs().await?))
+}
+
+async fn get_evolve_job_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<EvolveJobDetail>, AppError> {
+    authorize_eval_admin(&state, &headers, "evolve_job", Some(id)).await?;
+    Ok(Json(get_evolve_job_detail(&state, id).await?))
+}
+
+async fn cancel_evolve_job_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<CancelEvolveJob>>,
+) -> Result<Json<EvolveJobDetail>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "evolve_job", Some(id)).await?;
+    let reason = input
+        .and_then(|Json(body)| optional_trimmed(body.reason.as_deref()))
+        .unwrap_or_else(|| "cancelled by operator".to_string());
+    let now = Utc::now();
+    let cancelled = state.cancel_evolve_job(id, reason.clone(), now).await?;
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "eval.evolve_job_cancelled",
+            "evolve_job",
+            Some(cancelled.id),
+            json!({
+                "subject": principal.subject_id,
+                "reason": reason,
+                "status": cancelled.status,
+            }),
+        ))
+        .await?;
+    Ok(Json(get_evolve_job_detail(&state, cancelled.id).await?))
+}
+
+async fn run_evolve_job_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<RunEvolveJobRequest>>,
+) -> Result<Json<EvolveJobDetail>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "evolve_job", Some(id)).await?;
+    let max_rounds_this_run = input.and_then(|Json(body)| body.max_rounds_this_run);
+    let detail = execute_evolve_job(&state, id, &principal.subject_id, max_rounds_this_run).await?;
+    Ok(Json(detail))
+}
+
+async fn observe_evolve_job_live_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<ObserveEvolveJobLiveRequest>,
+) -> Result<Json<EvolveJobDetail>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "evolve_job", Some(id)).await?;
+    let detail =
+        record_live_observation_for_evolve_job(&state, id, input, &principal.subject_id).await?;
+    Ok(Json(detail))
 }
