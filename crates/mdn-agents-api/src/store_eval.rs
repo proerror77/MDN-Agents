@@ -16,11 +16,13 @@ use crate::store_rows::{
     agent_version_from_row, eval_case_from_row, eval_dataset_from_row, eval_run_from_row,
 };
 use crate::{
-    AgentRelease, AppError, AppState, CreateEvalCase, CreateEvalDataset, CreateEvalRun,
-    CreatePolicyRevision, EvalCase, EvalDataset, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
-    EvalEvolveReleaseRequest, EvalRun, PolicyConfig, PolicyRevision, PreActionInterceptionMode,
-    RuntimeAdapterRegistry, extract_evolve_policy_tightening_tools,
-    normalize_evolve_release_environment, validate_policy_revision_input,
+    AgentRelease, ApolloEvolveProvenance, ApolloReleasePolicyInput, AppError, AppState,
+    CreateEvalCase, CreateEvalDataset, CreateEvalRun, CreatePolicyRevision, EvalCase, EvalDataset,
+    EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest, EvalRun,
+    EvolveDeliveryMode, PolicyConfig, PolicyRevision, PreActionInterceptionMode,
+    RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry,
+    extract_evolve_policy_tightening_tools, normalize_evolve_release_environment, optional_trimmed,
+    validate_policy_revision_input,
 };
 
 const EVAL_EVOLVE_PROPOSAL_COLUMNS: &str = "id, tenant_id, dataset_id, baseline_eval_run_id, candidate_eval_run_id, agent_id, title, summary, status, proposed_changes, verification_report, created_by, decided_by, decision_reason, policy_revision_id, release_request_id, created_at, updated_at";
@@ -2030,19 +2032,179 @@ impl AppState {
     pub(crate) async fn request_release_for_evolve_proposal(
         &self,
         proposal_id: Uuid,
-        environment: String,
-        min_score: Option<f64>,
+        input: RequestReleaseFromEvolveProposal,
         requested_by: String,
-        approver_subject: Option<String>,
-        request_reason: Option<String>,
     ) -> Result<EvalEvolveReleaseRequest, AppError> {
+        self.request_release_for_evolve_proposal_with_lookup(
+            proposal_id,
+            input,
+            requested_by,
+            |key| std::env::var(key).ok(),
+        )
+        .await
+    }
+
+    pub(crate) async fn request_release_for_evolve_proposal_with_lookup<F>(
+        &self,
+        proposal_id: Uuid,
+        input: RequestReleaseFromEvolveProposal,
+        requested_by: String,
+        lookup: F,
+    ) -> Result<EvalEvolveReleaseRequest, AppError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let tenant_id = self.current_tenant_id();
-        let environment = normalize_evolve_release_environment(&environment)?;
+        let environment = normalize_evolve_release_environment(&input.environment)?;
+        let approver_subject = optional_trimmed(input.approver_subject.as_deref());
+        let request_reason = optional_trimmed(input.reason.as_deref());
         if approver_subject.as_deref() == Some(requested_by.as_str()) {
             return Err(AppError::bad_request(
                 "approver_subject must differ from release requester",
             ));
         }
+
+        let default_require_runtime_rollout =
+            crate::apollo_require_runtime_rollout_default(&lookup);
+        let min_score = input.min_score;
+
+        let is_behavior_scope_alias = |raw: &str| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "behavior_only" | "behavior" | "agent_behavior_only" | "prompt_only"
+            )
+        };
+        let is_pack_scope_or_kind = |raw: &str| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "pack" | "pack_artifact" | "agent-pack" | "agent_pack" | "overlay" | "function"
+            )
+        };
+        let apollo_has_artifact_or_target = |apollo: &ApolloReleasePolicyInput| -> bool {
+            let has_non_behavior_scope = apollo
+                .rollout_scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|s| !is_behavior_scope_alias(s));
+            let has_env_installations = apollo
+                .environment_installations
+                .as_ref()
+                .is_some_and(|m| !m.is_empty());
+            has_non_behavior_scope
+                || apollo.require_runtime_rollout == Some(true)
+                || apollo
+                    .archive_digest
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .solution
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .solution_version
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo.kind.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .oci_image
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .channel
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .installation_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || has_env_installations
+                || apollo
+                    .customer
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .plan_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .wave_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo
+                    .wave_solution
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || apollo.require_signature.is_some()
+                || apollo.verify_wave == Some(true)
+                || apollo.sync_desired == Some(true)
+                || apollo.create_wave == Some(true)
+        };
+        let proposal_requires_artifact = |proposal: &EvalEvolveProposal| -> bool {
+            if proposal
+                .verification_report
+                .get("requires_artifact_delivery")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return true;
+            }
+            if proposal
+                .verification_report
+                .get("delivery_mode")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("artifact_backed"))
+            {
+                return true;
+            }
+            let check_obj = |obj: &serde_json::Map<String, Value>| -> bool {
+                obj.get("requires_artifact_delivery")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || obj
+                        .get("delivery_mode")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("artifact_backed"))
+                    || obj
+                        .get("artifact_digest")
+                        .or_else(|| obj.get("archive_digest"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+            };
+            match &proposal.proposed_changes {
+                Value::Object(obj) => check_obj(obj),
+                Value::Array(items) => items.iter().filter_map(Value::as_object).any(check_obj),
+                _ => false,
+            }
+        };
+        let proposal_artifact_digest = |proposal: &EvalEvolveProposal| -> Option<String> {
+            for key in ["apollo_archive_digest", "archive_digest", "artifact_digest"] {
+                if let Some(val) = proposal
+                    .verification_report
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(val.to_string());
+                }
+            }
+            if let Some(items) = proposal.proposed_changes.as_array() {
+                for item in items {
+                    for key in ["apollo_archive_digest", "archive_digest", "artifact_digest"] {
+                        if let Some(val) = item
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        };
 
         let validate_proposal = |proposal: &EvalEvolveProposal| -> Result<(Uuid, f64), AppError> {
             if proposal.release_request_id.is_some() {
@@ -2118,17 +2280,43 @@ impl AppState {
                     ));
                 }
             }
+            let actual_candidate_digest = crate::compute_agent_version_digest(candidate_version);
+            let actual_candidate_digest_hex = crate::strip_sha256_prefix(&actual_candidate_digest)
+                .ok_or_else(|| {
+                    AppError::internal("failed to derive 64-hex candidate digest from AgentVersion")
+                })?;
             if let Some(expected_digest) = proposal
                 .verification_report
                 .get("winning_candidate_digest")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
+                && !crate::constant_time_candidate_digest_eq(
+                    &actual_candidate_digest,
+                    expected_digest,
+                )
             {
-                let actual_digest = crate::compute_agent_version_digest(candidate_version);
-                if !crate::constant_time_digest_eq(&actual_digest, expected_digest) {
+                return Err(AppError::conflict(
+                    "evolve_candidate_digest_mismatch: candidate agent version digest does not match verified evolve proposal",
+                ));
+            }
+            if let Some(caller_expected) = input
+                .expected_candidate_digest
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if crate::strip_sha256_prefix(caller_expected).is_none() {
+                    return Err(AppError::bad_request(
+                        "expected_candidate_digest must be a valid 64-hex SHA-256 digest (with or without sha256: prefix)",
+                    ));
+                }
+                if !crate::constant_time_candidate_digest_eq(
+                    &actual_candidate_digest,
+                    caller_expected,
+                ) {
                     return Err(AppError::conflict(
-                        "candidate agent version digest mismatch against verified evolve proposal",
+                        "evolve_candidate_digest_mismatch: expected_candidate_digest does not match recomputed candidate AgentVersion digest",
                     ));
                 }
             }
@@ -2140,6 +2328,217 @@ impl AppState {
                     candidate.status
                 )));
             }
+
+            let requires_artifact = proposal_requires_artifact(proposal);
+            let input_artifact_digest = optional_trimmed(input.artifact_digest.as_deref());
+            let has_apollo_binding = input
+                .apollo
+                .as_ref()
+                .is_some_and(apollo_has_artifact_or_target);
+
+            let effective_delivery_mode = match input.delivery_mode {
+                Some(EvolveDeliveryMode::BehaviorConfigOnly) => {
+                    if requires_artifact {
+                        return Err(AppError::conflict(
+                            "artifact_backed_delivery_required: verified evolve proposal requires artifact_backed delivery",
+                        ));
+                    }
+                    if default_require_runtime_rollout {
+                        return Err(AppError::conflict(
+                            "artifact_backed_delivery_required: MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true forbids behavior_config_only delivery",
+                        ));
+                    }
+                    if input_artifact_digest.is_some() || has_apollo_binding {
+                        return Err(AppError::bad_request(
+                            "conflicting_delivery_mode: delivery_mode=behavior_config_only forbids artifact_digest and Apollo artifact or target fields",
+                        ));
+                    }
+                    EvolveDeliveryMode::BehaviorConfigOnly
+                }
+                Some(EvolveDeliveryMode::ArtifactBacked) => EvolveDeliveryMode::ArtifactBacked,
+                None => {
+                    if requires_artifact
+                        || default_require_runtime_rollout
+                        || input_artifact_digest.is_some()
+                        || has_apollo_binding
+                    {
+                        EvolveDeliveryMode::ArtifactBacked
+                    } else {
+                        EvolveDeliveryMode::BehaviorConfigOnly
+                    }
+                }
+            };
+
+            let holdout_eval_run_id = proposal
+                .verification_report
+                .get("winning_holdout_eval_run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            let evolve_provenance = ApolloEvolveProvenance {
+                candidate_digest: actual_candidate_digest_hex.clone(),
+                proposal_id: proposal.id.to_string(),
+                eval_run_id: candidate.id.to_string(),
+                holdout_eval_run_id: holdout_eval_run_id.clone(),
+                agent_version_id: Some(candidate_version.id.to_string()),
+                delivery_mode: effective_delivery_mode.as_str().to_string(),
+            }
+            .validate_and_normalize()?;
+            let evolve_provenance_value = serde_json::to_value(&evolve_provenance)?;
+
+            if let Some(caller_apollo) = input.apollo.as_ref() {
+                if let Some(caller_cand) = caller_apollo
+                    .candidate_digest
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if crate::strip_sha256_prefix(caller_cand).is_none() {
+                        return Err(AppError::bad_request(
+                            "apollo.candidate_digest must be a valid 64-hex SHA-256 digest",
+                        ));
+                    }
+                    if !crate::constant_time_candidate_digest_eq(
+                        &actual_candidate_digest,
+                        caller_cand,
+                    ) {
+                        return Err(AppError::conflict(
+                            "evolve_candidate_digest_mismatch: apollo.candidate_digest does not match verified candidate digest",
+                        ));
+                    }
+                }
+                if let Some(caller_prov_val) = caller_apollo.evolve_provenance.as_ref() {
+                    let parsed: ApolloEvolveProvenance =
+                        serde_json::from_value(caller_prov_val.clone()).map_err(|error| {
+                            AppError::bad_request(format!("invalid_evolve_provenance: {error}"))
+                        })?;
+                    let normalized = parsed.validate_and_normalize()?;
+                    if !crate::constant_time_digest_eq(
+                        &normalized.candidate_digest,
+                        &evolve_provenance.candidate_digest,
+                    ) || normalized.proposal_id != evolve_provenance.proposal_id
+                        || normalized.eval_run_id != evolve_provenance.eval_run_id
+                        || normalized.delivery_mode != evolve_provenance.delivery_mode
+                        || normalized.holdout_eval_run_id != evolve_provenance.holdout_eval_run_id
+                        || normalized.agent_version_id != evolve_provenance.agent_version_id
+                    {
+                        return Err(AppError::conflict(
+                            "evolve_provenance_mismatch: apollo.evolve_provenance conflicts with verified evolve proposal identity",
+                        ));
+                    }
+                }
+            }
+
+            let (apollo_archive_digest, apollo_policy_value) = match effective_delivery_mode {
+                EvolveDeliveryMode::BehaviorConfigOnly => (
+                    None,
+                    json!({
+                        "rollout_scope": "behavior_only"
+                    }),
+                ),
+                EvolveDeliveryMode::ArtifactBacked => {
+                    let mut apollo_input = input.apollo.clone().unwrap_or_default();
+                    if apollo_input.require_runtime_rollout == Some(false) {
+                        return Err(AppError::bad_request(
+                            "conflicting_delivery_mode: artifact_backed delivery forbids apollo.require_runtime_rollout=false",
+                        ));
+                    }
+                    if apollo_input
+                        .rollout_scope
+                        .as_deref()
+                        .is_some_and(is_behavior_scope_alias)
+                    {
+                        return Err(AppError::bad_request(
+                            "conflicting_delivery_mode: artifact_backed delivery forbids behavior_only rollout_scope",
+                        ));
+                    }
+
+                    let mut candidate_archive_digests: Vec<(&str, String)> = Vec::new();
+                    for (source_label, raw_opt) in [
+                        ("artifact_digest", input_artifact_digest.as_deref()),
+                        (
+                            "apollo.archive_digest",
+                            apollo_input
+                                .archive_digest
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                        ),
+                    ] {
+                        if let Some(raw) = raw_opt {
+                            let normalized = raw.trim().to_ascii_lowercase();
+                            if normalized.len() != 64
+                                || !normalized
+                                    .bytes()
+                                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                            {
+                                return Err(AppError::bad_request(format!(
+                                    "invalid_apollo_archive_digest: {source_label} '{raw}' must be a valid 64-hex SHA-256 digest"
+                                )));
+                            }
+                            candidate_archive_digests.push((source_label, normalized));
+                        }
+                    }
+                    if let Some(prop_digest_raw) = proposal_artifact_digest(proposal) {
+                        let normalized = prop_digest_raw.trim().to_ascii_lowercase();
+                        if normalized.len() != 64
+                            || !normalized
+                                .bytes()
+                                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        {
+                            return Err(AppError::bad_request(format!(
+                                "invalid_apollo_archive_digest: proposal artifact digest '{prop_digest_raw}' must be a valid 64-hex SHA-256 digest"
+                            )));
+                        }
+                        candidate_archive_digests.push(("proposal", normalized));
+                    }
+
+                    let Some((_, resolved_archive_digest)) = candidate_archive_digests.first()
+                    else {
+                        return Err(AppError::bad_request(
+                            "missing_apollo_artifact_digest: artifact_backed delivery requires a 64-hex artifact_digest or apollo.archive_digest",
+                        ));
+                    };
+                    let resolved_archive_digest = resolved_archive_digest.clone();
+                    for (label, other_digest) in candidate_archive_digests.iter().skip(1) {
+                        if !crate::constant_time_digest_eq(&resolved_archive_digest, other_digest) {
+                            return Err(AppError::conflict(format!(
+                                "artifact_digest_mismatch: conflicting archive digest provided in {label}"
+                            )));
+                        }
+                    }
+
+                    let resolved_scope = match apollo_input
+                        .rollout_scope
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(scope) if is_pack_scope_or_kind(scope) => "pack_artifact".to_string(),
+                        Some(_) => "runtime_artifact".to_string(),
+                        None => {
+                            if apollo_input
+                                .kind
+                                .as_deref()
+                                .is_some_and(is_pack_scope_or_kind)
+                            {
+                                "pack_artifact".to_string()
+                            } else {
+                                "runtime_artifact".to_string()
+                            }
+                        }
+                    };
+                    apollo_input.require_runtime_rollout = Some(true);
+                    apollo_input.rollout_scope = Some(resolved_scope);
+                    apollo_input.archive_digest = Some(resolved_archive_digest.clone());
+                    apollo_input.candidate_digest = Some(actual_candidate_digest_hex.clone());
+                    apollo_input.evolve_provenance = Some(evolve_provenance_value.clone());
+                    let normalized_apollo = crate::normalize_apollo_release_policy(&apollo_input)?;
+                    (Some(resolved_archive_digest), normalized_apollo)
+                }
+            };
+
             let now = Utc::now();
             let resolved_reason = request_reason.clone().unwrap_or_else(|| {
                 format!(
@@ -2152,17 +2551,17 @@ impl AppState {
                 "activate_after": Value::Null,
                 "expires_at": Value::Null,
                 "source": "eval_evolve_proposal",
+                "delivery_mode": effective_delivery_mode.as_str(),
                 "evolve_proposal_id": proposal.id,
                 "baseline_eval_run_id": proposal.baseline_eval_run_id,
                 "candidate_eval_run_id": candidate.id,
+                "winning_version_id": candidate_version.id,
+                "winning_candidate_digest": actual_candidate_digest,
                 "policy_revision_id": proposal.policy_revision_id,
+                "apollo": apollo_policy_value,
             });
             if let Some(policy_obj) = automation_policy.as_object_mut() {
-                for key in [
-                    "evolve_job_id",
-                    "winning_candidate_digest",
-                    "winning_holdout_eval_run_id",
-                ] {
+                for key in ["evolve_job_id", "winning_holdout_eval_run_id"] {
                     if let Some(val) = proposal.verification_report.get(key)
                         && !val.is_null()
                     {
@@ -2189,6 +2588,11 @@ impl AppState {
                 promoted_by: None,
                 promoted_at: None,
                 automation_policy,
+                delivery_mode: effective_delivery_mode.as_str().to_string(),
+                candidate_digest: Some(actual_candidate_digest),
+                apollo_archive_digest,
+                evolve_provenance_json: Some(evolve_provenance_value),
+                promotion_readback_json: None,
                 created_at: now,
             })
         };
@@ -2294,8 +2698,8 @@ impl AppState {
                     effective_min_score,
                 )?;
                 sqlx::query(
-                    "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+                    "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, delivery_mode, candidate_digest, apollo_archive_digest, evolve_provenance_json, promotion_readback_json, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
                 )
                 .bind(release.id)
                 .bind(tenant_id)
@@ -2316,6 +2720,11 @@ impl AppState {
                 .bind(&release.promoted_by)
                 .bind(release.promoted_at)
                 .bind(&release.automation_policy)
+                .bind(&release.delivery_mode)
+                .bind(&release.candidate_digest)
+                .bind(&release.apollo_archive_digest)
+                .bind(&release.evolve_provenance_json)
+                .bind(&release.promotion_readback_json)
                 .bind(release.created_at)
                 .execute(&mut *tx)
                 .await?;

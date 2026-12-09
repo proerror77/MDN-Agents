@@ -45,7 +45,7 @@
       "repository": "proerror77/MDN-Apollo",
       "version": "0.10.0",
       "tag": "v0.10.0",
-      "sha": "c7f37dc60583112815a2c1b16fde0af87be147ee",
+      "sha": "2afd3741e42e4a91c19140149dccc1eb57a0c627",
       "releaseUrl": "https://github.com/proerror77/MDN-Apollo/releases/tag/v0.10.0",
       "verifiedRuns": {
         "check": "48152577155",
@@ -59,6 +59,7 @@
         "hub.mjs",
         "spoke.mjs",
         "solver.mjs",
+        "evolve-provenance.mjs",
         "adapters/vm/mdn-rollout",
         "kubernetes/mdn-kubernetes",
         "adapters/agents-descriptor.mjs",

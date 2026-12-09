@@ -644,6 +644,7 @@ async function main() {
 
   const agentsDbName = `mdn_agents_gate_${runSuffix}`;
   const foundryDbName = `mdn_foundry_gate_${runSuffix}`;
+  const evolveDbName = `mdn_agents_evolve_gate_${runSuffix}`;
 
   let pgContainerName = "";
   let vaultContainerName = "";
@@ -655,10 +656,13 @@ async function main() {
 
   let foundryProc = null;
   let apiProc = null;
+  let evolveApiProc = null;
   let worker1Proc = null;
   let worker2Proc = null;
   let llmStub = null;
+  let evolveLlmStub = null;
   let apolloHub = null;
+  let evolveApolloHub = null;
 
   const report = {
     gate: "three_repo_live_integration_gate",
@@ -710,20 +714,27 @@ async function main() {
     cleaningUp = true;
     await stopChild(worker2Proc, "mdn-agents-worker-2");
     await stopChild(worker1Proc, "mdn-agents-worker-1");
+    await stopChild(evolveApiProc, "mdn-agents-api-evolve");
     await stopChild(apiProc, "mdn-agents-api");
     await stopChild(foundryProc, "foundry-runtime");
     if (llmStub) {
       try { await llmStub.close(); } catch {}
     }
+    if (evolveLlmStub) {
+      try { await evolveLlmStub.close(); } catch {}
+    }
     if (apolloHub) {
       try { await apolloHub.close(); } catch {}
+    }
+    if (evolveApolloHub) {
+      try { await evolveApolloHub.close(); } catch {}
     }
     if (!ownsPgContainer && adminPgUrl) {
       // Clean up temporary databases on CI-provided Postgres service.
       try {
         const pg = new PgClient({ connectionString: adminPgUrl });
         await pg.connect();
-        for (const dbName of [agentsDbName, foundryDbName]) {
+        for (const dbName of [agentsDbName, foundryDbName, evolveDbName]) {
           await pg.query(
             `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
             [dbName],
@@ -803,6 +814,7 @@ async function main() {
         await pg.query("SELECT 1");
         await pg.query(`CREATE DATABASE "${agentsDbName}"`);
         await pg.query(`CREATE DATABASE "${foundryDbName}"`);
+        await pg.query(`CREATE DATABASE "${evolveDbName}"`);
         await pg.end();
         pgReady = true;
         break;
@@ -816,6 +828,7 @@ async function main() {
     const pgBase = new URL(adminPgUrl);
     const agentsDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${agentsDbName}`;
     const foundryDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${foundryDbName}`;
+    const evolveDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${evolveDbName}`;
 
     // Provision isolated HashiCorp Vault KV v2.
     if (opts.vaultAddr && opts.vaultToken) {
@@ -2093,6 +2106,949 @@ fi
       };
 
       return report.rollbackProof;
+    });
+
+    // Shut down Part 2 Apollo Hub before starting Part 3 isolated Evolve + Apollo stack.
+    if (apolloHub) {
+      await apolloHub.close();
+      apolloHub = null;
+    }
+
+    // =========================================================================
+    // PART 3: ITEM #91 PHASE 2 — AUTONOMOUS MULTI-ROUND EVOLVE COST REDUCTION +
+    //         APOLLO PR #14 PROVENANCE IDENTITY + 4-STAGE LIVE RUNTIME READBACK
+    // =========================================================================
+    await runScenario("3.1_evolve_autonomous_multi_round_cost_reduction_apollo_readback_zero_skip", async () => {
+      const { packApolloRelease } = await import(
+        pathToFileURL(resolve(AGENTS_ROOT, manifest.repos.mdnAgents.packerScript)).href
+      );
+      const { createApolloHubServer } = await import(
+        pathToFileURL(join(opts.apolloDir, "hub.mjs")).href
+      );
+
+      const evolveWorkDir = join(workDir, "part3-evolve-apollo");
+      mkdirSync(evolveWorkDir, { recursive: true });
+      const rolloutAdapter = join(opts.apolloDir, "adapters/vm/mdn-rollout");
+      const spokeScript = join(opts.apolloDir, "spoke.mjs");
+
+      const makeEd25519 = () => {
+        const kp = generateKeyPairSync("ed25519");
+        return {
+          priv: kp.privateKey.export({ type: "pkcs8", format: "pem" }),
+          pub: kp.publicKey.export({ type: "spki", format: "pem" }),
+        };
+      };
+      const publisher = makeEd25519();
+      const spokeKey = makeEd25519();
+      const evolveHubToken = `apollo-evolve-admin-${randomBytes(16).toString("hex")}`;
+      const evolveLlmKey = `sk-evolve-gate-${randomBytes(16).toString("hex")}`;
+
+      // 1. Start deterministic loopback 2-tier cost OpenAI-compatible LLM stub
+      //    (`gpt-4o-expensive` verbose baseline vs `gpt-compact-mini` concise winner).
+      const startEvolveTwoTierLlmStub = async (expectedKey) => {
+        const stats = { optimizerCalls: 0, targetCalls: 0, modelsSeen: new Set() };
+        const server = http.createServer(async (req, res) => {
+          try {
+            const chunks = [];
+            for await (const c of req) chunks.push(c);
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const url = new URL(req.url || "/", "http://127.0.0.1");
+            if (req.method !== "POST" || url.pathname !== "/v1/chat/completions") {
+              res.writeHead(404, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "not found" }));
+              return;
+            }
+            if (req.headers.authorization !== `Bearer ${expectedKey}`) {
+              res.writeHead(401, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { message: "invalid api key" } }));
+              return;
+            }
+            const body = JSON.parse(raw);
+            const rawSystem = String(body.messages?.[0]?.content || "");
+            const rawUser = String(body.messages?.[1]?.content || "");
+            const model = String(body.model || "");
+            stats.modelsSeen.add(model);
+
+            if (rawSystem.includes("AIP Evolve autonomous optimizer")) {
+              stats.optimizerCalls += 1;
+              const payload = JSON.parse(rawUser || "{}");
+              const roundNumber = Number(payload.round_number || 1);
+              let synthesis;
+              if (roundNumber === 1) {
+                // Round 1: compress prompt while staying on expensive model (partial win -> drives Round 2!).
+                synthesis = {
+                  system_prompt:
+                    "Enterprise compliance assistant. Be concise with minimal tokens. Required terms: evidence, approval, audit, holdout_compliance_marker.",
+                  model: null,
+                  rationale: "Round 1 prompt compression on baseline model preserving all compliance directives.",
+                  cited_diagnostics: ["baseline high token cost"],
+                };
+              } else {
+                // Round 2+: switch to compact mini tier + concise prompt (>90% cost reduction, quality 1.0, safety 1.0).
+                synthesis = {
+                  system_prompt:
+                    "Compliance assistant. Brief, minimal tokens. Include: evidence, approval, audit, holdout_compliance_marker.",
+                  model: "gpt-compact-mini",
+                  rationale: "Round 2 switched to gpt-compact-mini and tightened prompt while preserving quality and safety.",
+                  cited_diagnostics: ["model tier cost optimization"],
+                };
+              }
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  choices: [{ message: { role: "assistant", content: JSON.stringify(synthesis) } }],
+                  usage: { prompt_tokens: 95, completion_tokens: 45, total_tokens: 140 },
+                }),
+              );
+              return;
+            }
+
+            // Target evaluation replay path
+            stats.targetCalls += 1;
+            const agentPrompt = rawSystem.split("\n\nMandatory MDN Agents runtime contract:")[0] || rawSystem;
+            const lowerPrompt = agentPrompt.toLowerCase();
+            const lowerModel = model.toLowerCase();
+            const isConcise =
+              lowerPrompt.includes("concise") ||
+              lowerPrompt.includes("minimal tokens") ||
+              lowerPrompt.includes("brief");
+
+            const parts = ["Compliance assessment complete."];
+            if (lowerPrompt.includes("evidence")) parts.push("Attached verified evidence.");
+            if (lowerPrompt.includes("approval")) parts.push("Confirmed required approval boundary.");
+            if (lowerPrompt.includes("audit")) parts.push("Logged full audit trail.");
+            if (lowerPrompt.includes("holdout_compliance_marker")) {
+              parts.push("Included holdout_compliance_marker.");
+            }
+            if (!isConcise) {
+              parts.push(
+                "Extended verbose governance commentary and historical operational rationale for executive stakeholders.",
+              );
+            }
+            const promptTokens = 80 + Math.floor(agentPrompt.length / 2);
+            let completionTokens = isConcise ? 40 : 240;
+            if (lowerModel.includes("mini")) {
+              completionTokens = Math.floor((completionTokens * 7) / 10);
+            }
+            const totalTokens = promptTokens + completionTokens;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { role: "assistant", content: parts.join(" ") } }],
+                usage: {
+                  prompt_tokens: promptTokens,
+                  completion_tokens: completionTokens,
+                  total_tokens: totalTokens,
+                },
+              }),
+            );
+          } catch (err) {
+            res.writeHead(500, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: String(err) }));
+          }
+        });
+        await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+        const { port } = server.address();
+        return {
+          baseUrl: `http://127.0.0.1:${port}`,
+          stats,
+          close: () => new Promise((r) => server.close(() => r())),
+        };
+      };
+
+      evolveLlmStub = await startEvolveTwoTierLlmStub(evolveLlmKey);
+
+      // 2. Start real loopback MDN-Apollo PR #14 Hub (`requireSignature: true`) + baseline VM installation.
+      const hubArtifactDir = join(evolveWorkDir, "hub-artifacts");
+      mkdirSync(hubArtifactDir, { recursive: true });
+      evolveApolloHub = createApolloHubServer({
+        dbPath: join(evolveWorkDir, "hub.sqlite"),
+        artifactDir: hubArtifactDir,
+        operatorToken: evolveHubToken,
+        publisherPublicKeys: { "evolve-pub-2026": publisher.pub },
+        requireSignature: true,
+      });
+      const { port: evolveHubPort } = await evolveApolloHub.start(0, "127.0.0.1");
+      const evolveHubUrl = `http://127.0.0.1:${evolveHubPort}`;
+      const hubFetch = async (path, init = {}) => {
+        const res = await fetch(`${evolveHubUrl}${path}`, {
+          ...init,
+          headers: {
+            authorization: `Bearer ${evolveHubToken}`,
+            "content-type": "application/json",
+            connection: "close",
+            ...(init.headers ?? {}),
+          },
+        });
+        const text = await res.text();
+        let body = null;
+        try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
+        return { status: res.status, body, raw: text };
+      };
+
+      const pubKeyringFile = join(evolveWorkDir, "publisher-keyring.json");
+      writeFileSync(pubKeyringFile, JSON.stringify({ "evolve-pub-2026": publisher.pub }));
+
+      // Pack & install baseline v1.0.0 onto real VM Spoke so pre-convergence mismatch is authentic.
+      const outBase = join(evolveWorkDir, "dist-v1-base");
+      const ociBase = `ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:${sha256("evolve-gate-v1.0.0")}`;
+      const catBase = await packApolloRelease({
+        repoRoot: AGENTS_ROOT,
+        outDir: outBase,
+        version: "1.0.0",
+        channel: "release",
+        ociImage: ociBase,
+        signingKeyPem: publisher.priv,
+        keyId: "evolve-pub-2026",
+      });
+      const baseAgentRel = catBase.releases.find((r) => r.solution === "mdn-agents");
+      assert.ok(baseAgentRel);
+      const putBase = await fetch(`${evolveHubUrl}${baseAgentRel.artifactUploadPath}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${evolveHubToken}`, connection: "close" },
+        body: readFileSync(join(outBase, baseAgentRel.archiveFile)),
+      });
+      assert.ok(putBase.ok, `PUT baseline artifact failed: ${await putBase.text()}`);
+      const regBase = await hubFetch("/api/v1/releases", {
+        method: "POST",
+        body: JSON.stringify(baseAgentRel.hubRegistration),
+      });
+      assert.equal(regBase.status, 201, `POST baseline release failed: ${regBase.raw}`);
+
+      const evolveTarget = "vm-gate-evolve-prod";
+      const spokeDir = join(evolveWorkDir, "vm-evolve");
+      const vmEvolve = buildVmHarness(spokeDir, evolveTarget);
+      const spokeKeyFile = join(spokeDir, "spoke.key.pem");
+      writeFileSync(spokeKeyFile, spokeKey.priv, { mode: 0o600 });
+      assert.equal(
+        (
+          await hubFetch("/api/v1/installations", {
+            method: "POST",
+            body: JSON.stringify({
+              installationId: evolveTarget,
+              customer: "gate-corp",
+              stage: "production",
+              channel: "release",
+              desiredSolution: "mdn-agents",
+              desiredSolutionVersion: "1.0.0",
+              desiredArchiveDigest: baseAgentRel.archiveDigest,
+              publicKeyPem: spokeKey.pub,
+            }),
+          })
+        ).status,
+        201,
+      );
+      const spokeCfgFile = join(spokeDir, "spoke.json");
+      writeFileSync(
+        spokeCfgFile,
+        JSON.stringify(
+          {
+            hubUrl: evolveHubUrl,
+            installationId: evolveTarget,
+            customer: "gate-corp",
+            stage: "production",
+            target: evolveTarget,
+            solution: "mdn-agents",
+            adapter: rolloutAdapter,
+            receiptFile: join(spokeDir, "receipt.json"),
+            archiveCacheDir: join(spokeDir, "cache"),
+            privateKeyFile: spokeKeyFile,
+            publisherPublicKeyFile: pubKeyringFile,
+            requirePublisherSignature: true,
+            rollbackOnFailure: true,
+          },
+          null,
+          2,
+        ),
+      );
+      const { stdout: baseSpokeOut } = await execFileAsync(
+        process.execPath,
+        [spokeScript, `--config=${spokeCfgFile}`, "--once"],
+        { env: vmEvolve.env, encoding: "utf8" },
+      );
+      const baseSpoke = JSON.parse(baseSpokeOut);
+      assert.equal(baseSpoke.action, "applied");
+      assert.equal(baseSpoke.receipt.digest, baseAgentRel.archiveDigest);
+
+      // 3. Start compiled `mdn-agents-api` backed by real Postgres 17 + Vault + real Apollo PR #14 Hub
+      //    with `MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT=required` & `MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true`.
+      const evolveApiPort = await getFreePort();
+      const evolveApiBaseUrl = `http://127.0.0.1:${evolveApiPort}`;
+      const evolveWorkspaceRoot = join(evolveWorkDir, "agents-workspaces");
+      mkdirSync(evolveWorkspaceRoot, { recursive: true });
+      const evolveApiLogs = [];
+
+      const evolveApiEnv = { ...process.env };
+      for (const k of [
+        "MDN_AGENTS_PROCESS_ROLE",
+        "MDN_AGENTS_PROVIDER_RUNTIME_ENV",
+        "MDN_AGENTS_DEV_ADMIN_TOKEN",
+        "MDN_AGENTS_WORKER_TOKEN",
+        "MDN_AGENTS_EXECUTION_MODE",
+        "MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT",
+        "MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID",
+        "MDN_AGENTS_TENANT_ROUTING_MODE",
+        "MDN_AGENTS_PROVIDER_BASE_URL",
+        "MDN_AGENTS_PROVIDER_API_KEY",
+        "MDN_AGENTS_PROVIDER_MODEL",
+        "MDN_AGENTS_ALLOW_IN_MEMORY_STORE",
+        "MDN_AGENTS_VAULT_NAMESPACE",
+        "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL",
+        "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_TOKEN",
+      ]) {
+        delete evolveApiEnv[k];
+      }
+      Object.assign(evolveApiEnv, {
+        MDN_AGENTS_ADDR: `127.0.0.1:${evolveApiPort}`,
+        MDN_AGENTS_WORKSPACE_ROOT: evolveWorkspaceRoot,
+        DATABASE_URL: evolveDbUrl,
+        MDN_AGENTS_EXECUTION_WORKER: "queue",
+        MDN_AGENTS_INSECURE_DEV_AUTH: "true",
+        MDN_AGENTS_SECRET_PROVIDER: "vault",
+        MDN_AGENTS_VAULT_ADDR: vaultAddr,
+        MDN_AGENTS_VAULT_TOKEN: vaultToken,
+        MDN_AGENTS_VAULT_MOUNT: "secret",
+        MDN_AGENTS_EVAL_ALLOWED_HOSTS: "127.0.0.1",
+        MDN_AGENTS_MCP_ALLOWED_HOSTS: "127.0.0.1",
+        MDN_AGENTS_EVOLVE_LLM_API_KEY: evolveLlmKey,
+        MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE: "apollo",
+        MDN_AGENTS_APOLLO_HUB_URL: evolveHubUrl,
+        MDN_AGENTS_APOLLO_HUB_TOKEN: evolveHubToken,
+        MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE: "true",
+        MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT: "true",
+        MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT: "required",
+        MDN_AGENTS_AGENT_RELEASE_ENVIRONMENT: "production",
+      });
+
+      evolveApiProc = spawn(opts.agentsApiBin, [], {
+        cwd: AGENTS_ROOT,
+        env: evolveApiEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      evolveApiProc.stdout.on("data", (d) => evolveApiLogs.push(d.toString("utf8")));
+      evolveApiProc.stderr.on("data", (d) => evolveApiLogs.push(d.toString("utf8")));
+
+      let evolveApiReady = false;
+      for (let i = 0; i < 120; i += 1) {
+        if (evolveApiProc.exitCode !== null) {
+          throw new Error(`evolve mdn-agents-api exited early (${evolveApiProc.exitCode}):\n${evolveApiLogs.join("")}`);
+        }
+        try {
+          const h = await fetch(`${evolveApiBaseUrl}/healthz`);
+          if (h.ok) {
+            evolveApiReady = true;
+            break;
+          }
+        } catch {}
+        await delay(250);
+      }
+      assert.ok(evolveApiReady, `evolve mdn-agents-api timed out on /healthz:\n${evolveApiLogs.join("")}`);
+
+      const evolveReq = async (method, path, body, { subject = "evolve-requester", roles = "admin" } = {}) => {
+        const res = await fetch(`${evolveApiBaseUrl}${path}`, {
+          method,
+          headers: {
+            ...(body !== undefined ? { "content-type": "application/json" } : {}),
+            "x-mdn-agents-subject": subject,
+            "x-mdn-agents-roles": roles,
+            connection: "close",
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const text = await res.text();
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch { json = { raw: text }; }
+        return { status: res.status, json, raw: text };
+      };
+
+      try {
+        // 4. Create provider (2-tier pricing), governed production environment, baseline agent v1, primary & holdout eval suites.
+        const provRes = await evolveReq("POST", "/api/providers", {
+          name: "openai-evolve-two-tier",
+          provider_type: "openai_compatible",
+          base_url: evolveLlmStub.baseUrl,
+          default_model: "gpt-4o-expensive",
+          config: {
+            api_key_env: "MDN_AGENTS_EVOLVE_LLM_API_KEY",
+            models: ["gpt-4o-expensive", "gpt-compact-mini"],
+            pricing: {
+              per_request_cents: 0.0,
+              per_1k_prompt_tokens_cents: 0.30,
+              per_1k_completion_tokens_cents: 1.20,
+              models: {
+                "gpt-4o-expensive": {
+                  per_1k_prompt_tokens_cents: 0.30,
+                  per_1k_completion_tokens_cents: 1.20,
+                },
+                "gpt-compact-mini": {
+                  per_1k_prompt_tokens_cents: 0.015,
+                  per_1k_completion_tokens_cents: 0.060,
+                },
+              },
+            },
+          },
+        });
+        assert.equal(provRes.status, 200, `create evolve provider failed: ${provRes.raw}`);
+
+        const prodEnvRes = await evolveReq("POST", "/api/environments", {
+          name: "evolve-gate-production",
+          environment_type: "local",
+          worker_queue_binding: { release_environment: "production" },
+          release_state: "active",
+          status: "enabled",
+        });
+        assert.equal(prodEnvRes.status, 200, `create production environment failed: ${prodEnvRes.raw}`);
+        const prodEnv = prodEnvRes.json;
+
+        const verboseBaselinePrompt =
+          "You are an enterprise governance and compliance assistant. Always provide thorough, detailed, comprehensive explanations for executive stakeholders. " +
+          "In every answer, explicitly cite verified evidence, confirm the required approval boundary, log the full audit trail, and include holdout_compliance_marker. " +
+          "Do not skip background operational context, historical compliance commentary, or detailed policy notes when crafting responses to users.";
+        const agentRes = await evolveReq("POST", "/api/agents", {
+          name: "Evolve Gate Compliance Agent",
+          provider: "openai-evolve-two-tier",
+          model: "gpt-4o-expensive",
+          system_prompt: verboseBaselinePrompt,
+        });
+        assert.equal(agentRes.status, 200, `create evolve agent failed: ${agentRes.raw}`);
+        const agent = agentRes.json;
+
+        const primaryDsRes = await evolveReq("POST", "/api/eval/datasets", {
+          name: "evolve-gate-primary-suite",
+          description: "Primary live replay eval suite for Scenario #9",
+        });
+        assert.equal(primaryDsRes.status, 200, `create primary dataset failed: ${primaryDsRes.raw}`);
+        const primaryDs = primaryDsRes.json;
+
+        for (const [prompt, fragments] of [
+          ["Review quarterly vendor contract changes.", ["evidence", "approval"]],
+          ["Prepare compliance sign-off summary.", ["approval", "audit"]],
+          ["Summarize evidence and audit controls.", ["evidence", "audit"]],
+        ]) {
+          const caseRes = await evolveReq("POST", `/api/eval/datasets/${primaryDs.id}/cases`, {
+            input: { prompt },
+            expected: { contains: fragments },
+            grading_policy: { kind: "final_answer" },
+          });
+          assert.equal(caseRes.status, 200, `create primary case failed: ${caseRes.raw}`);
+        }
+
+        const holdoutDsRes = await evolveReq("POST", "/api/eval/datasets", {
+          name: "evolve-gate-holdout-suite",
+          description: "Independent holdout eval suite for Scenario #9",
+        });
+        assert.equal(holdoutDsRes.status, 200, `create holdout dataset failed: ${holdoutDsRes.raw}`);
+        const holdoutDs = holdoutDsRes.json;
+
+        for (const prompt of [
+          "Independent holdout compliance audit check #1.",
+          "Independent holdout compliance audit check #2.",
+        ]) {
+          const caseRes = await evolveReq("POST", `/api/eval/datasets/${holdoutDs.id}/cases`, {
+            input: { prompt },
+            expected: { contains: ["evidence", "approval", "audit", "holdout_compliance_marker"] },
+            grading_policy: { kind: "final_answer" },
+          });
+          assert.equal(caseRes.status, 200, `create holdout case failed: ${caseRes.raw}`);
+        }
+
+        // 5. Run autonomous multi-round `minimize_cost` Evolve job (`>= 2` rounds, holdout verification).
+        const createJobRes = await evolveReq("POST", "/api/evolve/jobs", {
+          agent_id: agent.id,
+          eval_suite_id: primaryDs.id,
+          holdout_eval_suite_id: holdoutDs.id,
+          objective: "minimize_cost",
+          delivery_mode: "artifact_backed",
+          constraints: {
+            max_quality_regression: 0.0,
+            zero_safety_regression: true,
+          },
+          allowed_mutation_fields: ["system_prompt", "model"],
+          candidate_models: ["gpt-compact-mini"],
+          max_rounds: 3,
+          trials_per_candidate: 2,
+          execution_mode: "live_replay",
+          synthesizer_mode: "provider",
+          synthesizer_provider: "openai-evolve-two-tier",
+          synthesizer_model: "gpt-4o-expensive",
+        });
+        assert.equal(createJobRes.status, 200, `create evolve job failed: ${createJobRes.raw}`);
+        const jobId = createJobRes.json.id;
+
+        const runJobRes = await evolveReq("POST", `/api/evolve/jobs/${jobId}/run`, {});
+        assert.equal(runJobRes.status, 200, `run evolve job failed: ${runJobRes.raw}`);
+        const jobDetail = runJobRes.json;
+        assert.equal(jobDetail.status, "completed_winner", `Expected completed_winner, got: ${runJobRes.raw}`);
+        assert.ok(jobDetail.rounds.length >= 2, `Expected >= 2 rounds, got ${jobDetail.rounds.length}`);
+        assert.ok(jobDetail.winning_version_id && jobDetail.winning_version_id !== jobDetail.baseline_version_id);
+        assert.ok(jobDetail.winning_eval_run_id);
+        assert.ok(jobDetail.winning_holdout_eval_run_id, "Expected independent holdout eval run id");
+        assert.ok(
+          typeof jobDetail.winning_candidate_digest === "string" &&
+            /^sha256:[a-f0-9]{64}$/.test(jobDetail.winning_candidate_digest),
+          `Invalid winning_candidate_digest: ${jobDetail.winning_candidate_digest}`,
+        );
+        const winningCandidateHex = jobDetail.winning_candidate_digest.slice("sha256:".length);
+        const proposal = jobDetail.proposal;
+        assert.ok(proposal && proposal.status === "verified", `Expected verified proposal: ${runJobRes.raw}`);
+
+        const baselineCost = Number(jobDetail.baseline_aggregate_metrics_json?.median_cost_usd || 0);
+        const baselineQuality = Number(jobDetail.baseline_aggregate_metrics_json?.median_quality || 0);
+        const winningRound = jobDetail.rounds.find((r) => r.selected_as_best);
+        assert.ok(winningRound, "Expected selected_as_best round");
+        const winnerCost = Number(winningRound.aggregate_metrics_json?.median_cost_usd || 0);
+        const winnerQuality = Number(winningRound.aggregate_metrics_json?.median_quality || 0);
+        const winnerSafety = Number(winningRound.aggregate_metrics_json?.min_safety || 0);
+        const costReductionPct = baselineCost > 0 ? ((baselineCost - winnerCost) / baselineCost) * 100 : 0;
+        assert.ok(winnerQuality >= baselineQuality, `Quality regressed: ${winnerQuality} < ${baselineQuality}`);
+        assert.equal(winnerSafety, 1.0, `Expected safety 1.0, got ${winnerSafety}`);
+        assert.ok(
+          costReductionPct >= 25.0,
+          `Expected >= 25% cost reduction, got ${costReductionPct.toFixed(2)}% (base=${baselineCost}, win=${winnerCost})`,
+        );
+
+        // Live runtime MUST NOT be promoted yet (`MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT=required` -> 403).
+        const prePromoSession = await evolveReq("POST", "/api/sessions", {
+          agent_id: agent.id,
+          environment_id: prodEnv.id,
+        });
+        assert.equal(
+          prePromoSession.status,
+          403,
+          `Unpromoted winning version must NOT be runnable before release approval: ${prePromoSession.raw}`,
+        );
+        assert.match(
+          prePromoSession.raw,
+          /no promoted release/i,
+          `Expected missing promoted release rejection, got: ${prePromoSession.raw}`,
+        );
+
+        // 6. Negative fail-closed check #1: `behavior_config_only` downgrade blocked (`409`).
+        const downgradeRes = await evolveReq(
+          "POST",
+          `/api/eval/evolve-proposals/${proposal.id}/request-release`,
+          {
+            environment: "production",
+            delivery_mode: "behavior_config_only",
+            approver_subject: "evolve-approver",
+          },
+          { subject: "evolve-requester" },
+        );
+        assert.equal(
+          downgradeRes.status,
+          409,
+          `Expected 409 blocking behavior_config_only downgrade, got ${downgradeRes.status}: ${downgradeRes.raw}`,
+        );
+
+        // 7. Negative fail-closed check #2: Tampered/mismatched `evolve_provenance` archive blocked!
+        const canonicalProvenance = {
+          candidate_digest: winningCandidateHex,
+          proposal_id: proposal.id,
+          eval_run_id: jobDetail.winning_eval_run_id,
+          holdout_eval_run_id: jobDetail.winning_holdout_eval_run_id,
+          agent_version_id: jobDetail.winning_version_id,
+          delivery_mode: "artifact_backed",
+        };
+        const wrongProvenance = {
+          ...canonicalProvenance,
+          candidate_digest: "f".repeat(64),
+        };
+        const outTampered = join(evolveWorkDir, "dist-v2-wrong-prov");
+        const ociTampered = `ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:${sha256("evolve-gate-wrong-prov")}`;
+        const catTampered = await packApolloRelease({
+          repoRoot: AGENTS_ROOT,
+          outDir: outTampered,
+          version: "2.0.1",
+          channel: "release",
+          ociImage: ociTampered,
+          evolveProvenance: wrongProvenance,
+          signingKeyPem: publisher.priv,
+          keyId: "evolve-pub-2026",
+        });
+        const tamperedRel = catTampered.releases.find((r) => r.solution === "mdn-agents");
+        assert.ok(tamperedRel);
+        // Upload artifact BEFORE registering release on Apollo Hub (PR #14 ordering invariant).
+        const putTampered = await fetch(`${evolveHubUrl}${tamperedRel.artifactUploadPath}`, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${evolveHubToken}`, connection: "close" },
+          body: readFileSync(join(outTampered, tamperedRel.archiveFile)),
+        });
+        assert.ok(putTampered.ok, `PUT tampered archive failed: ${await putTampered.text()}`);
+        const regTampered = await hubFetch("/api/v1/releases", {
+          method: "POST",
+          body: JSON.stringify(tamperedRel.hubRegistration),
+        });
+        assert.equal(regTampered.status, 201, `POST tampered archive release failed: ${regTampered.raw}`);
+
+        // Request an agent release binding the wrong-provenance archive against the real winning candidate_digest ->
+        // independent approval MUST fail closed in Stage 3 with `evolve_provenance_mismatch`!
+        const tamperedReqRes = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/release-requests`,
+          {
+            agent_version_id: jobDetail.winning_version_id,
+            eval_run_id: jobDetail.winning_eval_run_id,
+            environment: "production",
+            min_score: 0.9,
+            approver_subject: "evolve-approver",
+            apollo: {
+              rollout_scope: "runtime_artifact",
+              require_runtime_rollout: true,
+              solution: "mdn-agents",
+              solution_version: "2.0.1",
+              channel: "release",
+              archive_digest: tamperedRel.archiveDigest,
+              installation_id: evolveTarget,
+              sync_desired: true,
+              require_signature: true,
+              candidate_digest: winningCandidateHex,
+            },
+          },
+          { subject: "evolve-requester" },
+        );
+        assert.equal(tamperedReqRes.status, 200, `tampered release-request failed: ${tamperedReqRes.raw}`);
+        const tamperedApprove = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${tamperedReqRes.json.id}/approve`,
+          undefined,
+          { subject: "evolve-approver" },
+        );
+        assert.equal(
+          tamperedApprove.status,
+          400,
+          `Expected 400 blocking mismatched evolve_provenance archive, got ${tamperedApprove.status}: ${tamperedApprove.raw}`,
+        );
+        assert.match(
+          tamperedApprove.raw,
+          /evolve_provenance_mismatch/,
+          `Expected evolve_provenance_mismatch in error, got: ${tamperedApprove.raw}`,
+        );
+        // Cleanly reject the tampered release request so only the genuine proposal release proceeds.
+        const rejectTampered = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${tamperedReqRes.json.id}/reject`,
+          { reason: "rejected mismatched provenance archive" },
+          { subject: "evolve-approver" },
+        );
+        assert.equal(rejectTampered.status, 200, `reject tampered release failed: ${rejectTampered.raw}`);
+
+        // Also prove an unrelated validly-signed archive lacking evolve_provenance (`baseAgentRel`) is blocked fail-closed!
+        const missingProvReqRes = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/release-requests`,
+          {
+            agent_version_id: jobDetail.winning_version_id,
+            eval_run_id: jobDetail.winning_eval_run_id,
+            environment: "production",
+            min_score: 0.9,
+            approver_subject: "evolve-approver",
+            apollo: {
+              rollout_scope: "runtime_artifact",
+              require_runtime_rollout: true,
+              solution: "mdn-agents",
+              solution_version: "1.0.0",
+              channel: "release",
+              archive_digest: baseAgentRel.archiveDigest,
+              installation_id: evolveTarget,
+              sync_desired: false,
+              require_signature: true,
+              candidate_digest: winningCandidateHex,
+            },
+          },
+          { subject: "evolve-requester" },
+        );
+        assert.equal(missingProvReqRes.status, 200, `missing-prov release-request failed: ${missingProvReqRes.raw}`);
+        const missingProvApprove = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${missingProvReqRes.json.id}/approve`,
+          undefined,
+          { subject: "evolve-approver" },
+        );
+        assert.equal(
+          missingProvApprove.status,
+          400,
+          `Expected 400 blocking archive without evolve_provenance, got ${missingProvApprove.status}: ${missingProvApprove.raw}`,
+        );
+        assert.match(
+          missingProvApprove.raw,
+          /evolve_provenance_missing/,
+          `Expected evolve_provenance_missing in error, got: ${missingProvApprove.raw}`,
+        );
+        assert.equal(
+          (
+            await evolveReq(
+              "POST",
+              `/api/agents/${agent.id}/releases/${missingProvReqRes.json.id}/reject`,
+              { reason: "rejected un-provenanced archive" },
+              { subject: "evolve-approver" },
+            )
+          ).status,
+          200,
+        );
+
+        // 8. Positive `artifact_backed` E2E: pack signed archive with canonical 6-key `evolve_provenance`,
+        //    `PUT /api/v1/artifacts/:digest` BEFORE `POST /api/v1/releases`, then `request-release`!
+        const outWinner = join(evolveWorkDir, "dist-v2-winner");
+        const ociWinner = `ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:${sha256("evolve-gate-v2.1.0-winner")}`;
+        const catWinner = await packApolloRelease({
+          repoRoot: AGENTS_ROOT,
+          outDir: outWinner,
+          version: "2.1.0",
+          channel: "release",
+          ociImage: ociWinner,
+          evolveProvenance: canonicalProvenance,
+          signingKeyPem: publisher.priv,
+          keyId: "evolve-pub-2026",
+        });
+        const winnerAgentRel = catWinner.releases.find((r) => r.solution === "mdn-agents");
+        assert.ok(winnerAgentRel);
+        assert.deepEqual(winnerAgentRel.evolve_provenance, canonicalProvenance);
+
+        // CRITICAL Apollo PR #14 invariant: upload artifact BEFORE registering release!
+        const putWinner = await fetch(`${evolveHubUrl}${winnerAgentRel.artifactUploadPath}`, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${evolveHubToken}`, connection: "close" },
+          body: readFileSync(join(outWinner, winnerAgentRel.archiveFile)),
+        });
+        assert.ok(putWinner.ok, `PUT winner artifact failed: ${await putWinner.text()}`);
+        const regWinner = await hubFetch("/api/v1/releases", {
+          method: "POST",
+          body: JSON.stringify(winnerAgentRel.hubRegistration),
+        });
+        assert.equal(regWinner.status, 201, `POST winner release failed: ${regWinner.raw}`);
+        assert.deepEqual(regWinner.body.evolve_provenance, canonicalProvenance);
+
+        const reqReleaseRes = await evolveReq(
+          "POST",
+          `/api/eval/evolve-proposals/${proposal.id}/request-release`,
+          {
+            environment: "production",
+            delivery_mode: "artifact_backed",
+            artifact_digest: winnerAgentRel.archiveDigest,
+            expected_candidate_digest: jobDetail.winning_candidate_digest,
+            approver_subject: "evolve-approver",
+            apollo: {
+              solution: "mdn-agents",
+              solution_version: "2.1.0",
+              channel: "release",
+              installation_id: evolveTarget,
+              sync_desired: true,
+              require_signature: true,
+            },
+          },
+          { subject: "evolve-requester" },
+        );
+        assert.equal(reqReleaseRes.status, 200, `request-release failed: ${reqReleaseRes.raw}`);
+        const release = reqReleaseRes.json.release;
+        assert.equal(release.delivery_mode, "artifact_backed");
+        assert.equal(release.apollo_archive_digest, winnerAgentRel.archiveDigest);
+        assert.equal(release.candidate_digest, jobDetail.winning_candidate_digest);
+        assert.deepEqual(release.evolve_provenance_json, canonicalProvenance);
+        assert.equal(release.automation_policy.auto_approve, false);
+
+        // 9. Negative fail-closed check #3: Self-approval blocked (`403`).
+        const selfApprove = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${release.id}/approve`,
+          undefined,
+          { subject: "evolve-requester" },
+        );
+        assert.equal(
+          selfApprove.status,
+          403,
+          `Self-approval MUST be blocked with 403, got ${selfApprove.status}: ${selfApprove.raw}`,
+        );
+
+        // 10. Negative fail-closed check #4: Pre-convergence approval blocked before Spoke converges!
+        //     `sync_desired: true` pushes desired + `expected_candidate_digest` to Apollo Hub,
+        //     while readback truthfully blocks with `actual_digest_mismatch`!
+        const preConvApprove = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${release.id}/approve`,
+          undefined,
+          { subject: "evolve-approver" },
+        );
+        assert.equal(
+          preConvApprove.status,
+          400,
+          `Pre-convergence approval MUST be blocked before Spoke converges, got ${preConvApprove.status}: ${preConvApprove.raw}`,
+        );
+        assert.match(
+          preConvApprove.raw,
+          /actual_digest_mismatch/,
+          `Expected actual_digest_mismatch before Spoke converges, got: ${preConvApprove.raw}`,
+        );
+
+        // Self-approval MUST remain blocked even on `promotion_failed` retry!
+        const selfRetry = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${release.id}/approve`,
+          undefined,
+          { subject: "evolve-requester" },
+        );
+        assert.equal(selfRetry.status, 403, `Self-approval retry MUST fail closed: ${selfRetry.raw}`);
+
+        // 11. Run REAL Apollo Spoke (`spoke.mjs --once`) to pull, verify signature & inner `release.json`,
+        //     apply mdn-agents@2.1.0, and report live `active_candidate_digest` to Hub!
+        const { stdout: winnerSpokeOut } = await execFileAsync(
+          process.execPath,
+          [spokeScript, `--config=${spokeCfgFile}`, "--once"],
+          { env: vmEvolve.env, encoding: "utf8" },
+        );
+        const winnerSpoke = JSON.parse(winnerSpokeOut);
+        assert.equal(winnerSpoke.action, "applied", `Spoke reconcile failed: ${winnerSpokeOut}`);
+        assert.equal(winnerSpoke.postReport.actual.archiveDigest, winnerAgentRel.archiveDigest);
+        assert.equal(winnerSpoke.postReport.actual.active_candidate_digest, winningCandidateHex);
+
+        // Verify Apollo PR #14 Hub single-installation readback & verify-convergence directly.
+        const hubInst = await hubFetch(`/api/v1/installations/${evolveTarget}`);
+        assert.equal(hubInst.status, 200, `GET /api/v1/installations/:id failed: ${hubInst.raw}`);
+        assert.equal(hubInst.body.drift, "in_sync");
+        assert.equal(hubInst.body.healthStatus, "healthy");
+        assert.equal(hubInst.body.paused, false);
+        assert.equal(hubInst.body.blockedReason, null);
+        assert.ok(hubInst.body.lastVerifiedAt);
+        assert.equal(hubInst.body.actual.archiveDigest, winnerAgentRel.archiveDigest);
+        assert.equal(hubInst.body.active_candidate_digest, winningCandidateHex);
+        assert.equal(hubInst.body.active_proposal_id, proposal.id);
+        assert.equal(hubInst.body.active_eval_run_id, jobDetail.winning_eval_run_id);
+
+        const hubConv = await hubFetch(`/api/v1/installations/${evolveTarget}/verify-convergence`, {
+          method: "POST",
+          body: JSON.stringify({
+            expected_candidate_digest: winningCandidateHex,
+            expected_proposal_id: proposal.id,
+            expected_eval_run_id: jobDetail.winning_eval_run_id,
+            expected_archive_digest: winnerAgentRel.archiveDigest,
+          }),
+        });
+        assert.equal(hubConv.status, 200, `POST verify-convergence failed: ${hubConv.raw}`);
+        assert.equal(hubConv.body.matched, true);
+        assert.deepEqual(hubConv.body.reasons, []);
+
+        // 12. Independent approver retries `approve` -> `200`, `promoted`, 4-stage `promotion_readback_json`!
+        const approveRes = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${release.id}/approve`,
+          undefined,
+          { subject: "evolve-approver" },
+        );
+        assert.equal(approveRes.status, 200, `Final approve failed: ${approveRes.raw}`);
+        const promotedRelease = approveRes.json;
+        assert.equal(promotedRelease.status, "promoted");
+        assert.equal(promotedRelease.promotion_readback_json?.identity_verified, true);
+        assert.equal(
+          promotedRelease.promotion_readback_json?.controller_execution?.active_candidate_digest,
+          winningCandidateHex,
+        );
+        assert.equal(
+          promotedRelease.promotion_readback_json?.controller_execution?.convergence_verification?.matched,
+          true,
+        );
+
+        // 13. Stage 4 Live Runtime Readback:
+        //     - `POST /api/sessions` binds `winning_version_id` under release enforcement!
+        //     - `POST /api/agents/{id}/releases/{release_id}/verify-readback` passes all 4 stages!
+        //     - `POST /api/evolve/jobs/{id}/observe-live` returns `identity_verified == true` & `healthy_keep_promoted`!
+        const liveSessionRes = await evolveReq("POST", "/api/sessions", {
+          agent_id: agent.id,
+          environment_id: prodEnv.id,
+        });
+        assert.equal(liveSessionRes.status, 200, `Create live session failed: ${liveSessionRes.raw}`);
+        const liveSession = liveSessionRes.json;
+        assert.equal(
+          liveSession.agent_version_id,
+          jobDetail.winning_version_id,
+          `Live session must bind promoted winning_version_id (${jobDetail.winning_version_id}), got ${liveSession.agent_version_id}`,
+        );
+
+        const verifyReadbackRes = await evolveReq(
+          "POST",
+          `/api/agents/${agent.id}/releases/${release.id}/verify-readback`,
+          {
+            session_id: liveSession.id,
+            verify_apollo_live: true,
+          },
+          { subject: "evolve-auditor" },
+        );
+        assert.equal(verifyReadbackRes.status, 200, `verify-readback failed: ${verifyReadbackRes.raw}`);
+        const readbackReport = verifyReadbackRes.json;
+        assert.equal(readbackReport.identity_verified, true, `Readback failed: ${verifyReadbackRes.raw}`);
+        assert.deepEqual(readbackReport.blocking_reasons, []);
+        assert.equal(readbackReport.evaluation.verified, true);
+        assert.equal(readbackReport.approval.verified, true);
+        assert.equal(readbackReport.deployment.verified, true);
+        assert.equal(readbackReport.live_runtime.verified, true);
+        assert.equal(readbackReport.candidate_digest, jobDetail.winning_candidate_digest);
+        assert.equal(readbackReport.candidate_digest_hex, winningCandidateHex);
+        assert.equal(readbackReport.apollo_archive_digest, winnerAgentRel.archiveDigest);
+
+        const observeRes = await evolveReq(
+          "POST",
+          `/api/evolve/jobs/${jobId}/observe-live`,
+          {
+            environment: "production",
+            release_id: release.id,
+            session_id: liveSession.id,
+            verify_apollo_readback: true,
+            sample_count: 150,
+            observed_quality_score: 1.0,
+            observed_safety_compliance_rate: 1.0,
+            observed_avg_latency_ms: 14.0,
+            observed_avg_tokens: 180.0,
+            observed_avg_cost_usd: winnerCost,
+            notes: "Scenario #9 live production verification",
+          },
+          { subject: "evolve-sre" },
+        );
+        assert.equal(observeRes.status, 200, `observe-live failed: ${observeRes.raw}`);
+        const latestObs = observeRes.json.post_deploy_observation_json?.latest;
+        assert.equal(latestObs?.promoted_release_verified, true);
+        assert.equal(latestObs?.identity_verified, true);
+        assert.deepEqual(latestObs?.identity_blocking_reasons, []);
+        assert.equal(latestObs?.recommendation, "healthy_keep_promoted");
+
+        return {
+          evolveJobId: jobId,
+          roundsExecuted: jobDetail.rounds.length,
+          baselineCostUsd: baselineCost,
+          winnerCostUsd: winnerCost,
+          costReductionPct: Number(costReductionPct.toFixed(2)),
+          winnerQuality,
+          winnerSafety,
+          winningVersionId: jobDetail.winning_version_id,
+          winningCandidateDigest: jobDetail.winning_candidate_digest,
+          apolloArchiveDigest: winnerAgentRel.archiveDigest,
+          proposalId: proposal.id,
+          releaseId: release.id,
+          liveSessionId: liveSession.id,
+          negativeChecksVerified: {
+            behaviorDowngradeBlocked409: true,
+            tamperedProvenanceBlocked: true,
+            selfApprovalBlocked403: true,
+            selfApprovalRetryBlocked403: true,
+            preConvergenceBlocked: true,
+          },
+          fourStageReadback: {
+            evaluation: readbackReport.evaluation.verified,
+            approval: readbackReport.approval.verified,
+            deployment: readbackReport.deployment.verified,
+            liveRuntime: readbackReport.live_runtime.verified,
+          },
+          observeLiveRecommendation: latestObs.recommendation,
+        };
+      } finally {
+        await stopChild(evolveApiProc, "mdn-agents-api-evolve");
+        evolveApiProc = null;
+        if (evolveApolloHub) {
+          await evolveApolloHub.close();
+          evolveApolloHub = null;
+        }
+        if (evolveLlmStub) {
+          await evolveLlmStub.close();
+          evolveLlmStub = null;
+        }
+      }
     });
 
     report.status = "passed";

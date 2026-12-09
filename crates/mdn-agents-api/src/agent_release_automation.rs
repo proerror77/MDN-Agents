@@ -1,9 +1,27 @@
+use std::io::Read;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::*;
+
+const MAX_APOLLO_ARCHIVE_COMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_APOLLO_ARCHIVE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_APOLLO_MANIFEST_BYTES: usize = 1024 * 1024;
+const APOLLO_MANIFEST_CANDIDATE_NAMES: &[&str] = &[
+    "release.json",
+    "solution-package.json",
+    "ontology-package.json",
+    "release-descriptor.json",
+    "overlay.json",
+    "function.json",
+    "bundle.json",
+    "manifest.json",
+    "evolve-provenance.json",
+];
 
 pub(crate) async fn execute_due_agent_release_promotions(
     state: &AppState,
@@ -84,6 +102,35 @@ where
                     }));
                     continue;
                 }
+                let stage2_identity =
+                    match verify_evolve_release_approval_identity(state, &release).await {
+                        Ok(identity) => identity,
+                        Err(error) => {
+                            skipped_count += 1;
+                            results.push(json!({
+                                "release_id": release.id,
+                                "agent_id": release.agent_id,
+                                "agent_version_id": release.agent_version_id,
+                                "status": "skipped",
+                                "reason": "evolve_identity_verification_failed",
+                                "error": error.message,
+                            }));
+                            continue;
+                        }
+                    };
+                if release.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
+                    && !controller_configured
+                {
+                    skipped_count += 1;
+                    results.push(json!({
+                        "release_id": release.id,
+                        "agent_id": release.agent_id,
+                        "status": "skipped",
+                        "reason": "artifact_backed_controller_not_configured",
+                        "controller_execution": controller_execution,
+                    }));
+                    continue;
+                }
                 let in_progress = state
                     .begin_agent_release_promotion(
                         release.agent_id,
@@ -151,11 +198,19 @@ where
                         }
                     }
                 }
+                let promotion_readback = build_promotion_readback_receipt(
+                    &in_progress,
+                    &stage2_identity,
+                    controller_configured,
+                    &controller_execution,
+                    checked_at,
+                );
                 let promoted = state
                     .complete_agent_release_promotion(
                         release.agent_id,
                         release.id,
                         "system".to_string(),
+                        Some(promotion_readback),
                     )
                     .await?;
                 promoted_count += 1;
@@ -271,6 +326,13 @@ where
         "0" | "false" | "no" => Some(false),
         _ => None,
     }
+}
+
+pub(crate) fn apollo_require_runtime_rollout_default<F>(lookup: &F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    parse_env_bool(lookup, "MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT").unwrap_or(false)
 }
 
 fn generic_controller_url<F>(lookup: &F) -> Option<String>
@@ -436,25 +498,189 @@ where
 }
 
 #[derive(Debug, Default, Clone)]
-struct ApolloPolicyBinding {
-    rollout_scope: Option<String>,
-    require_runtime_rollout: Option<bool>,
-    solution: Option<String>,
-    solution_version: Option<String>,
-    archive_digest: Option<String>,
-    kind: Option<String>,
-    oci_image: Option<String>,
-    channel: Option<String>,
-    installation_id: Option<String>,
-    has_environment_installations: bool,
-    customer: Option<String>,
-    plan_id: Option<String>,
-    wave_id: Option<String>,
-    wave_solution: Option<String>,
-    require_signature: Option<bool>,
-    verify_wave: Option<bool>,
-    sync_desired: Option<bool>,
-    create_wave: Option<bool>,
+pub(crate) struct ApolloPolicyBinding {
+    pub(crate) rollout_scope: Option<String>,
+    pub(crate) require_runtime_rollout: Option<bool>,
+    pub(crate) solution: Option<String>,
+    pub(crate) solution_version: Option<String>,
+    pub(crate) archive_digest: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) oci_image: Option<String>,
+    pub(crate) channel: Option<String>,
+    pub(crate) installation_id: Option<String>,
+    pub(crate) has_environment_installations: bool,
+    pub(crate) customer: Option<String>,
+    pub(crate) plan_id: Option<String>,
+    pub(crate) wave_id: Option<String>,
+    pub(crate) wave_solution: Option<String>,
+    pub(crate) require_signature: Option<bool>,
+    pub(crate) verify_wave: Option<bool>,
+    pub(crate) sync_desired: Option<bool>,
+    pub(crate) create_wave: Option<bool>,
+    pub(crate) candidate_digest: Option<String>,
+    pub(crate) evolve_provenance: Option<ApolloEvolveProvenance>,
+}
+
+/// Reusable Apollo artifact delivery & provenance verification specification shared by
+/// `AgentRelease` promotion (Item #91 Phase 2) and future `evolve_compute_releases` (PR-2).
+#[derive(Debug, Clone)]
+pub(crate) struct ApolloArtifactDeliverySpec {
+    pub(crate) release_id: Uuid,
+    pub(crate) subject_kind: String,
+    pub(crate) agent_id: Option<Uuid>,
+    pub(crate) agent_version_id: Option<Uuid>,
+    pub(crate) environment: String,
+    pub(crate) delivery_mode: String,
+    pub(crate) candidate_digest: Option<String>,
+    pub(crate) apollo_archive_digest: Option<String>,
+    pub(crate) evolve_provenance: Option<ApolloEvolveProvenance>,
+    pub(crate) binding: ApolloPolicyBinding,
+}
+
+impl ApolloArtifactDeliverySpec {
+    pub(crate) fn from_agent_release(release: &AgentRelease) -> Result<Self, AppError> {
+        let mut binding = parse_apollo_policy_binding(release);
+        if let Some(raw_prov) = release
+            .automation_policy
+            .get("apollo")
+            .and_then(|a| {
+                a.get("evolve_provenance")
+                    .or_else(|| a.get("evolveProvenance"))
+            })
+            .filter(|v| !v.is_null())
+        {
+            let validated = serde_json::from_value::<ApolloEvolveProvenance>(raw_prov.clone())
+                .map_err(|error| {
+                    AppError::bad_request(format!("invalid_evolve_provenance: {error}"))
+                })?
+                .validate_and_normalize()?;
+            binding.evolve_provenance = Some(validated);
+        }
+        let delivery_mode = EvolveDeliveryMode::parse(&release.delivery_mode)?
+            .as_str()
+            .to_string();
+
+        // Reconcile archive digest across `release.apollo_archive_digest` and `automation_policy.apollo.archive_digest`.
+        let apollo_archive_digest = match (
+            release
+                .apollo_archive_digest
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+            binding
+                .archive_digest
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(col), Some(pol)) if !constant_time_digest_eq(&col, &pol) => {
+                return Err(AppError::conflict(
+                    "artifact_digest_mismatch: agent_release.apollo_archive_digest conflicts with automation_policy.apollo.archive_digest",
+                ));
+            }
+            (Some(col), _) => Some(col),
+            (None, Some(pol)) => Some(pol),
+            (None, None) => None,
+        };
+        if binding.archive_digest.is_none() {
+            binding.archive_digest = apollo_archive_digest.clone();
+        }
+
+        // Reconcile canonical 6-key `evolve_provenance`.
+        let column_provenance = match release.evolve_provenance_json.as_ref() {
+            Some(val) if !val.is_null() => Some(
+                serde_json::from_value::<ApolloEvolveProvenance>(val.clone())
+                    .map_err(|error| {
+                        AppError::bad_request(format!("invalid_evolve_provenance: {error}"))
+                    })?
+                    .validate_and_normalize()?,
+            ),
+            _ => None,
+        };
+        let evolve_provenance = match (column_provenance, binding.evolve_provenance.clone()) {
+            (Some(col), Some(pol)) if col != pol => {
+                return Err(AppError::conflict(
+                    "evolve_provenance_mismatch: agent_release.evolve_provenance_json conflicts with automation_policy.apollo.evolve_provenance",
+                ));
+            }
+            (Some(col), _) => Some(col),
+            (None, Some(pol)) => Some(pol),
+            (None, None) => None,
+        };
+        if binding.evolve_provenance.is_none() {
+            binding.evolve_provenance = evolve_provenance.clone();
+        }
+
+        // Reconcile candidate digest across column, policy, and provenance.
+        let candidate_digest = release
+            .candidate_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| binding.candidate_digest.clone())
+            .or_else(|| {
+                evolve_provenance
+                    .as_ref()
+                    .map(|p| format!("sha256:{}", p.candidate_digest))
+            });
+        if let (Some(cand), Some(prov)) = (candidate_digest.as_deref(), evolve_provenance.as_ref())
+            && !constant_time_candidate_digest_eq(cand, &prov.candidate_digest)
+        {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: release candidate_digest disagrees with evolve_provenance.candidate_digest",
+            ));
+        }
+        if let (Some(cand), Some(pol_cand)) = (
+            candidate_digest.as_deref(),
+            binding.candidate_digest.as_deref(),
+        ) && !constant_time_candidate_digest_eq(cand, pol_cand)
+        {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: release candidate_digest disagrees with automation_policy.apollo.candidate_digest",
+            ));
+        }
+
+        if delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
+            && binding.require_runtime_rollout.is_none()
+        {
+            binding.require_runtime_rollout = Some(true);
+        }
+
+        Ok(Self {
+            release_id: release.id,
+            subject_kind: "agent_release".to_string(),
+            agent_id: Some(release.agent_id),
+            agent_version_id: Some(release.agent_version_id),
+            environment: release.environment.clone(),
+            delivery_mode,
+            candidate_digest,
+            apollo_archive_digest,
+            evolve_provenance,
+            binding,
+        })
+    }
+
+    pub(crate) fn candidate_digest_hex(&self) -> Option<String> {
+        self.evolve_provenance
+            .as_ref()
+            .map(|p| p.candidate_digest.clone())
+            .or_else(|| {
+                self.candidate_digest
+                    .as_deref()
+                    .and_then(strip_sha256_prefix)
+            })
+            .or_else(|| {
+                self.binding
+                    .candidate_digest
+                    .as_deref()
+                    .and_then(strip_sha256_prefix)
+            })
+    }
+
+    pub(crate) fn has_evolve_identity(&self) -> bool {
+        self.evolve_provenance.is_some() || self.candidate_digest_hex().is_some()
+    }
 }
 
 pub(crate) fn agent_release_controller_blocked_reason(controller_execution: &Value) -> String {
@@ -505,6 +731,10 @@ struct ApolloHubRelease {
     signed: bool,
     recalled: bool,
     recall_reason: Option<String>,
+    raw_evolve_provenance_present: bool,
+    evolve_provenance: Option<ApolloEvolveProvenance>,
+    has_signature_object: bool,
+    signature_evolve_provenance: Option<ApolloEvolveProvenance>,
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +750,9 @@ struct ApolloHubInstallation {
     desired_recalled: bool,
     actual: Option<Value>,
     components: Option<Value>,
+    active_candidate_digest: Option<String>,
+    active_proposal_id: Option<String>,
+    active_eval_run_id: Option<String>,
     health_status: Option<String>,
     drift: Option<String>,
     blocked_reason: Option<String>,
@@ -542,7 +775,7 @@ struct ApolloActualArtifactReadback {
 }
 
 struct ApolloExecutionContext<'a> {
-    release: &'a AgentRelease,
+    spec: &'a ApolloArtifactDeliverySpec,
     checked_at: DateTime<Utc>,
     hub_url: Option<String>,
     rollout_scope: String,
@@ -554,6 +787,12 @@ struct ApolloExecutionContext<'a> {
     release_signed: Option<bool>,
     release_recalled: Option<bool>,
     release_digest: Option<String>,
+    candidate_digest: Option<String>,
+    provenance_verified: bool,
+    active_candidate_digest: Option<String>,
+    active_proposal_id: Option<String>,
+    active_eval_run_id: Option<String>,
+    convergence_verification: Option<Value>,
     plan_id: Option<String>,
     plan_digest: Option<String>,
     wave_id: Option<String>,
@@ -567,13 +806,13 @@ struct ApolloExecutionContext<'a> {
 
 impl<'a> ApolloExecutionContext<'a> {
     fn new(
-        release: &'a AgentRelease,
+        spec: &'a ApolloArtifactDeliverySpec,
         checked_at: DateTime<Utc>,
         hub_url: Option<String>,
         rollout_scope: String,
     ) -> Self {
         Self {
-            release,
+            spec,
             checked_at,
             hub_url,
             rollout_scope,
@@ -585,6 +824,12 @@ impl<'a> ApolloExecutionContext<'a> {
             release_signed: None,
             release_recalled: None,
             release_digest: None,
+            candidate_digest: spec.candidate_digest.clone(),
+            provenance_verified: false,
+            active_candidate_digest: None,
+            active_proposal_id: None,
+            active_eval_run_id: None,
+            convergence_verification: None,
             plan_id: None,
             plan_digest: None,
             wave_id: None,
@@ -619,83 +864,197 @@ impl<'a> ApolloExecutionContext<'a> {
     fn into_promoted(self, message: impl Into<String>) -> Value {
         let deployment_id = self.deployment_id();
         let message = message.into();
-        json!({
-            "attempted": true,
-            "controller": "apollo",
-            "status": "promoted",
-            "provider_status": "apollo_readback_verified",
-            "rollout_scope": self.rollout_scope,
-            "apollo_deployment_required": true,
-            "release_id": self.release.id,
-            "agent_id": self.release.agent_id,
-            "agent_version_id": self.release.agent_version_id,
-            "environment": self.release.environment,
-            "apollo_hub_url": self.hub_url,
-            "apollo_solution": self.solution,
-            "apollo_solution_version": self.solution_version,
-            "apollo_product_kind": self.product_kind,
-            "apollo_channel": self.channel,
-            "apollo_oci_image": self.oci_image,
-            "apollo_release_signed": self.release_signed,
-            "apollo_release_recalled": self.release_recalled,
-            "apollo_release_digest": self.release_digest,
-            "apollo_archive_digest": self.release_digest,
-            "apollo_plan_id": self.plan_id,
-            "apollo_plan_digest": self.plan_digest,
-            "apollo_wave_id": self.wave_id,
-            "apollo_wave_state": self.wave_state,
-            "apollo_installation_id": self.installation_id,
-            "apollo_actual_digest": self.actual_digest,
-            "apollo_health_status": self.health_status,
-            "apollo_blocked_reason": Value::Null,
-            "reason": "apollo_readback_confirmed",
-            "apollo_readback": self.readback,
-            "deployment_id": deployment_id,
-            "message": message,
-            "steps": self.steps,
-            "checked_at": self.checked_at,
-        })
+        let identity_verified = !self.spec.has_evolve_identity() || self.provenance_verified;
+        let mut obj = serde_json::Map::new();
+        obj.insert("attempted".to_string(), json!(true));
+        obj.insert("controller".to_string(), json!("apollo"));
+        obj.insert("status".to_string(), json!("promoted"));
+        obj.insert(
+            "provider_status".to_string(),
+            json!("apollo_readback_verified"),
+        );
+        obj.insert("rollout_scope".to_string(), json!(self.rollout_scope));
+        obj.insert("delivery_mode".to_string(), json!(self.spec.delivery_mode));
+        obj.insert("apollo_deployment_required".to_string(), json!(true));
+        obj.insert("release_id".to_string(), json!(self.spec.release_id));
+        obj.insert("subject_kind".to_string(), json!(self.spec.subject_kind));
+        obj.insert("agent_id".to_string(), json!(self.spec.agent_id));
+        obj.insert(
+            "agent_version_id".to_string(),
+            json!(self.spec.agent_version_id),
+        );
+        obj.insert("environment".to_string(), json!(self.spec.environment));
+        obj.insert("apollo_hub_url".to_string(), json!(self.hub_url));
+        obj.insert("apollo_solution".to_string(), json!(self.solution));
+        obj.insert(
+            "apollo_solution_version".to_string(),
+            json!(self.solution_version),
+        );
+        obj.insert("apollo_product_kind".to_string(), json!(self.product_kind));
+        obj.insert("apollo_channel".to_string(), json!(self.channel));
+        obj.insert("apollo_oci_image".to_string(), json!(self.oci_image));
+        obj.insert(
+            "apollo_release_signed".to_string(),
+            json!(self.release_signed),
+        );
+        obj.insert(
+            "apollo_release_recalled".to_string(),
+            json!(self.release_recalled),
+        );
+        obj.insert(
+            "apollo_release_digest".to_string(),
+            json!(self.release_digest),
+        );
+        obj.insert(
+            "apollo_archive_digest".to_string(),
+            json!(self.release_digest),
+        );
+        obj.insert("candidate_digest".to_string(), json!(self.candidate_digest));
+        obj.insert(
+            "evolve_provenance".to_string(),
+            json!(self.spec.evolve_provenance),
+        );
+        obj.insert(
+            "provenance_verified".to_string(),
+            json!(self.provenance_verified),
+        );
+        obj.insert("identity_verified".to_string(), json!(identity_verified));
+        obj.insert(
+            "active_candidate_digest".to_string(),
+            json!(self.active_candidate_digest),
+        );
+        obj.insert(
+            "active_proposal_id".to_string(),
+            json!(self.active_proposal_id),
+        );
+        obj.insert(
+            "active_eval_run_id".to_string(),
+            json!(self.active_eval_run_id),
+        );
+        obj.insert(
+            "convergence_verification".to_string(),
+            json!(self.convergence_verification),
+        );
+        obj.insert("apollo_plan_id".to_string(), json!(self.plan_id));
+        obj.insert("apollo_plan_digest".to_string(), json!(self.plan_digest));
+        obj.insert("apollo_wave_id".to_string(), json!(self.wave_id));
+        obj.insert("apollo_wave_state".to_string(), json!(self.wave_state));
+        obj.insert(
+            "apollo_installation_id".to_string(),
+            json!(self.installation_id),
+        );
+        obj.insert(
+            "apollo_actual_digest".to_string(),
+            json!(self.actual_digest),
+        );
+        obj.insert(
+            "apollo_health_status".to_string(),
+            json!(self.health_status),
+        );
+        obj.insert("apollo_blocked_reason".to_string(), Value::Null);
+        obj.insert("reason".to_string(), json!("apollo_readback_confirmed"));
+        obj.insert("apollo_readback".to_string(), json!(self.readback));
+        obj.insert("deployment_id".to_string(), json!(deployment_id));
+        obj.insert("message".to_string(), json!(message));
+        obj.insert("steps".to_string(), json!(self.steps));
+        obj.insert("checked_at".to_string(), json!(self.checked_at));
+        Value::Object(obj)
     }
 
     fn into_blocked(self, blocked_reason: &str, reason: impl Into<String>) -> Value {
         let reason = reason.into();
         let deployment_id = self.deployment_id();
-        json!({
-            "attempted": true,
-            "controller": "apollo",
-            "status": "blocked",
-            "provider_status": blocked_reason,
-            "rollout_scope": self.rollout_scope,
-            "apollo_deployment_required": true,
-            "release_id": self.release.id,
-            "agent_id": self.release.agent_id,
-            "agent_version_id": self.release.agent_version_id,
-            "environment": self.release.environment,
-            "apollo_hub_url": self.hub_url,
-            "apollo_solution": self.solution,
-            "apollo_solution_version": self.solution_version,
-            "apollo_product_kind": self.product_kind,
-            "apollo_channel": self.channel,
-            "apollo_oci_image": self.oci_image,
-            "apollo_release_signed": self.release_signed,
-            "apollo_release_recalled": self.release_recalled,
-            "apollo_release_digest": self.release_digest,
-            "apollo_archive_digest": self.release_digest,
-            "apollo_plan_id": self.plan_id,
-            "apollo_plan_digest": self.plan_digest,
-            "apollo_wave_id": self.wave_id,
-            "apollo_wave_state": self.wave_state,
-            "apollo_installation_id": self.installation_id,
-            "apollo_actual_digest": self.actual_digest,
-            "apollo_health_status": self.health_status,
-            "apollo_blocked_reason": blocked_reason,
-            "reason": reason,
-            "apollo_readback": self.readback,
-            "deployment_id": deployment_id,
-            "message": reason,
-            "steps": self.steps,
-            "checked_at": self.checked_at,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("attempted".to_string(), json!(true));
+        obj.insert("controller".to_string(), json!("apollo"));
+        obj.insert("status".to_string(), json!("blocked"));
+        obj.insert("provider_status".to_string(), json!(blocked_reason));
+        obj.insert("rollout_scope".to_string(), json!(self.rollout_scope));
+        obj.insert("delivery_mode".to_string(), json!(self.spec.delivery_mode));
+        obj.insert("apollo_deployment_required".to_string(), json!(true));
+        obj.insert("release_id".to_string(), json!(self.spec.release_id));
+        obj.insert("subject_kind".to_string(), json!(self.spec.subject_kind));
+        obj.insert("agent_id".to_string(), json!(self.spec.agent_id));
+        obj.insert(
+            "agent_version_id".to_string(),
+            json!(self.spec.agent_version_id),
+        );
+        obj.insert("environment".to_string(), json!(self.spec.environment));
+        obj.insert("apollo_hub_url".to_string(), json!(self.hub_url));
+        obj.insert("apollo_solution".to_string(), json!(self.solution));
+        obj.insert(
+            "apollo_solution_version".to_string(),
+            json!(self.solution_version),
+        );
+        obj.insert("apollo_product_kind".to_string(), json!(self.product_kind));
+        obj.insert("apollo_channel".to_string(), json!(self.channel));
+        obj.insert("apollo_oci_image".to_string(), json!(self.oci_image));
+        obj.insert(
+            "apollo_release_signed".to_string(),
+            json!(self.release_signed),
+        );
+        obj.insert(
+            "apollo_release_recalled".to_string(),
+            json!(self.release_recalled),
+        );
+        obj.insert(
+            "apollo_release_digest".to_string(),
+            json!(self.release_digest),
+        );
+        obj.insert(
+            "apollo_archive_digest".to_string(),
+            json!(self.release_digest),
+        );
+        obj.insert("candidate_digest".to_string(), json!(self.candidate_digest));
+        obj.insert(
+            "evolve_provenance".to_string(),
+            json!(self.spec.evolve_provenance),
+        );
+        obj.insert(
+            "provenance_verified".to_string(),
+            json!(self.provenance_verified),
+        );
+        obj.insert("identity_verified".to_string(), json!(false));
+        obj.insert(
+            "active_candidate_digest".to_string(),
+            json!(self.active_candidate_digest),
+        );
+        obj.insert(
+            "active_proposal_id".to_string(),
+            json!(self.active_proposal_id),
+        );
+        obj.insert(
+            "active_eval_run_id".to_string(),
+            json!(self.active_eval_run_id),
+        );
+        obj.insert(
+            "convergence_verification".to_string(),
+            json!(self.convergence_verification),
+        );
+        obj.insert("apollo_plan_id".to_string(), json!(self.plan_id));
+        obj.insert("apollo_plan_digest".to_string(), json!(self.plan_digest));
+        obj.insert("apollo_wave_id".to_string(), json!(self.wave_id));
+        obj.insert("apollo_wave_state".to_string(), json!(self.wave_state));
+        obj.insert(
+            "apollo_installation_id".to_string(),
+            json!(self.installation_id),
+        );
+        obj.insert(
+            "apollo_actual_digest".to_string(),
+            json!(self.actual_digest),
+        );
+        obj.insert(
+            "apollo_health_status".to_string(),
+            json!(self.health_status),
+        );
+        obj.insert("apollo_blocked_reason".to_string(), json!(blocked_reason));
+        obj.insert("reason".to_string(), json!(reason));
+        obj.insert("apollo_readback".to_string(), json!(self.readback));
+        obj.insert("deployment_id".to_string(), json!(deployment_id));
+        obj.insert("message".to_string(), json!(reason));
+        obj.insert("steps".to_string(), json!(self.steps));
+        obj.insert("checked_at".to_string(), json!(self.checked_at));
+        Value::Object(obj)
     }
 }
 
@@ -747,6 +1106,12 @@ fn parse_apollo_policy_binding(release: &AgentRelease) -> ApolloPolicyBinding {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     });
+    let evolve_provenance = apollo
+        .get("evolve_provenance")
+        .or_else(|| apollo.get("evolveProvenance"))
+        .filter(|v| !v.is_null())
+        .and_then(|val| serde_json::from_value::<ApolloEvolveProvenance>(val.clone()).ok())
+        .and_then(|prov| prov.validate_and_normalize().ok());
     ApolloPolicyBinding {
         rollout_scope: json_string_any(apollo, &["rollout_scope", "rolloutScope"]),
         require_runtime_rollout: json_bool_any(
@@ -780,6 +1145,16 @@ fn parse_apollo_policy_binding(release: &AgentRelease) -> ApolloPolicyBinding {
             ],
         ),
         create_wave: json_bool_any(apollo, &["create_wave", "createWave"]),
+        candidate_digest: json_string_any(
+            apollo,
+            &[
+                "candidate_digest",
+                "candidateDigest",
+                "expected_candidate_digest",
+                "expectedCandidateDigest",
+            ],
+        ),
+        evolve_provenance,
     }
 }
 
@@ -987,6 +1362,18 @@ fn apollo_error_message(body: &Value, status: reqwest::StatusCode) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
+fn parse_optional_apollo_evolve_provenance(
+    value: Option<&Value>,
+) -> (bool, Option<ApolloEvolveProvenance>) {
+    let Some(val) = value.filter(|v| !v.is_null()) else {
+        return (false, None);
+    };
+    let parsed = serde_json::from_value::<ApolloEvolveProvenance>(val.clone())
+        .ok()
+        .and_then(|prov| prov.validate_and_normalize().ok());
+    (true, parsed)
+}
+
 fn parse_apollo_hub_release(value: &Value) -> Option<ApolloHubRelease> {
     let object = value.as_object()?;
     let archive_digest = object
@@ -1024,8 +1411,9 @@ fn parse_apollo_hub_release(value: &Value) -> Option<ApolloHubRelease> {
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let signed_flag = object.get("signed").and_then(Value::as_bool);
-    let has_sig_value = object
-        .get("signature")
+    let signature_obj = object.get("signature").and_then(Value::as_object);
+    let has_signature_object = signature_obj.is_some();
+    let has_sig_value = signature_obj
         .and_then(|envelope| envelope.get("signature"))
         .and_then(|sig| sig.get("value"))
         .and_then(Value::as_str)
@@ -1041,6 +1429,16 @@ fn parse_apollo_hub_release(value: &Value) -> Option<ApolloHubRelease> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    let (raw_prov_top, prov_top) = parse_optional_apollo_evolve_provenance(
+        object
+            .get("evolve_provenance")
+            .or_else(|| object.get("evolveProvenance")),
+    );
+    let (raw_prov_sig, prov_sig) =
+        parse_optional_apollo_evolve_provenance(signature_obj.and_then(|sig| {
+            sig.get("evolve_provenance")
+                .or_else(|| sig.get("evolveProvenance"))
+        }));
     Some(ApolloHubRelease {
         archive_digest,
         solution,
@@ -1051,6 +1449,10 @@ fn parse_apollo_hub_release(value: &Value) -> Option<ApolloHubRelease> {
         signed,
         recalled,
         recall_reason,
+        raw_evolve_provenance_present: raw_prov_top || raw_prov_sig,
+        evolve_provenance: prov_top.or_else(|| prov_sig.clone()),
+        has_signature_object,
+        signature_evolve_provenance: prov_sig,
     })
 }
 
@@ -1062,6 +1464,36 @@ fn parse_apollo_hub_installation(value: &Value) -> Option<ApolloHubInstallation>
         .trim()
         .to_string();
     let desired = object.get("desired").and_then(Value::as_object);
+    let actual = object.get("actual").filter(|v| !v.is_null()).cloned();
+    let actual_obj = actual.as_ref().and_then(Value::as_object);
+    let actual_prov = actual_obj
+        .and_then(|a| {
+            a.get("evolve_provenance")
+                .or_else(|| a.get("evolveProvenance"))
+        })
+        .and_then(Value::as_object);
+    let active_candidate_digest = json_string_any(
+        object,
+        &["active_candidate_digest", "activeCandidateDigest"],
+    )
+    .or_else(|| {
+        actual_obj
+            .and_then(|a| json_string_any(a, &["active_candidate_digest", "activeCandidateDigest"]))
+    })
+    .or_else(|| {
+        actual_prov.and_then(|p| json_string_any(p, &["candidate_digest", "candidateDigest"]))
+    })
+    .map(|value| value.to_ascii_lowercase());
+    let active_proposal_id = json_string_any(object, &["active_proposal_id", "activeProposalId"])
+        .or_else(|| {
+            actual_obj.and_then(|a| json_string_any(a, &["active_proposal_id", "activeProposalId"]))
+        })
+        .or_else(|| actual_prov.and_then(|p| json_string_any(p, &["proposal_id", "proposalId"])));
+    let active_eval_run_id = json_string_any(object, &["active_eval_run_id", "activeEvalRunId"])
+        .or_else(|| {
+            actual_obj.and_then(|a| json_string_any(a, &["active_eval_run_id", "activeEvalRunId"]))
+        })
+        .or_else(|| actual_prov.and_then(|p| json_string_any(p, &["eval_run_id", "evalRunId"])));
     Some(ApolloHubInstallation {
         installation_id,
         customer: json_string_any(object, &["customer"]),
@@ -1079,8 +1511,11 @@ fn parse_apollo_hub_installation(value: &Value) -> Option<ApolloHubInstallation>
             .and_then(|d| d.get("recalled"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        actual: object.get("actual").filter(|v| !v.is_null()).cloned(),
+        actual,
         components: object.get("components").filter(|v| !v.is_null()).cloned(),
+        active_candidate_digest,
+        active_proposal_id,
+        active_eval_run_id,
         health_status: json_string_any(object, &["healthStatus", "health_status"]),
         drift: json_string_any(object, &["drift"]),
         blocked_reason: json_string_any(object, &["blockedReason", "blocked_reason"]),
@@ -1239,6 +1674,9 @@ fn build_apollo_readback_snapshot(
         "actual_component_version": artifact.component_version,
         "resolved_actual_digest": artifact.digest,
         "resolved_actual_version": artifact.version,
+        "active_candidate_digest": installation.active_candidate_digest,
+        "active_proposal_id": installation.active_proposal_id,
+        "active_eval_run_id": installation.active_eval_run_id,
         "health_status": installation.health_status,
         "drift": installation.drift,
         "blocked_reason": installation.blocked_reason,
@@ -1287,6 +1725,380 @@ fn is_partial_rollback_readback(installation: &ApolloHubInstallation) -> bool {
             .is_some_and(|drift| drift.eq_ignore_ascii_case("partial_rollback"))
 }
 
+fn verify_evolve_provenance_matches(
+    observed: &ApolloEvolveProvenance,
+    expected: &ApolloEvolveProvenance,
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    if !constant_time_digest_eq(&observed.candidate_digest, &expected.candidate_digest) {
+        return Err((
+            "evolve_provenance_mismatch",
+            format!(
+                "{label} candidate_digest '{}' does not match expected '{}'",
+                observed.candidate_digest, expected.candidate_digest
+            ),
+        ));
+    }
+    if observed.proposal_id != expected.proposal_id {
+        return Err((
+            "evolve_provenance_mismatch",
+            format!(
+                "{label} proposal_id '{}' does not match expected '{}'",
+                observed.proposal_id, expected.proposal_id
+            ),
+        ));
+    }
+    if observed.eval_run_id != expected.eval_run_id {
+        return Err((
+            "evolve_provenance_mismatch",
+            format!(
+                "{label} eval_run_id '{}' does not match expected '{}'",
+                observed.eval_run_id, expected.eval_run_id
+            ),
+        ));
+    }
+    if observed.delivery_mode != expected.delivery_mode {
+        return Err((
+            "evolve_provenance_mismatch",
+            format!(
+                "{label} delivery_mode '{}' does not match expected '{}'",
+                observed.delivery_mode, expected.delivery_mode
+            ),
+        ));
+    }
+    if let Some(expected_holdout) = expected.holdout_eval_run_id.as_deref()
+        && observed.holdout_eval_run_id.as_deref() != Some(expected_holdout)
+    {
+        return Err((
+            "evolve_provenance_mismatch",
+            format!(
+                "{label} holdout_eval_run_id '{:?}' does not match expected '{expected_holdout}'",
+                observed.holdout_eval_run_id
+            ),
+        ));
+    }
+    if let Some(expected_ver) = expected.agent_version_id.as_deref()
+        && observed.agent_version_id.as_deref() != Some(expected_ver)
+    {
+        return Err((
+            "evolve_provenance_mismatch",
+            format!(
+                "{label} agent_version_id '{:?}' does not match expected '{expected_ver}'",
+                observed.agent_version_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, (&'static str, String)> {
+    let trimmed = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect::<Vec<_>>();
+    let text = std::str::from_utf8(&trimmed)
+        .map_err(|_| {
+            (
+                "invalid_archive",
+                "tar header contains non-UTF-8 numeric field".to_string(),
+            )
+        })?
+        .trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(text, 8).map_err(|_| {
+        (
+            "invalid_archive",
+            format!("tar header contains invalid octal field '{text}'"),
+        )
+    })
+}
+
+fn tar_header_checksum_valid(header: &[u8; 512]) -> bool {
+    let Ok(expected) = parse_tar_octal(&header[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum: u64 = 0;
+    let mut signed_sum: i64 = 0;
+    for (idx, &byte) in header.iter().enumerate() {
+        let b = if (148..156).contains(&idx) {
+            b' '
+        } else {
+            byte
+        };
+        unsigned_sum += b as u64;
+        signed_sum += (b as i8) as i64;
+    }
+    unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u64 == expected)
+}
+
+fn parse_tar_cstr(field: &[u8]) -> Result<String, (&'static str, String)> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end])
+        .map(str::to_string)
+        .map_err(|_| {
+            (
+                "invalid_archive",
+                "tar header entry name is not valid UTF-8".to_string(),
+            )
+        })
+}
+
+fn validate_safe_tar_entry_path(raw: &str) -> Result<String, (&'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err((
+            "archive_path_traversal",
+            format!("refusing unsafe tar archive entry path '{trimmed}'"),
+        ));
+    }
+    for segment in trimmed.split('/') {
+        if segment == ".." {
+            return Err((
+                "archive_path_traversal",
+                format!("refusing tar archive path traversal entry '{trimmed}'"),
+            ));
+        }
+    }
+    let normalized = trimmed
+        .strip_prefix("./")
+        .unwrap_or(trimmed)
+        .strip_prefix("package/")
+        .unwrap_or(trimmed.strip_prefix("./").unwrap_or(trimmed));
+    Ok(normalized.to_string())
+}
+
+/// Verifies a `.tar.gz` archive's SHA-256 digest and safely extracts/validates its inner
+/// Evolve provenance manifest (`release.json`, `release-descriptor.json`, `manifest.json`, etc.)
+/// with strict compressed/decompressed size caps and path-traversal / symlink rejection.
+pub(crate) fn verify_archive_bytes_evolve_provenance(
+    archive_bytes: &[u8],
+    expected_archive_digest: &str,
+    expected_prov: &ApolloEvolveProvenance,
+) -> Result<Value, (&'static str, String)> {
+    if archive_bytes.len() > MAX_APOLLO_ARCHIVE_COMPRESSED_BYTES {
+        return Err((
+            "archive_too_large",
+            format!(
+                "Apollo archive compressed size ({} bytes) exceeds {} byte safety cap",
+                archive_bytes.len(),
+                MAX_APOLLO_ARCHIVE_COMPRESSED_BYTES
+            ),
+        ));
+    }
+    let actual_digest = hex::encode(Sha256::digest(archive_bytes));
+    if !constant_time_digest_eq(&actual_digest, expected_archive_digest) {
+        return Err((
+            "archive_digest_mismatch",
+            format!(
+                "downloaded Apollo archive SHA-256 '{actual_digest}' does not match expected '{expected_archive_digest}'"
+            ),
+        ));
+    }
+
+    let decoder = GzDecoder::new(archive_bytes);
+    let mut tar_bytes = Vec::new();
+    decoder
+        .take((MAX_APOLLO_ARCHIVE_DECOMPRESSED_BYTES + 1) as u64)
+        .read_to_end(&mut tar_bytes)
+        .map_err(|error| {
+            (
+                "invalid_archive",
+                format!("failed to gunzip Apollo release archive: {error}"),
+            )
+        })?;
+    if tar_bytes.len() > MAX_APOLLO_ARCHIVE_DECOMPRESSED_BYTES {
+        return Err((
+            "archive_decompressed_too_large",
+            format!(
+                "Apollo archive decompressed size exceeds {} byte safety cap",
+                MAX_APOLLO_ARCHIVE_DECOMPRESSED_BYTES
+            ),
+        ));
+    }
+
+    let mut cursor = 0usize;
+    let mut best_manifest: Option<(usize, String, Value)> = None;
+    let mut all_manifests: Vec<(String, Value)> = Vec::new();
+
+    while cursor + 512 <= tar_bytes.len() {
+        let header: [u8; 512] = tar_bytes[cursor..cursor + 512].try_into().unwrap();
+        cursor += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !tar_header_checksum_valid(&header) {
+            return Err((
+                "invalid_archive",
+                "tar archive header checksum verification failed".to_string(),
+            ));
+        }
+        let name = parse_tar_cstr(&header[0..100])?;
+        let prefix = parse_tar_cstr(&header[345..500])?;
+        let full_name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let normalized_name = validate_safe_tar_entry_path(&full_name)?;
+        let typeflag = header[156];
+        let size = parse_tar_octal(&header[124..136])? as usize;
+        let padded_size = size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| ("invalid_archive", "tar entry size overflow".to_string()))?;
+        if cursor
+            .checked_add(padded_size)
+            .is_none_or(|end| end > tar_bytes.len())
+        {
+            return Err((
+                "invalid_archive",
+                format!("truncated tar entry '{full_name}'"),
+            ));
+        }
+        let entry_bytes = &tar_bytes[cursor..cursor + size];
+        cursor += padded_size;
+
+        if let Some(priority) = APOLLO_MANIFEST_CANDIDATE_NAMES
+            .iter()
+            .position(|candidate| *candidate == normalized_name)
+        {
+            if !matches!(typeflag, b'0' | 0) {
+                return Err((
+                    "archive_non_regular_manifest",
+                    format!(
+                        "refusing non-regular manifest entry '{full_name}' (typeflag={typeflag})"
+                    ),
+                ));
+            }
+            if size > MAX_APOLLO_MANIFEST_BYTES {
+                return Err((
+                    "archive_manifest_too_large",
+                    format!(
+                        "manifest entry '{full_name}' ({size} bytes) exceeds {} byte limit",
+                        MAX_APOLLO_MANIFEST_BYTES
+                    ),
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(entry_bytes).map_err(|error| {
+                (
+                    "invalid_archive",
+                    format!("invalid JSON in release manifest '{full_name}': {error}"),
+                )
+            })?;
+            all_manifests.push((normalized_name.clone(), parsed.clone()));
+            if best_manifest
+                .as_ref()
+                .is_none_or(|(best_prio, _, _)| priority < *best_prio)
+            {
+                best_manifest = Some((priority, normalized_name, parsed));
+            }
+        }
+    }
+
+    let mut matched_manifest_file: Option<String> = None;
+    for (manifest_file, manifest_val) in &all_manifests {
+        let raw_prov = if manifest_file == "evolve-provenance.json" {
+            Some(manifest_val)
+        } else {
+            manifest_val
+                .get("evolve_provenance")
+                .or_else(|| manifest_val.get("evolveProvenance"))
+                .filter(|v| !v.is_null())
+        };
+        if let Some(prov_val) = raw_prov {
+            let parsed = serde_json::from_value::<ApolloEvolveProvenance>(prov_val.clone())
+                .map_err(|error| {
+                    (
+                        "invalid_evolve_provenance",
+                        format!("invalid evolve_provenance in archive manifest '{manifest_file}': {error}"),
+                    )
+                })?
+                .validate_and_normalize()
+                .map_err(|error| ("invalid_evolve_provenance", error.message))?;
+            verify_evolve_provenance_matches(
+                &parsed,
+                expected_prov,
+                &format!("archive manifest '{manifest_file}'"),
+            )?;
+            if matched_manifest_file.is_none()
+                || best_manifest
+                    .as_ref()
+                    .is_some_and(|(_, best_name, _)| best_name == manifest_file)
+            {
+                matched_manifest_file = Some(manifest_file.clone());
+            }
+        } else if let Some(explicit_cand) = manifest_val
+            .get("candidate_digest")
+            .or_else(|| manifest_val.get("candidateDigest"))
+            .and_then(Value::as_str)
+            && !constant_time_candidate_digest_eq(explicit_cand, &expected_prov.candidate_digest)
+        {
+            return Err((
+                "evolve_provenance_mismatch",
+                format!(
+                    "archive manifest '{manifest_file}' candidate_digest '{explicit_cand}' does not match expected '{}'",
+                    expected_prov.candidate_digest
+                ),
+            ));
+        }
+    }
+
+    let Some(manifest_file) = matched_manifest_file else {
+        return Err((
+            "evolve_provenance_missing",
+            "Apollo release archive contains no attested evolve_provenance manifest entry"
+                .to_string(),
+        ));
+    };
+
+    Ok(json!({
+        "archive_digest": actual_digest,
+        "manifest_file": manifest_file,
+        "compressed_bytes": archive_bytes.len(),
+        "decompressed_bytes": tar_bytes.len(),
+        "evolve_provenance": expected_prov,
+    }))
+}
+
+async fn read_bounded_response_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err((
+            "archive_too_large",
+            format!(
+                "Apollo archive Content-Length ({content_len} bytes) exceeds {max_bytes} byte safety cap"
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        (
+            "archive_download_failed",
+            format!("failed reading Apollo archive stream: {error}"),
+        )
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err((
+                "archive_too_large",
+                format!("Apollo archive stream exceeds {max_bytes} byte safety cap"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn execute_apollo_release_controller<F>(
     lookup: &F,
     release: &AgentRelease,
@@ -1295,23 +2107,59 @@ async fn execute_apollo_release_controller<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let binding = parse_apollo_policy_binding(release);
-    let default_require_runtime_rollout =
-        parse_env_bool(lookup, "MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT").unwrap_or(false);
+    let spec = ApolloArtifactDeliverySpec::from_agent_release(release)?;
+    execute_apollo_artifact_delivery_controller(lookup, &spec, requested_at).await
+}
 
-    let rollout_scope = match classify_apollo_rollout(&binding, default_require_runtime_rollout) {
+pub(crate) async fn execute_apollo_artifact_delivery_controller<F>(
+    lookup: &F,
+    spec: &ApolloArtifactDeliverySpec,
+    requested_at: DateTime<Utc>,
+) -> Result<Value, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let binding = &spec.binding;
+    let default_require_runtime_rollout =
+        parse_env_bool(lookup, "MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT").unwrap_or(false)
+            || spec.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str();
+
+    let rollout_scope = match classify_apollo_rollout(binding, default_require_runtime_rollout) {
         ApolloRolloutClassification::BehaviorOnly => {
+            if spec.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str() {
+                let mut ctx = ApolloExecutionContext::new(
+                    spec,
+                    requested_at,
+                    apollo_hub_base_url(lookup, true),
+                    "runtime_artifact".to_string(),
+                );
+                ctx.record_step(
+                    "classify_rollout_scope",
+                    "blocked",
+                    json!({ "blocked_reason": "conflicting_delivery_mode" }),
+                );
+                return Ok(ctx.into_blocked(
+                    "conflicting_delivery_mode",
+                    "artifact_backed delivery cannot be classified as behavior_only",
+                ));
+            }
             return Ok(json!({
                 "attempted": true,
                 "controller": "apollo",
                 "status": "promoted",
                 "provider_status": "behavior_only_promoted",
                 "rollout_scope": "behavior_only",
+                "delivery_mode": spec.delivery_mode,
                 "apollo_deployment_required": false,
-                "release_id": release.id,
-                "agent_id": release.agent_id,
-                "agent_version_id": release.agent_version_id,
-                "environment": release.environment,
+                "release_id": spec.release_id,
+                "subject_kind": spec.subject_kind,
+                "agent_id": spec.agent_id,
+                "agent_version_id": spec.agent_version_id,
+                "environment": spec.environment,
+                "candidate_digest": spec.candidate_digest,
+                "evolve_provenance": spec.evolve_provenance,
+                "provenance_verified": true,
+                "identity_verified": true,
                 "apollo_release_digest": Value::Null,
                 "apollo_archive_digest": Value::Null,
                 "apollo_plan_id": Value::Null,
@@ -1343,7 +2191,7 @@ where
             reason,
         } => {
             let mut ctx = ApolloExecutionContext::new(
-                release,
+                spec,
                 requested_at,
                 apollo_hub_base_url(lookup, true),
                 "runtime_artifact".to_string(),
@@ -1370,7 +2218,7 @@ where
         )
     })?;
     let mut ctx =
-        ApolloExecutionContext::new(release, requested_at, Some(hub_base.clone()), rollout_scope);
+        ApolloExecutionContext::new(spec, requested_at, Some(hub_base.clone()), rollout_scope);
     let expected_solution = binding
         .solution
         .clone()
@@ -1382,7 +2230,7 @@ where
     let configured_installation_id = binding
         .installation_id
         .clone()
-        .or_else(|| resolve_apollo_env_installation_mapping(lookup, &release.environment))
+        .or_else(|| resolve_apollo_env_installation_mapping(lookup, &spec.environment))
         .or_else(|| non_empty_env(lookup, "MDN_AGENTS_APOLLO_INSTALLATION_ID"));
     let requested_plan_id = binding.plan_id.clone();
     let requested_wave_id = binding.wave_id.clone();
@@ -1393,6 +2241,8 @@ where
         .or_else(|| parse_env_bool(lookup, "MDN_AGENTS_APOLLO_SYNC_DESIRED"))
         .unwrap_or(false);
     let create_wave = binding.create_wave.unwrap_or(false);
+    let expected_candidate_hex = spec.candidate_digest_hex();
+    let expected_provenance = spec.evolve_provenance.as_ref();
 
     ctx.solution = expected_solution.clone();
     ctx.solution_version = expected_solution_version.clone();
@@ -1477,7 +2327,7 @@ where
     let hub_release = releases_array
         .iter()
         .filter_map(parse_apollo_hub_release)
-        .find(|item| item.archive_digest == expected_digest);
+        .find(|item| constant_time_digest_eq(&item.archive_digest, &expected_digest));
 
     let Some(hub_release) = hub_release else {
         ctx.record_step(
@@ -1640,8 +2490,187 @@ where
             "channel": hub_release.channel,
             "archive_digest": hub_release.archive_digest,
             "signed": hub_release.signed,
+            "evolve_provenance": hub_release.evolve_provenance,
         }),
     );
+
+    // Step 1b: Verify Evolve candidate provenance on Hub catalog & archive manifest (fail-closed)
+    if let Some(expected_prov) = expected_provenance {
+        if hub_release.raw_evolve_provenance_present && hub_release.evolve_provenance.is_none() {
+            ctx.record_step(
+                "verify_evolve_provenance",
+                "blocked",
+                json!({ "reason": "invalid_evolve_provenance" }),
+            );
+            return Ok(ctx.into_blocked(
+                "invalid_evolve_provenance",
+                format!(
+                    "Apollo Hub release '{expected_digest}' contains malformed evolve_provenance"
+                ),
+            ));
+        }
+        let mut hub_provenance_verified = false;
+        if let Some(hub_prov) = hub_release.evolve_provenance.as_ref() {
+            if let Err((code, msg)) =
+                verify_evolve_provenance_matches(hub_prov, expected_prov, "Apollo Hub release")
+            {
+                ctx.record_step(
+                    "verify_evolve_provenance",
+                    "blocked",
+                    json!({ "source": "hub_catalog", "blocked_reason": code, "detail": msg }),
+                );
+                return Ok(ctx.into_blocked(code, msg));
+            }
+            if let Some(sig_prov) = hub_release.signature_evolve_provenance.as_ref() {
+                if let Err((code, msg)) = verify_evolve_provenance_matches(
+                    sig_prov,
+                    expected_prov,
+                    "Apollo Hub signed attestation",
+                ) {
+                    ctx.record_step(
+                        "verify_evolve_provenance",
+                        "blocked",
+                        json!({ "source": "hub_signature", "blocked_reason": code, "detail": msg }),
+                    );
+                    return Ok(ctx.into_blocked(code, msg));
+                }
+            } else if require_signature && hub_release.has_signature_object {
+                ctx.record_step(
+                    "verify_evolve_provenance",
+                    "blocked",
+                    json!({
+                        "source": "hub_signature",
+                        "blocked_reason": "evolve_provenance_unsigned"
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "evolve_provenance_unsigned",
+                    format!(
+                        "Apollo Hub release '{expected_digest}' signature envelope does not sign evolve_provenance"
+                    ),
+                ));
+            }
+            hub_provenance_verified = true;
+        }
+
+        // Probe `GET /api/v1/artifacts/{expected_digest}` when available to independently verify
+        // the archive tarball's inner manifest with strict bounded size & path-traversal checks.
+        let artifact_url =
+            apollo_url_with_segments(&hub_base, &["api", "v1", "artifacts", &expected_digest])?;
+        let artifact_resp = apollo_auth_request(client.get(artifact_url), token.as_deref())
+            .send()
+            .await?;
+        let artifact_status = artifact_resp.status();
+        let mut archive_manifest_evidence = Value::Null;
+        if artifact_status.is_success() {
+            let archive_bytes = match read_bounded_response_bytes(
+                artifact_resp,
+                MAX_APOLLO_ARCHIVE_COMPRESSED_BYTES,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err((code, msg)) => {
+                    ctx.record_step(
+                            "verify_evolve_provenance",
+                            "blocked",
+                            json!({ "source": "archive_download", "blocked_reason": code, "detail": msg }),
+                        );
+                    return Ok(ctx.into_blocked(code, msg));
+                }
+            };
+            match verify_archive_bytes_evolve_provenance(
+                &archive_bytes,
+                &expected_digest,
+                expected_prov,
+            ) {
+                Ok(evidence) => {
+                    archive_manifest_evidence = evidence;
+                }
+                Err((code, msg)) => {
+                    ctx.record_step(
+                        "verify_evolve_provenance",
+                        "blocked",
+                        json!({ "source": "archive_manifest", "blocked_reason": code, "detail": msg }),
+                    );
+                    return Ok(ctx.into_blocked(code, msg));
+                }
+            }
+        } else if !hub_provenance_verified
+            || !matches!(
+                artifact_status,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            )
+        {
+            let blocked_code = if !hub_provenance_verified {
+                "evolve_provenance_missing"
+            } else {
+                "archive_verification_failed"
+            };
+            let msg = if !hub_provenance_verified {
+                format!(
+                    "Apollo Hub release '{expected_digest}' lacks signed evolve_provenance and GET /api/v1/artifacts/{expected_digest} returned HTTP {artifact_status}"
+                )
+            } else {
+                format!(
+                    "Apollo Hub GET /api/v1/artifacts/{expected_digest} returned unexpected HTTP {artifact_status}"
+                )
+            };
+            ctx.record_step(
+                "verify_evolve_provenance",
+                "blocked",
+                json!({ "blocked_reason": blocked_code, "http_status": artifact_status.as_u16() }),
+            );
+            return Ok(ctx.into_blocked(blocked_code, msg));
+        }
+
+        ctx.provenance_verified = true;
+        ctx.record_step(
+            "verify_evolve_provenance",
+            "ok",
+            json!({
+                "hub_provenance_verified": hub_provenance_verified,
+                "archive_manifest_verified": !archive_manifest_evidence.is_null(),
+                "archive_manifest": archive_manifest_evidence,
+                "candidate_digest": expected_prov.candidate_digest,
+                "proposal_id": expected_prov.proposal_id,
+                "eval_run_id": expected_prov.eval_run_id,
+            }),
+        );
+    } else if let Some(expected_cand_hex) = expected_candidate_hex.as_deref() {
+        let Some(hub_prov) = hub_release.evolve_provenance.as_ref() else {
+            ctx.record_step(
+                "verify_evolve_provenance",
+                "blocked",
+                json!({ "blocked_reason": "evolve_provenance_missing" }),
+            );
+            return Ok(ctx.into_blocked(
+                "evolve_provenance_missing",
+                format!(
+                    "Apollo Hub release '{expected_digest}' does not carry evolve_provenance for expected candidate_digest '{expected_cand_hex}'"
+                ),
+            ));
+        };
+        if !constant_time_digest_eq(&hub_prov.candidate_digest, expected_cand_hex) {
+            ctx.record_step(
+                "verify_evolve_provenance",
+                "blocked",
+                json!({
+                    "blocked_reason": "evolve_provenance_mismatch",
+                    "hub_candidate_digest": hub_prov.candidate_digest,
+                    "expected_candidate_digest": expected_cand_hex,
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "evolve_provenance_mismatch",
+                format!(
+                    "Apollo Hub release '{expected_digest}' candidate_digest '{}' does not match expected '{expected_cand_hex}'",
+                    hub_prov.candidate_digest
+                ),
+            ));
+        }
+        ctx.provenance_verified = true;
+    }
 
     if create_wave
         && (is_apollo_addon_kind(&hub_release.kind) || ctx.rollout_scope == "pack_artifact")
@@ -1738,7 +2767,7 @@ where
         let mut exact_matches: Vec<ApolloHubInstallation> = parsed_installations
             .iter()
             .filter(|item| {
-                stage_matches_environment(item.stage.as_deref(), &release.environment, false)
+                stage_matches_environment(item.stage.as_deref(), &spec.environment, false)
                     && (!filter_solution
                         || item.desired_solution.as_deref() == Some(hub_release.solution.as_str()))
             })
@@ -1748,7 +2777,7 @@ where
             exact_matches = parsed_installations
                 .into_iter()
                 .filter(|item| {
-                    stage_matches_environment(item.stage.as_deref(), &release.environment, true)
+                    stage_matches_environment(item.stage.as_deref(), &spec.environment, true)
                         && (!filter_solution
                             || item.desired_solution.as_deref()
                                 == Some(hub_release.solution.as_str()))
@@ -1762,14 +2791,14 @@ where
                     "blocked",
                     json!({
                         "route": "GET /api/v1/installations",
-                        "environment": release.environment
+                        "environment": spec.environment
                     }),
                 );
                 return Ok(ctx.into_blocked(
                     "installation_not_found",
                     format!(
                         "No Apollo Hub installation matched environment '{}'; configure apollo.installation_id or MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS",
-                        release.environment
+                        spec.environment
                     ),
                 ));
             }
@@ -1780,7 +2809,7 @@ where
                     "blocked",
                     json!({
                         "route": "GET /api/v1/installations",
-                        "environment": release.environment,
+                        "environment": spec.environment,
                         "matched_count": count
                     }),
                 );
@@ -1788,7 +2817,7 @@ where
                     "ambiguous_installation_target",
                     format!(
                         "Environment '{}' matched {count} Apollo Hub installations; specify apollo.installation_id or MDN_AGENTS_APOLLO_ENVIRONMENT_INSTALLATIONS",
-                        release.environment
+                        spec.environment
                     ),
                 ));
             }
@@ -1901,11 +2930,18 @@ where
                         "desired",
                     ],
                 )?;
+                let mut desired_payload = json!({
+                    "desiredSolutionVersion": hub_release.solution_version,
+                    "desiredArchiveDigest": expected_digest,
+                });
+                if let (Some(obj), Some(cand_hex)) = (
+                    desired_payload.as_object_mut(),
+                    expected_candidate_hex.as_deref(),
+                ) {
+                    obj.insert("expected_candidate_digest".to_string(), json!(cand_hex));
+                }
                 let desired_resp = apollo_auth_request(client.put(desired_url), token.as_deref())
-                    .json(&json!({
-                        "desiredSolutionVersion": hub_release.solution_version,
-                        "desiredArchiveDigest": expected_digest,
-                    }))
+                    .json(&desired_payload)
                     .send()
                     .await?;
                 let (desired_status, desired_body) = apollo_json_response(
@@ -1913,17 +2949,28 @@ where
                     "Apollo Hub PUT /api/v1/installations/:id/desired",
                 )
                 .await?;
-                if desired_status == reqwest::StatusCode::BAD_REQUEST {
+                if matches!(
+                    desired_status,
+                    reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::CONFLICT
+                ) {
                     let err_msg = apollo_error_message(&desired_body, desired_status);
+                    let blocked_code = if desired_status == reqwest::StatusCode::CONFLICT
+                        || err_msg.contains("candidate_digest")
+                    {
+                        "expected_candidate_digest_mismatch"
+                    } else {
+                        "desired_target_rejected"
+                    };
                     ctx.record_step(
                         "sync_desired_target",
                         "blocked",
                         json!({
                             "route": "PUT /api/v1/installations/:id/desired",
+                            "http_status": desired_status.as_u16(),
                             "error": err_msg
                         }),
                     );
-                    return Ok(ctx.into_blocked("desired_target_rejected", err_msg));
+                    return Ok(ctx.into_blocked(blocked_code, err_msg));
                 }
                 if !desired_status.is_success() {
                     return Err(AppError::bad_request(format!(
@@ -2129,6 +3176,9 @@ where
             if let Some(stage) = installation.stage.as_deref() {
                 obj.insert("stage".to_string(), json!(stage));
             }
+            if let Some(cand_hex) = expected_candidate_hex.as_deref() {
+                obj.insert("expected_candidate_digest".to_string(), json!(cand_hex));
+            }
         }
         let create_wave_resp = apollo_auth_request(client.post(create_wave_url), token.as_deref())
             .json(&wave_payload)
@@ -2136,18 +3186,29 @@ where
             .await?;
         let (create_wave_status, create_wave_body) =
             apollo_json_response(create_wave_resp, "Apollo Hub POST /api/v1/waves").await?;
-        if create_wave_status == reqwest::StatusCode::BAD_REQUEST {
+        if matches!(
+            create_wave_status,
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::CONFLICT
+        ) {
             let err_msg = apollo_error_message(&create_wave_body, create_wave_status);
+            let blocked_code = if create_wave_status == reqwest::StatusCode::CONFLICT
+                || err_msg.contains("candidate_digest")
+            {
+                "expected_candidate_digest_mismatch"
+            } else {
+                "wave_creation_rejected"
+            };
             ctx.record_step(
                 "create_wave",
                 "blocked",
                 json!({
                     "route": "POST /api/v1/waves",
                     "solution": wave_solution,
+                    "http_status": create_wave_status.as_u16(),
                     "error": err_msg
                 }),
             );
-            return Ok(ctx.into_blocked("wave_creation_rejected", err_msg));
+            return Ok(ctx.into_blocked(blocked_code, err_msg));
         }
         if !create_wave_status.is_success() {
             return Err(AppError::bad_request(format!(
@@ -2431,6 +3492,69 @@ where
     }
 
     // Step 4: Verify actual installation readback & health
+    // For Evolve releases with candidate provenance, fetch authoritative single-installation
+    // status via `GET /api/v1/installations/:id` (Apollo PR #14).
+    if spec.has_evolve_identity() {
+        let single_url = apollo_url_with_segments(
+            &hub_base,
+            &["api", "v1", "installations", &installation.installation_id],
+        )?;
+        let single_resp = apollo_auth_request(client.get(single_url), token.as_deref())
+            .send()
+            .await?;
+        let (single_status, single_body) =
+            apollo_json_response(single_resp, "Apollo Hub GET /api/v1/installations/:id").await?;
+        if !single_status.is_success() {
+            let err_msg = apollo_error_message(&single_body, single_status);
+            ctx.record_step(
+                "verify_installation_readback",
+                "blocked",
+                json!({
+                    "route": "GET /api/v1/installations/:id",
+                    "http_status": single_status.as_u16(),
+                    "error": err_msg,
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "installation_readback_failed",
+                format!(
+                    "Apollo Hub GET /api/v1/installations/{} failed with status {single_status}: {err_msg}",
+                    installation.installation_id
+                ),
+            ));
+        }
+        let Some(refreshed) = parse_apollo_hub_installation(&single_body) else {
+            ctx.record_step(
+                "verify_installation_readback",
+                "blocked",
+                json!({ "route": "GET /api/v1/installations/:id", "error": "invalid_payload" }),
+            );
+            return Ok(ctx.into_blocked(
+                "installation_readback_failed",
+                format!(
+                    "Apollo Hub GET /api/v1/installations/{} returned malformed installation payload",
+                    installation.installation_id
+                ),
+            ));
+        };
+        installation = refreshed;
+        artifact_readback = extract_actual_artifact_readback(
+            &installation,
+            &hub_release.solution,
+            &hub_release.kind,
+        );
+        ctx.actual_digest = artifact_readback.digest.clone();
+        ctx.health_status = installation.health_status.clone();
+        ctx.active_candidate_digest = installation.active_candidate_digest.clone();
+        ctx.active_proposal_id = installation.active_proposal_id.clone();
+        ctx.active_eval_run_id = installation.active_eval_run_id.clone();
+        ctx.readback = Some(build_apollo_readback_snapshot(
+            &installation,
+            &artifact_readback,
+            requested_at,
+        ));
+    }
+
     if installation.actual.is_none() {
         ctx.record_step(
             "verify_installation_readback",
@@ -2656,7 +3780,7 @@ where
         ));
     };
 
-    if actual_digest != expected_digest {
+    if !constant_time_digest_eq(actual_digest, &expected_digest) {
         ctx.record_step(
             "verify_installation_readback",
             "blocked",
@@ -2713,12 +3837,233 @@ where
         ));
     }
 
+    if spec.has_evolve_identity() {
+        if installation.drift.as_deref() != Some("in_sync") {
+            ctx.record_step(
+                "verify_installation_readback",
+                "blocked",
+                json!({
+                    "drift": installation.drift,
+                    "expected_drift": "in_sync",
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "installation_not_in_sync",
+                format!(
+                    "Apollo installation '{}' drift is '{}', expected 'in_sync'",
+                    installation.installation_id,
+                    installation.drift.as_deref().unwrap_or("none")
+                ),
+            ));
+        }
+        if installation.last_verified_at.is_none() {
+            ctx.record_step(
+                "verify_installation_readback",
+                "blocked",
+                json!({ "last_verified_at": Value::Null }),
+            );
+            return Ok(ctx.into_blocked(
+                "installation_not_verified",
+                format!(
+                    "Apollo installation '{}' has no lastVerifiedAt timestamp",
+                    installation.installation_id
+                ),
+            ));
+        }
+        if let Some(expected_cand_hex) = expected_candidate_hex.as_deref() {
+            let Some(active_cand) = installation.active_candidate_digest.as_deref() else {
+                ctx.record_step(
+                    "verify_installation_readback",
+                    "blocked",
+                    json!({
+                        "active_candidate_digest": Value::Null,
+                        "expected_candidate_digest": expected_cand_hex,
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "actual_candidate_digest_mismatch",
+                    format!(
+                        "Apollo installation '{}' readback is missing active_candidate_digest (expected '{expected_cand_hex}')",
+                        installation.installation_id
+                    ),
+                ));
+            };
+            if !constant_time_digest_eq(active_cand, expected_cand_hex) {
+                ctx.record_step(
+                    "verify_installation_readback",
+                    "blocked",
+                    json!({
+                        "active_candidate_digest": active_cand,
+                        "expected_candidate_digest": expected_cand_hex,
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "actual_candidate_digest_mismatch",
+                    format!(
+                        "Apollo installation '{}' active_candidate_digest '{active_cand}' does not match expected '{expected_cand_hex}'",
+                        installation.installation_id
+                    ),
+                ));
+            }
+        }
+        if let Some(expected_prov) = expected_provenance {
+            if installation.active_proposal_id.as_deref()
+                != Some(expected_prov.proposal_id.as_str())
+            {
+                ctx.record_step(
+                    "verify_installation_readback",
+                    "blocked",
+                    json!({
+                        "active_proposal_id": installation.active_proposal_id,
+                        "expected_proposal_id": expected_prov.proposal_id,
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "actual_proposal_id_mismatch",
+                    format!(
+                        "Apollo installation '{}' active_proposal_id '{:?}' does not match expected '{}'",
+                        installation.installation_id,
+                        installation.active_proposal_id,
+                        expected_prov.proposal_id
+                    ),
+                ));
+            }
+            if installation.active_eval_run_id.as_deref()
+                != Some(expected_prov.eval_run_id.as_str())
+            {
+                ctx.record_step(
+                    "verify_installation_readback",
+                    "blocked",
+                    json!({
+                        "active_eval_run_id": installation.active_eval_run_id,
+                        "expected_eval_run_id": expected_prov.eval_run_id,
+                    }),
+                );
+                return Ok(ctx.into_blocked(
+                    "actual_eval_run_id_mismatch",
+                    format!(
+                        "Apollo installation '{}' active_eval_run_id '{:?}' does not match expected '{}'",
+                        installation.installation_id,
+                        installation.active_eval_run_id,
+                        expected_prov.eval_run_id
+                    ),
+                ));
+            }
+        }
+
+        // Step 4b: Call Apollo Hub PR #14 `POST /api/v1/installations/:id/verify-convergence`
+        let verify_conv_url = apollo_url_with_segments(
+            &hub_base,
+            &[
+                "api",
+                "v1",
+                "installations",
+                &installation.installation_id,
+                "verify-convergence",
+            ],
+        )?;
+        let mut verify_conv_payload = json!({
+            "expected_archive_digest": expected_digest,
+        });
+        if let Some(obj) = verify_conv_payload.as_object_mut() {
+            if let Some(cand_hex) = expected_candidate_hex.as_deref() {
+                obj.insert("expected_candidate_digest".to_string(), json!(cand_hex));
+            }
+            if let Some(expected_prov) = expected_provenance {
+                obj.insert(
+                    "expected_proposal_id".to_string(),
+                    json!(expected_prov.proposal_id),
+                );
+                obj.insert(
+                    "expected_eval_run_id".to_string(),
+                    json!(expected_prov.eval_run_id),
+                );
+            }
+        }
+        let verify_conv_resp = apollo_auth_request(client.post(verify_conv_url), token.as_deref())
+            .json(&verify_conv_payload)
+            .send()
+            .await?;
+        let (verify_conv_status, verify_conv_body) = apollo_json_response(
+            verify_conv_resp,
+            "Apollo Hub POST /api/v1/installations/:id/verify-convergence",
+        )
+        .await?;
+        if !verify_conv_status.is_success() {
+            let err_msg = apollo_error_message(&verify_conv_body, verify_conv_status);
+            ctx.record_step(
+                "verify_convergence",
+                "blocked",
+                json!({
+                    "route": "POST /api/v1/installations/:id/verify-convergence",
+                    "http_status": verify_conv_status.as_u16(),
+                    "error": err_msg,
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "apollo_convergence_not_verified",
+                format!(
+                    "Apollo Hub POST /api/v1/installations/{}/verify-convergence failed with status {verify_conv_status}: {err_msg}",
+                    installation.installation_id
+                ),
+            ));
+        }
+        let matched = verify_conv_body
+            .get("matched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reasons: Vec<String> = verify_conv_body
+            .get("reasons")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["missing_reasons_array".to_string()]);
+        ctx.convergence_verification = Some(verify_conv_body.clone());
+        if !matched || !reasons.is_empty() {
+            ctx.record_step(
+                "verify_convergence",
+                "blocked",
+                json!({
+                    "route": "POST /api/v1/installations/:id/verify-convergence",
+                    "matched": matched,
+                    "reasons": reasons,
+                }),
+            );
+            return Ok(ctx.into_blocked(
+                "apollo_convergence_not_verified",
+                format!(
+                    "Apollo Hub verify-convergence failed for '{}': matched={matched}, reasons={}",
+                    installation.installation_id,
+                    reasons.join(", ")
+                ),
+            ));
+        }
+        ctx.record_step(
+            "verify_convergence",
+            "ok",
+            json!({
+                "route": "POST /api/v1/installations/:id/verify-convergence",
+                "matched": true,
+                "reasons": [],
+                "observed": verify_conv_body.get("observed").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+
     ctx.record_step(
         "verify_installation_readback",
         "ok",
         json!({
             "installation_id": installation.installation_id,
             "actual_digest": actual_digest,
+            "active_candidate_digest": installation.active_candidate_digest,
+            "active_proposal_id": installation.active_proposal_id,
+            "active_eval_run_id": installation.active_eval_run_id,
             "health_status": installation.health_status,
             "drift": installation.drift,
         }),
@@ -2732,6 +4077,904 @@ where
         installation.installation_id
     );
     Ok(ctx.into_promoted(message))
+}
+
+/// Read-only live Apollo Hub readback check (Stage 3/4 verification without mutating desired state).
+pub(crate) async fn verify_apollo_live_installation_readback<F>(
+    lookup: &F,
+    spec: &ApolloArtifactDeliverySpec,
+    checked_at: DateTime<Utc>,
+) -> Result<ReleaseIdentityStageCheck, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut read_only_spec = spec.clone();
+    read_only_spec.binding.sync_desired = Some(false);
+    read_only_spec.binding.create_wave = Some(false);
+    let execution =
+        execute_apollo_artifact_delivery_controller(lookup, &read_only_spec, checked_at).await?;
+    let promoted = execution.get("status").and_then(Value::as_str) == Some("promoted");
+    let blocked_code = execution
+        .get("apollo_blocked_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let reason = execution
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut reasons = Vec::new();
+    if !promoted {
+        if let Some(code) = blocked_code {
+            reasons.push(match reason {
+                Some(detail) if !detail.contains(&code) => format!("{code}: {detail}"),
+                Some(detail) => detail,
+                None => code,
+            });
+        } else if let Some(detail) = reason {
+            reasons.push(detail);
+        } else {
+            reasons.push("apollo_live_readback_failed".to_string());
+        }
+    }
+    Ok(ReleaseIdentityStageCheck {
+        verified: promoted && reasons.is_empty(),
+        status: if promoted && reasons.is_empty() {
+            "apollo_live_readback_verified".to_string()
+        } else {
+            "apollo_live_readback_blocked".to_string()
+        },
+        reasons,
+        evidence: execution,
+    })
+}
+
+fn release_requires_evolve_identity(release: &AgentRelease) -> bool {
+    release.candidate_digest.is_some()
+        || release.evolve_provenance_json.is_some()
+        || release
+            .automation_policy
+            .get("source")
+            .and_then(Value::as_str)
+            == Some("eval_evolve_proposal")
+        || release
+            .automation_policy
+            .get("evolve_proposal_id")
+            .is_some()
+}
+
+fn extract_release_proposal_id(release: &AgentRelease) -> Result<Option<Uuid>, AppError> {
+    let from_prov = release
+        .evolve_provenance_json
+        .as_ref()
+        .and_then(|v| v.get("proposal_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let from_policy = release
+        .automation_policy
+        .get("evolve_proposal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (from_prov, from_policy) {
+        (Some(p), Some(pol)) if p != pol => Err(AppError::conflict(
+            "evolve_candidate_digest_mismatch: conflicting proposal_id between evolve_provenance_json and automation_policy",
+        )),
+        (Some(raw), _) | (None, Some(raw)) => {
+            let id = Uuid::parse_str(raw).map_err(|_| {
+                AppError::conflict(format!(
+                    "evolve_candidate_digest_mismatch: invalid proposal_id '{raw}' on agent release"
+                ))
+            })?;
+            Ok(Some(id))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Stage 2 (Approval anti-TOCTOU): Recomputes `AgentVersion` canonical digest and verifies
+/// consistency against `release.candidate_digest`, `evolve_provenance_json`, linked verified
+/// `EvalEvolveProposal`, and completed `EvalRun` (plus holdout run if present) BEFORE touching Apollo.
+pub(crate) async fn verify_evolve_release_approval_identity(
+    state: &AppState,
+    release: &AgentRelease,
+) -> Result<Value, AppError> {
+    let agent_version = state
+        .get_agent_version_by_id(release.agent_id, release.agent_version_id)
+        .await
+        .map_err(|_| {
+            AppError::conflict(
+                "evolve_candidate_digest_mismatch: release agent_version_id no longer exists",
+            )
+        })?;
+    let recomputed_digest = compute_agent_version_digest(&agent_version);
+    let recomputed_hex = strip_sha256_prefix(&recomputed_digest).ok_or_else(|| {
+        AppError::internal("failed to extract 64-hex digest from computed AgentVersion digest")
+    })?;
+
+    if !release_requires_evolve_identity(release) {
+        return Ok(json!({
+            "applicable": false,
+            "verified": true,
+            "agent_version_id": agent_version.id,
+            "recomputed_candidate_digest": recomputed_digest,
+            "recomputed_candidate_digest_hex": recomputed_hex,
+            "verified_at": Utc::now(),
+        }));
+    }
+
+    if let Some(release_cand) = release.candidate_digest.as_deref()
+        && !constant_time_candidate_digest_eq(&recomputed_digest, release_cand)
+    {
+        return Err(AppError::conflict(
+            "evolve_candidate_digest_mismatch: recomputed AgentVersion digest does not match agent_releases.candidate_digest",
+        ));
+    }
+
+    let parsed_prov = match release.evolve_provenance_json.as_ref() {
+        Some(val) if !val.is_null() => {
+            let prov = serde_json::from_value::<ApolloEvolveProvenance>(val.clone())
+                .map_err(|error| {
+                    AppError::conflict(format!(
+                        "evolve_candidate_digest_mismatch: malformed evolve_provenance_json: {error}"
+                    ))
+                })?
+                .validate_and_normalize()
+                .map_err(|error| {
+                    AppError::conflict(format!(
+                        "evolve_candidate_digest_mismatch: invalid evolve_provenance_json: {}",
+                        error.message
+                    ))
+                })?;
+            if !constant_time_digest_eq(&prov.candidate_digest, &recomputed_hex) {
+                return Err(AppError::conflict(
+                    "evolve_candidate_digest_mismatch: recomputed AgentVersion digest does not match evolve_provenance_json.candidate_digest",
+                ));
+            }
+            if prov.delivery_mode != release.delivery_mode {
+                return Err(AppError::conflict(
+                    "evolve_candidate_digest_mismatch: evolve_provenance_json.delivery_mode does not match agent_releases.delivery_mode",
+                ));
+            }
+            if let Some(ver_id) = prov.agent_version_id.as_deref()
+                && ver_id != release.agent_version_id.to_string()
+            {
+                return Err(AppError::conflict(
+                    "evolve_candidate_digest_mismatch: evolve_provenance_json.agent_version_id does not match release.agent_version_id",
+                ));
+            }
+            Some(prov)
+        }
+        _ => None,
+    };
+
+    // Reconcile Apollo policy spec consistency too (rejects conflicting column vs policy fields).
+    let spec = ApolloArtifactDeliverySpec::from_agent_release(release)?;
+    if let Some(spec_cand_hex) = spec.candidate_digest_hex()
+        && !constant_time_digest_eq(&spec_cand_hex, &recomputed_hex)
+    {
+        return Err(AppError::conflict(
+            "evolve_candidate_digest_mismatch: recomputed AgentVersion digest does not match Apollo policy candidate_digest",
+        ));
+    }
+
+    let mut verified_proposal_id: Option<Uuid> = None;
+    let mut verified_holdout_id: Option<Uuid> = None;
+
+    if let Some(proposal_id) = extract_release_proposal_id(release)? {
+        let proposal = state.get_eval_evolve_proposal(proposal_id).await.map_err(|_| {
+            AppError::conflict(format!(
+                "evolve_candidate_digest_mismatch: linked eval evolve proposal {proposal_id} not found"
+            ))
+        })?;
+        if proposal.status != "verified" {
+            return Err(AppError::conflict(format!(
+                "evolve_candidate_digest_mismatch: linked eval evolve proposal {proposal_id} status is '{}', expected 'verified'",
+                proposal.status
+            )));
+        }
+        if proposal
+            .verification_report
+            .get("verified")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: linked eval evolve proposal verification_report.verified is not true",
+            ));
+        }
+        if proposal.release_request_id != Some(release.id) {
+            return Err(AppError::conflict(format!(
+                "evolve_candidate_digest_mismatch: linked eval evolve proposal {proposal_id} release_request_id does not match release {}",
+                release.id
+            )));
+        }
+        if proposal.agent_id != release.agent_id {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: linked eval evolve proposal agent_id does not match release agent_id",
+            ));
+        }
+        if let Some(win_ver_raw) = proposal
+            .verification_report
+            .get("winning_version_id")
+            .and_then(Value::as_str)
+        {
+            let win_ver_id = Uuid::parse_str(win_ver_raw).map_err(|_| {
+                AppError::conflict(
+                    "evolve_candidate_digest_mismatch: proposal winning_version_id is invalid UUID",
+                )
+            })?;
+            if win_ver_id != release.agent_version_id {
+                return Err(AppError::conflict(
+                    "evolve_candidate_digest_mismatch: proposal winning_version_id does not match release.agent_version_id",
+                ));
+            }
+        }
+        let Some(proposal_digest) = proposal
+            .verification_report
+            .get("winning_candidate_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: verified proposal is missing winning_candidate_digest",
+            ));
+        };
+        if !constant_time_candidate_digest_eq(&recomputed_digest, proposal_digest) {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: recomputed AgentVersion digest does not match proposal.verification_report.winning_candidate_digest",
+            ));
+        }
+        if let Some(prop_cand_eval_id) = proposal.candidate_eval_run_id
+            && release.eval_run_id != Some(prop_cand_eval_id)
+        {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: release.eval_run_id does not match proposal.candidate_eval_run_id",
+            ));
+        }
+        if let Some(holdout_raw) = proposal
+            .verification_report
+            .get("winning_holdout_eval_run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let holdout_id = Uuid::parse_str(holdout_raw).map_err(|_| {
+                AppError::conflict(
+                    "evolve_candidate_digest_mismatch: invalid winning_holdout_eval_run_id on proposal",
+                )
+            })?;
+            let holdout_run = state.get_eval_run(holdout_id).await.map_err(|_| {
+                AppError::conflict(format!(
+                    "evolve_candidate_digest_mismatch: holdout eval run {holdout_id} not found"
+                ))
+            })?;
+            if holdout_run.status != "completed"
+                || holdout_run.agent_id != release.agent_id
+                || holdout_run.agent_version_id != release.agent_version_id
+            {
+                return Err(AppError::conflict(
+                    "evolve_candidate_digest_mismatch: holdout eval run is not completed for release agent_version_id",
+                ));
+            }
+            verified_holdout_id = Some(holdout_id);
+        }
+        verified_proposal_id = Some(proposal.id);
+    }
+
+    let eval_run_id = release.eval_run_id.ok_or_else(|| {
+        AppError::conflict(
+            "evolve_candidate_digest_mismatch: evolve release is missing eval_run_id",
+        )
+    })?;
+    if let Some(prov) = parsed_prov.as_ref()
+        && prov.eval_run_id != eval_run_id.to_string()
+    {
+        return Err(AppError::conflict(
+            "evolve_candidate_digest_mismatch: evolve_provenance_json.eval_run_id does not match release.eval_run_id",
+        ));
+    }
+    let eval_run = state.get_eval_run(eval_run_id).await.map_err(|_| {
+        AppError::conflict(format!(
+            "evolve_candidate_digest_mismatch: linked eval run {eval_run_id} not found"
+        ))
+    })?;
+    if eval_run.status != "completed" {
+        return Err(AppError::conflict(format!(
+            "evolve_candidate_digest_mismatch: linked eval run {eval_run_id} status is '{}', expected 'completed'",
+            eval_run.status
+        )));
+    }
+    if eval_run.agent_id != release.agent_id
+        || eval_run.agent_version_id != release.agent_version_id
+    {
+        return Err(AppError::conflict(
+            "evolve_candidate_digest_mismatch: linked eval run does not target release agent_version_id",
+        ));
+    }
+    let eval_score = eval_run.score.unwrap_or(0.0);
+    if !eval_score.is_finite() || eval_score < release.min_score {
+        return Err(AppError::conflict(format!(
+            "evolve_candidate_digest_mismatch: linked eval run score {eval_score:.4} is below release min_score {:.4}",
+            release.min_score
+        )));
+    }
+
+    Ok(json!({
+        "applicable": true,
+        "verified": true,
+        "agent_version_id": agent_version.id,
+        "recomputed_candidate_digest": recomputed_digest,
+        "recomputed_candidate_digest_hex": recomputed_hex,
+        "proposal_id": verified_proposal_id,
+        "eval_run_id": eval_run_id,
+        "holdout_eval_run_id": verified_holdout_id,
+        "delivery_mode": release.delivery_mode,
+        "apollo_archive_digest": release.apollo_archive_digest,
+        "verified_at": Utc::now(),
+    }))
+}
+
+pub(crate) fn build_promotion_readback_receipt(
+    release: &AgentRelease,
+    stage2_identity: &Value,
+    controller_configured: bool,
+    controller_execution: &Value,
+    verified_at: DateTime<Utc>,
+) -> Value {
+    let stage3_verified = !controller_configured
+        || controller_execution.get("status").and_then(Value::as_str) == Some("promoted");
+    let stage2_verified = stage2_identity
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let identity_verified = stage2_verified && stage3_verified;
+    json!({
+        "schema_version": "evolve_promotion_readback.v1",
+        "verified_at": verified_at,
+        "release_id": release.id,
+        "agent_id": release.agent_id,
+        "agent_version_id": release.agent_version_id,
+        "environment": release.environment,
+        "delivery_mode": release.delivery_mode,
+        "candidate_digest": release.candidate_digest,
+        "candidate_digest_hex": release.candidate_digest.as_deref().and_then(strip_sha256_prefix),
+        "apollo_archive_digest": release.apollo_archive_digest,
+        "evolve_provenance": release.evolve_provenance_json,
+        "identity_verified": identity_verified,
+        "controller_configured": controller_configured,
+        "controller_execution": controller_execution,
+        "identity_chain": {
+            "evaluation": {
+                "verified": stage2_verified,
+                "proposal_id": stage2_identity.get("proposal_id").cloned().unwrap_or(Value::Null),
+                "eval_run_id": stage2_identity.get("eval_run_id").cloned().unwrap_or_else(|| json!(release.eval_run_id)),
+                "holdout_eval_run_id": stage2_identity.get("holdout_eval_run_id").cloned().unwrap_or(Value::Null),
+                "candidate_digest": stage2_identity.get("recomputed_candidate_digest").cloned().unwrap_or_else(|| json!(release.candidate_digest)),
+            },
+            "approval": stage2_identity,
+            "deployment": {
+                "verified": stage3_verified,
+                "controller_configured": controller_configured,
+                "apollo_archive_digest": release.apollo_archive_digest,
+                "active_candidate_digest": controller_execution.get("active_candidate_digest").cloned().unwrap_or(Value::Null),
+                "active_proposal_id": controller_execution.get("active_proposal_id").cloned().unwrap_or(Value::Null),
+                "active_eval_run_id": controller_execution.get("active_eval_run_id").cloned().unwrap_or(Value::Null),
+                "convergence_verification": controller_execution.get("convergence_verification").cloned().unwrap_or(Value::Null),
+            },
+            "live_runtime": {
+                "status": "promoted_ready_for_readback",
+                "agent_version_id": release.agent_version_id,
+            }
+        }
+    })
+}
+
+/// Full 4-stage identity readback verification (`evaluation -> approval -> deployment -> live_runtime`).
+pub(crate) async fn verify_agent_release_identity_readback<F>(
+    state: &AppState,
+    agent_id: Uuid,
+    release_id: Uuid,
+    session_id: Option<Uuid>,
+    verify_apollo_live: Option<bool>,
+    lookup: &F,
+) -> Result<ReleaseIdentityReadbackReport, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let verified_at = Utc::now();
+    let release = state.get_agent_release(agent_id, release_id).await?;
+    let mut blocking_reasons = Vec::new();
+
+    // Stage 1: Evaluation
+    let mut eval_reasons = Vec::new();
+    let agent_version = match state
+        .get_agent_version_by_id(release.agent_id, release.agent_version_id)
+        .await
+    {
+        Ok(ver) => Some(ver),
+        Err(error) => {
+            eval_reasons.push(format!("agent version missing: {}", error.message));
+            None
+        }
+    };
+    let recomputed_digest = agent_version.as_ref().map(compute_agent_version_digest);
+    let recomputed_hex = recomputed_digest.as_deref().and_then(strip_sha256_prefix);
+
+    let mut eval_run_summary = Value::Null;
+    if let Some(eval_run_id) = release.eval_run_id {
+        match state.get_eval_run(eval_run_id).await {
+            Ok(eval_run) => {
+                if eval_run.status != "completed" {
+                    eval_reasons.push(format!(
+                        "eval run {eval_run_id} status is '{}', expected 'completed'",
+                        eval_run.status
+                    ));
+                }
+                if eval_run.agent_id != release.agent_id
+                    || eval_run.agent_version_id != release.agent_version_id
+                {
+                    eval_reasons.push(
+                        "eval run does not match release agent_id/agent_version_id".to_string(),
+                    );
+                }
+                let score = eval_run.score.unwrap_or(0.0);
+                if !score.is_finite() || score < release.min_score {
+                    eval_reasons.push(format!(
+                        "eval run score {score:.4} is below release min_score {:.4}",
+                        release.min_score
+                    ));
+                }
+                eval_run_summary = json!({
+                    "eval_run_id": eval_run.id,
+                    "status": eval_run.status,
+                    "score": eval_run.score,
+                    "agent_version_id": eval_run.agent_version_id,
+                });
+            }
+            Err(error) => {
+                eval_reasons.push(format!("linked eval run missing: {}", error.message));
+            }
+        }
+    } else if release_requires_evolve_identity(&release) {
+        eval_reasons.push("evolve release is missing eval_run_id".to_string());
+    }
+
+    let mut proposal_summary = Value::Null;
+    match extract_release_proposal_id(&release) {
+        Ok(Some(proposal_id)) => match state.get_eval_evolve_proposal(proposal_id).await {
+            Ok(proposal) => {
+                if proposal.status != "verified" {
+                    eval_reasons.push(format!(
+                        "proposal {proposal_id} status is '{}', expected 'verified'",
+                        proposal.status
+                    ));
+                }
+                if proposal
+                    .verification_report
+                    .get("verified")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+                {
+                    eval_reasons
+                        .push("proposal verification_report.verified is not true".to_string());
+                }
+                if proposal.release_request_id != Some(release.id) {
+                    eval_reasons
+                        .push("proposal release_request_id does not match release id".to_string());
+                }
+                let prop_digest = proposal
+                    .verification_report
+                    .get("winning_candidate_digest")
+                    .and_then(Value::as_str);
+                match (recomputed_digest.as_deref(), prop_digest) {
+                    (Some(recomp), Some(prop_d))
+                        if constant_time_candidate_digest_eq(recomp, prop_d) => {}
+                    (_, Some(_)) => {
+                        eval_reasons.push(
+                            "recomputed AgentVersion digest mismatches proposal winning_candidate_digest"
+                                .to_string(),
+                        );
+                    }
+                    (_, None) => {
+                        eval_reasons.push(
+                            "proposal verification_report is missing winning_candidate_digest"
+                                .to_string(),
+                        );
+                    }
+                }
+                if let Some(holdout_raw) = proposal
+                    .verification_report
+                    .get("winning_holdout_eval_run_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match Uuid::parse_str(holdout_raw) {
+                        Ok(holdout_id) => match state.get_eval_run(holdout_id).await {
+                            Ok(holdout_run) => {
+                                if holdout_run.status != "completed"
+                                    || holdout_run.agent_version_id != release.agent_version_id
+                                {
+                                    eval_reasons.push(
+                                        "holdout eval run is not completed for release agent_version_id"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                eval_reasons
+                                    .push(format!("holdout eval run {holdout_id} not found"));
+                            }
+                        },
+                        Err(_) => {
+                            eval_reasons.push("invalid winning_holdout_eval_run_id".to_string());
+                        }
+                    }
+                }
+                proposal_summary = json!({
+                    "proposal_id": proposal.id,
+                    "status": proposal.status,
+                    "winning_candidate_digest": prop_digest,
+                    "winning_holdout_eval_run_id": proposal.verification_report.get("winning_holdout_eval_run_id").cloned().unwrap_or(Value::Null),
+                });
+            }
+            Err(error) => {
+                eval_reasons.push(format!("linked proposal missing: {}", error.message));
+            }
+        },
+        Ok(None) => {}
+        Err(error) => {
+            eval_reasons.push(error.message);
+        }
+    }
+
+    let evaluation = ReleaseIdentityStageCheck {
+        verified: eval_reasons.is_empty(),
+        status: if eval_reasons.is_empty() {
+            "verified".to_string()
+        } else {
+            "failed".to_string()
+        },
+        reasons: eval_reasons.clone(),
+        evidence: json!({
+            "candidate_digest": recomputed_digest,
+            "candidate_digest_hex": recomputed_hex,
+            "eval_run": eval_run_summary,
+            "proposal": proposal_summary,
+        }),
+    };
+    blocking_reasons.extend(eval_reasons);
+
+    // Stage 2: Approval
+    let mut approval_reasons = Vec::new();
+    if release.status != "promoted" {
+        approval_reasons.push(format!(
+            "release status is '{}', expected 'promoted'",
+            release.status
+        ));
+    }
+    if release.promoted_at.is_none() {
+        approval_reasons.push("release is missing promoted_at timestamp".to_string());
+    }
+    match (
+        release.requested_by.as_deref(),
+        release.decision_by.as_deref(),
+    ) {
+        (Some(req), Some(dec)) if !req.trim().is_empty() && !dec.trim().is_empty() => {
+            if req == dec {
+                approval_reasons
+                    .push("four-eyes violation: requested_by equals decision_by".to_string());
+            }
+        }
+        _ => {
+            approval_reasons.push(
+                "four-eyes violation: requested_by and decision_by must both be recorded"
+                    .to_string(),
+            );
+        }
+    }
+    if let (Some(expected_approver), Some(decided_by)) = (
+        release.approver_subject.as_deref(),
+        release.decision_by.as_deref(),
+    ) && expected_approver != decided_by
+    {
+        approval_reasons.push("decision_by does not match delegated approver_subject".to_string());
+    }
+    if let (Some(recomp), Some(rel_cand)) = (
+        recomputed_digest.as_deref(),
+        release.candidate_digest.as_deref(),
+    ) && !constant_time_candidate_digest_eq(recomp, rel_cand)
+    {
+        approval_reasons
+            .push("recomputed AgentVersion digest mismatches release.candidate_digest".to_string());
+    }
+    if let Some(prov_val) = release
+        .evolve_provenance_json
+        .as_ref()
+        .filter(|v| !v.is_null())
+    {
+        match serde_json::from_value::<ApolloEvolveProvenance>(prov_val.clone())
+            .ok()
+            .and_then(|p| p.validate_and_normalize().ok())
+        {
+            Some(prov) => {
+                if let Some(recomp_hex) = recomputed_hex.as_deref()
+                    && !constant_time_digest_eq(&prov.candidate_digest, recomp_hex)
+                {
+                    approval_reasons.push(
+                        "recomputed AgentVersion digest mismatches evolve_provenance_json.candidate_digest"
+                            .to_string(),
+                    );
+                }
+            }
+            None => {
+                approval_reasons.push("malformed evolve_provenance_json on release".to_string());
+            }
+        }
+    }
+    let approval = ReleaseIdentityStageCheck {
+        verified: approval_reasons.is_empty(),
+        status: if approval_reasons.is_empty() {
+            "verified".to_string()
+        } else {
+            "failed".to_string()
+        },
+        reasons: approval_reasons.clone(),
+        evidence: json!({
+            "release_status": release.status,
+            "requested_by": release.requested_by,
+            "decision_by": release.decision_by,
+            "approver_subject": release.approver_subject,
+            "promoted_by": release.promoted_by,
+            "promoted_at": release.promoted_at,
+            "candidate_digest": release.candidate_digest,
+            "evolve_provenance": release.evolve_provenance_json,
+        }),
+    };
+    blocking_reasons.extend(approval_reasons);
+
+    // Stage 3: Deployment (Apollo live readback for artifact_backed)
+    let deployment = if release.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str() {
+        let should_query_live = verify_apollo_live.unwrap_or(true);
+        match ApolloArtifactDeliverySpec::from_agent_release(&release) {
+            Ok(spec) => {
+                if spec.apollo_archive_digest.is_none() {
+                    ReleaseIdentityStageCheck {
+                        verified: false,
+                        status: "failed".to_string(),
+                        reasons: vec![
+                            "artifact_backed release is missing apollo_archive_digest".to_string(),
+                        ],
+                        evidence: json!({ "delivery_mode": release.delivery_mode }),
+                    }
+                } else if !should_query_live {
+                    let stored_ok = release
+                        .promotion_readback_json
+                        .as_ref()
+                        .and_then(|r| r.get("identity_verified"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let reasons = if stored_ok {
+                        Vec::new()
+                    } else {
+                        vec![
+                            "stored promotion_readback_json does not confirm verified Apollo identity"
+                                .to_string(),
+                        ]
+                    };
+                    ReleaseIdentityStageCheck {
+                        verified: stored_ok,
+                        status: if stored_ok {
+                            "stored_readback_verified".to_string()
+                        } else {
+                            "failed".to_string()
+                        },
+                        reasons,
+                        evidence: release
+                            .promotion_readback_json
+                            .clone()
+                            .unwrap_or(Value::Null),
+                    }
+                } else if apollo_hub_base_url(lookup, true).is_none() {
+                    ReleaseIdentityStageCheck {
+                        verified: false,
+                        status: "failed".to_string(),
+                        reasons: vec![
+                            "apollo_controller_not_configured: MDN_AGENTS_APOLLO_HUB_URL is required for artifact_backed live readback"
+                                .to_string(),
+                        ],
+                        evidence: json!({
+                            "apollo_archive_digest": release.apollo_archive_digest,
+                        }),
+                    }
+                } else {
+                    match verify_apollo_live_installation_readback(lookup, &spec, verified_at).await
+                    {
+                        Ok(check) => check,
+                        Err(error) => ReleaseIdentityStageCheck {
+                            verified: false,
+                            status: "failed".to_string(),
+                            reasons: vec![format!("apollo_live_readback_error: {}", error.message)],
+                            evidence: json!({
+                                "apollo_archive_digest": release.apollo_archive_digest,
+                                "error": error.message,
+                            }),
+                        },
+                    }
+                }
+            }
+            Err(error) => ReleaseIdentityStageCheck {
+                verified: false,
+                status: "failed".to_string(),
+                reasons: vec![error.message.clone()],
+                evidence: json!({ "error": error.message }),
+            },
+        }
+    } else {
+        let mut dep_reasons = Vec::new();
+        if release.apollo_archive_digest.is_some() {
+            dep_reasons.push(
+                "behavior_config_only release unexpectedly carries apollo_archive_digest"
+                    .to_string(),
+            );
+        }
+        if apollo_require_runtime_rollout_default(lookup) {
+            dep_reasons.push(
+                "MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true forbids behavior_config_only release"
+                    .to_string(),
+            );
+        }
+        ReleaseIdentityStageCheck {
+            verified: dep_reasons.is_empty(),
+            status: if dep_reasons.is_empty() {
+                "behavior_config_only_verified".to_string()
+            } else {
+                "failed".to_string()
+            },
+            reasons: dep_reasons,
+            evidence: json!({
+                "delivery_mode": release.delivery_mode,
+                "apollo_deployment_required": false,
+                "promotion_readback": release.promotion_readback_json,
+            }),
+        }
+    };
+    blocking_reasons.extend(deployment.reasons.clone());
+
+    // Stage 4: Live Runtime Readback (promoted_agent_version + optional live session binding)
+    let mut live_reasons = Vec::new();
+    let mut promoted_version_evidence = Value::Null;
+    match state
+        .promoted_agent_version(release.agent_id, &release.environment)
+        .await
+    {
+        Ok(promoted_ver) => {
+            let promoted_digest = compute_agent_version_digest(&promoted_ver);
+            if promoted_ver.id != release.agent_version_id {
+                live_reasons.push(format!(
+                    "active promoted_agent_version '{}' for environment '{}' does not match release agent_version_id '{}'",
+                    promoted_ver.id, release.environment, release.agent_version_id
+                ));
+            }
+            if let Some(recomp) = recomputed_digest.as_deref()
+                && !constant_time_candidate_digest_eq(&promoted_digest, recomp)
+            {
+                live_reasons.push(
+                    "active promoted_agent_version digest does not match expected candidate_digest"
+                        .to_string(),
+                );
+            }
+            promoted_version_evidence = json!({
+                "agent_version_id": promoted_ver.id,
+                "version": promoted_ver.version,
+                "model": promoted_ver.model,
+                "candidate_digest": promoted_digest,
+                "candidate_digest_hex": strip_sha256_prefix(&promoted_digest),
+            });
+        }
+        Err(error) => {
+            live_reasons.push(format!(
+                "no active promoted_agent_version for environment '{}': {}",
+                release.environment, error.message
+            ));
+        }
+    }
+
+    let mut session_evidence = Value::Null;
+    if let Some(sid) = session_id {
+        match state.get_session(sid).await {
+            Ok(session) => {
+                if session.agent_id != release.agent_id {
+                    live_reasons.push(format!(
+                        "session {sid} belongs to agent {}, expected {}",
+                        session.agent_id, release.agent_id
+                    ));
+                } else if session.agent_version_id != Some(release.agent_version_id) {
+                    live_reasons.push(format!(
+                        "live session {sid} is bound to agent_version_id '{:?}', expected promoted '{}'",
+                        session.agent_version_id, release.agent_version_id
+                    ));
+                } else {
+                    match state
+                        .get_agent_version_by_id(session.agent_id, release.agent_version_id)
+                        .await
+                    {
+                        Ok(session_ver) => {
+                            let session_digest = compute_agent_version_digest(&session_ver);
+                            if let Some(recomp) = recomputed_digest.as_deref()
+                                && !constant_time_candidate_digest_eq(&session_digest, recomp)
+                            {
+                                live_reasons.push(
+                                    "live session agent version digest mismatches expected candidate_digest"
+                                        .to_string(),
+                                );
+                            }
+                            session_evidence = json!({
+                                "session_id": session.id,
+                                "agent_id": session.agent_id,
+                                "agent_version_id": session.agent_version_id,
+                                "status": session.status,
+                                "candidate_digest": session_digest,
+                                "candidate_digest_hex": strip_sha256_prefix(&session_digest),
+                            });
+                        }
+                        Err(error) => {
+                            live_reasons.push(format!(
+                                "live session {sid} agent version not found: {}",
+                                error.message
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                live_reasons.push(format!("live session {sid} not found: {}", error.message));
+            }
+        }
+    }
+
+    let live_runtime = ReleaseIdentityStageCheck {
+        verified: live_reasons.is_empty(),
+        status: if live_reasons.is_empty() {
+            "verified".to_string()
+        } else {
+            "failed".to_string()
+        },
+        reasons: live_reasons.clone(),
+        evidence: json!({
+            "environment": release.environment,
+            "release_enforcement_required": crate::store_entities::agent_release_enforcement_required(),
+            "promoted_agent_version": promoted_version_evidence,
+            "live_session": session_evidence,
+        }),
+    };
+    blocking_reasons.extend(live_reasons);
+
+    let identity_verified = evaluation.verified
+        && approval.verified
+        && deployment.verified
+        && live_runtime.verified
+        && blocking_reasons.is_empty();
+
+    Ok(ReleaseIdentityReadbackReport {
+        release_id: release.id,
+        agent_id: release.agent_id,
+        agent_version_id: release.agent_version_id,
+        environment: release.environment,
+        delivery_mode: release.delivery_mode,
+        candidate_digest: recomputed_digest.or(release.candidate_digest),
+        candidate_digest_hex: recomputed_hex,
+        apollo_archive_digest: release.apollo_archive_digest,
+        identity_verified,
+        blocking_reasons,
+        evaluation,
+        approval,
+        deployment,
+        live_runtime,
+        verified_at,
+    })
 }
 
 fn wave_matches_target(wave: &Value, expected_digest: &str, installation_id: &str) -> bool {
@@ -3506,7 +5749,9 @@ pub(crate) enum ReleaseAutomationDecision {
     Skip(String),
 }
 
-fn normalize_apollo_release_policy(input: &ApolloReleasePolicyInput) -> Result<Value, AppError> {
+pub(crate) fn normalize_apollo_release_policy(
+    input: &ApolloReleasePolicyInput,
+) -> Result<Value, AppError> {
     let mut obj = serde_json::Map::new();
     if let Some(raw_scope) = input.rollout_scope.as_deref() {
         let trimmed = raw_scope.trim();
@@ -3601,6 +5846,35 @@ fn normalize_apollo_release_policy(input: &ApolloReleasePolicyInput) -> Result<V
         if let Some(flag) = value {
             obj.insert(key.to_string(), json!(flag));
         }
+    }
+    let normalized_candidate_hex = if let Some(raw_cand) = input.candidate_digest.as_deref() {
+        let Some(hex) = strip_sha256_prefix(raw_cand) else {
+            return Err(AppError::bad_request(format!(
+                "apollo.candidate_digest '{raw_cand}' must be a valid 64-hex SHA-256 digest"
+            )));
+        };
+        obj.insert("candidate_digest".to_string(), json!(hex));
+        Some(hex)
+    } else {
+        None
+    };
+    if let Some(raw_prov) = input.evolve_provenance.as_ref().filter(|v| !v.is_null()) {
+        let parsed: ApolloEvolveProvenance =
+            serde_json::from_value(raw_prov.clone()).map_err(|error| {
+                AppError::bad_request(format!("invalid_evolve_provenance: {error}"))
+            })?;
+        let normalized = parsed.validate_and_normalize()?;
+        if let Some(cand_hex) = normalized_candidate_hex.as_deref()
+            && !constant_time_digest_eq(&normalized.candidate_digest, cand_hex)
+        {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: apollo.candidate_digest conflicts with apollo.evolve_provenance.candidate_digest",
+            ));
+        }
+        obj.insert(
+            "evolve_provenance".to_string(),
+            serde_json::to_value(&normalized)?,
+        );
     }
     Ok(Value::Object(obj))
 }
@@ -3849,6 +6123,7 @@ mod tests {
 
     use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
     use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use chrono::Utc;
@@ -4428,6 +6703,11 @@ mod tests {
             promoted_by: None,
             promoted_at: None,
             automation_policy,
+            delivery_mode: crate::default_evolve_delivery_mode_string(),
+            candidate_digest: None,
+            apollo_archive_digest: None,
+            evolve_provenance_json: None,
+            promotion_readback_json: None,
             created_at: now,
         };
         let StoreBackend::Memory(inner) = &state.store else {
@@ -4462,6 +6742,11 @@ mod tests {
             promoted_by: None,
             promoted_at: None,
             automation_policy,
+            delivery_mode: crate::default_evolve_delivery_mode_string(),
+            candidate_digest: None,
+            apollo_archive_digest: None,
+            evolve_provenance_json: None,
+            promotion_readback_json: None,
             created_at: now,
         }
     }
@@ -7434,6 +9719,423 @@ mod tests {
             hub.wave_create_payloads.lock().await.is_empty(),
             "Apollo Hub POST /api/v1/waves must never be invoked for pack/addon releases"
         );
+
+        server.abort();
+    }
+
+    fn build_test_ustar_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut tar = Vec::new();
+        for (name, typeflag, data) in entries {
+            let mut header = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            header[..name_bytes.len().min(100)]
+                .copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+            let mode = b"0000644\0";
+            header[100..108].copy_from_slice(mode);
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", data.len());
+            header[124..136].copy_from_slice(size_oct.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].fill(b' ');
+            header[156] = *typeflag;
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let sum: u32 = header.iter().map(|&b| b as u32).sum();
+            let chk = format!("{sum:06o}\0 ");
+            header[148..156].copy_from_slice(chk.as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                tar.extend(std::iter::repeat_n(0u8, 512 - rem));
+            }
+        }
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&tar).expect("write tar to gzip");
+        enc.finish().expect("finish gzip")
+    }
+
+    #[test]
+    fn evolve_archive_provenance_verifier_enforces_integrity_bounds_and_path_safety() {
+        let expected_prov = ApolloEvolveProvenance {
+            candidate_digest: "c".repeat(64),
+            proposal_id: "prop-evolve-001".to_string(),
+            eval_run_id: "eval-evolve-001".to_string(),
+            holdout_eval_run_id: Some("holdout-001".to_string()),
+            agent_version_id: Some("ver-001".to_string()),
+            delivery_mode: "artifact_backed".to_string(),
+        };
+
+        // 1. Valid tar.gz containing `release.json` with canonical 6-key `evolve_provenance`.
+        let valid_manifest = serde_json::to_vec(&json!({
+            "solution": "mdn-agents",
+            "solutionVersion": "2.1.0",
+            "evolve_provenance": expected_prov,
+        }))
+        .unwrap();
+        let valid_gz = build_test_ustar_gz(&[("release.json", b'0', &valid_manifest)]);
+        let valid_digest = hex::encode(Sha256::digest(&valid_gz));
+        let verified =
+            verify_archive_bytes_evolve_provenance(&valid_gz, &valid_digest, &expected_prov)
+                .expect("valid archive provenance should verify");
+        assert_eq!(verified["manifest_file"], "release.json");
+
+        // 2. Wrong archive SHA-256 fails closed.
+        let wrong_sha_err =
+            verify_archive_bytes_evolve_provenance(&valid_gz, &"0".repeat(64), &expected_prov)
+                .expect_err("SHA-256 mismatch must fail closed");
+        assert_eq!(wrong_sha_err.0, "archive_digest_mismatch");
+
+        // 3. Mismatched candidate_digest inside release.json fails closed.
+        let wrong_manifest = serde_json::to_vec(&json!({
+            "solution": "mdn-agents",
+            "evolve_provenance": {
+                "candidate_digest": "d".repeat(64),
+                "proposal_id": "prop-evolve-001",
+                "eval_run_id": "eval-evolve-001",
+                "delivery_mode": "artifact_backed",
+            }
+        }))
+        .unwrap();
+        let wrong_gz = build_test_ustar_gz(&[("release.json", b'0', &wrong_manifest)]);
+        let wrong_gz_digest = hex::encode(Sha256::digest(&wrong_gz));
+        let mismatch_err =
+            verify_archive_bytes_evolve_provenance(&wrong_gz, &wrong_gz_digest, &expected_prov)
+                .expect_err("candidate_digest mismatch must fail closed");
+        assert_eq!(mismatch_err.0, "evolve_provenance_mismatch");
+
+        // 4. Archive lacking any evolve_provenance fails closed.
+        let no_prov_gz =
+            build_test_ustar_gz(&[("release.json", b'0', br#"{"solution":"mdn-agents"}"#)]);
+        let no_prov_digest = hex::encode(Sha256::digest(&no_prov_gz));
+        let missing_err =
+            verify_archive_bytes_evolve_provenance(&no_prov_gz, &no_prov_digest, &expected_prov)
+                .expect_err("missing provenance must fail closed");
+        assert_eq!(missing_err.0, "evolve_provenance_missing");
+
+        // 5. Path traversal entry (`../release.json`) fails closed.
+        let traversal_gz = build_test_ustar_gz(&[("../release.json", b'0', &valid_manifest)]);
+        let traversal_digest = hex::encode(Sha256::digest(&traversal_gz));
+        let trav_err = verify_archive_bytes_evolve_provenance(
+            &traversal_gz,
+            &traversal_digest,
+            &expected_prov,
+        )
+        .expect_err("path traversal must fail closed");
+        assert_eq!(trav_err.0, "archive_path_traversal");
+
+        // 6. Symlink manifest entry (`typeflag = b'2'`) fails closed.
+        let symlink_gz = build_test_ustar_gz(&[("release.json", b'2', b"")]);
+        let symlink_digest = hex::encode(Sha256::digest(&symlink_gz));
+        let sym_err =
+            verify_archive_bytes_evolve_provenance(&symlink_gz, &symlink_digest, &expected_prov)
+                .expect_err("symlink manifest must fail closed");
+        assert_eq!(sym_err.0, "archive_non_regular_manifest");
+
+        // 7. Gzip decompression bomb (> 64 MiB decompressed) fails closed.
+        {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            use std::io::Write;
+            let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+            let chunk = vec![0u8; 1024 * 1024];
+            for _ in 0..65 {
+                enc.write_all(&chunk).unwrap();
+            }
+            let bomb_gz = enc.finish().unwrap();
+            assert!(bomb_gz.len() < MAX_APOLLO_ARCHIVE_COMPRESSED_BYTES);
+            let bomb_digest = hex::encode(Sha256::digest(&bomb_gz));
+            let bomb_err =
+                verify_archive_bytes_evolve_provenance(&bomb_gz, &bomb_digest, &expected_prov)
+                    .expect_err("decompression bomb must fail closed");
+            assert_eq!(bomb_err.0, "archive_decompressed_too_large");
+        }
+    }
+
+    #[tokio::test]
+    async fn apollo_artifact_delivery_spec_enforces_pr14_provenance_expected_digest_and_convergence()
+     {
+        let cand_hex = "e".repeat(64);
+        let proposal_id = Uuid::new_v4().to_string();
+        let eval_run_id = Uuid::new_v4().to_string();
+        let expected_prov = ApolloEvolveProvenance {
+            candidate_digest: cand_hex.clone(),
+            proposal_id: proposal_id.clone(),
+            eval_run_id: eval_run_id.clone(),
+            holdout_eval_run_id: None,
+            agent_version_id: Some(Uuid::new_v4().to_string()),
+            delivery_mode: "artifact_backed".to_string(),
+        };
+
+        #[derive(Clone)]
+        struct Pr14MockHub {
+            releases: Arc<Mutex<Vec<Value>>>,
+            installation: Arc<Mutex<Value>>,
+            desired_payloads: Arc<Mutex<Vec<Value>>>,
+            convergence_payloads: Arc<Mutex<Vec<Value>>>,
+            convergence_response: Arc<Mutex<Value>>,
+            artifact_override: Arc<Mutex<Option<Vec<u8>>>>,
+        }
+
+        let hub = Pr14MockHub {
+            releases: Arc::new(Mutex::new(vec![json!({
+                "archiveDigest": AGENT_DIGEST_V2,
+                "solution": "mdn-agents",
+                "solutionVersion": "2.1.0",
+                "kind": "agent",
+                "channel": "release",
+                "signed": true,
+                "recalled": false,
+                "evolve_provenance": expected_prov,
+                "signature": {
+                    "format": "mdn-apollo-release-signature-v1",
+                    "evolve_provenance": expected_prov,
+                    "signature": { "algorithm": "ed25519", "keyId": "k1", "value": "c2ln" }
+                }
+            })])),
+            installation: Arc::new(Mutex::new(json!({
+                "installationId": "prod-inst-pr14",
+                "customer": "acme",
+                "stage": "production",
+                "channel": "release",
+                "desired": {
+                    "solution": "mdn-agents",
+                    "solutionVersion": "1.0.0",
+                    "archiveDigest": AGENT_DIGEST_V1,
+                    "recalled": false
+                },
+                "actual": {
+                    "solution": "mdn-agents",
+                    "solutionVersion": "1.0.0",
+                    "archiveDigest": AGENT_DIGEST_V1
+                },
+                "active_candidate_digest": Value::Null,
+                "active_proposal_id": Value::Null,
+                "active_eval_run_id": Value::Null,
+                "healthStatus": "healthy",
+                "drift": "drifted",
+                "blockedReason": Value::Null,
+                "paused": false,
+                "lastVerifiedAt": "2026-12-09T00:00:00Z"
+            }))),
+            desired_payloads: Arc::new(Mutex::new(Vec::new())),
+            convergence_payloads: Arc::new(Mutex::new(Vec::new())),
+            convergence_response: Arc::new(Mutex::new(json!({
+                "matched": true,
+                "reasons": [],
+                "observed": { "active_candidate_digest": cand_hex }
+            }))),
+            artifact_override: Arc::new(Mutex::new(None)),
+        };
+
+        let router = Router::new()
+            .route(
+                "/api/v1/releases",
+                get(|State(h): State<Pr14MockHub>| async move {
+                    Json(Value::Array(h.releases.lock().await.clone()))
+                }),
+            )
+            .route(
+                "/api/v1/artifacts/{digest}",
+                get(|State(h): State<Pr14MockHub>| async move {
+                    if let Some(bytes) = h.artifact_override.lock().await.clone() {
+                        (StatusCode::OK, bytes).into_response()
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" })))
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/installations",
+                get(|State(h): State<Pr14MockHub>| async move {
+                    Json(json!([h.installation.lock().await.clone()]))
+                }),
+            )
+            .route(
+                "/api/v1/installations/{id}",
+                get(|State(h): State<Pr14MockHub>| async move {
+                    Json(h.installation.lock().await.clone())
+                }),
+            )
+            .route(
+                "/api/v1/installations/{id}/desired",
+                put(
+                    |State(h): State<Pr14MockHub>, Json(body): Json<Value>| async move {
+                        h.desired_payloads.lock().await.push(body.clone());
+                        let mut inst = h.installation.lock().await;
+                        if let Some(d) = inst.get_mut("desired").and_then(Value::as_object_mut) {
+                            if let Some(v) = body.get("desiredSolutionVersion") {
+                                d.insert("solutionVersion".to_string(), v.clone());
+                            }
+                            if let Some(v) = body.get("desiredArchiveDigest") {
+                                d.insert("archiveDigest".to_string(), v.clone());
+                            }
+                        }
+                        Json(inst.clone())
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/solve",
+                post(|| async {
+                    Json(json!({ "planDigest": SOLVED_PLAN_DIGEST, "upToDate": true, "steps": [] }))
+                }),
+            )
+            .route("/api/v1/waves", get(|| async { Json(json!([])) }))
+            .route(
+                "/api/v1/installations/{id}/verify-convergence",
+                post(
+                    |State(h): State<Pr14MockHub>, Json(body): Json<Value>| async move {
+                        h.convergence_payloads.lock().await.push(body);
+                        Json(h.convergence_response.lock().await.clone())
+                    },
+                ),
+            )
+            .with_state(hub.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let hub_url = format!("http://{addr}");
+        let lookup = move |key: &str| match key {
+            "MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE" => Some("apollo".to_string()),
+            "MDN_AGENTS_APOLLO_HUB_URL" => Some(hub_url.clone()),
+            "MDN_AGENTS_APOLLO_HUB_TOKEN" => Some(TEST_APOLLO_TOKEN.to_string()),
+            "MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE" => Some("true".to_string()),
+            _ => None,
+        };
+
+        let make_spec = || ApolloArtifactDeliverySpec {
+            release_id: Uuid::new_v4(),
+            subject_kind: "agent_release".to_string(),
+            agent_id: Some(Uuid::new_v4()),
+            agent_version_id: Some(Uuid::new_v4()),
+            environment: "production".to_string(),
+            delivery_mode: "artifact_backed".to_string(),
+            candidate_digest: Some(format!("sha256:{cand_hex}")),
+            apollo_archive_digest: Some(AGENT_DIGEST_V2.to_string()),
+            evolve_provenance: Some(expected_prov.clone()),
+            binding: ApolloPolicyBinding {
+                rollout_scope: Some("runtime_artifact".to_string()),
+                require_runtime_rollout: Some(true),
+                solution: Some("mdn-agents".to_string()),
+                solution_version: Some("2.1.0".to_string()),
+                archive_digest: Some(AGENT_DIGEST_V2.to_string()),
+                installation_id: Some("prod-inst-pr14".to_string()),
+                sync_desired: Some(true),
+                require_signature: Some(true),
+                candidate_digest: Some(cand_hex.clone()),
+                evolve_provenance: Some(expected_prov.clone()),
+                ..ApolloPolicyBinding::default()
+            },
+        };
+
+        // 1. Pre-convergence: pushes `expected_candidate_digest` in PUT /desired and blocks `actual_digest_mismatch`.
+        let pre = execute_apollo_artifact_delivery_controller(&lookup, &make_spec(), Utc::now())
+            .await
+            .expect("controller result");
+        assert_eq!(pre["status"], "blocked");
+        assert_eq!(pre["apollo_blocked_reason"], "actual_digest_mismatch");
+        let desired_sent = hub.desired_payloads.lock().await;
+        assert_eq!(desired_sent.len(), 1);
+        assert_eq!(desired_sent[0]["expected_candidate_digest"], cand_hex);
+        drop(desired_sent);
+
+        // 2. Archive updated on Spoke, but active_candidate_digest mismatches -> blocked fail-closed!
+        *hub.installation.lock().await = json!({
+            "installationId": "prod-inst-pr14",
+            "customer": "acme",
+            "stage": "production",
+            "channel": "release",
+            "desired": { "solution": "mdn-agents", "solutionVersion": "2.1.0", "archiveDigest": AGENT_DIGEST_V2, "recalled": false },
+            "actual": { "solution": "mdn-agents", "solutionVersion": "2.1.0", "archiveDigest": AGENT_DIGEST_V2 },
+            "active_candidate_digest": "f".repeat(64),
+            "active_proposal_id": proposal_id,
+            "active_eval_run_id": eval_run_id,
+            "healthStatus": "healthy",
+            "drift": "in_sync",
+            "blockedReason": Value::Null,
+            "paused": false,
+            "lastVerifiedAt": "2026-12-09T00:01:00Z"
+        });
+        let wrong_active =
+            execute_apollo_artifact_delivery_controller(&lookup, &make_spec(), Utc::now())
+                .await
+                .unwrap();
+        assert_eq!(wrong_active["status"], "blocked");
+        assert_eq!(
+            wrong_active["apollo_blocked_reason"],
+            "actual_candidate_digest_mismatch"
+        );
+
+        // 3. Matching active_* fields, but verify-convergence returns matched=false -> blocked fail-closed!
+        *hub.installation.lock().await = json!({
+            "installationId": "prod-inst-pr14",
+            "customer": "acme",
+            "stage": "production",
+            "channel": "release",
+            "desired": { "solution": "mdn-agents", "solutionVersion": "2.1.0", "archiveDigest": AGENT_DIGEST_V2, "recalled": false },
+            "actual": { "solution": "mdn-agents", "solutionVersion": "2.1.0", "archiveDigest": AGENT_DIGEST_V2 },
+            "active_candidate_digest": cand_hex,
+            "active_proposal_id": proposal_id,
+            "active_eval_run_id": eval_run_id,
+            "healthStatus": "healthy",
+            "drift": "in_sync",
+            "blockedReason": Value::Null,
+            "paused": false,
+            "lastVerifiedAt": "2026-12-09T00:02:00Z"
+        });
+        *hub.convergence_response.lock().await = json!({
+            "matched": false,
+            "reasons": ["not_verified"]
+        });
+        let conv_fail =
+            execute_apollo_artifact_delivery_controller(&lookup, &make_spec(), Utc::now())
+                .await
+                .unwrap();
+        assert_eq!(conv_fail["status"], "blocked");
+        assert_eq!(
+            conv_fail["apollo_blocked_reason"],
+            "apollo_convergence_not_verified"
+        );
+
+        // 4. verify-convergence returns matched=true & reasons=[] -> PROMOTED with full identity!
+        *hub.convergence_response.lock().await = json!({
+            "matched": true,
+            "reasons": [],
+            "observed": {
+                "active_candidate_digest": cand_hex,
+                "active_proposal_id": proposal_id,
+                "active_eval_run_id": eval_run_id
+            }
+        });
+        let ok = execute_apollo_artifact_delivery_controller(&lookup, &make_spec(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "promoted", "expected promoted: {ok}");
+        assert_eq!(ok["provenance_verified"], true);
+        assert_eq!(ok["identity_verified"], true);
+        assert_eq!(ok["active_candidate_digest"], cand_hex);
+        assert_eq!(ok["active_proposal_id"], proposal_id);
+        assert_eq!(ok["active_eval_run_id"], eval_run_id);
+        assert_eq!(ok["convergence_verification"]["matched"], true);
+
+        let conv_payloads = hub.convergence_payloads.lock().await;
+        let last_conv = conv_payloads.last().expect("convergence call");
+        assert_eq!(last_conv["expected_candidate_digest"], cand_hex);
+        assert_eq!(last_conv["expected_proposal_id"], proposal_id);
+        assert_eq!(last_conv["expected_eval_run_id"], eval_run_id);
+        assert_eq!(last_conv["expected_archive_digest"], AGENT_DIGEST_V2);
 
         server.abort();
     }

@@ -156,7 +156,7 @@ jobs:
               durationMs: r.durationMs,
               scenarios: r.scenarios.map(s => ({ name: s.name, status: s.status, durationMs: s.durationMs })),
             }, null, 2));
-            if (r.status !== "passed" || r.failedScenarios !== 0 || r.skippedScenarios !== 0 || r.passedScenarios < 8) {
+            if (r.status !== "passed" || r.failedScenarios !== 0 || r.skippedScenarios !== 0 || r.passedScenarios < 9) {
               process.exit(1);
             }
           '

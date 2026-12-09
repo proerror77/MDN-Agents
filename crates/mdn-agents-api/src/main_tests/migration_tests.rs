@@ -94,6 +94,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0094_fde_proposal_apply_receipts.sql"));
     assert!(names.contains(&"0095_aifde_blocked_loop_scoping_and_assistant.sql"));
     assert!(names.contains(&"0096_evolve_jobs.sql"));
+    assert!(names.contains(&"0097_evolve_release_identity_and_readback.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -150,6 +151,27 @@ fn runtime_bridge_migration_creates_rls_and_delegated_wakeup_guard() {
     assert!(migration.contains("status = 'outcome_unknown'"));
     assert!(migration.contains("AND claimed_by_worker IS NULL"));
     assert!(migration.contains("AND claim_owner_version = 0"));
+}
+
+#[test]
+fn evolve_release_identity_and_readback_migration_enforces_artifact_digest_check() {
+    let migration =
+        include_str!("../../../../db/migrations/0097_evolve_release_identity_and_readback.sql");
+    assert!(migration.contains("ALTER TABLE evolve_jobs"));
+    assert!(migration.contains("delivery_mode TEXT NOT NULL DEFAULT 'behavior_config_only'"));
+    assert!(
+        migration.contains("CHECK (delivery_mode IN ('behavior_config_only', 'artifact_backed'))")
+    );
+    assert!(migration.contains("ALTER TABLE agent_releases"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS candidate_digest TEXT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS apollo_archive_digest TEXT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS evolve_provenance_json JSONB NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS promotion_readback_json JSONB NULL"));
+    assert!(migration.contains("chk_agent_releases_artifact_backed_digest"));
+    assert!(migration.contains(
+        "CHECK (delivery_mode <> 'artifact_backed' OR apollo_archive_digest IS NOT NULL)"
+    ));
+    assert!(migration.contains("idx_agent_releases_tenant_candidate_digest"));
 }
 
 #[test]

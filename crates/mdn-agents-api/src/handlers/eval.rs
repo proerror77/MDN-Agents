@@ -25,14 +25,14 @@ use crate::{
     RunFoundryImpactEvolveRequest, RuntimeAdapterRegistry, RuntimeCapabilityContract,
     VerifyEvalEvolveProposal, authorize_request, build_eval_comparison_matrix,
     build_eval_drift_decision, build_eval_gate_decision, build_eval_threshold_gate_decision,
-    create_foundry_unified_candidate_bundle, enforce_resource_scope, eval_run_detail_f64,
-    eval_run_detail_i64, execute_evolve_job, execute_foundry_impact_evolve, get_evolve_job_detail,
-    new_audit_log, normalize_allowed_mutation_fields, normalize_provider_api_key_ref,
-    optional_trimmed, plan_foundry_impact_evolve, principal_from_request,
-    record_evolve_proposal_foundry_bundle_evaluation, record_live_observation_for_evolve_job,
-    redact_bridge_secret_fragments, required_trimmed, stage2_regression_suite_cases,
-    stateful_business_replay_suite_cases, synthesize_evolve_proposed_changes,
-    validate_evolve_constraints,
+    compute_agent_version_digest, create_foundry_unified_candidate_bundle, enforce_resource_scope,
+    eval_run_detail_f64, eval_run_detail_i64, execute_evolve_job, execute_foundry_impact_evolve,
+    get_evolve_job_detail, new_audit_log, normalize_allowed_mutation_fields,
+    normalize_provider_api_key_ref, optional_trimmed, plan_foundry_impact_evolve,
+    principal_from_request, record_evolve_proposal_foundry_bundle_evaluation,
+    record_live_observation_for_evolve_job, redact_bridge_secret_fragments, required_trimmed,
+    stage2_regression_suite_cases, stateful_business_replay_suite_cases,
+    synthesize_evolve_proposed_changes, validate_evolve_constraints,
 };
 
 async fn authorize_eval_admin(
@@ -1391,6 +1391,10 @@ async fn verify_eval_evolve_proposal(
         ));
     }
 
+    let candidate_version = state
+        .get_agent_version_by_id(proposal.agent_id, candidate.agent_version_id)
+        .await?;
+    let winning_candidate_digest = compute_agent_version_digest(&candidate_version);
     let verified = blocking_reasons.is_empty();
     let now = Utc::now();
     proposal.candidate_eval_run_id = Some(candidate.id);
@@ -1408,6 +1412,8 @@ async fn verify_eval_evolve_proposal(
     proposal.verification_report = json!({
         "verified": verified,
         "min_score": min_score,
+        "winning_version_id": candidate_version.id,
+        "winning_candidate_digest": winning_candidate_digest,
         "baseline_execution_mode": baseline_execution_mode,
         "candidate_execution_mode": candidate_execution_mode,
         "baseline_judge_cases": baseline_judge_cases,
@@ -1549,14 +1555,7 @@ async fn request_release_from_evolve_proposal(
 
     let input = input.map(|Json(body)| body).unwrap_or_default();
     let requested = state
-        .request_release_for_evolve_proposal(
-            id,
-            input.environment,
-            input.min_score,
-            principal.subject_id.clone(),
-            optional_trimmed(input.approver_subject.as_deref()),
-            optional_trimmed(input.reason.as_deref()),
-        )
+        .request_release_for_evolve_proposal(id, input, principal.subject_id.clone())
         .await?;
 
     state
@@ -1573,6 +1572,9 @@ async fn request_release_from_evolve_proposal(
                 "agent_id": requested.release.agent_id,
                 "agent_version_id": requested.release.agent_version_id,
                 "environment": requested.release.environment,
+                "delivery_mode": requested.release.delivery_mode,
+                "candidate_digest": requested.release.candidate_digest,
+                "apollo_archive_digest": requested.release.apollo_archive_digest,
                 "eval_run_id": requested.release.eval_run_id,
                 "min_score": requested.release.min_score,
                 "approver_subject": requested.release.approver_subject,
@@ -1784,6 +1786,7 @@ async fn create_evolve_job_handler(
         judge_profile: optional_trimmed(input.judge_profile.as_deref()),
     };
 
+    let delivery_mode = input.delivery_mode.unwrap_or_default();
     let now = Utc::now();
     let job = state
         .create_evolve_job(EvolveJob {
@@ -1795,6 +1798,7 @@ async fn create_evolve_job_handler(
             eval_suite_id: input.eval_suite_id,
             holdout_eval_suite_id: input.holdout_eval_suite_id,
             objective: objective.as_str().to_string(),
+            delivery_mode: delivery_mode.as_str().to_string(),
             constraints_json: serde_json::to_value(&input.constraints)?,
             execution_config_json: serde_json::to_value(&execution_config)?,
             allowed_mutation_fields,

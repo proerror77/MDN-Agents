@@ -8,7 +8,7 @@ use crate::store_backend::StoreBackend;
 use crate::store_rows::agent_release_from_row;
 use crate::{AgentRelease, AgentVersion, AppError, AppState, CreateAgentRelease};
 
-pub(crate) const AGENT_RELEASE_COLUMNS: &str = "id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at";
+pub(crate) const AGENT_RELEASE_COLUMNS: &str = "id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, delivery_mode, candidate_digest, apollo_archive_digest, evolve_provenance_json, promotion_readback_json, created_at";
 
 fn agent_release_is_independent(release: &AgentRelease) -> bool {
     release.automation_policy["source"] != "workflow_pack_release"
@@ -48,6 +48,11 @@ pub(crate) fn new_workflow_pack_agent_release(
             "workflow_pack_installation_ids": [installation_id],
             "gate_evidence": gate_evidence,
         }),
+        delivery_mode: crate::default_evolve_delivery_mode_string(),
+        candidate_digest: None,
+        apollo_archive_digest: None,
+        evolve_provenance_json: None,
+        promotion_readback_json: None,
         created_at: promoted_at,
     }
 }
@@ -89,8 +94,8 @@ pub(crate) async fn insert_or_get_promoted_agent_release_tx(
 ) -> Result<AgentRelease, AppError> {
     let insert_sql = format!(
         "INSERT INTO agent_releases
-            (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+            (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, delivery_mode, candidate_digest, apollo_archive_digest, evolve_provenance_json, promotion_readback_json, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
          ON CONFLICT (tenant_id, agent_id, agent_version_id, lower(environment))
              WHERE status = 'promoted'
          DO NOTHING
@@ -116,6 +121,11 @@ pub(crate) async fn insert_or_get_promoted_agent_release_tx(
         .bind(&release.promoted_by)
         .bind(release.promoted_at)
         .bind(&release.automation_policy)
+        .bind(&release.delivery_mode)
+        .bind(&release.candidate_digest)
+        .bind(&release.apollo_archive_digest)
+        .bind(&release.evolve_provenance_json)
+        .bind(&release.promotion_readback_json)
         .bind(release.created_at)
         .fetch_optional(&mut **tx)
         .await?;
@@ -241,6 +251,39 @@ impl AppState {
             .into_iter()
             .find(|version| version.id == release.agent_version_id)
             .ok_or_else(|| AppError::not_found("promoted agent version not found"))
+    }
+
+    pub(crate) async fn get_agent_release(
+        &self,
+        agent_id: Uuid,
+        release_id: Uuid,
+    ) -> Result<AgentRelease, AppError> {
+        self.get_agent(agent_id).await?;
+        match &self.store {
+            StoreBackend::Memory(inner) => inner
+                .read()
+                .await
+                .agent_releases
+                .get(&release_id)
+                .filter(|release| release.agent_id == agent_id)
+                .cloned()
+                .ok_or_else(|| AppError::not_found("agent release not found")),
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {AGENT_RELEASE_COLUMNS}
+                     FROM agent_releases
+                     WHERE tenant_id = $1 AND agent_id = $2 AND id = $3"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(agent_id)
+                    .bind(release_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("agent release not found"))?;
+                agent_release_from_row(row)
+            }
+        }
     }
 
     pub(crate) async fn list_agent_releases(
@@ -373,6 +416,11 @@ impl AppState {
             promoted_by: Some(promoted_by),
             promoted_at: Some(now),
             automation_policy: json!({}),
+            delivery_mode: crate::default_evolve_delivery_mode_string(),
+            candidate_digest: None,
+            apollo_archive_digest: None,
+            evolve_provenance_json: None,
+            promotion_readback_json: None,
             created_at: now,
         };
         match &self.store {
@@ -496,6 +544,27 @@ impl AppState {
         let (agent_version_id, environment, eval_run_id, score, min_score) =
             self.validate_agent_release_input(agent_id, &input).await?;
         let now = Utc::now();
+        let apollo_archive_digest = automation_policy
+            .pointer("/apollo/archive_digest")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let delivery_mode = if apollo_archive_digest.is_some() {
+            crate::EvolveDeliveryMode::ArtifactBacked
+                .as_str()
+                .to_string()
+        } else {
+            crate::default_evolve_delivery_mode_string()
+        };
+        let candidate_digest = automation_policy
+            .pointer("/apollo/candidate_digest")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let evolve_provenance_json = automation_policy
+            .pointer("/apollo/evolve_provenance")
+            .filter(|v| !v.is_null())
+            .cloned();
         let release = AgentRelease {
             id: Uuid::new_v4(),
             agent_id,
@@ -515,6 +584,11 @@ impl AppState {
             promoted_by: None,
             promoted_at: None,
             automation_policy,
+            delivery_mode,
+            candidate_digest,
+            apollo_archive_digest,
+            evolve_provenance_json,
+            promotion_readback_json: None,
             created_at: now,
         };
         match &self.store {
@@ -527,8 +601,8 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 sqlx::query(
-                    "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+                    "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, delivery_mode, candidate_digest, apollo_archive_digest, evolve_provenance_json, promotion_readback_json, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
                 )
                 .bind(release.id)
                 .bind(self.current_tenant_id())
@@ -549,6 +623,11 @@ impl AppState {
                 .bind(&release.promoted_by)
                 .bind(release.promoted_at)
                 .bind(&release.automation_policy)
+                .bind(&release.delivery_mode)
+                .bind(&release.candidate_digest)
+                .bind(&release.apollo_archive_digest)
+                .bind(&release.evolve_provenance_json)
+                .bind(&release.promotion_readback_json)
                 .bind(release.created_at)
                 .execute(pool)
                 .await?;
@@ -619,7 +698,7 @@ impl AppState {
                 }
                 validate_agent_release_decision(&existing, &decided_by)?;
                 let now = Utc::now();
-                let row = sqlx::query(
+                let update_sql = format!(
                     "UPDATE agent_releases
                      SET status = 'promotion_in_progress',
                          decision_by = $4,
@@ -631,19 +710,20 @@ impl AppState {
                        AND agent_id = $2
                        AND id = $3
                        AND status IN ('pending_approval', 'promotion_failed')
-                     RETURNING id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(agent_id)
-                .bind(release_id)
-                .bind(&decided_by)
-                .bind(now)
-                .bind(&reason)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| {
-                    AppError::bad_request("agent release promotion state changed concurrently")
-                })?;
+                     RETURNING {AGENT_RELEASE_COLUMNS}"
+                );
+                let row = sqlx::query(&update_sql)
+                    .bind(self.current_tenant_id())
+                    .bind(agent_id)
+                    .bind(release_id)
+                    .bind(&decided_by)
+                    .bind(now)
+                    .bind(&reason)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::bad_request("agent release promotion state changed concurrently")
+                    })?;
                 agent_release_from_row(row)
             }
         }
@@ -654,6 +734,7 @@ impl AppState {
         agent_id: Uuid,
         release_id: Uuid,
         promoted_by: String,
+        promotion_readback_json: Option<Value>,
     ) -> Result<AgentRelease, AppError> {
         self.get_agent(agent_id).await?;
         let now = Utc::now();
@@ -694,6 +775,9 @@ impl AppState {
                 release.status = "promoted".to_string();
                 release.promoted_by = Some(promoted_by);
                 release.promoted_at = Some(now);
+                if let Some(readback) = promotion_readback_json {
+                    release.promotion_readback_json = Some(readback);
+                }
                 Ok(release.clone())
             }
             StoreBackend::Postgres(pool) => {
@@ -744,26 +828,31 @@ impl AppState {
                 .bind(&current.environment)
                 .execute(&mut *tx)
                 .await?;
-                let row = sqlx::query(
+                let update_sql = format!(
                     "UPDATE agent_releases
-                     SET status = 'promoted', promoted_by = $4, promoted_at = $5
+                     SET status = 'promoted',
+                         promoted_by = $4,
+                         promoted_at = $5,
+                         promotion_readback_json = COALESCE($6, promotion_readback_json)
                      WHERE tenant_id = $1
                        AND agent_id = $2
                        AND id = $3
                        AND status = 'promotion_in_progress'
                        AND decision_by = $4
-                     RETURNING id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(agent_id)
-                .bind(release_id)
-                .bind(&promoted_by)
-                .bind(now)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| {
-                    AppError::bad_request("agent release is not in promotion by this approver")
-                })?;
+                     RETURNING {AGENT_RELEASE_COLUMNS}"
+                );
+                let row = sqlx::query(&update_sql)
+                    .bind(self.current_tenant_id())
+                    .bind(agent_id)
+                    .bind(release_id)
+                    .bind(&promoted_by)
+                    .bind(now)
+                    .bind(&promotion_readback_json)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::bad_request("agent release is not in promotion by this approver")
+                    })?;
                 let release = agent_release_from_row(row)?;
                 tx.commit().await?;
                 Ok(release)
@@ -803,7 +892,7 @@ impl AppState {
                 Ok(release.clone())
             }
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
+                let update_sql = format!(
                     "UPDATE agent_releases
                      SET status = 'promotion_failed',
                          decision_reason = $5,
@@ -814,18 +903,19 @@ impl AppState {
                        AND id = $3
                        AND status = 'promotion_in_progress'
                        AND decision_by = $4
-                     RETURNING id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(agent_id)
-                .bind(release_id)
-                .bind(&decided_by)
-                .bind(&reason)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| {
-                    AppError::bad_request("agent release is not in promotion by this approver")
-                })?;
+                     RETURNING {AGENT_RELEASE_COLUMNS}"
+                );
+                let row = sqlx::query(&update_sql)
+                    .bind(self.current_tenant_id())
+                    .bind(agent_id)
+                    .bind(release_id)
+                    .bind(&decided_by)
+                    .bind(&reason)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::bad_request("agent release is not in promotion by this approver")
+                    })?;
                 agent_release_from_row(row)
             }
         }
@@ -881,18 +971,19 @@ impl AppState {
                 if existing.status != "promoted" {
                     return Err(AppError::bad_request("agent release is not promoted"));
                 }
-                let row = sqlx::query(
+                let update_sql = format!(
                     "UPDATE agent_releases
                      SET status = 'rolled_back'
                      WHERE tenant_id = $1 AND agent_id = $2 AND id = $3 AND status = 'promoted'
-                     RETURNING id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(agent_id)
-                .bind(release_id)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::bad_request("agent release is not promoted"))?;
+                     RETURNING {AGENT_RELEASE_COLUMNS}"
+                );
+                let row = sqlx::query(&update_sql)
+                    .bind(self.current_tenant_id())
+                    .bind(agent_id)
+                    .bind(release_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::bad_request("agent release is not promoted"))?;
                 agent_release_from_row(row)
             }
         }?;
@@ -988,7 +1079,7 @@ impl AppState {
                 let now = Utc::now();
                 let promoted_by = (next_status == "promoted").then_some(decided_by.clone());
                 let promoted_at = (next_status == "promoted").then_some(now);
-                let row = sqlx::query(
+                let update_sql = format!(
                     "UPDATE agent_releases
                      SET status = $4,
                          decision_by = $5,
@@ -1000,20 +1091,23 @@ impl AppState {
                        AND agent_id = $2
                        AND id = $3
                        AND status IN ('pending_approval', 'promotion_failed')
-                     RETURNING id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(agent_id)
-                .bind(release_id)
-                .bind(next_status)
-                .bind(&decided_by)
-                .bind(now)
-                .bind(&reason)
-                .bind(&promoted_by)
-                .bind(promoted_at)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::bad_request("agent release is not pending approval"))?;
+                     RETURNING {AGENT_RELEASE_COLUMNS}"
+                );
+                let row = sqlx::query(&update_sql)
+                    .bind(self.current_tenant_id())
+                    .bind(agent_id)
+                    .bind(release_id)
+                    .bind(next_status)
+                    .bind(&decided_by)
+                    .bind(now)
+                    .bind(&reason)
+                    .bind(&promoted_by)
+                    .bind(promoted_at)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::bad_request("agent release is not pending approval")
+                    })?;
                 agent_release_from_row(row)
             }
         }?;
@@ -1038,7 +1132,7 @@ impl AppState {
             self.begin_agent_release_promotion(agent_id, release_id, decided_by.clone(), reason)
                 .await?;
             return self
-                .complete_agent_release_promotion(agent_id, release_id, decided_by)
+                .complete_agent_release_promotion(agent_id, release_id, decided_by, None)
                 .await;
         }
         let release = match &self.store {
@@ -1095,7 +1189,7 @@ impl AppState {
                 let now = Utc::now();
                 let promoted_by = (next_status == "promoted").then_some(decided_by.clone());
                 let promoted_at = (next_status == "promoted").then_some(now);
-                let row = sqlx::query(
+                let update_sql = format!(
                     "UPDATE agent_releases
                      SET status = $4,
                          decision_by = $5,
@@ -1107,20 +1201,23 @@ impl AppState {
                        AND agent_id = $2
                        AND id = $3
                        AND status IN ('pending_approval', 'promotion_failed')
-                     RETURNING id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, created_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(agent_id)
-                .bind(release_id)
-                .bind(next_status)
-                .bind(&decided_by)
-                .bind(now)
-                .bind(&reason)
-                .bind(&promoted_by)
-                .bind(promoted_at)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::bad_request("agent release is not pending approval"))?;
+                     RETURNING {AGENT_RELEASE_COLUMNS}"
+                );
+                let row = sqlx::query(&update_sql)
+                    .bind(self.current_tenant_id())
+                    .bind(agent_id)
+                    .bind(release_id)
+                    .bind(next_status)
+                    .bind(&decided_by)
+                    .bind(now)
+                    .bind(&reason)
+                    .bind(&promoted_by)
+                    .bind(promoted_at)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::bad_request("agent release is not pending approval")
+                    })?;
                 agent_release_from_row(row)
             }
         }?;

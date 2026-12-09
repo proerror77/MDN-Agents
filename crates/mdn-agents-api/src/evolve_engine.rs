@@ -22,8 +22,8 @@ use crate::session_loop_runtime::{
 use crate::{
     AgentVersion, AppError, AppState, CreateAgentVersion, CreateEvalRun, EvalCase,
     EvalEvolveProposal, EvalRun, EvolveAggregateMetrics, EvolveCaseDiagnostic, EvolveConstraints,
-    EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveJobRound, EvolveObjective,
-    ObserveEvolveJobLiveRequest, ProviderRecord, new_audit_log,
+    EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveJobRound,
+    EvolveObjective, ObserveEvolveJobLiveRequest, ProviderRecord, new_audit_log,
 };
 
 pub(crate) const ALLOWED_EVOLVE_MUTATION_FIELDS_V1: [&str; 2] = ["system_prompt", "model"];
@@ -149,6 +149,38 @@ pub(crate) fn constant_time_digest_eq(left: &str, right: &str) -> bool {
     let lb = left.as_bytes();
     let rb = right.as_bytes();
     lb.len() == rb.len() && bool::from(lb.ct_eq(rb))
+}
+
+/// Normalizes either `"sha256:<64hex>"` or `"<64hex>"` into canonical lowercase 64-hex
+/// without prefix (as required by MDN-Apollo PR #14's `evolve_provenance.candidate_digest`).
+pub(crate) fn strip_sha256_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if hex_part.len() != 64 {
+        return None;
+    }
+    let normalized = hex_part.to_ascii_lowercase();
+    if normalized
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+/// Constant-time SHA-256 digest comparison accepting both `"sha256:<64hex>"` and `"<64hex>"`.
+/// Fails closed (returns `false`) if either input is not a valid 64-hex SHA-256 digest.
+pub(crate) fn constant_time_candidate_digest_eq(left: &str, right: &str) -> bool {
+    match (strip_sha256_prefix(left), strip_sha256_prefix(right)) {
+        (Some(lhs), Some(rhs)) => constant_time_digest_eq(&lhs, &rhs),
+        _ => false,
+    }
 }
 
 pub(crate) fn normalize_allowed_mutation_fields(
@@ -1991,6 +2023,8 @@ fn build_auto_verified_proposal(
         "source": "autonomous_evolve_job",
         "evolve_job_id": job.id,
         "objective": objective.as_str(),
+        "delivery_mode": job.delivery_mode,
+        "requires_artifact_delivery": job.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str(),
         "constraints": constraints,
         "min_score": effective_min_score,
         "baseline_version_id": job.baseline_version_id,
@@ -3134,6 +3168,53 @@ pub(crate) async fn record_live_observation_for_evolve_job(
         .as_ref()
         .is_some_and(|release| release.status == "promoted");
 
+    let lookup = |key: &str| std::env::var(key).ok();
+    let mut identity_blocking_reasons = Vec::new();
+    let mut identity_readback_report = None;
+    let identity_verified = if let Some(ref release) = matched_release {
+        let should_verify_apollo = input.verify_apollo_readback.unwrap_or_else(|| {
+            release.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
+        });
+        match crate::verify_agent_release_identity_readback(
+            state,
+            job.agent_id,
+            release.id,
+            input.session_id,
+            Some(should_verify_apollo),
+            &lookup,
+        )
+        .await
+        {
+            Ok(report) => {
+                if let (Some(job_digest), Some(report_digest)) = (
+                    job.winning_candidate_digest.as_deref(),
+                    report.candidate_digest.as_deref(),
+                ) && !constant_time_candidate_digest_eq(job_digest, report_digest)
+                {
+                    identity_blocking_reasons.push(
+                        "evolve job winning_candidate_digest does not match verified release candidate_digest"
+                            .to_string(),
+                    );
+                }
+                identity_blocking_reasons.extend(report.blocking_reasons.clone());
+                let verified = report.identity_verified && identity_blocking_reasons.is_empty();
+                identity_readback_report = Some(report);
+                verified
+            }
+            Err(error) => {
+                identity_blocking_reasons.push(format!(
+                    "release identity readback verification failed: {}",
+                    error.message
+                ));
+                false
+            }
+        }
+    } else {
+        identity_blocking_reasons
+            .push("winning agent version has no promoted release for live observation".to_string());
+        false
+    };
+
     let live_as_aggregate = EvolveAggregateMetrics {
         trials: 1,
         case_count: baseline_metrics.case_count.max(1),
@@ -3169,7 +3250,7 @@ pub(crate) async fn record_live_observation_for_evolve_job(
     };
 
     let now = Utc::now();
-    let recommendation = if constraints_passed {
+    let recommendation = if constraints_passed && promoted_release_verified && identity_verified {
         "healthy_keep_promoted"
     } else {
         "rollback_recommended"
@@ -3179,7 +3260,11 @@ pub(crate) async fn record_live_observation_for_evolve_job(
         "observed_by": actor_subject,
         "environment": input.environment.as_deref().map(str::trim).filter(|v| !v.is_empty()).or_else(|| matched_release.as_ref().map(|r| r.environment.as_str())),
         "release_id": matched_release.as_ref().map(|r| r.id),
+        "session_id": input.session_id,
         "promoted_release_verified": promoted_release_verified,
+        "identity_verified": identity_verified,
+        "identity_blocking_reasons": identity_blocking_reasons,
+        "identity_readback": identity_readback_report,
         "winning_version_id": winning_version_id,
         "winning_candidate_digest": job.winning_candidate_digest,
         "sample_count": input.sample_count,
@@ -3207,7 +3292,7 @@ pub(crate) async fn record_live_observation_for_evolve_job(
             "cost_reduction_pct": cost_reduction_pct,
         },
         "constraints_passed": constraints_passed,
-        "regression_detected": !constraints_passed,
+        "regression_detected": !constraints_passed || !identity_verified,
         "regression_reasons": regression_reasons,
         "recommendation": recommendation,
         "notes": input.notes,
@@ -3244,6 +3329,8 @@ pub(crate) async fn record_live_observation_for_evolve_job(
                 "subject": actor_subject,
                 "winning_version_id": winning_version_id,
                 "promoted_release_verified": promoted_release_verified,
+                "identity_verified": identity_verified,
+                "session_id": input.session_id,
                 "sample_count": input.sample_count,
                 "constraints_passed": constraints_passed,
                 "recommendation": recommendation,

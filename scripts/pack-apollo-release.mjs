@@ -39,7 +39,73 @@ function releaseChannel(value = "dev") {
 }
 
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
+const SAFE_ID_REGEX = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+const EVOLVE_DELIVERY_MODES = new Set(["artifact_backed", "behavior_config_only"]);
+const ALLOWED_EVOLVE_PROVENANCE_KEYS = new Set([
+  "candidate_digest",
+  "proposal_id",
+  "eval_run_id",
+  "holdout_eval_run_id",
+  "agent_version_id",
+  "delivery_mode",
+]);
 const OCI_DIGEST_REGEX = /^[a-z0-9][a-z0-9._/:+-]*@sha256:[a-f0-9]{64}$/i;
+
+/**
+ * Strictly validates Apollo PR #14's 6-key canonical snake_case `evolve_provenance` schema.
+ * Rejects unknown keys, `sha256:`-prefixed digests, invalid IDs, and unsupported delivery modes.
+ */
+export function validateEvolveProvenance(raw) {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("invalid_evolve_provenance: evolve_provenance must be a JSON object");
+  }
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_EVOLVE_PROVENANCE_KEYS.has(key)) {
+      throw new Error(`invalid_evolve_provenance: unknown field '${key}' (only canonical 6-key snake_case allowlist is permitted)`);
+    }
+  }
+  const candidateDigest = raw.candidate_digest;
+  if (typeof candidateDigest !== "string" || !SHA256_REGEX.test(candidateDigest)) {
+    throw new Error(
+      "invalid_evolve_provenance: candidate_digest must be a 64-character lowercase hex SHA-256 digest without sha256: prefix",
+    );
+  }
+  const requireSafeId = (value, label) => {
+    if (typeof value !== "string" || !SAFE_ID_REGEX.test(value.trim())) {
+      throw new Error(
+        `invalid_evolve_provenance: ${label} must be a safe identifier (1-128 chars matching [a-zA-Z0-9_.:-])`,
+      );
+    }
+    return value.trim();
+  };
+  const optionalSafeId = (value, label) => {
+    if (value === undefined || value === null || value === "") {
+      return null;
+    }
+    return requireSafeId(value, label);
+  };
+  const proposalId = requireSafeId(raw.proposal_id, "proposal_id");
+  const evalRunId = requireSafeId(raw.eval_run_id, "eval_run_id");
+  const holdoutEvalRunId = optionalSafeId(raw.holdout_eval_run_id, "holdout_eval_run_id");
+  const agentVersionId = optionalSafeId(raw.agent_version_id, "agent_version_id");
+  const deliveryMode = raw.delivery_mode;
+  if (typeof deliveryMode !== "string" || !EVOLVE_DELIVERY_MODES.has(deliveryMode)) {
+    throw new Error(
+      'invalid_evolve_provenance: delivery_mode must be "artifact_backed" or "behavior_config_only"',
+    );
+  }
+  return {
+    candidate_digest: candidateDigest,
+    proposal_id: proposalId,
+    eval_run_id: evalRunId,
+    ...(holdoutEvalRunId ? { holdout_eval_run_id: holdoutEvalRunId } : {}),
+    ...(agentVersionId ? { agent_version_id: agentVersionId } : {}),
+    delivery_mode: deliveryMode,
+  };
+}
 
 /** Deterministic canonical JSON serialization matching `MDN-Apollo/fleet-report.mjs`. */
 export function canonicalJson(value) {
@@ -93,6 +159,16 @@ export function buildReleaseEnvelope(metadata, { privateKeyPem = null, keyId = "
     throw new Error(`Invalid archiveDigest: ${metadata.archiveDigest}`);
   }
   const normalizedOci = normalizeOciImage(metadata.ociImage);
+  const rawProvSnake = metadata.evolve_provenance;
+  const rawProvCamel = metadata.evolveProvenance;
+  if (rawProvSnake !== undefined && rawProvCamel !== undefined) {
+    const a = validateEvolveProvenance(rawProvSnake);
+    const b = validateEvolveProvenance(rawProvCamel);
+    if (canonicalJson(a) !== canonicalJson(b)) {
+      throw new Error("invalid_evolve_provenance: conflicting evolve_provenance and evolveProvenance fields");
+    }
+  }
+  const evolveProvenance = validateEvolveProvenance(rawProvSnake ?? rawProvCamel ?? null);
   const payload = {
     format: RELEASE_SIGNATURE_FORMAT,
     solution: metadata.solution,
@@ -105,6 +181,7 @@ export function buildReleaseEnvelope(metadata, { privateKeyPem = null, keyId = "
     compatibility: metadata.compatibility ?? null,
     migration: metadata.migration ?? null,
     ...(normalizedOci ? { ociImage: normalizedOci } : {}),
+    ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
     signedAt: metadata.signedAt ?? new Date().toISOString(),
   };
 
@@ -283,6 +360,7 @@ function parseArgs(argv) {
     keyId: process.env.APOLLO_PUBLISHER_KEY_ID || "publisher-default",
     foundryCompat: process.env.APOLLO_FOUNDRY_COMPAT || null,
     agentsCompat: process.env.APOLLO_AGENTS_COMPAT || null,
+    evolveProvenanceFile: process.env.APOLLO_EVOLVE_PROVENANCE_FILE || null,
     signedAt: process.env.APOLLO_SIGNED_AT || new Date().toISOString(),
   };
 
@@ -302,10 +380,11 @@ function parseArgs(argv) {
     else if (arg === "--key-id") opts.keyId = next();
     else if (arg === "--foundry-compat") opts.foundryCompat = next();
     else if (arg === "--agents-compat") opts.agentsCompat = next();
+    else if (arg === "--evolve-provenance") opts.evolveProvenanceFile = next();
     else if (arg === "--signed-at") opts.signedAt = next();
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        `Usage: node scripts/pack-apollo-release.mjs [--out-dir <dir>] [--version <semver>] [--channel <${RELEASE_CHANNELS.join("|")}>] [--oci-image <repo@sha256:64hex>] [--signing-key <pem-file>] [--verify-public-key <pub-pem>] [--key-id <id>]`,
+        `Usage: node scripts/pack-apollo-release.mjs [--out-dir <dir>] [--version <semver>] [--channel <${RELEASE_CHANNELS.join("|")}>] [--oci-image <repo@sha256:64hex>] [--evolve-provenance <json-file>] [--signing-key <pem-file>] [--verify-public-key <pub-pem>] [--key-id <id>]`,
       );
       process.exit(0);
     } else {
@@ -328,6 +407,15 @@ export async function packApolloRelease(rawOptions = {}) {
   const agentCompatibility = foundryCompat ? { foundry: foundryCompat } : null;
   const agentsCompat = rawOptions.agentsCompat || `>=${majorMinorFloor(version)}`;
   const ociImage = normalizeOciImage(rawOptions.ociImage);
+  const rawEvolveProvenance =
+    rawOptions.evolveProvenance !== undefined && rawOptions.evolveProvenance !== null
+      ? (typeof rawOptions.evolveProvenance === "string"
+        ? JSON.parse(rawOptions.evolveProvenance)
+        : rawOptions.evolveProvenance)
+      : (rawOptions.evolveProvenanceFile
+        ? JSON.parse(readFileSync(resolve(rawOptions.evolveProvenanceFile), "utf8"))
+        : null);
+  const evolveProvenance = validateEvolveProvenance(rawEvolveProvenance);
   const signedAt = rawOptions.signedAt || new Date().toISOString();
   const keyId = rawOptions.keyId || "publisher-default";
   const privateKeyPem =
@@ -372,11 +460,29 @@ export async function packApolloRelease(rawOptions = {}) {
         compatibility: agentCompatibility,
         migration: { mode: "online", reversible: true },
         rolloutDescriptor: "deploy/apollo/rollout-descriptor.yaml",
+        ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
       },
       null,
       2,
     ) + "\n",
   );
+  if (evolveProvenance) {
+    writeFileSync(
+      join(agentStage, "release.json"),
+      JSON.stringify(
+        {
+          solution: "mdn-agents",
+          solutionVersion: version,
+          kind: "agent",
+          gitRevision,
+          ...(ociImage ? { ociImage } : {}),
+          evolve_provenance: evolveProvenance,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  }
 
   const agentFriendlyTar = join(outDir, `mdn-agents-${version}.tar.gz`);
   createDeterministicTarGz(agentStage, agentFriendlyTar);
@@ -404,11 +510,28 @@ export async function packApolloRelease(rawOptions = {}) {
         gitRevision,
         packCount: packCatalog.length,
         packs: packCatalog,
+        ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
       },
       null,
       2,
     ) + "\n",
   );
+  if (evolveProvenance) {
+    writeFileSync(
+      join(packsStage, "release.json"),
+      JSON.stringify(
+        {
+          solution: "mdn-agents-packs",
+          solutionVersion: version,
+          kind: "agent-pack",
+          gitRevision,
+          evolve_provenance: evolveProvenance,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  }
 
   const packsFriendlyTar = join(outDir, `mdn-agents-packs-${version}.tar.gz`);
   createDeterministicTarGz(packsStage, packsFriendlyTar);
@@ -430,6 +553,7 @@ export async function packApolloRelease(rawOptions = {}) {
     compatibility: agentCompatibility,
     migration: { mode: "online", reversible: true },
     ...(ociImage ? { ociImage } : {}),
+    ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
     signedAt,
   };
   const agentEnvelope = buildReleaseEnvelope(agentMetadata, { privateKeyPem, keyId });
@@ -444,6 +568,7 @@ export async function packApolloRelease(rawOptions = {}) {
     dependencies: { "mdn-agents": `^${version}` },
     compatibility: { agents: agentsCompat },
     migration: { mode: "online", reversible: true },
+    ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
     signedAt,
   };
   const packsEnvelope = buildReleaseEnvelope(packsMetadata, { privateKeyPem, keyId });
@@ -478,6 +603,7 @@ export async function packApolloRelease(rawOptions = {}) {
     compatibility: meta.compatibility,
     migration: meta.migration,
     ...(meta.ociImage ? { ociImage: meta.ociImage } : {}),
+    ...(meta.evolve_provenance ? { evolve_provenance: meta.evolve_provenance } : {}),
     artifactUploadPath: `/api/v1/artifacts/${meta.archiveDigest}`,
     hubRegistration: {
       solution: meta.solution,
@@ -490,6 +616,7 @@ export async function packApolloRelease(rawOptions = {}) {
       compatibility: meta.compatibility,
       migration: meta.migration,
       ...(meta.ociImage ? { ociImage: meta.ociImage } : {}),
+      ...(meta.evolve_provenance ? { evolve_provenance: meta.evolve_provenance } : {}),
       ...(envelope.signature ? { signatureEnvelope: envelope } : {}),
     },
     signatureEnvelope: envelope,

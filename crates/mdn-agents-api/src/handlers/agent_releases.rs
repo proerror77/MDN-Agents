@@ -12,7 +12,8 @@ use crate::{
     AgentRelease, AgentReleaseAutomationRun, AgentReleaseAutomationRunSummary,
     AgentReleaseDeploymentValidationRun, AgentReleaseOrchestrationValidationRun,
     AgentReleaseRolloutSummary, AppError, AppState, AuthorizationRequest, CreateAgentRelease,
-    Permission, RejectAgentReleasePromotion, RequestAgentReleasePromotion,
+    EvolveDeliveryMode, Permission, RejectAgentReleasePromotion, ReleaseIdentityReadbackReport,
+    RequestAgentReleasePromotion, VerifyAgentReleaseReadbackRequest,
     agent_release_controller_blocked_reason, agent_release_controller_configured,
     agent_release_controller_required, agent_release_deployment_controller_configured,
     agent_release_deployment_controller_required,
@@ -20,10 +21,12 @@ use crate::{
     agent_release_orchestration_controller_required, agent_release_rollback_controller_configured,
     agent_release_rollback_controller_required, authorize_request,
     build_agent_release_automation_run_summary, build_agent_release_rollout_summary,
-    dedupe_strings, enforce_resource_scope, execute_agent_release_controller,
-    execute_agent_release_deployment_controller, execute_agent_release_orchestration_controller,
-    execute_agent_release_rollback_controller, execute_due_agent_release_promotions, new_audit_log,
-    normalize_release_automation_policy, optional_trimmed, principal_from_request,
+    build_promotion_readback_receipt, dedupe_strings, enforce_resource_scope,
+    execute_agent_release_controller, execute_agent_release_deployment_controller,
+    execute_agent_release_orchestration_controller, execute_agent_release_rollback_controller,
+    execute_due_agent_release_promotions, new_audit_log, normalize_release_automation_policy,
+    optional_trimmed, principal_from_request, verify_agent_release_identity_readback,
+    verify_evolve_release_approval_identity,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -67,6 +70,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/agents/{id}/releases/{release_id}/rollback",
             post(rollback_agent_release),
+        )
+        .route(
+            "/api/agents/{id}/releases/{release_id}/verify-readback",
+            post(verify_agent_release_readback),
         )
 }
 
@@ -508,6 +515,48 @@ async fn decide_agent_release_promotion(
                     "agent release controller is required but not configured",
                 ));
             }
+            let existing = state.get_agent_release(agent_id, release_id).await?;
+            if existing.status == "promotion_in_progress" {
+                if existing
+                    .requested_by
+                    .as_deref()
+                    .is_some_and(|req| req == principal.subject_id.as_str())
+                {
+                    return Err(AppError::forbidden(
+                        "release requester cannot approve or reject the same release",
+                    ));
+                }
+                if existing
+                    .approver_subject
+                    .as_deref()
+                    .is_some_and(|approver| approver != principal.subject_id.as_str())
+                {
+                    return Err(AppError::forbidden(
+                        "release decision requires the delegated approver subject",
+                    ));
+                }
+                if existing.decision_by.as_deref() != Some(principal.subject_id.as_str()) {
+                    return Err(AppError::forbidden(
+                        "agent release promotion is owned by another approver",
+                    ));
+                }
+            } else {
+                crate::store_releases::validate_agent_release_decision(
+                    &existing,
+                    &principal.subject_id,
+                )?;
+            }
+            if existing.delivery_mode == EvolveDeliveryMode::ArtifactBacked.as_str()
+                && !controller_configured
+            {
+                return Err(AppError::bad_request(
+                    "artifact_backed agent release requires a configured Apollo release controller",
+                ));
+            }
+            // Stage 2 anti-TOCTOU gate: recompute AgentVersion digest and verify proposal + eval run
+            // BEFORE mutating release state or touching Apollo.
+            let stage2_identity =
+                verify_evolve_release_approval_identity(&state, &existing).await?;
             let in_progress = state
                 .begin_agent_release_promotion(
                     agent_id,
@@ -516,9 +565,10 @@ async fn decide_agent_release_promotion(
                     "approved".to_string(),
                 )
                 .await?;
+            let checked_at = Utc::now();
             if controller_configured {
                 controller_execution =
-                    match execute_agent_release_controller(&lookup, &in_progress, Utc::now()).await
+                    match execute_agent_release_controller(&lookup, &in_progress, checked_at).await
                     {
                         Ok(execution) => execution,
                         Err(error) => {
@@ -584,11 +634,19 @@ async fn decide_agent_release_promotion(
                     return Err(AppError::bad_request(failure_reason));
                 }
             }
+            let promotion_readback = build_promotion_readback_receipt(
+                &in_progress,
+                &stage2_identity,
+                controller_configured,
+                &controller_execution,
+                checked_at,
+            );
             state
                 .complete_agent_release_promotion(
                     agent_id,
                     release_id,
                     principal.subject_id.clone(),
+                    Some(promotion_readback),
                 )
                 .await?
         }
@@ -707,4 +765,58 @@ async fn rollback_agent_release(
         ))
         .await?;
     Ok(Json(rolled_back))
+}
+
+async fn verify_agent_release_readback(
+    State(state): State<AppState>,
+    Path((id, release_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    input: Option<Json<VerifyAgentReleaseReadbackRequest>>,
+) -> Result<Json<ReleaseIdentityReadbackReport>, AppError> {
+    let principal = principal_from_request(&state, &headers).await?;
+    let request = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission: Permission::Admin,
+        resource_type: "agent".to_string(),
+        resource_id: Some(id),
+    };
+    state.authorizer.authorize(&principal, &request).await?;
+    enforce_resource_scope(&state, &principal, &request).await?;
+
+    let input = input.map(|Json(body)| body).unwrap_or_default();
+    let lookup = |key: &str| std::env::var(key).ok();
+    let report = verify_agent_release_identity_readback(
+        &state,
+        id,
+        release_id,
+        input.session_id,
+        input.verify_apollo_live,
+        &lookup,
+    )
+    .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "agent.release_identity_readback_verified",
+            "agent_release",
+            Some(report.release_id),
+            json!({
+                "subject": principal.subject_id,
+                "agent_id": report.agent_id,
+                "agent_version_id": report.agent_version_id,
+                "environment": report.environment,
+                "delivery_mode": report.delivery_mode,
+                "candidate_digest": report.candidate_digest,
+                "apollo_archive_digest": report.apollo_archive_digest,
+                "identity_verified": report.identity_verified,
+                "blocking_reasons": report.blocking_reasons,
+                "session_id": input.session_id,
+            }),
+        ))
+        .await?;
+
+    Ok(Json(report))
 }

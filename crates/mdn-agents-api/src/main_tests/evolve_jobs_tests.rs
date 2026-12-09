@@ -1856,3 +1856,807 @@ fn evolve_multi_objective_selector_enforces_constraints_first_and_deterministic_
     assert!(!compute_objective_delta(EvolveObjective::MinimizeLatency, &baseline, &baseline).1);
     assert!(!compute_objective_delta(EvolveObjective::MaximizeQuality, &baseline, &baseline).1);
 }
+
+#[tokio::test]
+async fn evolve_phase2_request_release_classification_toctou_and_four_stage_readback() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    // Create agent + baseline v1 + candidate v2 + eval dataset + baseline & candidate eval runs.
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Phase2 Governance Agent",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Baseline verbose prompt."
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    let baseline_ver = state.current_agent_version(agent.id).await.unwrap();
+
+    let candidate_ver = state
+        .create_candidate_agent_version(
+            agent.id,
+            CreateAgentVersion {
+                provider: baseline_ver.provider.clone(),
+                model: baseline_ver.model.clone(),
+                runtime_profile_id: baseline_ver.runtime_profile_id,
+                system_prompt: "Concise verified candidate prompt.".to_string(),
+                tools: baseline_ver.tools.clone(),
+                runtime_config: baseline_ver.runtime_config.clone(),
+                approval_policy: baseline_ver.approval_policy.clone(),
+                mcp_server_ids: baseline_ver.mcp_server_ids.clone(),
+                skill_ids: baseline_ver.skill_ids.clone(),
+                workflow_pack_ids: baseline_ver.workflow_pack_ids.clone(),
+                remote_computer_profile: baseline_ver.remote_computer_profile.clone(),
+                semantic_scopes: baseline_ver.semantic_scopes.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let expected_cand_digest = compute_agent_version_digest(&candidate_ver);
+    let expected_cand_hex = strip_sha256_prefix(&expected_cand_digest).unwrap();
+
+    let ds: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "phase2-suite" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    let _case: EvalCase = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", ds.id),
+            json!({
+                "input": { "sql": "SELECT 1" },
+                "expected": { "allowed": true },
+                "grading_policy": { "kind": "sql_safety" }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+
+    let baseline_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds.id),
+            json!({ "agent_id": agent.id, "agent_version_id": baseline_ver.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(baseline_run.status, "completed");
+    let candidate_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds.id),
+            json!({ "agent_id": agent.id, "agent_version_id": candidate_ver.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(candidate_run.status, "completed");
+
+    // Manual verify MUST populate `winning_version_id` and `winning_candidate_digest`.
+    let draft_prop: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": baseline_run.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    let verified_prop: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/verify", draft_prop.id),
+            json!({ "candidate_eval_run_id": candidate_run.id, "min_score": 1.0 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(verified_prop.status, "verified");
+    assert_eq!(
+        verified_prop.verification_report["winning_version_id"],
+        json!(candidate_ver.id)
+    );
+    assert_eq!(
+        verified_prop.verification_report["winning_candidate_digest"],
+        json!(expected_cand_digest)
+    );
+
+    // 1. Reject behavior_config_only downgrade when MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT=true.
+    let err = state
+        .request_release_for_evolve_proposal_with_lookup(
+            verified_prop.id,
+            RequestReleaseFromEvolveProposal {
+                environment: "production".to_string(),
+                delivery_mode: Some(EvolveDeliveryMode::BehaviorConfigOnly),
+                ..RequestReleaseFromEvolveProposal::default()
+            },
+            "requester-1".to_string(),
+            |k| (k == "MDN_AGENTS_APOLLO_REQUIRE_RUNTIME_ROLLOUT").then(|| "true".to_string()),
+        )
+        .await
+        .expect_err("behavior_config_only must fail closed under REQUIRE_RUNTIME_ROLLOUT=true");
+    assert_eq!(err.status, StatusCode::CONFLICT, "unexpected err: {err:?}");
+    assert!(err.message.contains("artifact_backed_delivery_required"));
+
+    // 2. Reject behavior_config_only with artifact_digest (400 conflicting_delivery_mode).
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/request-release",
+                verified_prop.id
+            ),
+            json!({
+                "environment": "production",
+                "delivery_mode": "behavior_config_only",
+                "artifact_digest": "a".repeat(64)
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "requester-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("conflicting_delivery_mode")
+    );
+
+    // 3. Reject artifact_backed without artifact_digest (400 missing_apollo_artifact_digest).
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/request-release",
+                verified_prop.id
+            ),
+            json!({ "environment": "production", "delivery_mode": "artifact_backed" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "requester-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing_apollo_artifact_digest")
+    );
+
+    // 4. Reject artifact_backed with conflicting artifact_digest vs apollo.archive_digest (409).
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/request-release",
+                verified_prop.id
+            ),
+            json!({
+                "environment": "production",
+                "delivery_mode": "artifact_backed",
+                "artifact_digest": "a".repeat(64),
+                "apollo": { "archive_digest": "b".repeat(64) }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "requester-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("artifact_digest_mismatch")
+    );
+
+    // 5. Reject wrong expected_candidate_digest (409 evolve_candidate_digest_mismatch).
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/request-release",
+                verified_prop.id
+            ),
+            json!({
+                "environment": "production",
+                "delivery_mode": "behavior_config_only",
+                "expected_candidate_digest": format!("sha256:{}", "0".repeat(64))
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "requester-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("evolve_candidate_digest_mismatch")
+    );
+
+    // 6. Valid `behavior_config_only` release request binds canonical 6-key provenance (64-hex, NO sha256: prefix).
+    let req_out: EvalEvolveReleaseRequest = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/eval/evolve-proposals/{}/request-release",
+                verified_prop.id
+            ),
+            json!({
+                "environment": "production",
+                "delivery_mode": "behavior_config_only",
+                "expected_candidate_digest": expected_cand_digest,
+                "approver_subject": "approver-1"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "requester-1"),
+            ],
+        ),
+    )
+    .await;
+    let release = req_out.release;
+    assert_eq!(release.delivery_mode, "behavior_config_only");
+    assert_eq!(
+        release.candidate_digest.as_deref(),
+        Some(expected_cand_digest.as_str())
+    );
+    assert_eq!(release.apollo_archive_digest, None);
+    assert_eq!(release.automation_policy["auto_approve"], json!(false));
+    let prov = release.evolve_provenance_json.as_ref().expect("provenance");
+    assert_eq!(prov["candidate_digest"], json!(expected_cand_hex));
+    assert_eq!(prov["proposal_id"], json!(verified_prop.id.to_string()));
+    assert_eq!(prov["eval_run_id"], json!(candidate_run.id.to_string()));
+    assert_eq!(prov["delivery_mode"], json!("behavior_config_only"));
+
+    // 7. Stage 2 anti-TOCTOU: mutate candidate AgentVersion in store -> `/approve` MUST fail closed with 409!
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let versions = guard.agent_versions.get_mut(&agent.id).unwrap();
+        let target = versions
+            .iter_mut()
+            .find(|v| v.id == candidate_ver.id)
+            .unwrap();
+        target.system_prompt = "TAMPERED POST-EVAL PROMPT".to_string();
+    }
+    let (toctou_status, toctou_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "approver-1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(toctou_status, StatusCode::CONFLICT, "{toctou_body}");
+    assert!(
+        toctou_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("evolve_candidate_digest_mismatch")
+    );
+    // Restore original prompt -> self-approval still blocked (403), then distinct approver succeeds!
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let versions = guard.agent_versions.get_mut(&agent.id).unwrap();
+        let target = versions
+            .iter_mut()
+            .find(|v| v.id == candidate_ver.id)
+            .unwrap();
+        target.system_prompt = "Concise verified candidate prompt.".to_string();
+    }
+    let (self_status, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "requester-1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(self_status, StatusCode::FORBIDDEN);
+
+    let promoted: AgentRelease = request_json(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, release.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "approver-1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(promoted.status, "promoted");
+    assert_eq!(
+        promoted
+            .promotion_readback_json
+            .as_ref()
+            .and_then(|v| v.get("identity_verified")),
+        Some(&json!(true))
+    );
+
+    // 8. Stage 4 `verify-readback`: passes with matching session, fails closed with baseline session!
+    let promoted_session = state
+        .create_session_for_agent_version(
+            CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: "promoted-session".to_string(),
+                message: None,
+            },
+            candidate_ver.id,
+        )
+        .await
+        .unwrap();
+    let stale_session = state
+        .create_session_for_agent_version(
+            CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: "stale-v1-session".to_string(),
+                message: None,
+            },
+            baseline_ver.id,
+        )
+        .await
+        .unwrap();
+
+    let ok_report: ReleaseIdentityReadbackReport = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/agents/{}/releases/{}/verify-readback",
+                agent.id, promoted.id
+            ),
+            json!({ "session_id": promoted_session.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "auditor-1"),
+            ],
+        ),
+    )
+    .await;
+    assert!(ok_report.identity_verified, "{ok_report:?}");
+    assert!(ok_report.evaluation.verified);
+    assert!(ok_report.approval.verified);
+    assert!(ok_report.deployment.verified);
+    assert!(ok_report.live_runtime.verified);
+    assert_eq!(
+        ok_report.candidate_digest_hex.as_deref(),
+        Some(expected_cand_hex.as_str())
+    );
+
+    let stale_report: ReleaseIdentityReadbackReport = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/agents/{}/releases/{}/verify-readback",
+                agent.id, promoted.id
+            ),
+            json!({ "session_id": stale_session.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "auditor-1"),
+            ],
+        ),
+    )
+    .await;
+    assert!(!stale_report.identity_verified);
+    assert!(!stale_report.live_runtime.verified);
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_migration_0097_evolve_release_identity_and_readback() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let bootstrap_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect bootstrap postgres");
+    run_migrations(&bootstrap_pool)
+        .await
+        .expect("run migrations including 0097");
+
+    let tenant_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind("Migration 0097 Tenant")
+        .bind(format!("mig-0097-{}", tenant_id.simple()))
+        .execute(&bootstrap_pool)
+        .await
+        .expect("insert tenant");
+    drop(bootstrap_pool);
+
+    let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_id}'");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |connection, _| {
+            let tenant_setting = tenant_setting.clone();
+            Box::pin(async move {
+                connection.execute(tenant_setting.as_str()).await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect tenant postgres");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = ProcessRole::Api;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_id);
+    state.tenant_id = tenant_id;
+    let app = build_router(state.clone());
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "PG 0097 Agent",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Baseline PG 0097 prompt."
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    let v1 = state.current_agent_version(agent.id).await.unwrap();
+    let v2 = state
+        .create_candidate_agent_version(
+            agent.id,
+            CreateAgentVersion {
+                provider: v1.provider.clone(),
+                model: v1.model.clone(),
+                runtime_profile_id: v1.runtime_profile_id,
+                system_prompt: "Candidate PG 0097 prompt.".to_string(),
+                tools: v1.tools.clone(),
+                runtime_config: v1.runtime_config.clone(),
+                approval_policy: v1.approval_policy.clone(),
+                mcp_server_ids: v1.mcp_server_ids.clone(),
+                skill_ids: v1.skill_ids.clone(),
+                workflow_pack_ids: v1.workflow_pack_ids.clone(),
+                remote_computer_profile: v1.remote_computer_profile.clone(),
+                semantic_scopes: v1.semantic_scopes.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify DB CHECK constraint `chk_agent_releases_artifact_backed_digest` rejects NULL digest!
+    let bad_insert = sqlx::query(
+        "INSERT INTO agent_releases (id, tenant_id, agent_id, agent_version_id, environment, status, min_score, delivery_mode, apollo_archive_digest)
+         VALUES ($1, $2, $3, $4, 'production', 'pending_approval', 1.0, 'artifact_backed', NULL)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_id)
+    .bind(agent.id)
+    .bind(v2.id)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_insert.is_err(),
+        "chk_agent_releases_artifact_backed_digest must reject artifact_backed release with NULL apollo_archive_digest"
+    );
+
+    // Verify full Postgres persistence of delivery_mode, candidate_digest, apollo_archive_digest,
+    // evolve_provenance_json, and promotion_readback_json through request-release -> approve -> verify-readback!
+    let ds: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "pg-0097-suite" }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    let _c: EvalCase = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", ds.id),
+            json!({
+                "input": { "sql": "SELECT 1" },
+                "expected": { "allowed": true },
+                "grading_policy": { "kind": "sql_safety" }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    let r1: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds.id),
+            json!({ "agent_id": agent.id, "agent_version_id": v1.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r1.status, "completed");
+    let r2: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds.id),
+            json!({ "agent_id": agent.id, "agent_version_id": v2.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r2.status, "completed");
+    let job_detail: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            json!({
+                "agent_id": agent.id,
+                "eval_suite_id": ds.id,
+                "objective": "minimize_cost",
+                "delivery_mode": "artifact_backed"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(job_detail.job.delivery_mode, "artifact_backed");
+
+    // Verify `artifact_backed` proposal -> request-release persists apollo_archive_digest + canonical 6-key provenance!
+    let art_prop: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": r1.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    let art_prop: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/verify", art_prop.id),
+            json!({ "candidate_eval_run_id": r2.id, "min_score": 1.0 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(art_prop.status, "verified");
+    let expected_archive_digest = "e".repeat(64);
+    let art_req: EvalEvolveReleaseRequest = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", art_prop.id),
+            json!({
+                "environment": "staging",
+                "delivery_mode": "artifact_backed",
+                "artifact_digest": expected_archive_digest,
+                "approver_subject": "pg-approver"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(art_req.release.delivery_mode, "artifact_backed");
+    assert_eq!(
+        art_req.release.apollo_archive_digest.as_deref(),
+        Some(expected_archive_digest.as_str())
+    );
+    assert_eq!(
+        art_req
+            .release
+            .evolve_provenance_json
+            .as_ref()
+            .and_then(|v| v.get("delivery_mode")),
+        Some(&json!("artifact_backed"))
+    );
+
+    let prop: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": r1.id }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    let prop: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/verify", prop.id),
+            json!({ "candidate_eval_run_id": r2.id, "min_score": 1.0 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(prop.status, "verified");
+    let req_out: EvalEvolveReleaseRequest = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", prop.id),
+            json!({
+                "environment": "production",
+                "delivery_mode": "behavior_config_only",
+                "approver_subject": "pg-approver"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-author"),
+            ],
+        ),
+    )
+    .await;
+    let promoted: AgentRelease = request_json(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, req_out.release.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "pg-approver")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(promoted.status, "promoted");
+    assert_eq!(
+        promoted
+            .promotion_readback_json
+            .as_ref()
+            .and_then(|v| v.get("identity_verified")),
+        Some(&json!(true))
+    );
+
+    let report: ReleaseIdentityReadbackReport = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/agents/{}/releases/{}/verify-readback",
+                agent.id, promoted.id
+            ),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "pg-auditor"),
+            ],
+        ),
+    )
+    .await;
+    assert!(report.identity_verified, "{report:?}");
+}

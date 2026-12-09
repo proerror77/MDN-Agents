@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::store_backend::StoreBackend;
 use crate::{AppError, AppState, EvolveJob, EvolveJobRound};
 
-const EVOLVE_JOB_COLUMNS: &str = "id, tenant_id, team_id, agent_id, baseline_version_id, eval_suite_id, holdout_eval_suite_id, objective, constraints_json, execution_config_json, allowed_mutation_fields, max_rounds, trials_per_candidate, max_token_budget, max_duration_secs, status, current_round, tokens_used, baseline_eval_run_id, baseline_eval_run_ids_json, baseline_aggregate_metrics_json, baseline_holdout_eval_run_id, winning_version_id, winning_eval_run_id, winning_holdout_eval_run_id, winning_candidate_digest, proposal_id, stop_reason, post_deploy_observation_json, created_by, created_at, updated_at, completed_at";
+const EVOLVE_JOB_COLUMNS: &str = "id, tenant_id, team_id, agent_id, baseline_version_id, eval_suite_id, holdout_eval_suite_id, objective, delivery_mode, constraints_json, execution_config_json, allowed_mutation_fields, max_rounds, trials_per_candidate, max_token_budget, max_duration_secs, status, current_round, tokens_used, baseline_eval_run_id, baseline_eval_run_ids_json, baseline_aggregate_metrics_json, baseline_holdout_eval_run_id, winning_version_id, winning_eval_run_id, winning_holdout_eval_run_id, winning_candidate_digest, proposal_id, stop_reason, post_deploy_observation_json, created_by, created_at, updated_at, completed_at";
 
 const EVOLVE_JOB_ROUND_COLUMNS: &str = "id, tenant_id, job_id, round_number, parent_version_id, candidate_version_id, candidate_digest, mutation_summary_json, eval_run_ids_json, aggregate_metrics_json, constraints_passed, constraint_violations_json, objective_delta_vs_baseline, selected_as_best, selection_reason, tokens_used, created_at, completed_at";
 
@@ -27,6 +27,9 @@ fn evolve_job_from_row(row: PgRow) -> Result<EvolveJob, AppError> {
         eval_suite_id: row.try_get("eval_suite_id")?,
         holdout_eval_suite_id: row.try_get("holdout_eval_suite_id")?,
         objective: row.try_get("objective")?,
+        delivery_mode: row
+            .try_get("delivery_mode")
+            .unwrap_or_else(|_| crate::default_evolve_delivery_mode_string()),
         constraints_json: row.try_get("constraints_json")?,
         execution_config_json: row.try_get("execution_config_json")?,
         allowed_mutation_fields,
@@ -98,7 +101,7 @@ impl AppState {
                      VALUES (
                          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
                          $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-                         $29, $30, $31, $32, $33
+                         $29, $30, $31, $32, $33, $34
                      )
                      RETURNING {EVOLVE_JOB_COLUMNS}"
                 );
@@ -111,6 +114,7 @@ impl AppState {
                     .bind(record.eval_suite_id)
                     .bind(record.holdout_eval_suite_id)
                     .bind(&record.objective)
+                    .bind(&record.delivery_mode)
                     .bind(&record.constraints_json)
                     .bind(&record.execution_config_json)
                     .bind(json!(&record.allowed_mutation_fields))

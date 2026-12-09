@@ -271,6 +271,16 @@ pub(crate) struct AgentRelease {
     pub(crate) promoted_by: Option<String>,
     pub(crate) promoted_at: Option<DateTime<Utc>>,
     pub(crate) automation_policy: Value,
+    #[serde(default = "crate::default_evolve_delivery_mode_string")]
+    pub(crate) delivery_mode: String,
+    #[serde(default)]
+    pub(crate) candidate_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) apollo_archive_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) evolve_provenance_json: Option<Value>,
+    #[serde(default)]
+    pub(crate) promotion_readback_json: Option<Value>,
     pub(crate) created_at: DateTime<Utc>,
 }
 
@@ -339,6 +349,15 @@ pub(crate) struct ApolloReleasePolicyInput {
     pub(crate) sync_desired: Option<bool>,
     #[serde(default, alias = "createWave")]
     pub(crate) create_wave: Option<bool>,
+    #[serde(
+        default,
+        alias = "candidateDigest",
+        alias = "expected_candidate_digest",
+        alias = "expectedCandidateDigest"
+    )]
+    pub(crate) candidate_digest: Option<String>,
+    #[serde(default, alias = "evolveProvenance")]
+    pub(crate) evolve_provenance: Option<Value>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
