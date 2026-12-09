@@ -3186,7 +3186,45 @@ impl AppState {
         tool_name: &str,
     ) -> Result<Option<McpServerRecord>, AppError> {
         let session = self.get_session(session_id).await?;
+        if let Some(mode_id) = session.mode.as_deref()
+            && let Some(profile) = crate::find_fde_mode(mode_id)
+            && profile
+                .blocked_tools
+                .iter()
+                .any(|blocked| blocked.eq_ignore_ascii_case(tool_name))
+        {
+            return Err(AppError::forbidden(format!(
+                "MCP tool {tool_name} is blocked in active FDE mode {}",
+                profile.id
+            )));
+        }
         let agent = self.get_agent(session.agent_id).await?;
+        if let Some(bound_server_id) = session.mcp_server_id {
+            let server = self.get_mcp_server_by_id(bound_server_id).await?;
+            if server.status != "active" {
+                return Err(AppError::forbidden(format!(
+                    "MCP server {} is not active for this session",
+                    server.name
+                )));
+            }
+            if agent.team_id.is_some_and(|tid| tid != server.team_id) {
+                return Err(AppError::forbidden(format!(
+                    "MCP server {} does not belong to this session team",
+                    server.name
+                )));
+            }
+            if server.name != server_name {
+                return Err(AppError::forbidden(format!(
+                    "MCP server {server_name} does not match this session's bound MCP server"
+                )));
+            }
+            if server.tool_allowlist.iter().any(|tool| tool == tool_name) {
+                return Ok(Some(server));
+            }
+            return Err(AppError::forbidden(format!(
+                "MCP tool {tool_name} is not allowed for server {server_name}"
+            )));
+        }
         let Some(team_id) = agent.team_id else {
             return Ok(None);
         };

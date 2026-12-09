@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -7,7 +9,7 @@ use crate::store_backend::StoreBackend;
 use crate::store_rows::{agent_from_row, agent_version_from_row, session_from_row};
 use crate::{
     Agent, AgentRuntimeProfile, AgentVersion, AppError, AppState, CreateAgent, CreateAgentVersion,
-    CreateSession, Environment, Principal, Role, Session, SessionStatus,
+    CreateSession, Environment, Principal, Role, Session, SessionListFilter, SessionStatus,
 };
 
 fn validate_agent_version_json(value: &Value, field: &str) -> Result<(), AppError> {
@@ -788,7 +790,7 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1
                      ORDER BY created_at DESC",
@@ -833,21 +835,283 @@ impl AppState {
         Ok(visible)
     }
 
-    pub(crate) async fn create_session(&self, input: CreateSession) -> Result<Session, AppError> {
-        self.create_session_with_mode(input, None).await
+    pub(crate) async fn list_sessions_visible_to_filtered(
+        &self,
+        principal: &Principal,
+        filter: &SessionListFilter,
+    ) -> Result<Vec<Session>, AppError> {
+        let mode_filter = crate::validate_optional_fde_mode(filter.mode.as_deref())?.map(|m| m.id);
+        let status_filter = filter
+            .status
+            .as_deref()
+            .map(|raw| {
+                let normalized = raw.trim().to_ascii_lowercase();
+                SessionStatus::try_from(normalized.as_str()).map_err(|_| {
+                    AppError::bad_request(
+                        "status must be one of: idle, running, requires_action, rescheduling, terminated, failed",
+                    )
+                })
+            })
+            .transpose()?;
+        let ontology_filter = crate::resolve_ontology_scope_filter(
+            filter.target_ontology.as_deref(),
+            filter.ontology.as_deref(),
+        )?;
+
+        let sessions = self.list_sessions_visible_to(principal).await?;
+        if filter.agent_id.is_none()
+            && filter.mcp_server_id.is_none()
+            && ontology_filter.is_none()
+            && mode_filter.is_none()
+            && status_filter.is_none()
+        {
+            return Ok(sessions);
+        }
+
+        let mut server_ontology_cache: HashMap<Uuid, Option<String>> = HashMap::new();
+        let wanted_server_pinned_ontology = if let Some(server_id) = filter.mcp_server_id {
+            let pinned = self
+                .get_mcp_server_by_id(server_id)
+                .await
+                .ok()
+                .and_then(|server| mcp_server_pinned_ontology(&server));
+            server_ontology_cache.insert(server_id, pinned.clone());
+            pinned
+        } else {
+            None
+        };
+
+        let mut agent_scope_cache: HashMap<(Uuid, Option<Uuid>), AgentSessionScope> =
+            HashMap::new();
+        let mut filtered = Vec::with_capacity(sessions.len());
+
+        for session in sessions {
+            if filter
+                .agent_id
+                .is_some_and(|agent_id| session.agent_id != agent_id)
+            {
+                continue;
+            }
+            if mode_filter
+                .as_deref()
+                .is_some_and(|mode| session.mode.as_deref() != Some(mode))
+            {
+                continue;
+            }
+            if status_filter
+                .as_ref()
+                .is_some_and(|status| session.status != *status)
+            {
+                continue;
+            }
+
+            if filter.mcp_server_id.is_none() && ontology_filter.is_none() {
+                filtered.push(session);
+                continue;
+            }
+
+            let cache_key = (session.agent_id, session.agent_version_id);
+            let agent_scope = if let Some(cached) = agent_scope_cache.get(&cache_key) {
+                cached.clone()
+            } else {
+                let resolved = match self.agent_version_for_session(session.id).await {
+                    Ok(version) => AgentSessionScope {
+                        mcp_server_ids: version.mcp_server_ids,
+                        runtime_config_ontology: runtime_config_ontology(&version.runtime_config),
+                    },
+                    Err(_) => match self.get_agent(session.agent_id).await {
+                        Ok(agent) => AgentSessionScope {
+                            mcp_server_ids: agent.mcp_server_ids,
+                            runtime_config_ontology: None,
+                        },
+                        Err(_) => AgentSessionScope::default(),
+                    },
+                };
+                agent_scope_cache.insert(cache_key, resolved.clone());
+                resolved
+            };
+            let bound_mcp_server_ids = &agent_scope.mcp_server_ids;
+            let runtime_cfg_ontology = &agent_scope.runtime_config_ontology;
+
+            if let Some(wanted_server_id) = filter.mcp_server_id {
+                if let (Some(sess_ont), Some(req_ont)) = (
+                    session.target_ontology.as_deref(),
+                    wanted_server_pinned_ontology.as_deref(),
+                ) && !sess_ont.eq_ignore_ascii_case(req_ont)
+                {
+                    continue;
+                }
+                if let Some(sess_server_id) = session.mcp_server_id {
+                    if sess_server_id != wanted_server_id {
+                        continue;
+                    }
+                } else {
+                    if !bound_mcp_server_ids.contains(&wanted_server_id) {
+                        continue;
+                    }
+                    if let (Some(cfg_ont), Some(req_ont)) = (
+                        runtime_cfg_ontology.as_deref(),
+                        wanted_server_pinned_ontology.as_deref(),
+                    ) && !cfg_ont.eq_ignore_ascii_case(req_ont)
+                    {
+                        continue;
+                    }
+                    if let Some(req_ont) = wanted_server_pinned_ontology.as_deref() {
+                        let distinct = self
+                            .distinct_pinned_ontologies_for_servers(
+                                bound_mcp_server_ids,
+                                &mut server_ontology_cache,
+                            )
+                            .await;
+                        if distinct.len() > 1
+                            || (!distinct.is_empty()
+                                && !distinct.contains(&req_ont.to_ascii_lowercase()))
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if let Some(wanted_ontology) = ontology_filter.as_deref() {
+                let matches_ontology = if let Some(sess_ont) = session.target_ontology.as_deref() {
+                    sess_ont.eq_ignore_ascii_case(wanted_ontology)
+                } else if let Some(sess_server_id) = session.mcp_server_id {
+                    self.cached_mcp_server_pinned_ontology(
+                        sess_server_id,
+                        &mut server_ontology_cache,
+                    )
+                    .await
+                    .as_deref()
+                    .is_some_and(|pinned| pinned.eq_ignore_ascii_case(wanted_ontology))
+                } else if let Some(cfg_ont) = runtime_cfg_ontology.as_deref() {
+                    cfg_ont.eq_ignore_ascii_case(wanted_ontology)
+                } else {
+                    let distinct = self
+                        .distinct_pinned_ontologies_for_servers(
+                            bound_mcp_server_ids,
+                            &mut server_ontology_cache,
+                        )
+                        .await;
+                    distinct.len() == 1 && distinct.contains(&wanted_ontology.to_ascii_lowercase())
+                };
+                if !matches_ontology {
+                    continue;
+                }
+            }
+
+            filtered.push(session);
+        }
+
+        Ok(filtered)
     }
 
+    async fn cached_mcp_server_pinned_ontology(
+        &self,
+        server_id: Uuid,
+        cache: &mut HashMap<Uuid, Option<String>>,
+    ) -> Option<String> {
+        if let Some(cached) = cache.get(&server_id) {
+            return cached.clone();
+        }
+        let pinned = self
+            .get_mcp_server_by_id(server_id)
+            .await
+            .ok()
+            .and_then(|server| mcp_server_pinned_ontology(&server));
+        cache.insert(server_id, pinned.clone());
+        pinned
+    }
+
+    async fn distinct_pinned_ontologies_for_servers(
+        &self,
+        server_ids: &[Uuid],
+        cache: &mut HashMap<Uuid, Option<String>>,
+    ) -> HashSet<String> {
+        let mut distinct = HashSet::new();
+        for &server_id in server_ids {
+            if let Some(pinned) = self
+                .cached_mcp_server_pinned_ontology(server_id, cache)
+                .await
+            {
+                distinct.insert(pinned.to_ascii_lowercase());
+            }
+        }
+        distinct
+    }
+
+    pub(crate) async fn create_session(&self, input: CreateSession) -> Result<Session, AppError> {
+        self.create_session_with_scope(input, None, None, None)
+            .await
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn create_session_with_mode(
         &self,
         input: CreateSession,
         mode: Option<String>,
     ) -> Result<Session, AppError> {
+        self.create_session_with_scope(input, mode, None, None)
+            .await
+    }
+
+    pub(crate) async fn create_session_with_scope(
+        &self,
+        input: CreateSession,
+        mode: Option<String>,
+        mcp_server_id: Option<Uuid>,
+        target_ontology: Option<String>,
+    ) -> Result<Session, AppError> {
         let validated_mode = crate::validate_optional_fde_mode(mode.as_deref())?.map(|m| m.id);
+        let validated_ontology = target_ontology
+            .as_deref()
+            .map(|raw| crate::validate_ontology_scope_filter(raw, "target_ontology"))
+            .transpose()?;
+        let agent = self.get_agent(input.agent_id).await?;
         let agent_version = self
             .runnable_agent_version(input.agent_id, input.environment_id)
             .await?;
-        self.persist_session(input, agent_version, validated_mode)
-            .await
+        let effective_ontology = if let Some(server_id) = mcp_server_id {
+            let server = self.get_mcp_server_by_id(server_id).await?;
+            if server.status != "active" {
+                return Err(AppError::forbidden(format!(
+                    "MCP server {} is not active",
+                    server.name
+                )));
+            }
+            if agent.team_id.is_some_and(|tid| tid != server.team_id) {
+                return Err(AppError::forbidden(
+                    "mcp_server_id does not belong to agent team",
+                ));
+            }
+            if !agent_version.mcp_server_ids.is_empty()
+                && !agent_version.mcp_server_ids.contains(&server_id)
+            {
+                return Err(AppError::forbidden(
+                    "mcp_server_id is not in agent mcp_server_ids allowlist",
+                ));
+            }
+            let pinned_ontology = mcp_server_pinned_ontology(&server);
+            if let (Some(explicit), Some(pinned)) =
+                (validated_ontology.as_deref(), pinned_ontology.as_deref())
+                && !explicit.eq_ignore_ascii_case(pinned)
+            {
+                return Err(AppError::bad_request(format!(
+                    "target_ontology '{explicit}' does not match MCP server pinned_ontology '{pinned}'"
+                )));
+            }
+            validated_ontology.or(pinned_ontology)
+        } else {
+            validated_ontology
+        };
+        self.persist_session(
+            input,
+            agent_version,
+            validated_mode,
+            mcp_server_id,
+            effective_ontology,
+        )
+        .await
     }
 
     pub(crate) async fn create_session_for_agent_version(
@@ -858,7 +1122,8 @@ impl AppState {
         let agent_version = self
             .runnable_pinned_agent_version(input.agent_id, agent_version_id, input.environment_id)
             .await?;
-        self.persist_session(input, agent_version, None).await
+        self.persist_session(input, agent_version, None, None, None)
+            .await
     }
 
     pub(crate) async fn update_session_mode(
@@ -884,7 +1149,7 @@ impl AppState {
                     "UPDATE sessions
                      SET fde_mode = $1, updated_at = $2
                      WHERE tenant_id = $3 AND id = $4
-                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at",
+                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at",
                 )
                 .bind(&profile.id)
                 .bind(updated_at)
@@ -940,6 +1205,8 @@ impl AppState {
         input: CreateSession,
         agent_version: AgentVersion,
         mode: Option<String>,
+        mcp_server_id: Option<Uuid>,
+        target_ontology: Option<String>,
     ) -> Result<Session, AppError> {
         let now = Utc::now();
         let session = Session {
@@ -950,6 +1217,8 @@ impl AppState {
             title: input.title,
             status: SessionStatus::Idle,
             mode: mode.clone(),
+            mcp_server_id,
+            target_ontology,
             created_at: now,
             updated_at: now,
         };
@@ -963,8 +1232,8 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 sqlx::query(
-                    "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                    "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
                 )
                 .bind(session.id)
                 .bind(self.current_tenant_id())
@@ -974,6 +1243,8 @@ impl AppState {
                 .bind(&session.title)
                 .bind(session.status.as_str())
                 .bind(&session.mode)
+                .bind(session.mcp_server_id)
+                .bind(&session.target_ontology)
                 .bind(session.created_at)
                 .bind(session.updated_at)
                 .execute(pool)
@@ -1164,7 +1435,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("session not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1 AND id = $2",
                 )
@@ -1177,4 +1448,33 @@ impl AppState {
             }
         }
     }
+}
+
+#[derive(Clone, Default)]
+struct AgentSessionScope {
+    mcp_server_ids: Vec<Uuid>,
+    runtime_config_ontology: Option<String>,
+}
+
+fn mcp_server_pinned_ontology(server: &crate::McpServerRecord) -> Option<String> {
+    server
+        .config
+        .get("pinned_ontology")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
+fn runtime_config_ontology(runtime_config: &Value) -> Option<String> {
+    ["target_ontology", "ontology", "pinned_ontology"]
+        .iter()
+        .find_map(|key| {
+            runtime_config
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+        })
 }

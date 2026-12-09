@@ -721,12 +721,11 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
 }
 
 pub(crate) fn session_loop_reason_for_event(event_type: &str) -> Option<&str> {
-    if is_session_goal_event(event_type) {
-        return Some(event_type);
-    }
     match event_type {
         "user.message"
         | "user.custom_tool_result"
+        | "session.goal.created"
+        | "session.goal.updated"
         | "tool.result"
         | FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE
         | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => Some(event_type),

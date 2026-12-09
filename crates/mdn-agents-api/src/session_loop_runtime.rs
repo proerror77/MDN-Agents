@@ -1445,7 +1445,12 @@ pub(crate) async fn project_session_event_to_loop_from(
     pending_event_seq_start_floor: Option<i64>,
 ) -> Result<Option<SessionLoopJob>, AppError> {
     if event.event_type == "tool.result"
-        && event.payload.get("origin").and_then(Value::as_str) == Some("delegated_bridge")
+        && (event.payload.get("origin").and_then(Value::as_str) == Some("delegated_bridge")
+            || event
+                .payload
+                .get("tool")
+                .and_then(Value::as_str)
+                .is_some_and(|tool| tool.eq_ignore_ascii_case("complete_task")))
     {
         return Ok(None);
     }
@@ -1526,6 +1531,15 @@ pub(crate) async fn project_session_event_to_loop_from(
     let Some(reason) = session_loop_reason_for_event(&event.event_type) else {
         return Ok(None);
     };
+    if event.event_type == "tool.result"
+        && event.payload.get("origin").and_then(Value::as_str) == Some("session_loop")
+        && matches!(
+            state.get_session(event.session_id).await?.status,
+            SessionStatus::RequiresAction | SessionStatus::Terminated | SessionStatus::Failed
+        )
+    {
+        return Ok(None);
+    }
     if event.event_type == "execution.completed"
         && !trusted_execution_completion_event(state, event).await?
     {

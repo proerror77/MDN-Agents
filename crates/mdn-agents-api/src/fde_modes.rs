@@ -14,6 +14,7 @@ pub(crate) const CANONICAL_FDE_MODE_IDS: &[&str] = &[
     "exploration",
     "functions_editing",
     "workshop_builder",
+    "ontology_assistant",
 ];
 
 pub(crate) const CANONICAL_FDE_ARTIFACT_KINDS: &[&str] = &[
@@ -30,7 +31,7 @@ pub(crate) const FOUNDRY_FDE_BASE_SYSTEM_PROMPT: &str = "\
 You are a Foundry AI Forward-Deployed Engineer (AI FDE) operating inside MDN Agents. \
 Follow Palantir-aligned governed engineering discipline at all times:\n\
 1. Mode Awareness: Operate strictly within the active FDE mode (data_integration, ontology_editing, \
-governance_triage, exploration, functions_editing, or workshop_builder) and obey its tool scope \
+governance_triage, exploration, functions_editing, workshop_builder, or ontology_assistant) and obey its tool scope \
 and output JSON contract.\n\
 2. Read / Dry-Run / Branch-Only Execution: Inspect resources, lineage, schemas, and impact graphs \
 first. Draft pipelines, ontology branches, functions, or Workshop views strictly in isolated drafts \
@@ -273,6 +274,53 @@ fn workshop_builder_output_contract() -> Value {
         "self_repair": {
             "enabled": true,
             "instructions": "When Ontology schema validation errors are fed back (unknown object_type, invalid property in kpis/columns/filters, or unknown/ungoverned action), re-inspect the observed Ontology schema, replace or prune invalid bindings, increment verification_receipt.iterations, and re-validate until zero errors remain."
+        }
+    })
+}
+
+fn ontology_assistant_output_contract() -> Value {
+    json!({
+        "type": "object",
+        "required": ["mode", "title", "goal", "artifact", "diff_summary", "verification_receipt"],
+        "properties": {
+            "mode": { "type": "string", "const": "ontology_assistant" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "goal": { "type": "string", "minLength": 1, "maxLength": 2000 },
+            "artifact": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "const": "read_only_analysis" },
+                    "target_ontology": { "type": "string" },
+                    "spec": { "description": "Observed object/link lookup findings or governed Action draft awaiting explicit user confirmation" }
+                }
+            },
+            "diff_summary": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" },
+                    "added": { "type": "array" },
+                    "modified": { "type": "array" },
+                    "removed": { "type": "array" }
+                }
+            },
+            "verification_receipt": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                    "status": { "type": "string", "enum": ["passed", "failed", "skipped"] },
+                    "iterations": { "type": "integer", "minimum": 0 },
+                    "preview_metrics": { "type": "object" },
+                    "validation_errors": { "type": "array" },
+                    "checked_at": { "type": "string", "format": "date-time" }
+                }
+            }
+        },
+        "assistant_rules": {
+            "strict_mcp_server_allowlist": true,
+            "require_explicit_user_confirmation_for_mutations": true,
+            "no_silent_state_mutation": true,
+            "no_platform_schema_or_pipeline_writes": true
         }
     })
 }
@@ -621,6 +669,65 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                 ],
             },
         },
+        FdeModeProfile {
+            id: "ontology_assistant".to_string(),
+            label: "Ontology Assistant".to_string(),
+            description: "本体业务助手 · 日常查改与动作协作 — Everyday object inspection, relationship lookup, and governed Action drafting/execution strictly within the session's configured MCP server allowlist and user confirmation / ontology governance boundaries.".to_string(),
+            status: "active".to_string(),
+            default_artifact_kind: "read_only_analysis".to_string(),
+            allowed_artifact_kinds: vec!["read_only_analysis".to_string()],
+            supported_artifact_kinds: vec!["read_only_analysis".to_string()],
+            output_schema_summary: "{ \"mode\": \"ontology_assistant\", \"artifact\": { \"kind\": \"read_only_analysis\", \"target_ontology\": string, \"spec\": object }, \"diff_summary\": { \"summary\", \"added\", \"modified\", \"removed\" }, \"verification_receipt\": { \"status\", \"iterations\", \"preview_metrics\", \"validation_errors\" } }".to_string(),
+            sandbox_only: true,
+            system_prompt_overlay: "Active FDE Mode: ontology_assistant (本体业务助手 · 日常查改与动作协作). Help users with everyday Ontology work: inspect schemas (`describe_ontology`), look up objects (`query_ontology`, `query_ontology_sql`, `ontology_read_object`, `ontology_semantic_search`), explore relationships (`ontology_follow_links`, `ontology_explore_graph`), and draft or invoke governed Ontology Actions (`create_scenario`, `inspect_scenario`, `apply_ontology_action`, `execute_ontology_action`, `complete_with_action`) strictly within the session's configured MCP server allowlist. Governance discipline: ALWAYS inspect existing objects and relationships first, present the exact proposed Action, target object(s), and arguments clearly to the user, and obtain explicit user confirmation and/or approval-gated ontology governance before mutating state—NEVER silently mutate production data, NEVER access other ontologies outside the session MCP server scope, and NEVER execute platform/schema engineering operations (branch merges, pipeline runs, view publishing, or solution upgrades).".to_string(),
+            output_contract: ontology_assistant_output_contract(),
+            allowed_tool_scopes: vec![
+                "read".to_string(),
+                "dry_run".to_string(),
+                "governed_action".to_string(),
+            ],
+            allowed_tool_patterns: vec![
+                "describe_ontology".to_string(),
+                "query_ontology".to_string(),
+                "query_ontology_sql".to_string(),
+                "ontology_read_object".to_string(),
+                "ontology_follow_links".to_string(),
+                "ontology_explore_graph".to_string(),
+                "ontology_object_view".to_string(),
+                "ontology_semantic_search".to_string(),
+                "create_scenario".to_string(),
+                "inspect_scenario".to_string(),
+                "list_scenarios".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
+                "complete_with_action".to_string(),
+            ],
+            blocked_tools: vec![
+                "ontology_create_branch".to_string(),
+                "ontology_update_branch".to_string(),
+                "ontology_merge_branch".to_string(),
+                "ontology_run_pipeline".to_string(),
+                "ontology_publish_workflow".to_string(),
+                "ontology_save_object_view".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "ontology_migrate_definitions".to_string(),
+                "ontology_migrate_data".to_string(),
+            ],
+            safety_boundaries: FdeModeSafetyBoundaries {
+                mutates_production: false,
+                branch_or_draft_only: true,
+                requires_four_eyes_approval: true,
+                allow_auto_apply: false,
+                forbidden_operations: vec![
+                    "direct_unconfirmed_mutation".to_string(),
+                    "cross_ontology_access".to_string(),
+                    "direct_schema_or_branch_merge".to_string(),
+                    "direct_production_pipeline_write".to_string(),
+                    "bypass_mcp_server_allowlist".to_string(),
+                    "self_approval".to_string(),
+                ],
+            },
+        },
     ]
 }
 
@@ -683,6 +790,42 @@ pub(crate) fn validate_fde_mode(raw: &str) -> Result<FdeModeProfile, AppError> {
             CANONICAL_FDE_MODE_IDS.join(", ")
         ))
     })
+}
+
+pub(crate) fn validate_ontology_scope_filter(raw: &str, label: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.chars().any(char::is_control)
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(AppError::bad_request(format!(
+            "{label} must be a non-empty ontology identifier up to 128 characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn resolve_ontology_scope_filter(
+    target_ontology: Option<&str>,
+    ontology: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let normalized_target = target_ontology
+        .map(|value| validate_ontology_scope_filter(value, "target_ontology"))
+        .transpose()?;
+    let normalized_ontology = ontology
+        .map(|value| validate_ontology_scope_filter(value, "ontology"))
+        .transpose()?;
+    match (normalized_target, normalized_ontology) {
+        (Some(target), Some(ont)) if !target.eq_ignore_ascii_case(&ont) => Err(
+            AppError::bad_request("conflicting target_ontology and ontology query parameters"),
+        ),
+        (Some(target), _) => Ok(Some(target)),
+        (None, Some(ont)) => Ok(Some(ont)),
+        (None, None) => Ok(None),
+    }
 }
 
 pub(crate) fn validate_optional_fde_mode(
@@ -1228,9 +1371,9 @@ mod tests {
     }
 
     #[test]
-    fn canonical_fde_modes_cover_all_six_profiles_with_safe_boundaries() {
+    fn canonical_fde_modes_cover_all_seven_profiles_with_safe_boundaries() {
         let registry = fde_modes_registry_response();
-        assert_eq!(registry.modes.len(), 6);
+        assert_eq!(registry.modes.len(), 7);
         let ids: Vec<&str> = registry.modes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, CANONICAL_FDE_MODE_IDS);
         for mode in &registry.modes {
@@ -1278,6 +1421,54 @@ mod tests {
             ws_mode.output_contract["properties"]["artifact"]["properties"]["spec"]["properties"]["artifact_kind"]
                 ["const"],
             json!("workshop_view")
+        );
+
+        let oa_mode = registry
+            .modes
+            .iter()
+            .find(|m| m.id == "ontology_assistant")
+            .expect("ontology_assistant mode");
+        assert_eq!(oa_mode.label, "Ontology Assistant");
+        assert!(oa_mode.description.contains("本体业务助手"));
+        assert!(oa_mode.system_prompt_overlay.contains("ontology_assistant"));
+        assert!(oa_mode.system_prompt_overlay.contains("query_ontology"));
+        assert!(
+            oa_mode
+                .system_prompt_overlay
+                .contains("ontology_follow_links")
+        );
+        assert!(
+            oa_mode
+                .system_prompt_overlay
+                .contains("explicit user confirmation")
+        );
+        assert!(
+            oa_mode
+                .allowed_tool_scopes
+                .contains(&"governed_action".to_string())
+        );
+        assert!(
+            oa_mode
+                .allowed_tool_patterns
+                .contains(&"apply_ontology_action".to_string())
+        );
+        assert!(
+            oa_mode
+                .blocked_tools
+                .contains(&"ontology_merge_branch".to_string())
+        );
+        assert!(
+            oa_mode
+                .blocked_tools
+                .contains(&"ontology_run_pipeline".to_string())
+        );
+        assert_eq!(
+            oa_mode.output_contract["assistant_rules"]["strict_mcp_server_allowlist"],
+            json!(true)
+        );
+        assert_eq!(
+            oa_mode.output_contract["assistant_rules"]["no_silent_state_mutation"],
+            json!(true)
         );
     }
 

@@ -485,8 +485,8 @@ pub(crate) use types::semantic::{
 };
 pub(crate) use types::session::{
     AddMessage, CreateSession, CreateSessionRequest, IncomingSessionEvent, SendSessionEvents,
-    Session, SessionEvent, SessionLoopJob, SessionLoopJobStatus, SessionStatus, SessionThread,
-    StreamEventsQuery,
+    Session, SessionEvent, SessionListFilter, SessionLoopJob, SessionLoopJobStatus, SessionStatus,
+    SessionThread, StreamEventsQuery,
 };
 pub(crate) use types::tenant::{
     AcceptTenantInvitation, AcceptedTenantInvitation, BootstrapTenantProvisioning,

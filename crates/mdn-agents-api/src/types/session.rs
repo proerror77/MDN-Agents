@@ -15,6 +15,10 @@ pub(crate) struct Session {
     pub(crate) status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_server_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_ontology: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
 }
@@ -77,6 +81,26 @@ pub(crate) struct CreateSessionRequest {
     pub(crate) session: CreateSession,
     #[serde(default)]
     pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) mcp_server_id: Option<Uuid>,
+    #[serde(default, alias = "ontology")]
+    pub(crate) target_ontology: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct SessionListFilter {
+    #[serde(default)]
+    pub(crate) agent_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) mcp_server_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) target_ontology: Option<String>,
+    #[serde(default)]
+    pub(crate) ontology: Option<String>,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

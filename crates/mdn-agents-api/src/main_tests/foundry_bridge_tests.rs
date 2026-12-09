@@ -6848,7 +6848,7 @@ async fn fde_modes_registry_and_foundry_fde_agent_profile_preset() {
     assert_eq!(body["version"], json!("fde-modes-v1"));
     assert_eq!(body["default_mode"], json!("exploration"));
     let modes = body["modes"].as_array().expect("modes array");
-    assert_eq!(modes.len(), 6);
+    assert_eq!(modes.len(), 7);
     let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
     assert_eq!(
         ids,
@@ -6858,7 +6858,8 @@ async fn fde_modes_registry_and_foundry_fde_agent_profile_preset() {
             "governance_triage",
             "exploration",
             "functions_editing",
-            "workshop_builder"
+            "workshop_builder",
+            "ontology_assistant"
         ]
     );
     for mode in modes {
@@ -8109,7 +8110,7 @@ async fn fde_p2_modes_registry_and_session_contracts_for_functions_editing_and_w
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let modes = body["modes"].as_array().expect("modes array");
-    assert_eq!(modes.len(), 6);
+    assert_eq!(modes.len(), 7);
     for mode in modes {
         assert_eq!(mode["status"], json!("active"), "mode={mode}");
         assert_eq!(mode["sandbox_only"], json!(true), "mode={mode}");
@@ -8799,4 +8800,811 @@ async fn fde_p2_wasm_function_and_workshop_view_proposals_validation_digest_four
     assert_eq!(ws_replay_st, StatusCode::CONFLICT);
 
     foundry_handle.abort();
+}
+
+#[tokio::test]
+async fn fde_ontology_assistant_mode_registry_session_context_and_runtime_tool_guard() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    // 1. GET /api/fde/modes exposes ontology_assistant alongside all 6 existing modes
+    let (st, body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/modes")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["default_mode"], json!("exploration"));
+    let modes = body["modes"].as_array().expect("modes array");
+    assert_eq!(modes.len(), 7);
+    let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "data_integration",
+            "ontology_editing",
+            "governance_triage",
+            "exploration",
+            "functions_editing",
+            "workshop_builder",
+            "ontology_assistant",
+        ]
+    );
+    let oa_mode = modes
+        .iter()
+        .find(|m| m["id"] == json!("ontology_assistant"))
+        .expect("ontology_assistant mode");
+    assert_eq!(oa_mode["label"], json!("Ontology Assistant"));
+    assert!(
+        oa_mode["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("本体业务助手")
+    );
+    assert_eq!(
+        oa_mode["default_artifact_kind"],
+        json!("read_only_analysis")
+    );
+    assert_eq!(
+        oa_mode["allowed_tool_scopes"],
+        json!(["read", "dry_run", "governed_action"])
+    );
+    assert_eq!(
+        oa_mode["output_contract"]["assistant_rules"]["strict_mcp_server_allowlist"],
+        json!(true)
+    );
+    assert_eq!(
+        oa_mode["output_contract"]["assistant_rules"]["no_silent_state_mutation"],
+        json!(true)
+    );
+    assert_eq!(
+        oa_mode["safety_boundaries"]["allow_auto_apply"],
+        json!(false)
+    );
+
+    // 2. Register PersonalLife and MDNCompany MCP servers under a shared team
+    let team = create_bridge_test_team(app.clone(), None, "Assistant Team", "assistant-team").await;
+    let (grant_st, grant_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/provider-access", team.id),
+            json!({ "provider_name": "mock", "model_allowlist": ["mock-1"] }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(grant_st, StatusCode::OK, "{grant_body}");
+    let personal_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "PersonalLife Foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": "http://127.0.0.1:4781/mcp",
+                    "pinned_ontology": "PersonalLife"
+                },
+                "tool_allowlist": [
+                    "describe_ontology",
+                    "query_ontology",
+                    "ontology_follow_links",
+                    "apply_ontology_action",
+                    "ontology_merge_branch"
+                ]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let company_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "MDNCompany Foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": "http://127.0.0.1:4782/mcp",
+                    "pinned_ontology": "MDNCompany"
+                },
+                "tool_allowlist": ["describe_ontology", "query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "PersonalLife Assistant Agent",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "mcp_server_ids": [personal_server.id, company_server.id],
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 3. Create session in ontology_assistant mode pinned to PersonalLife MCP server
+    let (sess_st, sess_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "PersonalLife Assistant",
+                "mode": "ontology_assistant",
+                "mcp_server_id": personal_server.id,
+                "message": "查看蔡詩穎的关系并草拟母女关系动作"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sess_st, StatusCode::OK, "{sess_body}");
+    assert_eq!(sess_body["mode"], json!("ontology_assistant"));
+    assert_eq!(sess_body["mcp_server_id"], json!(personal_server.id));
+    assert_eq!(sess_body["target_ontology"], json!("PersonalLife"));
+    let session_id = Uuid::parse_str(sess_body["id"].as_str().unwrap()).unwrap();
+
+    let ctx = build_harness_context(&state, session_id, None, None)
+        .await
+        .expect("ontology_assistant harness context");
+    assert!(
+        ctx.system_prompt
+            .contains("Active AI FDE Mode: ontology_assistant")
+    );
+    assert!(ctx.system_prompt.contains("ontology_follow_links"));
+    let fde_ctx = ctx.fde_mode.expect("ontology_assistant fde_mode context");
+    assert_eq!(fde_ctx.mode, "ontology_assistant");
+    assert_eq!(fde_ctx.default_artifact_kind, "read_only_analysis");
+
+    // 4. Runtime MCP server/mode guards:
+    //    - Allowed read & governed action tools on bound PersonalLife server pass
+    assert!(
+        state
+            .mcp_server_for_session_tool(session_id, "PersonalLife Foundry", "query_ontology")
+            .await
+            .expect("query_ontology allowed")
+            .is_some()
+    );
+    assert!(
+        state
+            .mcp_server_for_session_tool(
+                session_id,
+                "PersonalLife Foundry",
+                "apply_ontology_action",
+            )
+            .await
+            .expect("governed apply_ontology_action allowed by server allowlist")
+            .is_some()
+    );
+    //    - Platform/schema mutation tool blocked by ontology_assistant mode even if on server allowlist
+    let blocked_err = state
+        .mcp_server_for_session_tool(session_id, "PersonalLife Foundry", "ontology_merge_branch")
+        .await
+        .expect_err("ontology_merge_branch must be blocked in ontology_assistant mode");
+    assert_eq!(blocked_err.status, StatusCode::FORBIDDEN);
+    assert!(blocked_err.message.contains("ontology_assistant"));
+
+    //    - Cross-ontology MCP server call rejected by pinned session.mcp_server_id
+    let cross_server_err = state
+        .mcp_server_for_session_tool(session_id, "MDNCompany Foundry", "query_ontology")
+        .await
+        .expect_err("pinned PersonalLife session must reject MDNCompany MCP server");
+    assert_eq!(cross_server_err.status, StatusCode::FORBIDDEN);
+    assert!(cross_server_err.message.contains("bound MCP server"));
+}
+
+#[tokio::test]
+async fn fde_proposals_and_sessions_enforce_cross_ontology_and_mcp_server_isolation() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    let team = create_bridge_test_team(app.clone(), None, "Isolation Team", "isolation-team").await;
+    let (grant_st, grant_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/provider-access", team.id),
+            json!({ "provider_name": "mock", "model_allowlist": ["mock-1"] }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(grant_st, StatusCode::OK, "{grant_body}");
+    let personal_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "PersonalLife Gateway",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": "http://127.0.0.1:4781/mcp",
+                    "pinned_ontology": "PersonalLife"
+                },
+                "tool_allowlist": ["describe_ontology", "query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let company_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "MDNCompany Gateway",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": "http://127.0.0.1:4782/mcp",
+                    "pinned_ontology": "MDNCompany"
+                },
+                "tool_allowlist": ["describe_ontology", "query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Agents: per-ontology PersonalLife, per-ontology MDNCompany (standing wake), shared multi-ontology, generic
+    let personal_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "PersonalLife AI FDE",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "mcp_server_ids": [personal_server.id],
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let company_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "MDNCompany Standing Wake Agent",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "mcp_server_ids": [company_server.id],
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let shared_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Shared Multi-Ontology FDE",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1",
+                "mcp_server_ids": [personal_server.id, company_server.id],
+                "fde_profile": "foundry_fde"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let generic_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Unscoped Generic Agent",
+                "team_id": team.id,
+                "provider": "mock",
+                "model": "mock-1"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Fail-closed POST /api/sessions checks
+    let (mismatch_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": shared_agent.id,
+                "title": "Mismatched ontology",
+                "mcp_server_id": personal_server.id,
+                "target_ontology": "MDNCompany"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(mismatch_st, StatusCode::BAD_REQUEST);
+
+    let (outside_allowlist_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": personal_agent.id,
+                "title": "Cross-agent MCP server",
+                "mcp_server_id": company_server.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(outside_allowlist_st, StatusCode::FORBIDDEN);
+
+    // Create sessions covering legacy agent-scoped, explicit session-scoped, ambiguous unscoped, and generic
+    let s_personal_legacy: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": personal_agent.id,
+                "title": "PersonalLife Legacy Session",
+                "mode": "ontology_assistant"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let s_company_standing: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": company_agent.id,
+                "title": "MDNCompany Machinery Exception-Wake Inbox (Standing)",
+                "mode": "governance_triage"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let s_shared_personal: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": shared_agent.id,
+                "title": "Shared Agent PersonalLife Drawer",
+                "mode": "ontology_assistant",
+                "mcp_server_id": personal_server.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        s_shared_personal.target_ontology.as_deref(),
+        Some("PersonalLife")
+    );
+    let s_shared_company: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": shared_agent.id,
+                "title": "Shared Agent MDNCompany Drawer",
+                "mode": "data_integration",
+                "mcp_server_id": company_server.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        s_shared_company.target_ontology.as_deref(),
+        Some("MDNCompany")
+    );
+    let s_shared_unscoped: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": shared_agent.id,
+                "title": "Shared Agent Unscoped Session"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let s_generic: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": generic_agent.id,
+                "title": "Generic Session"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    let session_ids = |rows: &Value| -> std::collections::HashSet<Uuid> {
+        rows.as_array()
+            .expect("sessions array")
+            .iter()
+            .map(|row| Uuid::parse_str(row["id"].as_str().unwrap()).unwrap())
+            .collect()
+    };
+
+    // GET /api/sessions?mcp_server_id=<personal> isolates PersonalLife cleanly (no MDNCompany standing wake!)
+    let (st, personal_by_server) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/sessions?mcp_server_id={}",
+                personal_server.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{personal_by_server}");
+    assert_eq!(
+        session_ids(&personal_by_server),
+        std::collections::HashSet::from([s_personal_legacy.id, s_shared_personal.id])
+    );
+
+    // GET /api/sessions?target_ontology=PersonalLife & ?ontology=personallife match identically
+    for query in ["target_ontology=PersonalLife", "ontology=personallife"] {
+        let (st, rows) = request_value(
+            app.clone(),
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/sessions?{query}"))
+                .header("x-mdn-agents-roles", "admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rows}");
+        assert_eq!(
+            session_ids(&rows),
+            std::collections::HashSet::from([s_personal_legacy.id, s_shared_personal.id]),
+            "query={query}"
+        );
+    }
+
+    // GET /api/sessions?mcp_server_id=<company> & ?target_ontology=MDNCompany isolate MDNCompany
+    let (st, company_by_server) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/sessions?mcp_server_id={}", company_server.id))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{company_by_server}");
+    assert_eq!(
+        session_ids(&company_by_server),
+        std::collections::HashSet::from([s_company_standing.id, s_shared_company.id])
+    );
+
+    // GET /api/sessions?agent_id & ?mode compose cleanly
+    let (st, by_agent) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/sessions?agent_id={}", company_agent.id))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{by_agent}");
+    assert_eq!(
+        session_ids(&by_agent),
+        std::collections::HashSet::from([s_company_standing.id])
+    );
+
+    let (st, by_mode) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/sessions?mode=ontology_assistant")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{by_mode}");
+    assert_eq!(
+        session_ids(&by_mode),
+        std::collections::HashSet::from([s_personal_legacy.id, s_shared_personal.id])
+    );
+
+    // Conflicting ontology filters & invalid status fail closed with 400
+    let (conflict_st, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/sessions?target_ontology=PersonalLife&ontology=MDNCompany")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(conflict_st, StatusCode::BAD_REQUEST);
+
+    let (bad_status_st, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/sessions?status=invalid_state")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(bad_status_st, StatusCode::BAD_REQUEST);
+
+    // Unfiltered GET /api/sessions preserves full backward compatibility
+    let (all_st, all_rows) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/sessions")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(all_st, StatusCode::OK, "{all_rows}");
+    let all_ids = session_ids(&all_rows);
+    for expected in [
+        s_personal_legacy.id,
+        s_company_standing.id,
+        s_shared_personal.id,
+        s_shared_company.id,
+        s_shared_unscoped.id,
+        s_generic.id,
+    ] {
+        assert!(all_ids.contains(&expected));
+    }
+
+    // Create persisted FDE proposals on PersonalLife vs MDNCompany and verify GET /api/fde/proposals isolation
+    let now = Utc::now();
+    let personal_prop_id = Uuid::new_v4();
+    let company_prop_id = Uuid::new_v4();
+    let company_fallback_prop_id = Uuid::new_v4();
+    for (id, server_id, title, mode, artifact, impact_plan) in [
+        (
+            personal_prop_id,
+            personal_server.id,
+            "PersonalLife Person Link Draft",
+            "ontology_assistant",
+            Some(json!({
+                "kind": "read_only_analysis",
+                "target_ontology": "PersonalLife",
+                "spec": { "object_type": "Person" }
+            })),
+            json!({ "ontology": "PersonalLife", "impact_digest": "a".repeat(64), "matched_targets": [] }),
+        ),
+        (
+            company_prop_id,
+            company_server.id,
+            "MDNCompany CRM Pipeline Update",
+            "data_integration",
+            Some(json!({
+                "kind": "pipeline_draft",
+                "target_ontology": "MDNCompany",
+                "spec": { "pipeline": "crm_sync" }
+            })),
+            json!({ "ontology": "MDNCompany", "impact_digest": "b".repeat(64), "matched_targets": [] }),
+        ),
+        (
+            company_fallback_prop_id,
+            company_server.id,
+            "MDNCompany Legacy Unannotated Proposal",
+            "governance_triage",
+            None,
+            json!({ "impact_digest": "c".repeat(64), "matched_targets": [] }),
+        ),
+    ] {
+        let digest = artifact.as_ref().map(compute_artifact_digest);
+        state
+            .create_fde_proposal(FdeProposalRecord {
+                id,
+                proposal_id: id,
+                tenant_id: state.tenant_id,
+                team_id: team.id,
+                project_id: None,
+                mcp_server_id: server_id,
+                work_item_id: None,
+                approval_id: None,
+                agent_release_id: None,
+                title: title.to_string(),
+                goal: format!("Goal for {title}"),
+                status: "awaiting_human_approval".to_string(),
+                approval_required: true,
+                blocking_reasons: vec![],
+                input_samples: json!({}),
+                generated_changes: json!({}),
+                catalog_resource_count: 0,
+                impact_plan,
+                sample_diff_digest: None,
+                sample_diff_response: None,
+                unified_bundle: None,
+                evolve_result: None,
+                approved_by: None,
+                approved_at: None,
+                approval_comment: None,
+                rejected_by: None,
+                rejected_at: None,
+                rejection_reason: None,
+                cancelled_by: None,
+                cancelled_at: None,
+                cancel_reason: None,
+                delivery_readback: None,
+                applied_by: None,
+                applied_at: None,
+                execution_receipt: None,
+                created_by: "author-alice".to_string(),
+                created_at: now,
+                updated_at: now,
+                mode: Some(mode.to_string()),
+                artifact,
+                artifact_digest: digest,
+                diff_summary: None,
+                verification_receipt: None,
+                viewer_subject_id: None,
+                viewer_can_approve: None,
+                viewer_approval_block_reason: None,
+                audit_history: vec![],
+            })
+            .await
+            .unwrap();
+    }
+
+    let proposal_ids = |rows: &Value| -> std::collections::HashSet<Uuid> {
+        rows.as_array()
+            .expect("proposals array")
+            .iter()
+            .map(|row| Uuid::parse_str(row["id"].as_str().unwrap()).unwrap())
+            .collect()
+    };
+
+    let (st, p_by_server) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/fde/proposals?mcp_server_id={}",
+                personal_server.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p_by_server}");
+    assert_eq!(
+        proposal_ids(&p_by_server),
+        std::collections::HashSet::from([personal_prop_id])
+    );
+
+    for query in [
+        "target_ontology=PersonalLife",
+        "ontology=personallife",
+        &format!(
+            "mcp_server_id={}&target_ontology=PersonalLife",
+            personal_server.id
+        ),
+    ] {
+        let (st, rows) = request_value(
+            app.clone(),
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/fde/proposals?{query}"))
+                .header("x-mdn-agents-roles", "admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rows}");
+        assert_eq!(
+            proposal_ids(&rows),
+            std::collections::HashSet::from([personal_prop_id]),
+            "query={query}"
+        );
+    }
+
+    // MDNCompany ontology filter includes both explicit artifact/impact_plan and server pinned_ontology fallback
+    let (st, company_props) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/proposals?target_ontology=MDNCompany")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{company_props}");
+    assert_eq!(
+        proposal_ids(&company_props),
+        std::collections::HashSet::from([company_prop_id, company_fallback_prop_id])
+    );
+
+    // Cross-scope combination (PersonalLife server + MDNCompany ontology) returns empty
+    let (st, cross_props) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/fde/proposals?mcp_server_id={}&target_ontology=MDNCompany",
+                personal_server.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cross_props}");
+    assert!(cross_props.as_array().unwrap().is_empty());
+
+    // Conflicting target_ontology and ontology params fail closed with 400
+    let (prop_conflict_st, _) = request_value(
+        app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/fde/proposals?target_ontology=PersonalLife&ontology=MDNCompany")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(prop_conflict_st, StatusCode::BAD_REQUEST);
 }
