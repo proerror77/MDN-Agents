@@ -40,8 +40,27 @@ use crate::{
     reject_forbidden_compute_config_value, request_evolve_compute_release, required_trimmed,
     rollback_evolve_compute_release, stage2_regression_suite_cases,
     stateful_business_replay_suite_cases, strip_sha256_prefix, synthesize_evolve_proposed_changes,
-    validate_evolve_constraints,
+    validate_eval_run_release_gate, validate_evolve_constraints,
 };
+
+async fn authorize_eval_permission(
+    state: &AppState,
+    headers: &HeaderMap,
+    permission: Permission,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+) -> Result<Principal, AppError> {
+    let principal = principal_from_request(state, headers).await?;
+    let request = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission,
+        resource_type: resource_type.to_string(),
+        resource_id,
+    };
+    state.authorizer.authorize(&principal, &request).await?;
+    enforce_resource_scope(state, &principal, &request).await?;
+    Ok(principal)
+}
 
 async fn authorize_eval_admin(
     state: &AppState,
@@ -49,16 +68,14 @@ async fn authorize_eval_admin(
     resource_type: &str,
     resource_id: Option<Uuid>,
 ) -> Result<Principal, AppError> {
-    let principal = principal_from_request(state, headers).await?;
-    let request = AuthorizationRequest {
-        tenant_id: state.current_tenant_id(),
-        permission: Permission::Admin,
-        resource_type: resource_type.to_string(),
+    authorize_eval_permission(
+        state,
+        headers,
+        Permission::Admin,
+        resource_type,
         resource_id,
-    };
-    state.authorizer.authorize(&principal, &request).await?;
-    enforce_resource_scope(state, &principal, &request).await?;
-    Ok(principal)
+    )
+    .await
 }
 
 fn is_harness_control_tool(value: &str) -> bool {
@@ -1399,6 +1416,12 @@ async fn verify_eval_evolve_proposal(
         .unwrap_or(0);
 
     let mut blocking_reasons = gate.failure_reasons.clone();
+    if let Err(reason) = validate_eval_run_release_gate(&candidate, min_score) {
+        let msg = format!("eval gate failed: {reason}");
+        if !blocking_reasons.iter().any(|existing| existing == &msg) {
+            blocking_reasons.push(msg);
+        }
+    }
     if baseline_execution_mode == "live_replay" && candidate_execution_mode != "live_replay" {
         blocking_reasons.push(format!(
             "live_replay baseline cannot be verified by '{candidate_execution_mode}' candidate eval run"
@@ -2234,7 +2257,14 @@ async fn get_evolve_compute_release_handler(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<EvolveComputeRelease>, AppError> {
-    authorize_eval_admin(&state, &headers, "evolve_compute_release", Some(id)).await?;
+    authorize_eval_permission(
+        &state,
+        &headers,
+        Permission::AgentsRead,
+        "evolve_compute_release",
+        Some(id),
+    )
+    .await?;
     Ok(Json(state.get_evolve_compute_release(id).await?))
 }
 
@@ -2244,13 +2274,27 @@ async fn approve_evolve_compute_release_handler(
     headers: HeaderMap,
     input: Option<Json<DecideEvolveComputeReleaseRequest>>,
 ) -> Result<Json<EvolveComputeRelease>, AppError> {
-    let principal =
-        authorize_eval_admin(&state, &headers, "evolve_compute_release", Some(id)).await?;
-    let release = state.get_evolve_compute_release(id).await?;
-    authorize_eval_admin(&state, &headers, "evolve_job", Some(release.evolve_job_id)).await?;
-    authorize_eval_admin(
+    let principal = authorize_eval_permission(
         &state,
         &headers,
+        Permission::ApprovalsDecide,
+        "evolve_compute_release",
+        Some(id),
+    )
+    .await?;
+    let release = state.get_evolve_compute_release(id).await?;
+    authorize_eval_permission(
+        &state,
+        &headers,
+        Permission::ApprovalsDecide,
+        "evolve_job",
+        Some(release.evolve_job_id),
+    )
+    .await?;
+    authorize_eval_permission(
+        &state,
+        &headers,
+        Permission::ApprovalsDecide,
         "mcp_server",
         Some(release.foundry_mcp_server_id),
     )
@@ -2267,8 +2311,31 @@ async fn reject_evolve_compute_release_handler(
     headers: HeaderMap,
     input: Option<Json<DecideEvolveComputeReleaseRequest>>,
 ) -> Result<Json<EvolveComputeRelease>, AppError> {
-    let principal =
-        authorize_eval_admin(&state, &headers, "evolve_compute_release", Some(id)).await?;
+    let principal = authorize_eval_permission(
+        &state,
+        &headers,
+        Permission::ApprovalsDecide,
+        "evolve_compute_release",
+        Some(id),
+    )
+    .await?;
+    let release = state.get_evolve_compute_release(id).await?;
+    authorize_eval_permission(
+        &state,
+        &headers,
+        Permission::ApprovalsDecide,
+        "evolve_job",
+        Some(release.evolve_job_id),
+    )
+    .await?;
+    authorize_eval_permission(
+        &state,
+        &headers,
+        Permission::ApprovalsDecide,
+        "mcp_server",
+        Some(release.foundry_mcp_server_id),
+    )
+    .await?;
     let reason = input
         .and_then(|Json(body)| optional_trimmed(body.reason.as_deref()))
         .unwrap_or_else(|| "rejected by operator".to_string());

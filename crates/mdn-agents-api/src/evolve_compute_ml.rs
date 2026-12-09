@@ -4084,6 +4084,7 @@ pub(crate) async fn approve_evolve_compute_release(
     decided_by: String,
 ) -> Result<EvolveComputeRelease, AppError> {
     let existing = state.get_evolve_compute_release(release_id).await?;
+    crate::store_evolve_jobs::validate_compute_release_decision(&existing, &decided_by)?;
     let mut job = state.get_evolve_job(existing.evolve_job_id).await?;
     let server = state
         .get_mcp_server_by_id(existing.foundry_mcp_server_id)

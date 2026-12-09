@@ -21,6 +21,7 @@ use crate::{
     },
     new_audit_log, resolve_mcp_runtime_secrets,
     secrets::SecretValue,
+    validate_eval_run_release_gate,
 };
 
 const MAX_RESOURCE_REF_LEN: usize = 256;
@@ -1149,26 +1150,21 @@ pub(crate) async fn analyze_foundry_change_impact(
 
             let eval_run = state.create_eval_run(entry.dataset_id, run_input).await?;
             let score = eval_run.score;
-            let case_count_ok = eval_run
-                .details
-                .get("case_count")
-                .and_then(Value::as_u64)
-                .is_none_or(|c| c > 0);
             let drift_ok = eval_run
                 .details
                 .pointer("/drift/status")
                 .and_then(Value::as_str)
                 != Some("regressed");
-            let passed = eval_run.status == "completed"
-                && case_count_ok
-                && drift_ok
-                && score.is_some_and(|value| value.is_finite() && value >= min_score);
+            let release_gate = validate_eval_run_release_gate(&eval_run, min_score);
+            let passed = release_gate.is_ok() && drift_ok;
             let reason = if passed {
                 None
             } else {
+                let gate_detail = release_gate
+                    .err()
+                    .unwrap_or_else(|| "drift regressed".to_string());
                 Some(format!(
-                    "eval run status='{}' score={:?} case_count_ok={case_count_ok} drift_ok={drift_ok} did not meet min_score={min_score:.2}",
-                    eval_run.status, score
+                    "eval run gate failed ({gate_detail}); drift_ok={drift_ok}"
                 ))
             };
             triggered_eval_runs.push(TriggeredImpactEvalRun {

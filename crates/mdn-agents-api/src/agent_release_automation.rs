@@ -4768,31 +4768,29 @@ pub(crate) async fn verify_evolve_release_approval_identity(
                 "evolve_candidate_digest_mismatch: release.eval_run_id does not match proposal.candidate_eval_run_id",
             ));
         }
-        if let Some(holdout_raw) = proposal
-            .verification_report
-            .get("winning_holdout_eval_run_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(holdout_id) =
+            extract_and_validate_proposal_holdout_run_id(&proposal).map_err(|reason| {
+                AppError::conflict(format!("evolve_candidate_digest_mismatch: {reason}"))
+            })?
         {
-            let holdout_id = Uuid::parse_str(holdout_raw).map_err(|_| {
-                AppError::conflict(
-                    "evolve_candidate_digest_mismatch: invalid winning_holdout_eval_run_id on proposal",
-                )
-            })?;
             let holdout_run = state.get_eval_run(holdout_id).await.map_err(|_| {
                 AppError::conflict(format!(
                     "evolve_candidate_digest_mismatch: holdout eval run {holdout_id} not found"
                 ))
             })?;
-            if holdout_run.status != "completed"
-                || holdout_run.agent_id != release.agent_id
+            if holdout_run.agent_id != release.agent_id
                 || holdout_run.agent_version_id != release.agent_version_id
             {
                 return Err(AppError::conflict(
-                    "evolve_candidate_digest_mismatch: holdout eval run is not completed for release agent_version_id",
+                    "evolve_candidate_digest_mismatch: holdout eval run does not target release agent_version_id",
                 ));
             }
+            let holdout_min_score = resolve_holdout_min_score(&proposal, release.min_score);
+            validate_eval_run_release_gate(&holdout_run, holdout_min_score).map_err(|reason| {
+                AppError::conflict(format!(
+                    "evolve_candidate_digest_mismatch: holdout eval run {holdout_id} failed eval gate: {reason}"
+                ))
+            })?;
             verified_holdout_id = Some(holdout_id);
         }
         verified_proposal_id = Some(proposal.id);
@@ -4815,12 +4813,6 @@ pub(crate) async fn verify_evolve_release_approval_identity(
             "evolve_candidate_digest_mismatch: linked eval run {eval_run_id} not found"
         ))
     })?;
-    if eval_run.status != "completed" {
-        return Err(AppError::conflict(format!(
-            "evolve_candidate_digest_mismatch: linked eval run {eval_run_id} status is '{}', expected 'completed'",
-            eval_run.status
-        )));
-    }
     if eval_run.agent_id != release.agent_id
         || eval_run.agent_version_id != release.agent_version_id
     {
@@ -4828,13 +4820,11 @@ pub(crate) async fn verify_evolve_release_approval_identity(
             "evolve_candidate_digest_mismatch: linked eval run does not target release agent_version_id",
         ));
     }
-    let eval_score = eval_run.score.unwrap_or(0.0);
-    if !eval_score.is_finite() || eval_score < release.min_score {
-        return Err(AppError::conflict(format!(
-            "evolve_candidate_digest_mismatch: linked eval run score {eval_score:.4} is below release min_score {:.4}",
-            release.min_score
-        )));
-    }
+    validate_eval_run_release_gate(&eval_run, release.min_score).map_err(|reason| {
+        AppError::conflict(format!(
+            "evolve_candidate_digest_mismatch: linked eval run {eval_run_id} failed eval gate: {reason}"
+        ))
+    })?;
 
     Ok(json!({
         "applicable": true,
@@ -4941,12 +4931,6 @@ where
     if let Some(eval_run_id) = release.eval_run_id {
         match state.get_eval_run(eval_run_id).await {
             Ok(eval_run) => {
-                if eval_run.status != "completed" {
-                    eval_reasons.push(format!(
-                        "eval run {eval_run_id} status is '{}', expected 'completed'",
-                        eval_run.status
-                    ));
-                }
                 if eval_run.agent_id != release.agent_id
                     || eval_run.agent_version_id != release.agent_version_id
                 {
@@ -4954,12 +4938,8 @@ where
                         "eval run does not match release agent_id/agent_version_id".to_string(),
                     );
                 }
-                let score = eval_run.score.unwrap_or(0.0);
-                if !score.is_finite() || score < release.min_score {
-                    eval_reasons.push(format!(
-                        "eval run score {score:.4} is below release min_score {:.4}",
-                        release.min_score
-                    ));
+                if let Err(reason) = validate_eval_run_release_gate(&eval_run, release.min_score) {
+                    eval_reasons.push(format!("eval run {eval_run_id} failed eval gate: {reason}"));
                 }
                 eval_run_summary = json!({
                     "eval_run_id": eval_run.id,
@@ -5019,33 +4999,34 @@ where
                         );
                     }
                 }
-                if let Some(holdout_raw) = proposal
-                    .verification_report
-                    .get("winning_holdout_eval_run_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    match Uuid::parse_str(holdout_raw) {
-                        Ok(holdout_id) => match state.get_eval_run(holdout_id).await {
-                            Ok(holdout_run) => {
-                                if holdout_run.status != "completed"
-                                    || holdout_run.agent_version_id != release.agent_version_id
-                                {
-                                    eval_reasons.push(
-                                        "holdout eval run is not completed for release agent_version_id"
-                                            .to_string(),
-                                    );
-                                }
+                match extract_and_validate_proposal_holdout_run_id(&proposal) {
+                    Ok(Some(holdout_id)) => match state.get_eval_run(holdout_id).await {
+                        Ok(holdout_run) => {
+                            if holdout_run.agent_id != release.agent_id
+                                || holdout_run.agent_version_id != release.agent_version_id
+                            {
+                                eval_reasons.push(
+                                    "holdout eval run does not match release agent_id/agent_version_id"
+                                        .to_string(),
+                                );
                             }
-                            Err(_) => {
-                                eval_reasons
-                                    .push(format!("holdout eval run {holdout_id} not found"));
+                            let holdout_min_score =
+                                resolve_holdout_min_score(&proposal, release.min_score);
+                            if let Err(reason) =
+                                validate_eval_run_release_gate(&holdout_run, holdout_min_score)
+                            {
+                                eval_reasons.push(format!(
+                                    "holdout eval run {holdout_id} failed eval gate: {reason}"
+                                ));
                             }
-                        },
-                        Err(_) => {
-                            eval_reasons.push("invalid winning_holdout_eval_run_id".to_string());
                         }
+                        Err(_) => {
+                            eval_reasons.push(format!("holdout eval run {holdout_id} not found"));
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(reason) => {
+                        eval_reasons.push(reason);
                     }
                 }
                 proposal_summary = json!({

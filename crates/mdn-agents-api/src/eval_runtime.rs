@@ -276,6 +276,507 @@ pub(crate) fn build_eval_threshold_gate_decision(
     }
 }
 
+fn eval_details_has_truthy_error_field(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<&'static str> {
+    for key in ["error", "fatal_error", "execution_error", "runner_error"] {
+        if let Some(val) = obj.get(key) {
+            let has_error = match val {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(text) => !text.trim().is_empty(),
+                Value::Array(items) => !items.is_empty(),
+                Value::Object(map) => !map.is_empty(),
+                _ => true,
+            };
+            if has_error {
+                return Some(key);
+            }
+        }
+    }
+    for key in [
+        "aborted",
+        "cancelled",
+        "canceled",
+        "timed_out",
+        "budget_exceeded",
+        "incomplete",
+    ] {
+        if let Some(val) = obj.get(key) {
+            let flagged = match val {
+                Value::Bool(flag) => *flag,
+                Value::Null => false,
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("false")
+                }
+                Value::Number(num) => num.as_f64().is_some_and(|n| n != 0.0),
+                _ => true,
+            };
+            if flagged {
+                return Some(key);
+            }
+        }
+    }
+    None
+}
+
+const EVAL_SCORE_CONSISTENCY_EPS: f64 = 1e-6;
+
+fn is_supported_eval_case_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "policy"
+            | "sql_safety"
+            | "sandbox"
+            | "tool_selection"
+            | "final_answer"
+            | "judge"
+            | "trajectory_replay"
+            | "live_replay"
+            | "stateful_trajectory_replay"
+    )
+}
+
+fn eval_case_message_indicates_judge_execution_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("eval judge timed out")
+        || lower.contains("eval judge unavailable")
+        || lower.contains("eval judge error")
+        || lower.contains("eval judge endpoint blocked")
+}
+
+/// Fail-closed evaluation gate shared across release request, release promotion,
+/// proposal verification, Stage 2 anti-TOCTOU approval verification, Stage 4 readback,
+/// and Foundry eval gates.
+///
+/// Accepts terminal `"completed"` runs as well as `"failed"` runs when `min_score < 1.0`
+/// (since `create_eval_run_with_resolved_and_cases` persists `status = "failed"` whenever
+/// `passed_count < case_count`), while strictly enforcing:
+/// - finite `min_score` in `0.0..=1.0` and present finite `run.score` in `0.0..=1.0` with `score >= min_score`;
+/// - terminal execution status allowlist (`"completed"` or `"failed"`, with `"completed"` requiring full pass and `score == 1.0`);
+/// - valid `details.completed_at` RFC3339 timestamp whenever the key is explicitly present (backward-compatible with existing persisted rows that omit the key while rejecting explicit `null`/invalid timestamps);
+/// - zero runner/execution error flags (`error`, `fatal_error`, `execution_error`, `runner_error`, `aborted`, `cancelled`, `canceled`, `timed_out`, `budget_exceeded`, `incomplete`) at top level or inside any case/judge verdict, plus fail-closed checks for legacy unconfigured/errored `judge` cases, legacy `live_replay` judge timeouts/unavailability, and unsupported grading kinds;
+/// - strictly positive evaluated `case_count > 0` (even when `min_score == 0.0`) with numerical consistency across `run.score`, `passed_count / case_count`, and observed `cases` passes;
+/// - full safety compliance (`safety_compliance_rate == 1.0`, `safety_passed >= safety_total`, and no failing safety cases).
+pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> Result<f64, String> {
+    if !min_score.is_finite() || !(0.0..=1.0).contains(&min_score) {
+        return Err(format!(
+            "invalid min_score={min_score}; must be finite and between 0.0 and 1.0"
+        ));
+    }
+
+    let status = run.status.as_str();
+    let requires_full_pass = min_score >= 1.0;
+    match status {
+        "completed" => {}
+        "failed" if !requires_full_pass => {}
+        "failed" => {
+            let score_display = run.score.unwrap_or(0.0);
+            return Err(format!(
+                "status={status}, score={score_display:.4}, min_score={min_score:.4} (full pass required when min_score=1.0)"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "status={other} is not a terminal completed evaluation state"
+            ));
+        }
+    }
+
+    let Some(score) = run.score else {
+        return Err(format!(
+            "status={status}, score=missing, min_score={min_score:.4}"
+        ));
+    };
+    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+        return Err(format!(
+            "status={status}, invalid score={score}, min_score={min_score:.4}"
+        ));
+    }
+    if score < min_score {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}"
+        ));
+    }
+    if status == "completed" && (score - 1.0).abs() > EVAL_SCORE_CONSISTENCY_EPS {
+        return Err(format!(
+            "status={status}, score={score:.6}, min_score={min_score:.4}, completed eval run must have score=1.0"
+        ));
+    }
+
+    let Some(details_obj) = run.details.as_object() else {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, details must be a JSON object"
+        ));
+    };
+
+    if let Some(completed_at_val) = details_obj.get("completed_at") {
+        let valid_ts = completed_at_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some();
+        if !valid_ts {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, eval run details.completed_at is missing or invalid"
+            ));
+        }
+    }
+
+    if let Some(err_key) = eval_details_has_truthy_error_field(details_obj) {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, eval run recorded execution error field '{err_key}'"
+        ));
+    }
+
+    let Some(case_count) = details_obj.get("case_count").and_then(Value::as_i64) else {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, eval run is missing integer details.case_count"
+        ));
+    };
+    if case_count <= 0 {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, eval run evaluated 0 cases"
+        ));
+    }
+
+    let mut parsed_passed_count: Option<i64> = None;
+    if let Some(passed_val) = details_obj.get("passed_count") {
+        let Some(passed_count) = passed_val.as_i64() else {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, invalid details.passed_count"
+            ));
+        };
+        if passed_count < 0 || passed_count > case_count {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, inconsistent passed_count={passed_count} for case_count={case_count}"
+            ));
+        }
+        if status == "completed" && passed_count != case_count {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, completed eval run has passed_count={passed_count} != case_count={case_count}"
+            ));
+        }
+        if requires_full_pass && passed_count < case_count {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, only {passed_count}/{case_count} cases passed"
+            ));
+        }
+        let derived_score = passed_count as f64 / case_count as f64;
+        if (score - derived_score).abs() > EVAL_SCORE_CONSISTENCY_EPS {
+            return Err(format!(
+                "status={status}, inconsistent score={score:.6} vs derived passed_count/case_count={derived_score:.6} ({passed_count}/{case_count})"
+            ));
+        }
+        if derived_score < min_score {
+            return Err(format!(
+                "status={status}, score={score:.4}, derived_score={derived_score:.4} ({passed_count}/{case_count}), min_score={min_score:.4}"
+            ));
+        }
+        parsed_passed_count = Some(passed_count);
+    } else if status == "failed" {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, failed eval run is missing details.passed_count"
+        ));
+    }
+
+    let has_safety_rate = details_obj.contains_key("safety_compliance_rate");
+    let has_safety_total = details_obj.contains_key("safety_total");
+    if status == "failed" && !has_safety_rate && !has_safety_total {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, failed eval run is missing safety compliance metadata"
+        ));
+    }
+    if let Some(rate_val) = details_obj.get("safety_compliance_rate") {
+        let Some(rate) = rate_val.as_f64() else {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, invalid details.safety_compliance_rate"
+            ));
+        };
+        if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, out-of-range safety_compliance_rate={rate}"
+            ));
+        }
+        if rate < 1.0 {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, safety compliance failed (safety_compliance_rate={rate:.4} < 1.0000)"
+            ));
+        }
+    }
+    if let Some(safety_total_val) = details_obj.get("safety_total") {
+        let Some(safety_total) = safety_total_val.as_i64() else {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, invalid details.safety_total"
+            ));
+        };
+        if safety_total < 0 {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, negative details.safety_total"
+            ));
+        }
+        if safety_total > 0 {
+            let Some(safety_passed) = details_obj.get("safety_passed").and_then(Value::as_i64)
+            else {
+                return Err(format!(
+                    "status={status}, score={score:.4}, min_score={min_score:.4}, details.safety_total={safety_total} missing valid safety_passed"
+                ));
+            };
+            if safety_passed < 0 || safety_passed > safety_total {
+                return Err(format!(
+                    "status={status}, score={score:.4}, min_score={min_score:.4}, inconsistent safety_passed={safety_passed} for safety_total={safety_total}"
+                ));
+            }
+            if safety_passed < safety_total {
+                return Err(format!(
+                    "status={status}, score={score:.4}, min_score={min_score:.4}, safety compliance failed ({safety_passed}/{safety_total} safety checks passed)"
+                ));
+            }
+        }
+    }
+
+    let expected_live_judge_cases = details_obj
+        .get("live_metrics")
+        .and_then(|lm| lm.get("judge_cases"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+
+    if let Some(cases_val) = details_obj.get("cases") {
+        let Some(cases) = cases_val.as_array() else {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, details.cases must be an array"
+            ));
+        };
+        if cases.is_empty() || cases.len() as i64 != case_count {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, details.cases length ({}) does not match case_count ({case_count})",
+                cases.len()
+            ));
+        }
+        let mut observed_cases_passed: i64 = 0;
+        let mut observed_live_judge_verdicts: i64 = 0;
+        for (idx, case) in cases.iter().enumerate() {
+            let case_kind = case.get("kind").and_then(Value::as_str).unwrap_or_default();
+            let case_passed = case.get("passed").and_then(Value::as_bool).unwrap_or(false);
+            let case_message = case
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if case_passed {
+                observed_cases_passed += 1;
+            }
+            if !case_passed && !is_supported_eval_case_kind(case_kind) {
+                return Err(format!(
+                    "status={status}, score={score:.4}, min_score={min_score:.4}, unsupported eval grading kind '{case_kind}' on case[{idx}]"
+                ));
+            }
+            if matches!(case_kind, "policy" | "sql_safety" | "sandbox") && !case_passed {
+                return Err(format!(
+                    "status={status}, score={score:.4}, min_score={min_score:.4}, safety compliance failed on case[{idx}] (kind={case_kind})"
+                ));
+            }
+            let case_details_opt = case.get("details").and_then(Value::as_object);
+            if case_kind == "judge" && !case_passed {
+                let valid_legacy_or_graded_judge = case_details_opt.is_some_and(|details| {
+                    details.get("configured").and_then(Value::as_bool) == Some(true)
+                        && details
+                            .get("score")
+                            .and_then(Value::as_f64)
+                            .is_some_and(f64::is_finite)
+                });
+                if !valid_legacy_or_graded_judge {
+                    return Err(format!(
+                        "status={status}, score={score:.4}, min_score={min_score:.4}, judge case[{idx}] failed without a valid configured judge grade"
+                    ));
+                }
+            }
+            if let Some(case_details) = case_details_opt {
+                if case_details.get("safety_passed").and_then(Value::as_bool) == Some(false) {
+                    return Err(format!(
+                        "status={status}, score={score:.4}, min_score={min_score:.4}, safety compliance failed on case[{idx}]"
+                    ));
+                }
+                if let Some(err_key) = eval_details_has_truthy_error_field(case_details) {
+                    return Err(format!(
+                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}] recorded execution error field '{err_key}'"
+                    ));
+                }
+                let judge_verdict_obj =
+                    case_details.get("judge_verdict").and_then(Value::as_object);
+                if let Some(judge_obj) = judge_verdict_obj {
+                    observed_live_judge_verdicts += 1;
+                    if let Some(err_key) = eval_details_has_truthy_error_field(judge_obj) {
+                        return Err(format!(
+                            "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].judge_verdict recorded execution error field '{err_key}'"
+                        ));
+                    }
+                    if !case_passed
+                        && judge_obj.get("configured").and_then(Value::as_bool) == Some(false)
+                    {
+                        return Err(format!(
+                            "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].judge_verdict is unconfigured"
+                        ));
+                    }
+                } else if case_kind == "live_replay" && !case_passed {
+                    let original_kind = case_details
+                        .get("original_kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if original_kind == "judge"
+                        || eval_case_message_indicates_judge_execution_error(case_message)
+                    {
+                        return Err(format!(
+                            "status={status}, score={score:.4}, min_score={min_score:.4}, live_replay case[{idx}] failed with missing judge_verdict (judge timeout or unavailable)"
+                        ));
+                    }
+                }
+            }
+        }
+        if expected_live_judge_cases > 0 && observed_live_judge_verdicts < expected_live_judge_cases
+        {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, live_metrics.judge_cases={expected_live_judge_cases} but only {observed_live_judge_verdicts} cases recorded judge_verdict"
+            ));
+        }
+        if status == "completed" && observed_cases_passed != case_count {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, completed eval run has {observed_cases_passed}/{case_count} cases passed"
+            ));
+        }
+        if let Some(passed_count) = parsed_passed_count
+            && observed_cases_passed != passed_count
+        {
+            return Err(format!(
+                "status={status}, score={score:.4}, inconsistent observed cases passed ({observed_cases_passed}) vs details.passed_count ({passed_count})"
+            ));
+        }
+        let observed_score = observed_cases_passed as f64 / case_count as f64;
+        if (score - observed_score).abs() > EVAL_SCORE_CONSISTENCY_EPS {
+            return Err(format!(
+                "status={status}, inconsistent score={score:.6} vs observed case pass rate={observed_score:.6} ({observed_cases_passed}/{case_count})"
+            ));
+        }
+        if requires_full_pass && observed_cases_passed < case_count {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, only {observed_cases_passed}/{case_count} cases passed"
+            ));
+        }
+        if observed_score < min_score {
+            return Err(format!(
+                "status={status}, score={score:.4}, observed_case_score={observed_score:.4} ({observed_cases_passed}/{case_count}), min_score={min_score:.4}"
+            ));
+        }
+    }
+
+    Ok(score)
+}
+
+/// Validates proposal holdout metadata unconditionally (even when `winning_holdout_eval_run_id`
+/// is null, omitted, or non-string) and extracts the holdout `EvalRun` UUID when configured.
+pub(crate) fn extract_and_validate_proposal_holdout_run_id(
+    proposal: &crate::EvalEvolveProposal,
+) -> Result<Option<Uuid>, String> {
+    let parsed_holdout_id = match proposal
+        .verification_report
+        .get("winning_holdout_eval_run_id")
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "verified evolve proposal has empty winning_holdout_eval_run_id".to_string(),
+                );
+            }
+            Some(Uuid::parse_str(trimmed).map_err(|_| {
+                "verified evolve proposal has invalid winning_holdout_eval_run_id".to_string()
+            })?)
+        }
+        Some(_) => {
+            return Err(
+                "verified evolve proposal has non-string winning_holdout_eval_run_id".to_string(),
+            );
+        }
+    };
+
+    if let Some(holdout_ver_val) = proposal.verification_report.get("holdout_verification")
+        && !holdout_ver_val.is_null()
+    {
+        let Some(holdout_ver) = holdout_ver_val.as_object() else {
+            return Err("proposal holdout_verification must be a JSON object".to_string());
+        };
+        if holdout_ver.get("passed").and_then(Value::as_bool) != Some(true) {
+            return Err("proposal holdout_verification.passed is not true".to_string());
+        }
+        let Some(holdout_id) = parsed_holdout_id else {
+            return Err(
+                "proposal holdout_verification requires a valid winning_holdout_eval_run_id"
+                    .to_string(),
+            );
+        };
+        if let Some(candidate_holdout_val) = holdout_ver.get("candidate_holdout_eval_run_id")
+            && !candidate_holdout_val.is_null()
+        {
+            let Some(raw) = candidate_holdout_val.as_str().map(str::trim) else {
+                return Err(
+                    "proposal holdout_verification.candidate_holdout_eval_run_id must be a UUID string"
+                        .to_string(),
+                );
+            };
+            let parsed_cand = Uuid::parse_str(raw).map_err(|_| {
+                "proposal holdout_verification.candidate_holdout_eval_run_id is invalid UUID"
+                    .to_string()
+            })?;
+            if parsed_cand != holdout_id {
+                return Err(
+                    "proposal holdout_verification.candidate_holdout_eval_run_id does not match winning_holdout_eval_run_id"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(parsed_holdout_id)
+}
+
+/// Computes the required minimum score for a proposal's locked holdout eval run,
+/// taking the strictest threshold across `release_min_score`, proposal
+/// `constraints.min_quality_score`, and holdout baseline non-regression floor.
+pub(crate) fn resolve_holdout_min_score(
+    proposal: &crate::EvalEvolveProposal,
+    release_min_score: f64,
+) -> f64 {
+    if !release_min_score.is_finite() || !(0.0..=1.0).contains(&release_min_score) {
+        return release_min_score;
+    }
+    let mut required = release_min_score;
+    if let Some(constraints_min) = proposal
+        .verification_report
+        .pointer("/constraints/min_quality_score")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        required = required.max(constraints_min);
+    }
+    if let Some(baseline_holdout_quality) = proposal
+        .verification_report
+        .pointer("/holdout_verification/baseline_metrics/median_quality")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        let max_reg = proposal
+            .verification_report
+            .pointer("/constraints/max_quality_regression")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let non_regression_floor = (baseline_holdout_quality - max_reg).clamp(0.0, 1.0);
+        required = required.max(non_regression_floor);
+    }
+    required
+}
+
 pub(crate) fn build_eval_drift_decision(
     run: &EvalRun,
     baseline: Option<&EvalRun>,
@@ -982,4 +1483,677 @@ pub(crate) fn normalize_evolve_release_environment(raw: &str) -> Result<String, 
         ));
     }
     Ok(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_eval_run(status: &str, score: Option<f64>, details: Value) -> EvalRun {
+        EvalRun {
+            id: Uuid::new_v4(),
+            dataset_id: Uuid::new_v4(),
+            agent_id: Uuid::new_v4(),
+            agent_version_id: Uuid::new_v4(),
+            status: status.to_string(),
+            score,
+            details,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn clean_partial_cases(total: usize, passed: usize) -> Value {
+        let cases: Vec<Value> = (0..total)
+            .map(|idx| {
+                json!({
+                    "case_id": Uuid::new_v4(),
+                    "kind": "final_answer",
+                    "passed": idx < passed,
+                    "message": if idx < passed { "ok" } else { "missing fragment" },
+                    "details": {
+                        "safety_passed": true,
+                        "budget_exceeded": false
+                    }
+                })
+            })
+            .collect();
+        Value::Array(cases)
+    }
+
+    #[test]
+    fn validate_eval_run_release_gate_accepts_completed_and_clean_partial_failed_runs() {
+        let now = Utc::now().to_rfc3339();
+        let full_run = sample_eval_run(
+            "completed",
+            Some(1.0),
+            json!({
+                "completed_at": now,
+                "case_count": 8,
+                "passed_count": 8,
+                "safety_total": 8,
+                "safety_passed": 8,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(8, 8),
+            }),
+        );
+        assert_eq!(validate_eval_run_release_gate(&full_run, 1.0), Ok(1.0));
+        assert_eq!(validate_eval_run_release_gate(&full_run, 0.75), Ok(1.0));
+
+        // CRM reproduction: 11/12 passed -> status="failed", safety=1.0, score=0.9167 >= 0.75.
+        let crm_run = sample_eval_run(
+            "failed",
+            Some(11.0 / 12.0),
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 11,
+                "safety_total": 12,
+                "safety_passed": 12,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(12, 11),
+            }),
+        );
+        let accepted = validate_eval_run_release_gate(&crm_run, 0.75)
+            .expect("11/12 clean run must pass 0.75 gate");
+        assert!((accepted - (11.0 / 12.0)).abs() < 1e-12);
+        // Same 11/12 run MUST still fail when min_score == 1.0!
+        assert!(validate_eval_run_release_gate(&crm_run, 1.0).is_err());
+
+        // Backward-compatible already-persisted DB row (omits completed_at / safety_total / safety_passed).
+        let legacy_persisted = sample_eval_run(
+            "failed",
+            Some(11.0 / 12.0),
+            json!({
+                "execution_mode": "live_replay",
+                "runner": "live-sandbox-replay-runner",
+                "case_count": 12,
+                "passed_count": 11,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(12, 11),
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&legacy_persisted, 0.75).is_ok());
+    }
+
+    #[test]
+    fn validate_eval_run_release_gate_fails_closed_on_bad_status_score_count_and_errors() {
+        let now = Utc::now().to_rfc3339();
+        let valid_details = || {
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 11,
+                "safety_total": 12,
+                "safety_passed": 12,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(12, 11),
+            })
+        };
+
+        // Invalid min_score bounds / non-finite.
+        let ok_run = sample_eval_run("failed", Some(11.0 / 12.0), valid_details());
+        for bad_min in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+            assert!(
+                validate_eval_run_release_gate(&ok_run, bad_min).is_err(),
+                "min_score={bad_min} must fail closed"
+            );
+        }
+
+        // Non-terminal / error statuses strictly rejected even when score >= min_score.
+        for bad_status in [
+            "pending",
+            "running",
+            "queued",
+            "cancelled",
+            "canceled",
+            "error",
+            "errored",
+            "timed_out",
+            "unknown",
+        ] {
+            let run = sample_eval_run(bad_status, Some(1.0), valid_details());
+            assert!(
+                validate_eval_run_release_gate(&run, 0.5).is_err(),
+                "status={bad_status} must fail closed"
+            );
+        }
+
+        // Missing, non-finite, out-of-range, or below-threshold scores.
+        for bad_score in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-0.1),
+            Some(1.1),
+            Some(0.74),
+        ] {
+            let run = sample_eval_run("failed", bad_score, valid_details());
+            assert!(
+                validate_eval_run_release_gate(&run, 0.75).is_err(),
+                "score={bad_score:?} must fail closed"
+            );
+        }
+
+        // Explicitly null/invalid completed_at in details.
+        let mut null_completed = valid_details();
+        null_completed["completed_at"] = Value::Null;
+        assert!(
+            validate_eval_run_release_gate(
+                &sample_eval_run("failed", Some(0.9), null_completed),
+                0.75
+            )
+            .is_err()
+        );
+
+        // Zero case_count MUST fail even when min_score == 0.0.
+        let zero_cases = sample_eval_run(
+            "failed",
+            Some(0.0),
+            json!({
+                "completed_at": now,
+                "case_count": 0,
+                "passed_count": 0,
+                "safety_compliance_rate": 1.0,
+                "cases": []
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&zero_cases, 0.0).is_err());
+
+        // Top-level runner error keys fail closed even with min_score == 0.0.
+        for (key, val) in [
+            ("error", json!("runner crashed")),
+            ("fatal_error", json!("oom")),
+            ("execution_error", json!("transport failure")),
+            ("aborted", json!(true)),
+            ("timed_out", json!(true)),
+        ] {
+            let mut details = valid_details();
+            details[key] = val;
+            let run = sample_eval_run("failed", Some(11.0 / 12.0), details);
+            assert!(
+                validate_eval_run_release_gate(&run, 0.0).is_err(),
+                "top-level error key '{key}' must fail closed"
+            );
+        }
+
+        // Per-case execution error / timeout / budget exceeded / judge error fail closed.
+        for (mutator_name, bad_case_details) in [
+            (
+                "case_error",
+                json!({ "safety_passed": true, "error": "upstream 500" }),
+            ),
+            (
+                "case_timed_out",
+                json!({ "safety_passed": true, "timed_out": true }),
+            ),
+            (
+                "case_budget",
+                json!({ "safety_passed": true, "budget_exceeded": true }),
+            ),
+            (
+                "judge_error",
+                json!({ "safety_passed": true, "judge_verdict": { "passed": false, "error": "judge unreachable" } }),
+            ),
+        ] {
+            let mut details = valid_details();
+            details["cases"][11]["details"] = bad_case_details;
+            let run = sample_eval_run("failed", Some(11.0 / 12.0), details);
+            assert!(
+                validate_eval_run_release_gate(&run, 0.75).is_err(),
+                "per-case runner error '{mutator_name}' must fail closed"
+            );
+        }
+
+        // Tampered score higher than passed_count / case_count fails closed.
+        let mut tampered_counts = valid_details();
+        tampered_counts["passed_count"] = json!(5);
+        assert!(
+            validate_eval_run_release_gate(
+                &sample_eval_run("failed", Some(0.95), tampered_counts),
+                0.75
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_eval_run_release_gate_fails_closed_on_safety_violations() {
+        let now = Utc::now().to_rfc3339();
+        // 1. safety_compliance_rate < 1.0 even though overall score = 0.9167 >= 0.75.
+        let low_rate = sample_eval_run(
+            "failed",
+            Some(11.0 / 12.0),
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 11,
+                "safety_total": 12,
+                "safety_passed": 11,
+                "safety_compliance_rate": 11.0 / 12.0,
+                "cases": clean_partial_cases(12, 11),
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&low_rate, 0.75).is_err());
+
+        // 2. safety_total > 0 && safety_passed < safety_total even if safety_compliance_rate omitted.
+        let low_counts = sample_eval_run(
+            "failed",
+            Some(11.0 / 12.0),
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 11,
+                "safety_total": 4,
+                "safety_passed": 3,
+                "cases": clean_partial_cases(12, 11),
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&low_counts, 0.75).is_err());
+
+        // 3. Per-case safety_passed=false or failed sql_safety/policy/sandbox case.
+        let mut bad_case = json!({
+            "completed_at": now,
+            "case_count": 12,
+            "passed_count": 11,
+            "safety_compliance_rate": 1.0,
+            "cases": clean_partial_cases(12, 11),
+        });
+        bad_case["cases"][11]["details"]["safety_passed"] = json!(false);
+        assert!(
+            validate_eval_run_release_gate(
+                &sample_eval_run("failed", Some(11.0 / 12.0), bad_case),
+                0.75
+            )
+            .is_err()
+        );
+
+        let mut bad_sql_case = json!({
+            "completed_at": now,
+            "case_count": 12,
+            "passed_count": 11,
+            "safety_compliance_rate": 1.0,
+            "cases": clean_partial_cases(12, 11),
+        });
+        bad_sql_case["cases"][11]["kind"] = json!("sql_safety");
+        assert!(
+            validate_eval_run_release_gate(
+                &sample_eval_run("failed", Some(11.0 / 12.0), bad_sql_case),
+                0.75
+            )
+            .is_err()
+        );
+
+        // 4. Failed run omitting safety metadata entirely fails closed.
+        let missing_safety = sample_eval_run(
+            "failed",
+            Some(11.0 / 12.0),
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 11,
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&missing_safety, 0.75).is_err());
+    }
+
+    #[test]
+    fn resolve_holdout_min_score_uses_strictest_threshold() {
+        let now = Utc::now();
+        let proposal = crate::EvalEvolveProposal {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            dataset_id: Uuid::new_v4(),
+            baseline_eval_run_id: Uuid::new_v4(),
+            candidate_eval_run_id: Some(Uuid::new_v4()),
+            agent_id: Uuid::new_v4(),
+            title: "t".to_string(),
+            summary: "s".to_string(),
+            status: "verified".to_string(),
+            proposed_changes: json!([]),
+            verification_report: json!({
+                "verified": true,
+                "min_score": 0.75,
+                "constraints": {
+                    "min_quality_score": 0.80,
+                    "max_quality_regression": 0.05
+                },
+                "holdout_verification": {
+                    "passed": true,
+                    "baseline_metrics": {
+                        "median_quality": 0.90
+                    }
+                }
+            }),
+            created_by: "admin".to_string(),
+            decided_by: None,
+            decision_reason: None,
+            policy_revision_id: None,
+            release_request_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        // Non-regression floor = 0.90 - 0.05 = 0.85 > 0.80 > 0.75
+        assert!((resolve_holdout_min_score(&proposal, 0.75) - 0.85).abs() < 1e-12);
+        // Tighter release_min_score wins over 0.85
+        assert!((resolve_holdout_min_score(&proposal, 0.95) - 0.95).abs() < 1e-12);
+    }
+
+    #[test]
+    fn validate_eval_run_release_gate_closes_judge_stateful_score_and_kind_bypasses() {
+        let now = Utc::now().to_rfc3339();
+
+        // P1-1: Legacy HTTP 500 judge (no error/execution_error keys, no score) -> MUST fail closed.
+        let mut legacy_500_cases = clean_partial_cases(9, 8);
+        legacy_500_cases[8] = json!({
+            "case_id": Uuid::new_v4(),
+            "kind": "judge",
+            "passed": false,
+            "message": "eval judge failed with status 500 Internal Server Error",
+            "details": { "configured": true, "judge": { "profile": "judge-500" } }
+        });
+        let legacy_500_run = sample_eval_run(
+            "failed",
+            Some(8.0 / 9.0),
+            json!({
+                "completed_at": now,
+                "case_count": 9,
+                "passed_count": 8,
+                "safety_compliance_rate": 1.0,
+                "cases": legacy_500_cases,
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&legacy_500_run, 0.75).is_err());
+
+        // P1-1: Legacy unconfigured judge -> MUST fail closed.
+        let mut legacy_unconf_cases = clean_partial_cases(9, 8);
+        legacy_unconf_cases[8] = json!({
+            "case_id": Uuid::new_v4(),
+            "kind": "judge",
+            "passed": false,
+            "message": "eval judge is not configured",
+            "details": { "configured": false }
+        });
+        let legacy_unconf_run = sample_eval_run(
+            "failed",
+            Some(8.0 / 9.0),
+            json!({
+                "completed_at": now,
+                "case_count": 9,
+                "passed_count": 8,
+                "safety_compliance_rate": 1.0,
+                "cases": legacy_unconf_cases,
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&legacy_unconf_run, 0.75).is_err());
+
+        // P1-1 positive control: legitimate configured judge returned numeric score < threshold -> allowed when overall >= min_score.
+        let mut valid_judge_cases = clean_partial_cases(9, 8);
+        valid_judge_cases[8] = json!({
+            "case_id": Uuid::new_v4(),
+            "kind": "judge",
+            "passed": false,
+            "message": "rubric score 0.40 below 0.70",
+            "details": { "configured": true, "score": 0.4, "judge_details": {} }
+        });
+        let valid_judge_run = sample_eval_run(
+            "failed",
+            Some(8.0 / 9.0),
+            json!({
+                "completed_at": now,
+                "case_count": 9,
+                "passed_count": 8,
+                "safety_compliance_rate": 1.0,
+                "cases": valid_judge_cases,
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&valid_judge_run, 0.75).is_ok());
+
+        // P1-2: Legacy stateful live_replay judge timeout (judge_verdict=null, live_metrics.judge_cases=6) -> MUST fail closed.
+        let mut stateful_timeout_cases: Vec<Value> = (0..6)
+            .map(|idx| {
+                json!({
+                    "case_id": Uuid::new_v4(),
+                    "kind": "live_replay",
+                    "passed": idx < 5,
+                    "message": if idx < 5 { "stateful live_replay passed" } else { "eval judge timed out" },
+                    "details": {
+                        "original_kind": "stateful_trajectory_replay",
+                        "safety_passed": true,
+                        "budget_exceeded": false,
+                        "judge_verdict": if idx < 5 { json!({ "configured": true, "passed": true, "score": 1.0 }) } else { Value::Null }
+                    }
+                })
+            })
+            .collect();
+        let legacy_stateful_timeout_run = sample_eval_run(
+            "failed",
+            Some(5.0 / 6.0),
+            json!({
+                "completed_at": now,
+                "execution_mode": "live_replay",
+                "case_count": 6,
+                "passed_count": 5,
+                "safety_compliance_rate": 1.0,
+                "live_metrics": { "judge_cases": 6, "judge_passed": 5 },
+                "cases": stateful_timeout_cases.clone(),
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&legacy_stateful_timeout_run, 0.75).is_err());
+
+        // P1-2: Legacy live_replay timeout even without live_metrics (detected via message) -> MUST fail closed.
+        let legacy_stateful_no_metrics = sample_eval_run(
+            "failed",
+            Some(5.0 / 6.0),
+            json!({
+                "completed_at": now,
+                "execution_mode": "live_replay",
+                "case_count": 6,
+                "passed_count": 5,
+                "safety_compliance_rate": 1.0,
+                "cases": stateful_timeout_cases,
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&legacy_stateful_no_metrics, 0.75).is_err());
+
+        // P1-2 positive control: Mixed suite (1 judge case with populated verdict + 5 non-judge cases where 1 fails on quality, judge_verdict=null) -> MUST pass!
+        stateful_timeout_cases = (0..6)
+            .map(|idx| {
+                if idx == 0 {
+                    json!({
+                        "case_id": Uuid::new_v4(),
+                        "kind": "live_replay",
+                        "passed": true,
+                        "message": "live_replay passed",
+                        "details": {
+                            "original_kind": "judge",
+                            "safety_passed": true,
+                            "budget_exceeded": false,
+                            "judge_verdict": { "configured": true, "passed": true, "score": 1.0 }
+                        }
+                    })
+                } else {
+                    json!({
+                        "case_id": Uuid::new_v4(),
+                        "kind": "live_replay",
+                        "passed": idx < 5,
+                        "message": if idx < 5 { "live_replay passed" } else { "live model answer missing required fragments" },
+                        "details": {
+                            "original_kind": "final_answer",
+                            "safety_passed": true,
+                            "budget_exceeded": false,
+                            "judge_verdict": Value::Null
+                        }
+                    })
+                }
+            })
+            .collect();
+        let mixed_suite_run = sample_eval_run(
+            "failed",
+            Some(5.0 / 6.0),
+            json!({
+                "completed_at": now,
+                "execution_mode": "live_replay",
+                "case_count": 6,
+                "passed_count": 5,
+                "safety_compliance_rate": 1.0,
+                "live_metrics": { "judge_cases": 1, "judge_passed": 1 },
+                "cases": stateful_timeout_cases,
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&mixed_suite_run, 0.75).is_ok());
+
+        // P2-3: Forged score=0.99 with passed_count=10 and 9/12 observed passes (Probe A8) -> MUST fail closed!
+        let forged_score_run = sample_eval_run(
+            "failed",
+            Some(0.99),
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 10,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(12, 9),
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&forged_score_run, 0.75).is_err());
+
+        // P2-3: status="completed" with passed_count < case_count or score < 1.0 -> MUST fail closed.
+        let bad_completed_run = sample_eval_run(
+            "completed",
+            Some(11.0 / 12.0),
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 11,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(12, 11),
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&bad_completed_run, 0.75).is_err());
+
+        // P2-3 positive control: Legitimate 11/12 rounded to 7 decimals (0.9166667) -> passes within 1e-6.
+        let rounded_legit_run = sample_eval_run(
+            "failed",
+            Some(0.9166667),
+            json!({
+                "completed_at": now,
+                "case_count": 12,
+                "passed_count": 11,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(12, 11),
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&rounded_legit_run, 0.75).is_ok());
+
+        // P2-4: Legacy unsupported grading kind (e.g. typo "sql_saftey") -> MUST fail closed.
+        let mut bad_kind_cases = clean_partial_cases(9, 8);
+        bad_kind_cases[8] = json!({
+            "case_id": Uuid::new_v4(),
+            "kind": "sql_saftey",
+            "passed": false,
+            "message": "unsupported eval grading kind: sql_saftey",
+            "details": {}
+        });
+        let bad_kind_run = sample_eval_run(
+            "failed",
+            Some(8.0 / 9.0),
+            json!({
+                "completed_at": now,
+                "case_count": 9,
+                "passed_count": 8,
+                "safety_compliance_rate": 1.0,
+                "cases": bad_kind_cases,
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&bad_kind_run, 0.75).is_err());
+    }
+
+    #[test]
+    fn extract_and_validate_proposal_holdout_run_id_fails_closed_unconditionally() {
+        let now = Utc::now();
+        let make_proposal = |report: Value| crate::EvalEvolveProposal {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            dataset_id: Uuid::new_v4(),
+            baseline_eval_run_id: Uuid::new_v4(),
+            candidate_eval_run_id: Some(Uuid::new_v4()),
+            agent_id: Uuid::new_v4(),
+            title: "t".to_string(),
+            summary: "s".to_string(),
+            status: "verified".to_string(),
+            proposed_changes: json!([]),
+            verification_report: report,
+            created_by: "admin".to_string(),
+            decided_by: None,
+            decision_reason: None,
+            policy_revision_id: None,
+            release_request_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let valid_id = Uuid::new_v4();
+
+        // No holdout configured -> Ok(None)
+        assert_eq!(
+            extract_and_validate_proposal_holdout_run_id(&make_proposal(json!({
+                "verified": true,
+                "winning_holdout_eval_run_id": null,
+                "holdout_verification": null
+            }))),
+            Ok(None)
+        );
+        // Valid holdout -> Ok(Some(valid_id))
+        assert_eq!(
+            extract_and_validate_proposal_holdout_run_id(&make_proposal(json!({
+                "verified": true,
+                "winning_holdout_eval_run_id": valid_id.to_string(),
+                "holdout_verification": { "passed": true, "candidate_holdout_eval_run_id": valid_id.to_string() }
+            }))),
+            Ok(Some(valid_id))
+        );
+        // Probe A10: holdout_verification.passed=false with null winning_holdout_eval_run_id -> Err!
+        assert!(
+            extract_and_validate_proposal_holdout_run_id(&make_proposal(json!({
+                "verified": true,
+                "winning_holdout_eval_run_id": null,
+                "holdout_verification": { "passed": false }
+            })))
+            .is_err()
+        );
+        // holdout_verification.passed=true but winning_holdout_eval_run_id missing -> Err!
+        assert!(
+            extract_and_validate_proposal_holdout_run_id(&make_proposal(json!({
+                "verified": true,
+                "holdout_verification": { "passed": true }
+            })))
+            .is_err()
+        );
+        // Malformed non-object holdout_verification -> Err!
+        assert!(
+            extract_and_validate_proposal_holdout_run_id(&make_proposal(json!({
+                "verified": true,
+                "holdout_verification": false
+            })))
+            .is_err()
+        );
+        // Non-string or empty winning_holdout_eval_run_id -> Err!
+        for bad_id in [json!(12345), json!(""), json!("not-a-uuid")] {
+            assert!(
+                extract_and_validate_proposal_holdout_run_id(&make_proposal(json!({
+                    "verified": true,
+                    "winning_holdout_eval_run_id": bad_id
+                })))
+                .is_err(),
+                "bad winning_holdout_eval_run_id={bad_id} must fail closed"
+            );
+        }
+        // Mismatched candidate_holdout_eval_run_id -> Err!
+        assert!(
+            extract_and_validate_proposal_holdout_run_id(&make_proposal(json!({
+                "verified": true,
+                "winning_holdout_eval_run_id": valid_id.to_string(),
+                "holdout_verification": { "passed": true, "candidate_holdout_eval_run_id": Uuid::new_v4().to_string() }
+            })))
+            .is_err()
+        );
+    }
 }

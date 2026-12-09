@@ -5036,3 +5036,334 @@ async fn compute_ml_r3_01_utf8_percent_decode_never_panics_and_hardens_object_ke
     mcp_handle.abort();
     vault_handle.abort();
 }
+
+#[tokio::test]
+async fn evolve_compute_release_approver_rbac_four_eyes_and_team_isolation() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (vault_url, vault_handle) =
+        spawn_mock_compute_vault("vault-rbac-token", MOCK_FOUNDRY_BEARER).await;
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_vaddr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &vault_url);
+    let _g_vmount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_vtok = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-rbac-token");
+
+    let training_ep_id = Uuid::new_v4();
+    let inference_ep_id = Uuid::new_v4();
+    let baseline_digest = "a".repeat(64);
+    let foundry_state = MockFoundryComputeState::new(
+        training_ep_id,
+        inference_ep_id,
+        "art-baseline-v0",
+        &baseline_digest,
+        false,
+    );
+    let (mcp_url, mcp_handle) = spawn_mock_foundry_compute_mcp(foundry_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (team_a, server) =
+        setup_team_and_foundry_mcp_server(&app, &mcp_url, all_compute_ml_tool_allowlist()).await;
+    let team_b: Team = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/teams", team_a.organization_id),
+            json!({ "name": "Other ML Team", "slug": format!("ml-team-b-{}", Uuid::new_v4().simple()) }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Enroll team-scoped roles in Team A and an Approver strictly in Team B.
+    for (sub, role, tid) in [
+        ("approver-team-a", "approver", team_a.id),
+        ("approver-team-b", "approver", team_b.id),
+        ("operator-team-a", "operator", team_a.id),
+        ("worker-team-a", "worker", team_a.id),
+        ("viewer-team-a", "viewer", team_a.id),
+    ] {
+        let (ms, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/organizations/{}/memberships", team_a.organization_id),
+                json!({ "user_id": sub, "role": role, "team_id": tid }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(ms, StatusCode::OK);
+    }
+
+    // Create & run compute_ml job to obtain a verified winner.
+    let created: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            json!({
+                "target_kind": "compute_ml",
+                "team_id": team_a.id,
+                "foundry_mcp_server_id": server.id,
+                "training_compute_endpoint_id": training_ep_id,
+                "inference_compute_endpoint_id": inference_ep_id,
+                "baseline_model_artifact_id": "art-baseline-v0",
+                "baseline_model_digest": baseline_digest,
+                "objective": "maximize_quality",
+                "delivery_mode": "artifact_backed",
+                "max_rounds": 2,
+                "max_compute_budget_usd": 25.0,
+                "allowed_mutation_fields": ["learning_rate", "max_depth"],
+                "parameter_bounds": {
+                    "learning_rate": { "kind": "float", "min": 0.01, "max": 0.3, "step": 0.05, "default": 0.1 },
+                    "max_depth": { "kind": "int", "min": 3, "max": 10, "step": 1, "default": 6 }
+                },
+                "baseline_hyperparams": { "learning_rate": 0.1, "max_depth": 6 },
+                "model_name": "fwa-risk-scorer",
+                "ontology_release": mock_active_ontology_release_digest(),
+                "bundle_policy": "ml_holdout_eval",
+                "holdout_dataset_config": {
+                    "holdout_snapshot_digest": "snap-holdout-frozen-001",
+                    "training_snapshot_digest": "snap-train-001",
+                    "holdout_split_name": "holdout_v1",
+                    "training_split_name": "train_v1",
+                    "primary_metric": "auc",
+                    "higher_is_better": true,
+                    "min_samples": 500,
+                    "min_primary_metric": 0.80
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "ml-admin-owner"),
+            ],
+        ),
+    )
+    .await;
+    let finished: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", created.job.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "ml-admin-owner"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(finished.job.status, "completed_winner", "{finished:?}");
+    let winner_digest = finished.job.winning_model_digest.clone().unwrap();
+    let winner_tr_id = finished.job.winning_training_run_id.clone().unwrap();
+    let winner_bundle_digest = finished
+        .job
+        .winning_candidate_bundle_digest
+        .clone()
+        .unwrap();
+    let winning_holdout_inv_id = finished
+        .rounds
+        .iter()
+        .find(|r| r.selected_as_best)
+        .and_then(|r| r.holdout_invocation_id)
+        .map(|u| u.to_string());
+    let expected_prov = ApolloEvolveProvenance {
+        candidate_digest: winner_digest.clone(),
+        proposal_id: finished.job.id.to_string(),
+        eval_run_id: winner_tr_id,
+        holdout_eval_run_id: winning_holdout_inv_id,
+        agent_version_id: None,
+        delivery_mode: "artifact_backed".to_string(),
+    };
+    let manifest_bytes = serde_json::to_vec(&json!({
+        "solution": "ml-risk-runtime",
+        "solutionVersion": "2.0.0",
+        "evolve_provenance": expected_prov
+    }))
+    .unwrap();
+    let (archive_bytes, archive_digest) =
+        build_test_ustar_gzip_archive(&[("release.json", &manifest_bytes)]);
+    let (apollo_url, _apollo_hub, apollo_handle) =
+        spawn_mock_compute_apollo_hub(&archive_digest, archive_bytes, &expected_prov).await;
+    let _g_apollo_mode = EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE", "apollo");
+    let _g_apollo_url = EnvVarGuard::set("MDN_AGENTS_APOLLO_HUB_URL", &apollo_url);
+    let _g_apollo_sig = EnvVarGuard::set("MDN_AGENTS_APOLLO_REQUIRE_SIGNATURE", "true");
+
+    let req_body = json!({
+        "environment": "production",
+        "delivery_mode": "artifact_backed",
+        "artifact_digest": archive_digest,
+        "expected_model_digest": winner_digest,
+        "expected_bundle_digest": winner_bundle_digest,
+        "apollo": {
+            "solution": "ml-risk-runtime",
+            "solution_version": "2.0.0",
+            "installation_id": "prod-ml-spoke-1",
+            "archive_digest": archive_digest,
+            "require_signature": true
+        }
+    });
+
+    // Approver MUST get 403 on request-compute-release (write endpoint stays Admin-only).
+    let (st_approver_req, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/evolve/jobs/{}/request-compute-release",
+                finished.job.id
+            ),
+            req_body.clone(),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "approver-team-a"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st_approver_req, StatusCode::FORBIDDEN);
+
+    // 1. Admin requests compute release #1 -> test GET, 403 matrix, and Approver /reject.
+    let rel_reject: EvolveComputeRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/evolve/jobs/{}/request-compute-release",
+                finished.job.id
+            ),
+            req_body.clone(),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "ml-admin-owner"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rel_reject.status, "pending_approval");
+
+    // Team A Approver CAN GET /api/evolve/compute-releases/{id} (200); Team B Approver gets 403!
+    let (st_get_a, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/evolve/compute-releases/{}", rel_reject.id))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "approver-team-a")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_get_a, StatusCode::OK);
+    let (st_get_b, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/evolve/compute-releases/{}", rel_reject.id))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "approver-team-b")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_get_b, StatusCode::FORBIDDEN);
+
+    // Non-approver roles and cross-team Approver MUST get 403 on BOTH /approve and /reject.
+    for action in ["approve", "reject"] {
+        for (role, sub) in [
+            ("operator", "operator-team-a"),
+            ("worker", "worker-team-a"),
+            ("viewer", "viewer-team-a"),
+            ("approver", "approver-team-b"),
+            ("admin", "ml-admin-owner"), // four-eyes self-decision
+        ] {
+            let (st, _) = request_value(
+                app.clone(),
+                json_request_with_headers(
+                    "POST",
+                    &format!("/api/evolve/compute-releases/{}/{action}", rel_reject.id),
+                    json!({ "reason": "probe" }),
+                    &[("x-mdn-agents-roles", role), ("x-mdn-agents-subject", sub)],
+                ),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "role={role} sub={sub} must get 403 on compute-release /{action}"
+            );
+        }
+    }
+
+    // Team A Approver CAN reject compute release -> 200 rejected!
+    let rejected: EvolveComputeRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/compute-releases/{}/reject", rel_reject.id),
+            json!({ "reason": "hold for next window" }),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "approver-team-a"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(rejected.status, "rejected");
+    assert_eq!(rejected.decision_by.as_deref(), Some("approver-team-a"));
+
+    // 2. Admin requests compute release #2 -> Team A Approver approves -> 200 promoted!
+    let rel_approve: EvolveComputeRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/evolve/jobs/{}/request-compute-release",
+                finished.job.id
+            ),
+            req_body,
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "ml-admin-owner"),
+            ],
+        ),
+    )
+    .await;
+    let promoted: EvolveComputeRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/compute-releases/{}/approve", rel_approve.id),
+            json!({ "reason": "Team A approver sign-off" }),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "approver-team-a"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(promoted.status, "promoted");
+    assert_eq!(promoted.promoted_by.as_deref(), Some("approver-team-a"));
+
+    // Approver STILL gets 403 on /rollback (Admin-only).
+    let (st_rb, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/compute-releases/{}/rollback", promoted.id),
+            json!({ "reason": "approver cannot rollback" }),
+            &[
+                ("x-mdn-agents-roles", "approver"),
+                ("x-mdn-agents-subject", "approver-team-a"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st_rb, StatusCode::FORBIDDEN);
+
+    apollo_handle.abort();
+    mcp_handle.abort();
+    vault_handle.abort();
+}

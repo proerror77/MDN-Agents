@@ -6,7 +6,10 @@ use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
 use crate::store_rows::agent_release_from_row;
-use crate::{AgentRelease, AgentVersion, AppError, AppState, CreateAgentRelease};
+use crate::{
+    AgentRelease, AgentVersion, AppError, AppState, CreateAgentRelease,
+    validate_eval_run_release_gate,
+};
 
 pub(crate) const AGENT_RELEASE_COLUMNS: &str = "id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, delivery_mode, candidate_digest, apollo_archive_digest, evolve_provenance_json, promotion_readback_json, created_at";
 
@@ -1014,13 +1017,8 @@ impl AppState {
             ));
         }
         let min_score = input.min_score.unwrap_or(1.0);
-        let score = eval_run.score.unwrap_or(0.0);
-        if eval_run.status != "completed" || score < min_score {
-            return Err(AppError::bad_request(format!(
-                "eval gate failed: status={}, score={score:.4}, min_score={min_score:.4}",
-                eval_run.status
-            )));
-        }
+        let score = validate_eval_run_release_gate(&eval_run, min_score)
+            .map_err(|reason| AppError::bad_request(format!("eval gate failed: {reason}")))?;
         Ok((
             agent_version.id,
             input.environment.clone(),
