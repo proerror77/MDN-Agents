@@ -14,6 +14,11 @@ pub const FOUNDRY_RID_TYPES: &[&str] = &[
     "data-connection",
     "pipeline",
     "compute-endpoint",
+    "training-run",
+    "model-artifact",
+    // Agents-extended Foundry RID type (not accepted in Foundry v0.20.0 CandidateBundle
+    // externalArtifacts/artifactRefs; see FOUNDRY_WIRE_ACCEPTED_FOUNDRY_RID_TYPES).
+    "endpoint-model-binding",
     "function",
     "action",
     "agent-profile",
@@ -30,7 +35,47 @@ pub const AGENTS_RID_TYPES: &[&str] = &[
     "eval-dataset",
     "eval-run",
     "evolve-proposal",
+    // Agents-extended RID types (not accepted in Foundry v0.20.0 CandidateBundle
+    // externalArtifacts/artifactRefs; see FOUNDRY_WIRE_ACCEPTED_AGENTS_RID_TYPES).
+    "evolve-job",
     "workflow-definition",
+    "workflow-run",
+    "mcp-server",
+    "policy-revision",
+];
+
+/// Exact Foundry RID types accepted by `MDN-Foundry v0.20.0` `packages/core/rid.ts`
+/// inside `isValidMdnRid` (used for CandidateBundle `externalArtifacts` and `artifactRefs`).
+pub const FOUNDRY_WIRE_ACCEPTED_FOUNDRY_RID_TYPES: &[&str] = &[
+    "ontology",
+    "object-type",
+    "property",
+    "derived-property",
+    "interface",
+    "data-source",
+    "data-connection",
+    "pipeline",
+    "compute-endpoint",
+    "training-run",
+    "model-artifact",
+    "function",
+    "action",
+    "agent-profile",
+    "process",
+    "decision-policy",
+    "automation-rule",
+    "candidate-bundle",
+    "solution-installation",
+];
+
+/// Exact Agents RID types accepted by `MDN-Foundry v0.20.0` `packages/core/rid.ts`
+/// inside `isValidMdnRid`.
+pub const FOUNDRY_WIRE_ACCEPTED_AGENTS_RID_TYPES: &[&str] = &[
+    "agent",
+    "agent-version",
+    "eval-dataset",
+    "eval-run",
+    "evolve-proposal",
     "workflow-run",
     "mcp-server",
     "policy-revision",
@@ -153,6 +198,24 @@ pub fn is_valid_mdn_rid(raw: &str) -> bool {
     parse_mdn_rid(raw).is_some()
 }
 
+/// Returns true only when `raw` is a valid MDN RID accepted by `MDN-Foundry v0.20.0`
+/// `packages/core/rid.ts` (`isValidMdnRid`), preventing Agents-extended RIDs
+/// (`evolve-job`, `workflow-definition`, `endpoint-model-binding`) from being sent
+/// inside Foundry `externalArtifacts` / `artifactRefs` fields.
+pub fn is_foundry_wire_accepted_rid(raw: &str) -> bool {
+    let Some(parsed) = parse_mdn_rid(raw) else {
+        return false;
+    };
+    match parsed.service {
+        MdnRidService::Foundry => {
+            FOUNDRY_WIRE_ACCEPTED_FOUNDRY_RID_TYPES.contains(&parsed.resource_type.as_str())
+        }
+        MdnRidService::Agents => {
+            FOUNDRY_WIRE_ACCEPTED_AGENTS_RID_TYPES.contains(&parsed.resource_type.as_str())
+        }
+    }
+}
+
 pub fn agents_agent_rid(agent_id: Uuid) -> String {
     format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.agent.{agent_id}")
 }
@@ -175,6 +238,27 @@ pub fn agents_eval_dataset_rid(dataset_id: Uuid) -> String {
 
 pub fn agents_eval_run_rid(eval_run_id: Uuid) -> String {
     format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.eval-run.{eval_run_id}")
+}
+
+pub fn agents_evolve_job_rid(job_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.evolve-job.{job_id}")
+}
+
+pub fn foundry_compute_endpoint_rid(endpoint_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.foundry.{DEFAULT_RID_INSTANCE}.compute-endpoint.{endpoint_id}")
+}
+
+pub fn foundry_training_run_rid(training_run_id: &str) -> Option<String> {
+    foundry_id_rid("training-run", training_run_id)
+}
+
+pub fn foundry_model_artifact_rid(artifact_digest: &str) -> Option<String> {
+    let normalized = artifact_digest.trim().to_ascii_lowercase();
+    foundry_id_rid("model-artifact", &normalized)
+}
+
+pub fn foundry_endpoint_model_binding_rid(binding_id: &str) -> Option<String> {
+    foundry_id_rid("endpoint-model-binding", binding_id)
 }
 
 pub fn agents_workflow_definition_rid(workflow_definition_id: Uuid) -> String {
@@ -273,5 +357,45 @@ mod tests {
         assert!(!is_valid_mdn_rid(
             "rid.mdn.foundry.main.function.CatalogOps/Bad"
         ));
+
+        let job_id = Uuid::parse_str("00000000-0000-4000-8000-000000000009").unwrap();
+        let job_rid = agents_evolve_job_rid(job_id);
+        assert_eq!(
+            job_rid,
+            "rid.mdn.agents.main.evolve-job.00000000-0000-4000-8000-000000000009"
+        );
+        assert!(is_valid_mdn_rid(&job_rid));
+        assert!(!is_foundry_wire_accepted_rid(&job_rid));
+
+        let ep_id = Uuid::parse_str("00000000-0000-4000-8000-000000000010").unwrap();
+        let ep_rid = foundry_compute_endpoint_rid(ep_id);
+        assert_eq!(
+            ep_rid,
+            "rid.mdn.foundry.main.compute-endpoint.00000000-0000-4000-8000-000000000010"
+        );
+        assert!(is_valid_mdn_rid(&ep_rid));
+        assert!(is_foundry_wire_accepted_rid(&ep_rid));
+
+        let digest_hex = "a".repeat(64);
+        let model_rid = foundry_model_artifact_rid(&digest_hex).unwrap();
+        assert_eq!(
+            model_rid,
+            format!("rid.mdn.foundry.main.model-artifact.{digest_hex}")
+        );
+        assert!(is_valid_mdn_rid(&model_rid));
+        assert!(is_foundry_wire_accepted_rid(&model_rid));
+
+        let tr_rid = foundry_training_run_rid("tr-123").unwrap();
+        assert_eq!(tr_rid, "rid.mdn.foundry.main.training-run.tr-123");
+        assert!(is_valid_mdn_rid(&tr_rid));
+        assert!(is_foundry_wire_accepted_rid(&tr_rid));
+
+        let binding_rid = foundry_endpoint_model_binding_rid("bind-456").unwrap();
+        assert_eq!(
+            binding_rid,
+            "rid.mdn.foundry.main.endpoint-model-binding.bind-456"
+        );
+        assert!(is_valid_mdn_rid(&binding_rid));
+        assert!(!is_foundry_wire_accepted_rid(&binding_rid));
     }
 }

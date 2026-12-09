@@ -957,11 +957,49 @@ async fn resource_scope(
         }
         "evolve_job" => {
             let job = state.get_evolve_job(resource_id).await?;
-            let agent = state.get_agent(job.agent_id).await?;
-            Ok(ResourceScope::TeamProject {
-                team_id: job.team_id.or(agent.team_id),
-                project_id: agent.project_id,
-            })
+            if let Some(agent_id) = job.agent_id {
+                let agent = state.get_agent(agent_id).await?;
+                Ok(ResourceScope::TeamProject {
+                    team_id: job.team_id.or(agent.team_id),
+                    project_id: agent.project_id,
+                })
+            } else {
+                let resolved_team = match job.team_id {
+                    Some(team_id) => Some(team_id),
+                    None => match job.foundry_mcp_server_id {
+                        Some(server_id) => {
+                            Some(state.get_mcp_server_by_id(server_id).await?.team_id)
+                        }
+                        None => None,
+                    },
+                };
+                match resolved_team {
+                    Some(team_id) => Ok(ResourceScope::TeamProject {
+                        team_id: Some(team_id),
+                        project_id: None,
+                    }),
+                    None => Ok(ResourceScope::ScopedUnknown),
+                }
+            }
+        }
+        "evolve_compute_release" => {
+            let release = state.get_evolve_compute_release(resource_id).await?;
+            let resolved_team = match release.team_id {
+                Some(team_id) => Some(team_id),
+                None => Some(
+                    state
+                        .get_mcp_server_by_id(release.foundry_mcp_server_id)
+                        .await?
+                        .team_id,
+                ),
+            };
+            match resolved_team {
+                Some(team_id) => Ok(ResourceScope::TeamProject {
+                    team_id: Some(team_id),
+                    project_id: None,
+                }),
+                None => Ok(ResourceScope::ScopedUnknown),
+            }
         }
         "execution_job" => {
             let job = state.execution_queue.get(resource_id).await?;

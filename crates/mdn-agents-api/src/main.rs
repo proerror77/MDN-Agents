@@ -67,11 +67,13 @@ mod error;
 mod eval_judge;
 mod eval_live_replay;
 mod eval_runtime;
+mod evolve_compute_ml;
 mod evolve_engine;
 mod execution;
 mod execution_queue;
 mod fde_modes;
 mod foundry_bridge;
+mod foundry_compute_ml;
 mod foundry_impact;
 mod handlers;
 mod http_shell;
@@ -209,6 +211,7 @@ use eval_judge::{EvalJudgeClient, EvalJudgeConfig, HttpEvalJudgeClient};
 #[cfg(test)]
 use eval_judge::{EvalJudgeRequest, EvalJudgeResponse, ReservedEvalJudgeClient};
 pub(crate) use eval_runtime::*;
+pub(crate) use evolve_compute_ml::*;
 pub(crate) use evolve_engine::*;
 use execution::{
     AgentCliExecutionOptions, AgentCliRequest, AgentCliStreamingOutcome, ExecutionWorker,
@@ -400,15 +403,18 @@ pub(crate) use types::deployment::{
 pub(crate) use types::eval::{
     ApolloEvolveProvenance, BootstrapEvalSuite, CancelEvolveJob, CaptureWorkflowRunEvalCase,
     CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
-    CreateEvalJudgeProfile, CreateEvalRun, CreateEvolveJob, DraftPolicyRevisionFromEvolveProposal,
-    EvalCase, EvalComparisonEntry, EvalComparisonMatrix, EvalDataset, EvalDriftDecision,
-    EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest, EvalGateDecision,
-    EvalGateRequest, EvalRun, EvalSuiteBootstrap, EvolveAggregateMetrics, EvolveCaseDiagnostic,
-    EvolveConstraints, EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail,
-    EvolveJobRound, EvolveObjective, ObserveEvolveJobLiveRequest, RejectEvalEvolveProposal,
-    ReleaseIdentityReadbackReport, ReleaseIdentityStageCheck, RequestReleaseFromEvolveProposal,
-    RunEvolveJobRequest, VerifyAgentReleaseReadbackRequest, VerifyEvalEvolveProposal,
-    default_evolve_delivery_mode_string,
+    CreateEvalJudgeProfile, CreateEvalRun, CreateEvolveJob, DecideEvolveComputeReleaseRequest,
+    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonEntry, EvalComparisonMatrix,
+    EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
+    EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap,
+    EvolveAggregateMetrics, EvolveCaseDiagnostic, EvolveComputeRelease, EvolveConstraints,
+    EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveJobRound,
+    EvolveObjective, EvolveTargetKind, IngestMlFeedbackRequest, IngestMlFeedbackResponse,
+    ObserveEvolveJobLiveRequest, RejectEvalEvolveProposal, ReleaseIdentityReadbackReport,
+    ReleaseIdentityStageCheck, RequestEvolveComputeRelease, RequestReleaseFromEvolveProposal,
+    RollbackEvolveComputeReleaseRequest, RunEvolveJobRequest, VerifyAgentReleaseReadbackRequest,
+    VerifyEvalEvolveProposal, default_evolve_delivery_mode_string,
+    default_evolve_round_state_string, default_evolve_target_kind_string,
 };
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{

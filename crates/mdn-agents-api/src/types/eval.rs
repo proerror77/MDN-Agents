@@ -219,6 +219,48 @@ pub(crate) fn default_evolve_delivery_mode_string() -> String {
     EvolveDeliveryMode::BehaviorConfigOnly.as_str().to_string()
 }
 
+pub(crate) fn default_evolve_target_kind_string() -> String {
+    EvolveTargetKind::AgentBehavior.as_str().to_string()
+}
+
+pub(crate) fn default_evolve_round_state_string() -> String {
+    "completed".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EvolveTargetKind {
+    #[default]
+    AgentBehavior,
+    ComputeMl,
+    ComputeOptimizer,
+}
+
+impl EvolveTargetKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentBehavior => "agent_behavior",
+            Self::ComputeMl => "compute_ml",
+            Self::ComputeOptimizer => "compute_optimizer",
+        }
+    }
+
+    pub(crate) fn is_compute(self) -> bool {
+        matches!(self, Self::ComputeMl | Self::ComputeOptimizer)
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self, crate::AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "agent_behavior" => Ok(Self::AgentBehavior),
+            "compute_ml" => Ok(Self::ComputeMl),
+            "compute_optimizer" => Ok(Self::ComputeOptimizer),
+            other => Err(crate::AppError::bad_request(format!(
+                "unsupported target_kind '{other}': expected agent_behavior, compute_ml, or compute_optimizer"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum EvolveDeliveryMode {
@@ -600,9 +642,11 @@ pub(crate) struct EvolveJob {
     pub(crate) id: Uuid,
     pub(crate) tenant_id: Uuid,
     pub(crate) team_id: Option<Uuid>,
-    pub(crate) agent_id: Uuid,
-    pub(crate) baseline_version_id: Uuid,
-    pub(crate) eval_suite_id: Uuid,
+    #[serde(default = "default_evolve_target_kind_string")]
+    pub(crate) target_kind: String,
+    pub(crate) agent_id: Option<Uuid>,
+    pub(crate) baseline_version_id: Option<Uuid>,
+    pub(crate) eval_suite_id: Option<Uuid>,
     pub(crate) holdout_eval_suite_id: Option<Uuid>,
     pub(crate) objective: String,
     #[serde(default = "default_evolve_delivery_mode_string")]
@@ -628,6 +672,44 @@ pub(crate) struct EvolveJob {
     pub(crate) proposal_id: Option<Uuid>,
     pub(crate) stop_reason: Option<String>,
     pub(crate) post_deploy_observation_json: Option<Value>,
+    #[serde(default)]
+    pub(crate) foundry_mcp_server_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) training_compute_endpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) inference_compute_endpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) holdout_eval_compute_endpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) baseline_model_artifact_id: Option<String>,
+    #[serde(default)]
+    pub(crate) baseline_model_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) holdout_dataset_config_json: Option<Value>,
+    #[serde(default)]
+    pub(crate) drift_policy_json: Option<Value>,
+    #[serde(default)]
+    pub(crate) max_compute_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) compute_cost_used_usd: f64,
+    #[serde(default)]
+    pub(crate) parent_job_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) retrain_chain_depth: i32,
+    #[serde(default)]
+    pub(crate) winning_training_run_id: Option<String>,
+    #[serde(default)]
+    pub(crate) winning_model_artifact_id: Option<String>,
+    #[serde(default)]
+    pub(crate) winning_model_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) winning_candidate_bundle_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) compute_release_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) active_binding_id: Option<String>,
+    #[serde(default)]
+    pub(crate) last_feedback_cursor: Option<String>,
     pub(crate) created_by: String,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
@@ -640,7 +722,7 @@ pub(crate) struct EvolveJobRound {
     pub(crate) tenant_id: Uuid,
     pub(crate) job_id: Uuid,
     pub(crate) round_number: i32,
-    pub(crate) parent_version_id: Uuid,
+    pub(crate) parent_version_id: Option<Uuid>,
     pub(crate) candidate_version_id: Option<Uuid>,
     pub(crate) candidate_digest: Option<String>,
     pub(crate) mutation_summary_json: Value,
@@ -652,8 +734,64 @@ pub(crate) struct EvolveJobRound {
     pub(crate) selected_as_best: bool,
     pub(crate) selection_reason: String,
     pub(crate) tokens_used: i64,
+    #[serde(default = "default_evolve_round_state_string")]
+    pub(crate) round_state: String,
+    #[serde(default)]
+    pub(crate) training_invocation_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) training_run_id: Option<String>,
+    #[serde(default)]
+    pub(crate) training_idempotency_key: Option<String>,
+    #[serde(default)]
+    pub(crate) model_artifact_id: Option<String>,
+    #[serde(default)]
+    pub(crate) model_artifact_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) holdout_invocation_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) holdout_metrics_json: Option<Value>,
+    #[serde(default)]
+    pub(crate) candidate_bundle_digest: Option<String>,
+    #[serde(default = "crate::empty_json_object")]
+    pub(crate) hyperparams_json: Value,
+    #[serde(default)]
+    pub(crate) compute_cost_usd: f64,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvolveComputeRelease {
+    pub(crate) id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) team_id: Option<Uuid>,
+    pub(crate) evolve_job_id: Uuid,
+    pub(crate) foundry_mcp_server_id: Uuid,
+    pub(crate) inference_compute_endpoint_id: Uuid,
+    pub(crate) training_run_id: String,
+    pub(crate) model_artifact_id: String,
+    pub(crate) model_artifact_digest: String,
+    pub(crate) candidate_bundle_digest: String,
+    pub(crate) bundle_policy: String,
+    pub(crate) environment: String,
+    pub(crate) delivery_mode: String,
+    pub(crate) apollo_archive_digest: String,
+    pub(crate) apollo_policy_json: Value,
+    pub(crate) evolve_provenance_json: Value,
+    pub(crate) status: String,
+    pub(crate) previous_binding_json: Option<Value>,
+    pub(crate) active_binding_id: Option<String>,
+    pub(crate) reload_receipt_json: Option<Value>,
+    pub(crate) promotion_readback_json: Option<Value>,
+    pub(crate) requested_by: String,
+    pub(crate) approver_subject: Option<String>,
+    pub(crate) decision_by: Option<String>,
+    pub(crate) decided_at: Option<DateTime<Utc>>,
+    pub(crate) decision_reason: Option<String>,
+    pub(crate) promoted_by: Option<String>,
+    pub(crate) promoted_at: Option<DateTime<Utc>>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -662,16 +800,22 @@ pub(crate) struct EvolveJobDetail {
     pub(crate) job: EvolveJob,
     pub(crate) rounds: Vec<EvolveJobRound>,
     pub(crate) proposal: Option<EvalEvolveProposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compute_release: Option<EvolveComputeRelease>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateEvolveJob {
-    pub(crate) agent_id: Uuid,
+    #[serde(default)]
+    pub(crate) target_kind: Option<EvolveTargetKind>,
+    #[serde(default)]
+    pub(crate) agent_id: Option<Uuid>,
     #[serde(default)]
     pub(crate) team_id: Option<Uuid>,
     #[serde(default)]
     pub(crate) baseline_version_id: Option<Uuid>,
-    pub(crate) eval_suite_id: Uuid,
+    #[serde(default)]
+    pub(crate) eval_suite_id: Option<Uuid>,
     #[serde(default)]
     pub(crate) holdout_eval_suite_id: Option<Uuid>,
     pub(crate) objective: String,
@@ -709,6 +853,130 @@ pub(crate) struct CreateEvolveJob {
     pub(crate) use_judge: Option<bool>,
     #[serde(default)]
     pub(crate) judge_profile: Option<String>,
+    // Compute ML / Optimizer target fields (target_kind IN ('compute_ml', 'compute_optimizer'))
+    #[serde(default)]
+    pub(crate) foundry_mcp_server_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) training_compute_endpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) inference_compute_endpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) holdout_eval_compute_endpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) baseline_model_artifact_id: Option<String>,
+    #[serde(default)]
+    pub(crate) baseline_model_digest: Option<String>,
+    #[serde(default, alias = "holdout_dataset_config_json")]
+    pub(crate) holdout_dataset_config: Option<Value>,
+    #[serde(default, alias = "drift_policy_json")]
+    pub(crate) drift_policy: Option<Value>,
+    #[serde(default)]
+    pub(crate) max_compute_budget_usd: Option<f64>,
+    #[serde(default, alias = "execution_config_json")]
+    pub(crate) execution_config: Option<Value>,
+    #[serde(default)]
+    pub(crate) parameter_bounds: Option<Value>,
+    #[serde(default)]
+    pub(crate) baseline_hyperparams: Option<Value>,
+    #[serde(default)]
+    pub(crate) model_name: Option<String>,
+    #[serde(default)]
+    pub(crate) artifact_kind: Option<String>,
+    #[serde(default)]
+    pub(crate) ontology_release: Option<String>,
+    #[serde(default)]
+    pub(crate) bundle_policy: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequestEvolveComputeRelease {
+    #[serde(default = "crate::default_release_environment")]
+    pub(crate) environment: String,
+    #[serde(default)]
+    pub(crate) delivery_mode: Option<EvolveDeliveryMode>,
+    #[serde(default)]
+    pub(crate) bundle_policy: Option<String>,
+    #[serde(default)]
+    pub(crate) approver_subject: Option<String>,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    #[serde(default)]
+    pub(crate) apollo: Option<crate::ApolloReleasePolicyInput>,
+    #[serde(
+        default,
+        alias = "archive_digest",
+        alias = "archiveDigest",
+        alias = "artifactDigest"
+    )]
+    pub(crate) artifact_digest: Option<String>,
+    #[serde(default, alias = "expectedModelDigest")]
+    pub(crate) expected_model_digest: Option<String>,
+    #[serde(default, alias = "expectedBundleDigest")]
+    pub(crate) expected_bundle_digest: Option<String>,
+}
+
+impl Default for RequestEvolveComputeRelease {
+    fn default() -> Self {
+        Self {
+            environment: crate::default_release_environment(),
+            delivery_mode: None,
+            bundle_policy: None,
+            approver_subject: None,
+            reason: None,
+            apollo: None,
+            artifact_digest: None,
+            expected_model_digest: None,
+            expected_bundle_digest: None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecideEvolveComputeReleaseRequest {
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    #[serde(default)]
+    pub(crate) require_verified_reload: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RollbackEvolveComputeReleaseRequest {
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    #[serde(default)]
+    pub(crate) target_artifact_digest: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IngestMlFeedbackRequest {
+    #[serde(default)]
+    pub(crate) since_observed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) until_observed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) page_limit: Option<u32>,
+    #[serde(default)]
+    pub(crate) max_pages: Option<u32>,
+    #[serde(default)]
+    pub(crate) auto_queue_retrain: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct IngestMlFeedbackResponse {
+    pub(crate) job: EvolveJob,
+    pub(crate) recommendation: String,
+    pub(crate) reasons: Vec<String>,
+    pub(crate) summary: Value,
+    pub(crate) outcomes_fetched: usize,
+    pub(crate) pages_fetched: u32,
+    pub(crate) next_cursor: Option<String>,
+    pub(crate) retrain_job: Option<EvolveJob>,
+    pub(crate) retrain_suppressed_reason: Option<String>,
+    pub(crate) observed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Default, Deserialize)]

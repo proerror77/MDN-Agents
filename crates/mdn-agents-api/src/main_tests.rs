@@ -66,6 +66,8 @@ mod codex_app_server_tests;
 mod environment_tests;
 #[path = "main_tests/eval_evolve_tests.rs"]
 mod eval_evolve_tests;
+#[path = "main_tests/evolve_compute_ml_tests.rs"]
+mod evolve_compute_ml_tests;
 #[path = "main_tests/evolve_jobs_tests.rs"]
 mod evolve_jobs_tests;
 #[path = "main_tests/execution_queue_tests.rs"]
