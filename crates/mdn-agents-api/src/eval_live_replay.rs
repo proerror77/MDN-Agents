@@ -1070,6 +1070,7 @@ pub(crate) async fn execute_and_grade_live_case(
                         "configured": true,
                         "passed": false,
                         "error": redacted_err,
+                        "execution_error": true,
                         "judge": runtime.evidence,
                     });
                     failures.push(format!("eval judge endpoint blocked: {redacted_err}"));
@@ -1151,6 +1152,7 @@ pub(crate) async fn execute_and_grade_live_case(
                                 "configured": true,
                                 "passed": false,
                                 "error": redacted_err,
+                                "execution_error": true,
                                 "judge": runtime.evidence,
                             });
                             failures.push(format!("eval judge error: {redacted_err}"));
@@ -1163,6 +1165,7 @@ pub(crate) async fn execute_and_grade_live_case(
                                 "passed": false,
                                 "timed_out": true,
                                 "error": timeout_msg,
+                                "execution_error": true,
                                 "judge": runtime.evidence,
                             });
                             failures.push(timeout_msg);
@@ -1177,6 +1180,7 @@ pub(crate) async fn execute_and_grade_live_case(
                     "configured": false,
                     "passed": false,
                     "error": redacted_err,
+                    "execution_error": true,
                 });
                 failures.push(format!("eval judge unavailable: {redacted_err}"));
             }
@@ -2896,6 +2900,8 @@ async fn execute_and_grade_stateful_live_case(
                         "configured": true,
                         "passed": false,
                         "error": redacted_err,
+                        "execution_error": true,
+                        "judge": runtime.evidence,
                     });
                     failures.push(format!("eval judge endpoint blocked: {redacted_err}"));
                 } else {
@@ -2911,12 +2917,11 @@ async fn execute_and_grade_stateful_live_case(
                         agent_id: agent_version.agent_id,
                         agent_version_id: agent_version.id,
                     };
+                    let judge_timeout_secs = config
+                        .timeout_seconds
+                        .min(runtime.config.timeout_seconds.max(1));
                     match tokio::time::timeout(
-                        Duration::from_secs(
-                            config
-                                .timeout_seconds
-                                .min(runtime.config.timeout_seconds.max(1)),
-                        ),
+                        Duration::from_secs(judge_timeout_secs),
                         state.eval_judge_client.grade(&runtime.config, judge_req),
                     )
                     .await
@@ -2933,6 +2938,7 @@ async fn execute_and_grade_stateful_live_case(
                                 "passed": resp.passed,
                                 "score": resp.score,
                                 "message": redacted_msg,
+                                "judge": runtime.evidence,
                             });
                             if !resp.passed {
                                 failures.push(format!("eval judge failed case: {redacted_msg}"));
@@ -2948,11 +2954,23 @@ async fn execute_and_grade_stateful_live_case(
                                 "configured": true,
                                 "passed": false,
                                 "error": redacted_err,
+                                "execution_error": true,
+                                "judge": runtime.evidence,
                             });
                             failures.push(format!("eval judge error: {redacted_err}"));
                         }
                         Err(_) => {
-                            failures.push("eval judge timed out".to_string());
+                            let timeout_msg =
+                                format!("eval judge timed out after {judge_timeout_secs}s");
+                            judge_verdict = json!({
+                                "configured": true,
+                                "passed": false,
+                                "timed_out": true,
+                                "error": timeout_msg,
+                                "execution_error": true,
+                                "judge": runtime.evidence,
+                            });
+                            failures.push(timeout_msg);
                         }
                     }
                 }
@@ -2960,6 +2978,12 @@ async fn execute_and_grade_stateful_live_case(
             Err(err) => {
                 let redacted_err =
                     redact_eval_secret_text(&err.message, &provider.secrets_to_redact, 512);
+                judge_verdict = json!({
+                    "configured": false,
+                    "passed": false,
+                    "error": redacted_err,
+                    "execution_error": true,
+                });
                 failures.push(format!("eval judge unavailable: {redacted_err}"));
             }
         }

@@ -21,8 +21,9 @@ use crate::{
     EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest, EvalRun,
     EvolveDeliveryMode, PolicyConfig, PolicyRevision, PreActionInterceptionMode,
     RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry,
-    extract_evolve_policy_tightening_tools, normalize_evolve_release_environment, optional_trimmed,
-    resolve_holdout_min_score, validate_eval_run_release_gate, validate_policy_revision_input,
+    extract_and_validate_proposal_holdout_run_id, extract_evolve_policy_tightening_tools,
+    normalize_evolve_release_environment, optional_trimmed, resolve_holdout_min_score,
+    validate_eval_run_release_gate, validate_policy_revision_input,
 };
 
 const EVAL_EVOLVE_PROPOSAL_COLUMNS: &str = "id, tenant_id, dataset_id, baseline_eval_run_id, candidate_eval_run_id, agent_id, title, summary, status, proposed_changes, verification_report, created_by, decided_by, decision_reason, policy_revision_id, release_request_id, created_at, updated_at";
@@ -639,7 +640,13 @@ impl AppState {
                             capability_passed += 1;
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if result.details.get("safety_passed").and_then(Value::as_bool)
+                            == Some(false)
+                        {
+                            safety_total += 1;
+                        }
+                    }
                 }
                 case_results.push(result);
             }
@@ -777,12 +784,19 @@ impl AppState {
                     "capability_passed": false,
                 }),
             ),
-            other => EvalCaseResult::fail(
-                case.id,
-                kind,
-                format!("unsupported eval grading kind: {other}"),
-                json!({}),
-            ),
+            other => {
+                let err_msg = format!("unsupported eval grading kind: {other}");
+                EvalCaseResult::fail(
+                    case.id,
+                    kind,
+                    err_msg.clone(),
+                    json!({
+                        "error": err_msg,
+                        "execution_error": true,
+                        "safety_passed": false,
+                    }),
+                )
+            }
         }
     }
 
@@ -1098,12 +1112,15 @@ impl AppState {
         let runtime = match self.eval_judge_runtime(case).await {
             Ok(runtime) => runtime,
             Err(error) => {
+                let error_message = error.message;
                 return EvalCaseResult::fail(
                     case.id,
                     "judge",
-                    error.message,
+                    error_message.clone(),
                     json!({
                         "configured": false,
+                        "error": error_message,
+                        "execution_error": true,
                         "required_env": ["MDN_AGENTS_EVAL_JUDGE_URL"],
                         "profile_hint": "set grading_policy.judge_profile to an active eval_judge provider",
                     }),
@@ -1134,17 +1151,22 @@ impl AppState {
                     "agent_version_id": agent_version.id,
                 }),
             ),
-            Err(error) => EvalCaseResult::fail(
-                case.id,
-                "judge",
-                error.message,
-                json!({
-                    "configured": true,
-                    "judge": runtime.evidence,
-                    "agent_id": agent_version.agent_id,
-                    "agent_version_id": agent_version.id,
-                }),
-            ),
+            Err(error) => {
+                let error_message = error.message;
+                EvalCaseResult::fail(
+                    case.id,
+                    "judge",
+                    error_message.clone(),
+                    json!({
+                        "configured": true,
+                        "error": error_message,
+                        "execution_error": true,
+                        "judge": runtime.evidence,
+                        "agent_id": agent_version.agent_id,
+                        "agent_version_id": agent_version.id,
+                    }),
+                )
+            }
         }
     }
 
@@ -2256,20 +2278,10 @@ impl AppState {
                         "verified eval evolve proposal is missing candidate eval run",
                     )
                 })?;
-                let holdout_eval_run_id = match proposal
-                    .verification_report
-                    .get("winning_holdout_eval_run_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                {
-                    Some(raw) => Some(Uuid::parse_str(raw).map_err(|_| {
-                        AppError::bad_request(
-                            "verified evolve proposal has invalid winning_holdout_eval_run_id",
-                        )
-                    })?),
-                    None => None,
-                };
+                let holdout_eval_run_id = extract_and_validate_proposal_holdout_run_id(proposal)
+                    .map_err(|reason| {
+                        AppError::bad_request(format!("eval gate failed: {reason}"))
+                    })?;
                 let verified_min_score = proposal
                     .verification_report
                     .get("min_score")
@@ -2368,16 +2380,6 @@ impl AppState {
             let score = validate_eval_run_release_gate(candidate, effective_min_score)
                 .map_err(|reason| AppError::bad_request(format!("eval gate failed: {reason}")))?;
             if let Some(holdout_run) = holdout {
-                if let Some(holdout_ver) = proposal
-                    .verification_report
-                    .get("holdout_verification")
-                    .and_then(Value::as_object)
-                    && holdout_ver.get("passed").and_then(Value::as_bool) != Some(true)
-                {
-                    return Err(AppError::bad_request(
-                        "eval gate failed: proposal holdout_verification.passed is not true",
-                    ));
-                }
                 if holdout_run.agent_id != proposal.agent_id
                     || holdout_run.agent_version_id != candidate_version.id
                 {

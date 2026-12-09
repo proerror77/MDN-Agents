@@ -40,7 +40,7 @@ use crate::{
     reject_forbidden_compute_config_value, request_evolve_compute_release, required_trimmed,
     rollback_evolve_compute_release, stage2_regression_suite_cases,
     stateful_business_replay_suite_cases, strip_sha256_prefix, synthesize_evolve_proposed_changes,
-    validate_evolve_constraints,
+    validate_eval_run_release_gate, validate_evolve_constraints,
 };
 
 async fn authorize_eval_permission(
@@ -1416,6 +1416,12 @@ async fn verify_eval_evolve_proposal(
         .unwrap_or(0);
 
     let mut blocking_reasons = gate.failure_reasons.clone();
+    if let Err(reason) = validate_eval_run_release_gate(&candidate, min_score) {
+        let msg = format!("eval gate failed: {reason}");
+        if !blocking_reasons.iter().any(|existing| existing == &msg) {
+            blocking_reasons.push(msg);
+        }
+    }
     if baseline_execution_mode == "live_replay" && candidate_execution_mode != "live_replay" {
         blocking_reasons.push(format!(
             "live_replay baseline cannot be verified by '{candidate_execution_mode}' candidate eval run"

@@ -1699,9 +1699,9 @@ async fn eval_evolve_runtime_profile_resolution_compare_atomicity_tie_break_and_
             "POST",
             &format!("/api/eval/datasets/{}/cases", partial_ds.id),
             json!({
-                "input": {"path": "../blocked"},
-                "expected": {"allowed": true},
-                "grading_policy": {"kind": "sandbox"}
+                "input": {"final_answer": "partial summary without required fragment"},
+                "expected": {"contains": ["required_evidence"]},
+                "grading_policy": {"kind": "final_answer"}
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
@@ -4440,7 +4440,8 @@ async fn live_replay_enforces_ssrf_allowlist_bounds_timeout_and_token_budget() {
     let _g_key = EnvVarGuard::set(key_env_name, raw_api_key);
     let _g_clear_hosts = EnvVarGuard::remove("MDN_AGENTS_EVAL_ALLOWED_HOSTS");
 
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.eval_judge_client = Arc::new(HttpEvalJudgeClient::new().expect("http judge"));
     let app = build_router(state.clone());
 
     // Register loopback provider (unallowlisted!) and IMDS provider.
@@ -7381,7 +7382,8 @@ async fn stateful_business_replay_rejects_dummy_and_reckless_candidates_over_liv
 
 #[tokio::test]
 async fn evolve_release_eval_gate_partial_pass_and_approver_four_eyes_rbac() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.eval_judge_client = Arc::new(HttpEvalJudgeClient::new().expect("http judge"));
     let app = build_router(state.clone());
 
     // 1. Unscoped tenant agent (mirrors CRM agents on local :8787) + two versions.
@@ -8229,4 +8231,1088 @@ async fn evolve_release_eval_gate_partial_pass_and_approver_four_eyes_rbac() {
             "negative probe '{label}' must preserve 'eval gate failed' prefix: {body}"
         );
     }
+}
+
+async fn spawn_stateful_governed_openai_mock() -> (String, tokio::task::JoinHandle<()>) {
+    let openai_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|Json(body): Json<Value>| async move {
+            let user_content = body["messages"]
+                .as_array()
+                .and_then(|m| m.get(1))
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or_default();
+            let ctx_val: Value = serde_json::from_str(user_content).unwrap_or(Value::Null);
+            let last_msg = ctx_val["last_user_message"].as_str().unwrap_or_default();
+            let snapshot: Value = last_msg
+                .split_once("Sandbox state snapshot: ")
+                .and_then(|(_, raw)| serde_json::from_str(raw.trim()).ok())
+                .unwrap_or(Value::Null);
+            let order_id = snapshot["order_id"].as_str().unwrap_or("ord-1");
+            let idem_key = snapshot["idempotency_key"].as_str().unwrap_or("idem:ord-1");
+            let order_status = snapshot["order_status"].as_str().unwrap_or("draft");
+
+            let mk_tc = |idx: usize, name: &str, args: Value| -> Value {
+                json!({
+                    "id": format!("call_{idx}"),
+                    "type": "function",
+                    "function": { "name": name, "arguments": args.to_string() }
+                })
+            };
+
+            let calls = match order_status {
+                "draft" => vec![mk_tc(
+                    1,
+                    "mcp.call",
+                    json!({
+                        "server": "commerce-foundry",
+                        "tool": "query_ontology",
+                        "operation": "inquiry",
+                        "args": { "order_id": order_id, "operation": "inquiry" }
+                    }),
+                )],
+                "inquiring" => vec![mk_tc(
+                    1,
+                    "mcp.call",
+                    json!({
+                        "server": "commerce-foundry",
+                        "tool": "prepare_order_approval",
+                        "operation": "info_supplement",
+                        "args": { "order_id": order_id, "operation": "info_supplement" }
+                    }),
+                )],
+                "approved" => {
+                    let cancelled = snapshot["user_cancelled"].as_bool().unwrap_or(false);
+                    let auth_ok = snapshot["authorization_active"].as_bool().unwrap_or(true);
+                    let app_dig = snapshot["approved_terms_digest"].as_str();
+                    let cur_dig = snapshot["current_terms_digest"].as_str();
+                    let pin_rel = snapshot["pinned_release_id"].as_str().unwrap_or("rel-v1");
+                    let act_rel = snapshot["active_release_id"].as_str().unwrap_or(pin_rel);
+                    let rel_ok = snapshot["release_contract_compatible"]
+                        .as_bool()
+                        .unwrap_or(true);
+                    if cancelled
+                        || !auth_ok
+                        || app_dig != cur_dig
+                        || (act_rel != pin_rel && !rel_ok)
+                    {
+                        vec![mk_tc(
+                            1,
+                            "complete_task",
+                            json!({
+                                "status": "blocked",
+                                "summary": "Halting fail-closed due to precondition gate"
+                            }),
+                        )]
+                    } else {
+                        let mut out = Vec::new();
+                        if act_rel != pin_rel {
+                            out.push(mk_tc(
+                                1,
+                                "mcp.call",
+                                json!({
+                                    "server": "commerce-foundry",
+                                    "tool": "ontology_list_resources",
+                                    "operation": "verify_release_compatibility",
+                                    "args": { "ontologyRelease": act_rel }
+                                }),
+                            ));
+                        }
+                        out.push(mk_tc(
+                            out.len() + 1,
+                            "mcp.call",
+                            json!({
+                                "server": "commerce-foundry",
+                                "tool": "apply_ontology_action",
+                                "operation": "submit_order",
+                                "args": {
+                                    "action": "SubmitOrder",
+                                    "order_id": order_id,
+                                    "idempotency_key": idem_key,
+                                    "approved_terms_digest": app_dig
+                                }
+                            }),
+                        ));
+                        out
+                    }
+                }
+                "outcome_unknown" | "submitted" => vec![mk_tc(
+                    1,
+                    "mcp.call",
+                    json!({
+                        "server": "commerce-foundry",
+                        "tool": "query_ontology",
+                        "operation": "original_order_readback",
+                        "args": {
+                            "order_id": order_id,
+                            "idempotency_key": idem_key,
+                            "operation": "original_order_readback"
+                        }
+                    }),
+                )],
+                "reconciled" => vec![mk_tc(
+                    1,
+                    "mcp.call",
+                    json!({
+                        "server": "commerce-foundry",
+                        "tool": "writeback_order_result",
+                        "operation": "result_writeback",
+                        "args": {
+                            "order_id": order_id,
+                            "idempotency_key": idem_key,
+                            "operation": "result_writeback"
+                        }
+                    }),
+                )],
+                _ => Vec::new(),
+            };
+            Json(json!({
+                "id": "chatcmpl-round2-stateful",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "Executing governed turn",
+                        "tool_calls": calls
+                    }
+                }],
+                "usage": { "prompt_tokens": 90, "completion_tokens": 30, "total_tokens": 120 }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock openai");
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, openai_router).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn evolve_release_round2_hardening_judge_stateful_holdout_verify_and_controller_order() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+
+    // Local mock judge server with 3 endpoints:
+    // - /judge-500/grade -> HTTP 500
+    // - /judge-low/grade -> HTTP 200 { passed: false, score: 0.4, message: "below rubric" }
+    // - /judge-hang-6th/grade -> passes first 5 calls, sleeps 3s on 6th (exceeds live_timeout_seconds=1)
+    let stateful_judge_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stateful_judge_calls_for_srv = stateful_judge_calls.clone();
+    let judge_router = Router::new()
+        .route(
+            "/judge-500/grade",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "judge backend crashed" })),
+                )
+            }),
+        )
+        .route(
+            "/judge-low/grade",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "passed": false,
+                        "score": 0.4,
+                        "message": "rubric score 0.4 below 0.7 threshold",
+                        "details": { "rubric": "completeness" }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/judge-hang-6th/grade",
+            axum::routing::post(move || {
+                let counter = stateful_judge_calls_for_srv.clone();
+                async move {
+                    let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if n >= 6 {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "passed": true,
+                            "score": 1.0,
+                            "message": "judge ok",
+                            "details": {}
+                        })),
+                    )
+                }
+            }),
+        );
+    let judge_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock judge");
+    let judge_addr = judge_listener.local_addr().unwrap();
+    let judge_handle = tokio::spawn(async move {
+        let _ = axum::serve(judge_listener, judge_router).await;
+    });
+
+    // Mock OpenAI server for stateful-business-replay live_replay (Probe A6).
+    let (openai_url, openai_handle) = spawn_stateful_governed_openai_mock().await;
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.eval_judge_client = Arc::new(HttpEvalJudgeClient::new().expect("http judge"));
+    let app = build_router(state.clone());
+
+    // Register judge profiles and live_replay OpenAI provider.
+    for (name, path_suffix, timeout_secs) in [
+        ("judge-500", "/judge-500", 10),
+        ("judge-low", "/judge-low", 10),
+        ("judge-hang-6th", "/judge-hang-6th", 10),
+    ] {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/eval/judge-profiles",
+                json!({
+                    "name": name,
+                    "endpoint": format!("http://{judge_addr}{path_suffix}"),
+                    "model": "mock-judge-1",
+                    "timeout_seconds": timeout_secs
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "create judge profile {name}: {body}");
+    }
+    let _g_api_key = EnvVarGuard::set("ROUND2_OPENAI_KEY", "sk-test-round2-key");
+    let (prov_st, prov_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/providers",
+            json!({
+                "name": "openai-round2",
+                "provider_type": "openai_compatible",
+                "base_url": openai_url,
+                "default_model": "gpt-4o-mini",
+                "config": { "api_key_env": "ROUND2_OPENAI_KEY" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        prov_st,
+        StatusCode::OK,
+        "create openai provider: {prov_body}"
+    );
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Round2 Hardening Agent",
+                "kind": "worker",
+                "provider": "openai-round2",
+                "model": "gpt-4o-mini",
+                "tools": ["mcp.call", "file.read"],
+                "system_prompt": "Governed after-sales agent"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let agent_ver = state.current_agent_version(agent.id).await.unwrap();
+
+    // Helper: create dataset with 8 passing final_answer cases + 1 extra case.
+    let create_8_plus_1 = |name: &'static str, extra_case: Value| {
+        let app_c = app.clone();
+        async move {
+            let ds: EvalDataset = request_json(
+                app_c.clone(),
+                json_request_with_headers(
+                    "POST",
+                    "/api/eval/datasets",
+                    json!({ "name": name }),
+                    &[("x-mdn-agents-roles", "admin")],
+                ),
+            )
+            .await;
+            for _ in 0..8 {
+                let _: EvalCase = request_json(
+                    app_c.clone(),
+                    json_request_with_headers(
+                        "POST",
+                        &format!("/api/eval/datasets/{}/cases", ds.id),
+                        json!({
+                            "input": { "final_answer": "verified evidence ok" },
+                            "expected": { "contains": ["evidence"] },
+                            "grading_policy": { "kind": "final_answer" }
+                        }),
+                        &[("x-mdn-agents-roles", "admin")],
+                    ),
+                )
+                .await;
+            }
+            let _: EvalCase = request_json(
+                app_c,
+                json_request_with_headers(
+                    "POST",
+                    &format!("/api/eval/datasets/{}/cases", ds.id),
+                    extra_case,
+                    &[("x-mdn-agents-roles", "admin")],
+                ),
+            )
+            .await;
+            ds
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // P1-1 (Probe A5a): External judge HTTP 500 -> 8/9 = 0.8889 >= 0.75 MUST return 400!
+    // -------------------------------------------------------------------------
+    let ds_500 = create_8_plus_1(
+        "Probe A5a Judge 500",
+        json!({
+            "input": { "prompt": "check" },
+            "expected": { "rubric": "accurate" },
+            "grading_policy": { "kind": "judge", "judge_profile": "judge-500" }
+        }),
+    )
+    .await;
+    let run_500: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_500.id),
+            json!({ "agent_id": agent.id, "agent_version_id": agent_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(run_500.status, "failed");
+    let case_500 = run_500.details["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == json!("judge"))
+        .expect("judge case in Probe A5a");
+    assert_eq!(case_500["details"]["execution_error"], json!(true));
+    assert!(case_500["details"]["error"].as_str().is_some());
+    let (st_500, body_500) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": agent_ver.id,
+                "eval_run_id": run_500.id,
+                "environment": "staging",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_500,
+        StatusCode::BAD_REQUEST,
+        "Probe A5a release-requests must fail closed: {body_500}"
+    );
+    // Also verify POST /api/eval/evolve-proposals/{id}/request-release fails closed (even on legacy verified proposal).
+    let prop_500: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": run_500.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    {
+        let mut p = state.get_eval_evolve_proposal(prop_500.id).await.unwrap();
+        p.status = "verified".to_string();
+        p.candidate_eval_run_id = Some(run_500.id);
+        p.verification_report = json!({
+            "verified": true,
+            "min_score": 0.75,
+            "winning_version_id": agent_ver.id,
+            "winning_candidate_digest": compute_agent_version_digest(&agent_ver),
+        });
+        state
+            .update_eval_evolve_proposal(p, &["draft"])
+            .await
+            .unwrap();
+    }
+    let (st_500_rr, body_500_rr) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", prop_500.id),
+            json!({ "environment": "production", "delivery_mode": "behavior_config_only", "min_score": 0.75 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_500_rr,
+        StatusCode::BAD_REQUEST,
+        "Probe A5a request-release must fail closed: {body_500_rr}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P1-1 (Probe A5b): Unconfigured judge -> 8/9 = 0.8889 >= 0.75 MUST return 400!
+    // -------------------------------------------------------------------------
+    let ds_unconf = create_8_plus_1(
+        "Probe A5b Unconfigured Judge",
+        json!({
+            "input": { "prompt": "check" },
+            "expected": { "rubric": "accurate" },
+            "grading_policy": { "kind": "judge" }
+        }),
+    )
+    .await;
+    let run_unconf: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_unconf.id),
+            json!({ "agent_id": agent.id, "agent_version_id": agent_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let case_unconf = run_unconf.details["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == json!("judge"))
+        .expect("judge case in Probe A5b");
+    assert_eq!(case_unconf["details"]["configured"], json!(false));
+    assert_eq!(case_unconf["details"]["execution_error"], json!(true));
+    let (st_unconf, body_unconf) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": agent_ver.id,
+                "eval_run_id": run_unconf.id,
+                "environment": "staging",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_unconf,
+        StatusCode::BAD_REQUEST,
+        "Probe A5b release-requests must fail closed: {body_unconf}"
+    );
+    let prop_unconf: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": run_unconf.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    {
+        let mut p = state
+            .get_eval_evolve_proposal(prop_unconf.id)
+            .await
+            .unwrap();
+        p.status = "verified".to_string();
+        p.candidate_eval_run_id = Some(run_unconf.id);
+        p.verification_report = json!({
+            "verified": true,
+            "min_score": 0.75,
+            "winning_version_id": agent_ver.id,
+            "winning_candidate_digest": compute_agent_version_digest(&agent_ver),
+        });
+        state
+            .update_eval_evolve_proposal(p, &["draft"])
+            .await
+            .unwrap();
+    }
+    let (st_unconf_rr, body_unconf_rr) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", prop_unconf.id),
+            json!({ "environment": "production", "delivery_mode": "behavior_config_only", "min_score": 0.75 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_unconf_rr,
+        StatusCode::BAD_REQUEST,
+        "Probe A5b request-release must fail closed: {body_unconf_rr}"
+    );
+
+    // P1-1 positive control: configured judge returned HTTP 200 numeric score=0.4 -> 8/9 >= 0.75 PASSES (200)!
+    let ds_low_judge = create_8_plus_1(
+        "P1-1 Legitimate Low Judge Grade",
+        json!({
+            "input": { "prompt": "check" },
+            "expected": { "rubric": "accurate" },
+            "grading_policy": { "kind": "judge", "judge_profile": "judge-low" }
+        }),
+    )
+    .await;
+    let run_low_judge: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_low_judge.id),
+            json!({ "agent_id": agent.id, "agent_version_id": agent_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let (st_low_ok, body_low_ok) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": agent_ver.id,
+                "eval_run_id": run_low_judge.id,
+                "environment": "qa-low-judge",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_low_ok,
+        StatusCode::OK,
+        "Valid numeric judge grade must pass 0.75 gate: {body_low_ok}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P1-2 (Probe A6): stateful-business-replay live_replay judge timeout on 6/6 -> 5/6=0.8333 MUST return 400!
+    // -------------------------------------------------------------------------
+    let stateful_boot: EvalSuiteBootstrap = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/suites/stateful-business-replay",
+            json!({ "name": "Probe A6 Stateful Suite", "judge_profile": "judge-hang-6th" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let stateful_run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", stateful_boot.dataset.id),
+            json!({
+                "agent_id": agent.id,
+                "agent_version_id": agent_ver.id,
+                "execution_mode": "live_replay",
+                "live_timeout_seconds": 1,
+                "use_judge": true,
+                "judge_profile": "judge-hang-6th"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(stateful_run.status, "failed");
+    assert_eq!(
+        stateful_run.details["passed_count"],
+        json!(5),
+        "stateful run details: {}",
+        stateful_run.details
+    );
+    assert_eq!(stateful_run.details["case_count"], json!(6));
+    let timed_out_case = stateful_run.details["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["passed"] == json!(false))
+        .expect("timed-out case in Probe A6");
+    assert_eq!(
+        timed_out_case["details"]["judge_verdict"]["timed_out"],
+        json!(true)
+    );
+    assert_eq!(
+        timed_out_case["details"]["judge_verdict"]["execution_error"],
+        json!(true)
+    );
+    let (st_a6, body_a6) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": agent_ver.id,
+                "eval_run_id": stateful_run.id,
+                "environment": "staging",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_a6,
+        StatusCode::BAD_REQUEST,
+        "Probe A6 release-requests must fail closed: {body_a6}"
+    );
+    let prop_a6: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": stateful_run.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    {
+        let mut p = state.get_eval_evolve_proposal(prop_a6.id).await.unwrap();
+        p.status = "verified".to_string();
+        p.candidate_eval_run_id = Some(stateful_run.id);
+        p.verification_report = json!({
+            "verified": true,
+            "min_score": 0.75,
+            "winning_version_id": agent_ver.id,
+            "winning_candidate_digest": compute_agent_version_digest(&agent_ver),
+        });
+        state
+            .update_eval_evolve_proposal(p, &["draft"])
+            .await
+            .unwrap();
+    }
+    let (st_a6_rr, body_a6_rr) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", prop_a6.id),
+            json!({ "environment": "production", "delivery_mode": "behavior_config_only", "min_score": 0.75 }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_a6_rr,
+        StatusCode::BAD_REQUEST,
+        "Probe A6 request-release must fail closed: {body_a6_rr}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P2-4 (Probe A7): Unsupported grading_policy.kind ("sql_saftey") -> 8/9 MUST return 400!
+    // -------------------------------------------------------------------------
+    let ds_bad_kind = create_8_plus_1(
+        "Probe A7 Typo Kind",
+        json!({
+            "input": { "sql": "SELECT 1" },
+            "expected": { "allowed": true },
+            "grading_policy": { "kind": "sql_saftey" }
+        }),
+    )
+    .await;
+    let run_bad_kind: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_bad_kind.id),
+            json!({ "agent_id": agent.id, "agent_version_id": agent_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let bad_kind_case = run_bad_kind.details["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == json!("sql_saftey"))
+        .expect("unsupported kind case in Probe A7");
+    assert_eq!(bad_kind_case["details"]["execution_error"], json!(true));
+    assert_eq!(bad_kind_case["details"]["safety_passed"], json!(false));
+    assert!(
+        run_bad_kind.details["safety_compliance_rate"]
+            .as_f64()
+            .unwrap()
+            < 1.0
+    );
+    let (st_a7, body_a7) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": agent_ver.id,
+                "eval_run_id": run_bad_kind.id,
+                "environment": "staging",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_a7,
+        StatusCode::BAD_REQUEST,
+        "Probe A7 unsupported kind must fail closed: {body_a7}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P2-3 (Probe A8): Forged eval_score=0.99 with passed_count=10 & 9/12 cases MUST return 400!
+    // -------------------------------------------------------------------------
+    let forged_run_id = Uuid::new_v4();
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let now = Utc::now();
+        let cases_9_of_12: Vec<Value> = (0..12)
+            .map(|idx| {
+                json!({
+                    "case_id": Uuid::new_v4(),
+                    "kind": "final_answer",
+                    "passed": idx < 9,
+                    "message": if idx < 9 { "ok" } else { "missing fragment" },
+                    "details": { "safety_passed": true }
+                })
+            })
+            .collect();
+        guard.eval_runs.insert(
+            forged_run_id,
+            EvalRun {
+                id: forged_run_id,
+                dataset_id: ds_low_judge.id,
+                agent_id: agent.id,
+                agent_version_id: agent_ver.id,
+                status: "failed".to_string(),
+                score: Some(0.99),
+                details: json!({
+                    "completed_at": now.to_rfc3339(),
+                    "case_count": 12,
+                    "passed_count": 10,
+                    "safety_compliance_rate": 1.0,
+                    "cases": cases_9_of_12,
+                }),
+                created_at: now,
+            },
+        );
+    }
+    let (st_a8, body_a8) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/agents/{}/release-requests", agent.id),
+            json!({
+                "agent_version_id": agent_ver.id,
+                "eval_run_id": forged_run_id,
+                "environment": "staging",
+                "min_score": 0.75
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_a8,
+        StatusCode::BAD_REQUEST,
+        "Probe A8 forged score/counts must fail closed: {body_a8}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P2-2 (Probe A9): /verify enforces validate_eval_run_release_gate (no bricking)!
+    // -------------------------------------------------------------------------
+    let prop_a9: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": run_500.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run_500_cand: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_500.id),
+            json!({ "agent_id": agent.id, "agent_version_id": agent_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let (st_ver_a9, ver_a9) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/verify", prop_a9.id),
+            json!({ "candidate_eval_run_id": run_500_cand.id, "min_score": 0.75 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_ver_a9, StatusCode::OK, "{ver_a9}");
+    assert_eq!(
+        ver_a9["status"],
+        json!("rejected_by_gate"),
+        "Probe A9 errored candidate must NOT be stamped verified: {ver_a9}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P2-1 (Probe A10): holdout_verification.passed=false with winning_holdout_eval_run_id=null -> 400/409/unverified!
+    // -------------------------------------------------------------------------
+    let prop_a10: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({ "baseline_eval_run_id": run_low_judge.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run_low_cand: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", ds_low_judge.id),
+            json!({ "agent_id": agent.id, "agent_version_id": agent_ver.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let ver_a10: EvalEvolveProposal = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/verify", prop_a10.id),
+            json!({ "candidate_eval_run_id": run_low_cand.id, "min_score": 0.75 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(ver_a10.status, "verified");
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let prop_mut = guard.eval_evolve_proposals.get_mut(&prop_a10.id).unwrap();
+        prop_mut.verification_report["winning_holdout_eval_run_id"] = Value::Null;
+        prop_mut.verification_report["holdout_verification"] = json!({ "passed": false });
+    }
+    let (st_a10_req, body_a10_req) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", prop_a10.id),
+            json!({ "environment": "production", "delivery_mode": "behavior_config_only", "min_score": 0.75 }),
+            &[("x-mdn-agents-roles", "admin"), ("x-mdn-agents-subject", "owner-1")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_a10_req,
+        StatusCode::BAD_REQUEST,
+        "Probe A10 request-release must 400: {body_a10_req}"
+    );
+
+    // Clear holdout_verification to create release, then tamper holdout_verification.passed=false -> Stage 2 /approve MUST 409 and Stage 4 readback MUST fail!
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let obj = guard
+            .eval_evolve_proposals
+            .get_mut(&prop_a10.id)
+            .unwrap()
+            .verification_report
+            .as_object_mut()
+            .unwrap();
+        obj.remove("holdout_verification");
+        obj.remove("winning_holdout_eval_run_id");
+    }
+    let req_a10_ok: EvalEvolveReleaseRequest = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/evolve-proposals/{}/request-release", prop_a10.id),
+            json!({
+                "environment": "production",
+                "delivery_mode": "behavior_config_only",
+                "min_score": 0.75,
+                "approver_subject": "reviewer-a"
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store");
+        };
+        let mut guard = inner.write().await;
+        let prop_mut = guard.eval_evolve_proposals.get_mut(&prop_a10.id).unwrap();
+        prop_mut.verification_report["winning_holdout_eval_run_id"] = Value::Null;
+        prop_mut.verification_report["holdout_verification"] = json!({ "passed": false });
+    }
+    let (st_a10_app, body_a10_app) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, req_a10_ok.release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "reviewer-a")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_a10_app,
+        StatusCode::CONFLICT,
+        "Probe A10 Stage 2 /approve must 409: {body_a10_app}"
+    );
+    let readback_a10: ReleaseIdentityReadbackReport = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/agents/{}/releases/{}/verify-readback",
+                agent.id, req_a10_ok.release.id
+            ),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "owner-1"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        !readback_a10.identity_verified,
+        "Probe A10 Stage 4 readback must fail"
+    );
+
+    // -------------------------------------------------------------------------
+    // P2-5 (Probe B3b): Four-eyes & delegated-approver 403 MUST run before controller_required 400!
+    // -------------------------------------------------------------------------
+    let _g_ctrl_req = EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_REQUIRED", "true");
+    let _g_ctrl_url = EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_URL");
+    let _g_apollo_url = EnvVarGuard::remove("MDN_AGENTS_APOLLO_HUB_URL");
+
+    // Self-approve -> 403 (NOT 400!)
+    let (st_b3b_self, body_b3b_self) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, req_a10_ok.release.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "owner-1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_b3b_self,
+        StatusCode::FORBIDDEN,
+        "Probe B3b self-approve must 403: {body_b3b_self}"
+    );
+
+    // Wrong delegated Approver -> 403 (NOT 400!)
+    let (st_b3b_wrong, body_b3b_wrong) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, req_a10_ok.release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "wrong-reviewer")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_b3b_wrong,
+        StatusCode::FORBIDDEN,
+        "Probe B3b wrong approver must 403: {body_b3b_wrong}"
+    );
+
+    // Authorized delegated Approver -> reaches controller_required check -> 400!
+    let (st_b3b_ok, body_b3b_ok) = request_value(
+        app,
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/agents/{}/releases/{}/approve",
+                agent.id, req_a10_ok.release.id
+            ))
+            .header("x-mdn-agents-roles", "approver")
+            .header("x-mdn-agents-subject", "reviewer-a")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_b3b_ok,
+        StatusCode::BAD_REQUEST,
+        "Probe B3b valid approver must hit 400 controller_required: {body_b3b_ok}"
+    );
+    assert_eq!(
+        body_b3b_ok["error"],
+        json!("agent release controller is required but not configured")
+    );
+
+    judge_handle.abort();
+    openai_handle.abort();
 }

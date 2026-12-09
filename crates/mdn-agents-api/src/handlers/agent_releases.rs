@@ -511,14 +511,6 @@ async fn decide_agent_release_promotion(
     let mut controller_execution = Value::Null;
     let release = match decision {
         "approve" => {
-            let lookup = |key: &str| std::env::var(key).ok();
-            let controller_required = agent_release_controller_required(&lookup);
-            let controller_configured = agent_release_controller_configured(&lookup);
-            if controller_required && !controller_configured {
-                return Err(AppError::bad_request(
-                    "agent release controller is required but not configured",
-                ));
-            }
             let existing = state.get_agent_release(agent_id, release_id).await?;
             if existing.status == "promotion_in_progress" {
                 if existing
@@ -549,6 +541,14 @@ async fn decide_agent_release_promotion(
                     &existing,
                     &principal.subject_id,
                 )?;
+            }
+            let lookup = |key: &str| std::env::var(key).ok();
+            let controller_required = agent_release_controller_required(&lookup);
+            let controller_configured = agent_release_controller_configured(&lookup);
+            if controller_required && !controller_configured {
+                return Err(AppError::bad_request(
+                    "agent release controller is required but not configured",
+                ));
             }
             validate_apollo_release_promotion_gate(&existing, &lookup, controller_configured)?;
             // Stage 2 anti-TOCTOU gate: recompute AgentVersion digest and verify proposal + eval run
