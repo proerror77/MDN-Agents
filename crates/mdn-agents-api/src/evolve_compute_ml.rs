@@ -353,7 +353,11 @@ pub(crate) fn canonicalize_dataset_identifier(raw: &str) -> String {
     let pre_stripped = strip_query_frag(raw.trim());
     let decoded = percent_decode_bounded(pre_stripped);
     let mut s = strip_query_frag(decoded.trim()).trim();
-    while s.len() >= 7 && s[..7].eq_ignore_ascii_case("sha256:") {
+    while s
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sha256:"))
+    {
         s = s[7..].trim();
     }
     let lowered = s.trim().to_ascii_lowercase();
@@ -383,8 +387,20 @@ fn canonical_dataset_ids_equal(lhs: &str, rhs: &str) -> bool {
     if a == b {
         return true;
     }
-    let digests_a = extract_embedded_sha256_digests(&a);
-    let digests_b = extract_embedded_sha256_digests(&b);
+    let decoded_a = percent_decode_bounded(lhs.trim()).to_ascii_lowercase();
+    let decoded_b = percent_decode_bounded(rhs.trim()).to_ascii_lowercase();
+    let mut digests_a = extract_embedded_sha256_digests(&a);
+    for d in extract_embedded_sha256_digests(&decoded_a) {
+        if !digests_a.contains(&d) {
+            digests_a.push(d);
+        }
+    }
+    let mut digests_b = extract_embedded_sha256_digests(&b);
+    for d in extract_embedded_sha256_digests(&decoded_b) {
+        if !digests_b.contains(&d) {
+            digests_b.push(d);
+        }
+    }
     digests_a.iter().any(|da| digests_b.contains(da))
 }
 
@@ -424,6 +440,36 @@ fn reject_reserved_compute_input_keys_in_value(value: &Value, path: &str) -> Res
     }
 }
 
+fn reject_holdout_reference_in_training_text(
+    text: &str,
+    path: &str,
+    raw_holdout_snapshot: &str,
+    canonical_holdout_snapshot: &str,
+    canonical_holdout_split: Option<&str>,
+) -> Result<(), AppError> {
+    let canonical_val = canonicalize_dataset_identifier(text);
+    let decoded_full_lower = percent_decode_bounded(text.trim()).to_ascii_lowercase();
+    if !canonical_holdout_snapshot.is_empty()
+        && (canonical_dataset_ids_equal(text, raw_holdout_snapshot)
+            || (canonical_holdout_snapshot.len() >= 8
+                && (canonical_val.contains(canonical_holdout_snapshot)
+                    || decoded_full_lower.contains(canonical_holdout_snapshot))))
+    {
+        return Err(AppError::bad_request(format!(
+            "holdout_training_split_leakage: '{path}' references configured holdout_snapshot_digest"
+        )));
+    }
+    if let Some(h_split) = canonical_holdout_split
+        && !h_split.is_empty()
+        && canonicalize_split_name(text) == h_split
+    {
+        return Err(AppError::bad_request(format!(
+            "holdout_training_split_leakage: '{path}' references configured holdout_split_name"
+        )));
+    }
+    Ok(())
+}
+
 fn reject_holdout_reference_in_training_value(
     value: &Value,
     path: &str,
@@ -434,9 +480,17 @@ fn reject_holdout_reference_in_training_value(
     match value {
         Value::Object(map) => {
             for (key, child) in map {
+                let child_path = format!("{path}.{key}");
+                reject_holdout_reference_in_training_text(
+                    key,
+                    &child_path,
+                    raw_holdout_snapshot,
+                    canonical_holdout_snapshot,
+                    canonical_holdout_split,
+                )?;
                 reject_holdout_reference_in_training_value(
                     child,
-                    &format!("{path}.{key}"),
+                    &child_path,
                     raw_holdout_snapshot,
                     canonical_holdout_snapshot,
                     canonical_holdout_split,
@@ -456,27 +510,13 @@ fn reject_holdout_reference_in_training_value(
             }
             Ok(())
         }
-        Value::String(text) => {
-            let canonical_val = canonicalize_dataset_identifier(text);
-            if !canonical_holdout_snapshot.is_empty()
-                && (canonical_dataset_ids_equal(text, raw_holdout_snapshot)
-                    || (canonical_holdout_snapshot.len() >= 8
-                        && canonical_val.contains(canonical_holdout_snapshot)))
-            {
-                return Err(AppError::bad_request(format!(
-                    "holdout_training_split_leakage: '{path}' references configured holdout_snapshot_digest"
-                )));
-            }
-            if let Some(h_split) = canonical_holdout_split
-                && !h_split.is_empty()
-                && canonicalize_split_name(text) == h_split
-            {
-                return Err(AppError::bad_request(format!(
-                    "holdout_training_split_leakage: '{path}' references configured holdout_split_name"
-                )));
-            }
-            Ok(())
-        }
+        Value::String(text) => reject_holdout_reference_in_training_text(
+            text,
+            path,
+            raw_holdout_snapshot,
+            canonical_holdout_snapshot,
+            canonical_holdout_split,
+        ),
         _ => Ok(()),
     }
 }

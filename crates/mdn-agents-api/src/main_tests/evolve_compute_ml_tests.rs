@@ -4841,3 +4841,198 @@ async fn compute_ml_r2_03_blocks_hyperparam_and_uri_canonicalization_holdout_lea
     mcp_handle.abort();
     vault_handle.abort();
 }
+
+/// Round-4 regression for R3-01 (unchecked UTF-8 byte-slice panic `s[..7]` in
+/// `canonicalize_dataset_identifier` on multi-byte UTF-8 and `%XX` sequences) plus P2 hardening
+/// for JSON object keys and query-hidden holdout URIs/digests.
+#[tokio::test]
+async fn compute_ml_r3_01_utf8_percent_decode_never_panics_and_hardens_object_keys_and_query_digests()
+ {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (vault_url, vault_handle) =
+        spawn_mock_compute_vault("vault-compute-r3-01-token", MOCK_FOUNDRY_BEARER).await;
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_vaddr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &vault_url);
+    let _g_vmount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_vtok = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-compute-r3-01-token");
+
+    let training_ep_id = Uuid::new_v4();
+    let inference_ep_id = Uuid::new_v4();
+    let baseline_digest = "e".repeat(64);
+    let foundry_state = MockFoundryComputeState::new(
+        training_ep_id,
+        inference_ep_id,
+        "art-baseline-v0",
+        &baseline_digest,
+        false,
+    );
+    let (mcp_url, mcp_handle) = spawn_mock_foundry_compute_mcp(foundry_state).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state);
+    let (team, server) =
+        setup_team_and_foundry_mcp_server(&app, &mcp_url, all_compute_ml_tool_allowlist()).await;
+
+    let base_payload = || {
+        json!({
+            "target_kind": "compute_ml",
+            "team_id": team.id,
+            "foundry_mcp_server_id": server.id,
+            "training_compute_endpoint_id": training_ep_id,
+            "inference_compute_endpoint_id": inference_ep_id,
+            "objective": "maximize_quality",
+            "max_rounds": 1,
+            "allowed_mutation_fields": ["learning_rate"],
+            "parameter_bounds": {
+                "learning_rate": { "kind": "float", "min": 0.01, "max": 0.3, "step": 0.05, "default": 0.1 }
+            },
+            "baseline_hyperparams": { "learning_rate": 0.1 },
+            "holdout_dataset_config": {
+                "holdout_snapshot_digest": "s3://ml-bucket/datasets/fwa-v1",
+                "training_snapshot_digest": "s3://ml-bucket/datasets/train-v1",
+                "holdout_split_name": "holdout_gold",
+                "training_split_name": "train_silver",
+                "primary_metric": "auc",
+                "higher_is_better": true,
+                "min_samples": 100
+            }
+        })
+    };
+
+    // 1. All 4 exact R3-01 live panic repro inputs MUST succeed cleanly with 200 OK (zero panic)!
+    let mut p_ff = base_payload();
+    p_ff["holdout_dataset_config"]["training_snapshot_digest"] = json!("s3://a%ff/train-v1");
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_ff,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "s3://a%ff/train-v1: {body}");
+
+    let mut p_utf8_pct = base_payload();
+    p_utf8_pct["holdout_dataset_config"]["training_snapshot_digest"] =
+        json!("s3://a%c3%a9/train-v1");
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_utf8_pct,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "s3://a%c3%a9/train-v1: {body}");
+
+    let mut p_cjk_hp = base_payload();
+    p_cjk_hp["baseline_hyperparams"] = json!({ "learning_rate": 0.1, "note": "模型训练配置" });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_cjk_hp,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "CJK baseline_hyperparams: {body}");
+
+    let mut p_cjk_holdout = base_payload();
+    p_cjk_holdout["holdout_dataset_config"]["holdout_snapshot_digest"] = json!("数据集测试快照");
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_cjk_holdout,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "CJK holdout_snapshot_digest: {body}");
+
+    // Matching CJK holdout == sha256:CJK training MUST return 400 (not panic!).
+    let mut p_cjk_leak = base_payload();
+    p_cjk_leak["holdout_dataset_config"]["holdout_snapshot_digest"] = json!("数据集测试快照");
+    p_cjk_leak["holdout_dataset_config"]["training_snapshot_digest"] =
+        json!("sha256:数据集测试快照");
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_cjk_leak,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "CJK holdout leakage: {body}");
+
+    // 2. P2 hardening: JSON object keys referencing holdout_snapshot_digest rejected (400).
+    let mut p_obj_key = base_payload();
+    p_obj_key["execution_config"] = json!({
+        "training_input_base": {
+            "dataset_weights": {
+                "s3://ml-bucket/datasets/fwa-v1": 0.5
+            }
+        }
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_obj_key,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "object key holdout: {body}");
+
+    // 3. P2 hardening: query-hidden holdout URI & query-hidden 64-hex digest rejected (400).
+    let mut p_query_uri = base_payload();
+    p_query_uri["execution_config"] = json!({
+        "training_input_base": {
+            "custom_src": "s3://ml-bucket/datasets/train-v1?also=s3://ml-bucket/datasets/fwa-v1"
+        }
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_query_uri,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "query URI holdout: {body}");
+
+    let hex_c = "c".repeat(64);
+    let mut p_query_hex = base_payload();
+    p_query_hex["holdout_dataset_config"]["holdout_snapshot_digest"] = json!(hex_c);
+    p_query_hex["holdout_dataset_config"]["training_snapshot_digest"] =
+        json!(format!("s3://ml-bucket/datasets/train-v1?also={hex_c}"));
+    let (st, body) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p_query_hex,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "query 64-hex holdout: {body}");
+
+    mcp_handle.abort();
+    vault_handle.abort();
+}
