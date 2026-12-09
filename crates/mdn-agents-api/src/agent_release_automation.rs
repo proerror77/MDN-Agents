@@ -673,6 +673,94 @@ impl ApolloArtifactDeliverySpec {
         })
     }
 
+    pub(crate) fn from_evolve_compute_release(
+        release: &crate::EvolveComputeRelease,
+    ) -> Result<Self, AppError> {
+        let delivery_mode = EvolveDeliveryMode::parse(&release.delivery_mode)?;
+        if delivery_mode != EvolveDeliveryMode::ArtifactBacked {
+            return Err(AppError::conflict(
+                "artifact_backed_delivery_required: evolve_compute_release requires artifact_backed delivery_mode",
+            ));
+        }
+
+        let mut binding = parse_apollo_policy_binding_from_policy(
+            &release.apollo_policy_json,
+            &release.environment,
+        );
+        if let Some(raw_prov) = release
+            .apollo_policy_json
+            .get("apollo")
+            .and_then(|a| {
+                a.get("evolve_provenance")
+                    .or_else(|| a.get("evolveProvenance"))
+            })
+            .filter(|v| !v.is_null())
+        {
+            let validated = serde_json::from_value::<ApolloEvolveProvenance>(raw_prov.clone())
+                .map_err(|error| {
+                    AppError::bad_request(format!("invalid_evolve_provenance: {error}"))
+                })?
+                .validate_and_normalize()?;
+            binding.evolve_provenance = Some(validated);
+        }
+
+        let col_archive = release.apollo_archive_digest.trim().to_ascii_lowercase();
+        if !is_valid_sha256_hex(&col_archive) {
+            return Err(AppError::bad_request(
+                "invalid_apollo_archive_digest: evolve_compute_release.apollo_archive_digest must be 64-hex",
+            ));
+        }
+        if let Some(pol_archive) = binding
+            .archive_digest
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            && !constant_time_digest_eq(&col_archive, &pol_archive)
+        {
+            return Err(AppError::conflict(
+                "artifact_digest_mismatch: evolve_compute_release.apollo_archive_digest conflicts with apollo_policy_json",
+            ));
+        }
+        binding.archive_digest = Some(col_archive.clone());
+
+        let column_provenance = serde_json::from_value::<ApolloEvolveProvenance>(
+            release.evolve_provenance_json.clone(),
+        )
+        .map_err(|error| AppError::bad_request(format!("invalid_evolve_provenance: {error}")))?
+        .validate_and_normalize()?;
+        if let Some(ref pol_prov) = binding.evolve_provenance
+            && pol_prov != &column_provenance
+        {
+            return Err(AppError::conflict(
+                "evolve_provenance_mismatch: evolve_compute_release.evolve_provenance_json conflicts with apollo_policy_json",
+            ));
+        }
+        if !constant_time_candidate_digest_eq(
+            &column_provenance.candidate_digest,
+            &release.model_artifact_digest,
+        ) {
+            return Err(AppError::conflict(
+                "evolve_candidate_digest_mismatch: evolve_provenance.candidate_digest does not match model_artifact_digest",
+            ));
+        }
+        binding.evolve_provenance = Some(column_provenance.clone());
+        binding.candidate_digest = Some(column_provenance.candidate_digest.clone());
+        binding.require_runtime_rollout = Some(true);
+
+        Ok(Self {
+            release_id: release.id,
+            subject_kind: "evolve_compute_release".to_string(),
+            agent_id: None,
+            agent_version_id: None,
+            environment: release.environment.clone(),
+            delivery_mode: EvolveDeliveryMode::ArtifactBacked.as_str().to_string(),
+            candidate_digest: Some(format!("sha256:{}", column_provenance.candidate_digest)),
+            apollo_archive_digest: Some(col_archive),
+            evolve_provenance: Some(column_provenance),
+            binding,
+        })
+    }
+
     pub(crate) fn candidate_digest_hex(&self) -> Option<String> {
         self.evolve_provenance
             .as_ref()

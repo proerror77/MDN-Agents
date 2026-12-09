@@ -14,25 +14,33 @@ use crate::{
     AppError, AppState, AuthorizationRequest, BootstrapEvalSuite, CancelEvolveJob,
     CaptureWorkflowRunEvalCase, CompareEvalCandidates, CreateEvalCase, CreateEvalDataset,
     CreateEvalEvolveProposal, CreateEvalJudgeProfile, CreateEvalRun, CreateEvolveJob,
-    CreateFoundryUnifiedBundleRequest, CreateProviderRecord, DraftPolicyRevisionFromEvolveProposal,
-    EvalCase, EvalComparisonMatrix, EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft,
-    EvalEvolveProposal, EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun,
-    EvalSuiteBootstrap, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveObjective,
-    FoundryBundleEvaluationReceipt, FoundryImpactEvolvePlan, FoundryImpactEvolveResult,
-    FoundryImpactQueryInput, FoundryUnifiedBundleReceipt, ObserveEvolveJobLiveRequest, Permission,
+    CreateFoundryUnifiedBundleRequest, CreateProviderRecord, DecideEvolveComputeReleaseRequest,
+    DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonMatrix, EvalDataset,
+    EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest,
+    EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap, EvolveComputeRelease,
+    EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveObjective,
+    EvolveTargetKind, FoundryBundleEvaluationReceipt, FoundryImpactEvolvePlan,
+    FoundryImpactEvolveResult, FoundryImpactQueryInput, FoundryUnifiedBundleReceipt,
+    IngestMlFeedbackRequest, IngestMlFeedbackResponse, ObserveEvolveJobLiveRequest, Permission,
     PreActionInterceptionMode, Principal, ProviderRecord, RecordFoundryBundleEvaluationRequest,
-    RejectEvalEvolveProposal, RequestReleaseFromEvolveProposal, RunEvolveJobRequest,
-    RunFoundryImpactEvolveRequest, RuntimeAdapterRegistry, RuntimeCapabilityContract,
-    VerifyEvalEvolveProposal, authorize_request, build_eval_comparison_matrix,
+    RejectEvalEvolveProposal, RequestEvolveComputeRelease, RequestReleaseFromEvolveProposal,
+    RollbackEvolveComputeReleaseRequest, RunEvolveJobRequest, RunFoundryImpactEvolveRequest,
+    RuntimeAdapterRegistry, RuntimeCapabilityContract, VerifyEvalEvolveProposal,
+    approve_evolve_compute_release, authorize_request, build_eval_comparison_matrix,
     build_eval_drift_decision, build_eval_gate_decision, build_eval_threshold_gate_decision,
     compute_agent_version_digest, create_foundry_unified_candidate_bundle, enforce_resource_scope,
     eval_run_detail_f64, eval_run_detail_i64, execute_evolve_job, execute_foundry_impact_evolve,
-    get_evolve_job_detail, new_audit_log, normalize_allowed_mutation_fields,
-    normalize_provider_api_key_ref, optional_trimmed, plan_foundry_impact_evolve,
-    principal_from_request, record_evolve_proposal_foundry_bundle_evaluation,
-    record_live_observation_for_evolve_job, redact_bridge_secret_fragments, required_trimmed,
-    stage2_regression_suite_cases, stateful_business_replay_suite_cases,
-    synthesize_evolve_proposed_changes, validate_evolve_constraints,
+    get_evolve_job_detail, ingest_ml_prediction_outcomes_for_evolve_job, new_audit_log,
+    normalize_allowed_mutation_fields, normalize_compute_allowed_mutation_fields,
+    normalize_provider_api_key_ref, optional_trimmed, parse_and_validate_compute_execution_config,
+    parse_and_validate_drift_policy, parse_and_validate_holdout_dataset_config,
+    plan_foundry_impact_evolve, principal_from_request,
+    record_evolve_proposal_foundry_bundle_evaluation, record_live_observation_for_evolve_job,
+    redact_bridge_secret_fragments, reject_evolve_compute_release,
+    reject_forbidden_compute_config_value, request_evolve_compute_release, required_trimmed,
+    rollback_evolve_compute_release, stage2_regression_suite_cases,
+    stateful_business_replay_suite_cases, strip_sha256_prefix, synthesize_evolve_proposed_changes,
+    validate_evolve_constraints,
 };
 
 async fn authorize_eval_admin(
@@ -191,6 +199,30 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/evolve/jobs/{id}/observe-live",
             post(observe_evolve_job_live_handler),
+        )
+        .route(
+            "/api/evolve/jobs/{id}/request-compute-release",
+            post(request_evolve_compute_release_handler),
+        )
+        .route(
+            "/api/evolve/jobs/{id}/ingest-ml-feedback",
+            post(ingest_ml_feedback_handler),
+        )
+        .route(
+            "/api/evolve/compute-releases/{id}",
+            get(get_evolve_compute_release_handler),
+        )
+        .route(
+            "/api/evolve/compute-releases/{id}/approve",
+            post(approve_evolve_compute_release_handler),
+        )
+        .route(
+            "/api/evolve/compute-releases/{id}/reject",
+            post(reject_evolve_compute_release_handler),
+        )
+        .route(
+            "/api/evolve/compute-releases/{id}/rollback",
+            post(rollback_evolve_compute_release_handler),
         )
 }
 
@@ -1674,15 +1706,9 @@ async fn create_evolve_job_handler(
     Json(input): Json<CreateEvolveJob>,
 ) -> Result<Json<EvolveJobDetail>, AppError> {
     let principal = authorize_eval_admin(&state, &headers, "evolve_jobs", None).await?;
-    authorize_eval_admin(&state, &headers, "agent", Some(input.agent_id)).await?;
-    authorize_eval_admin(&state, &headers, "eval_dataset", Some(input.eval_suite_id)).await?;
-    if let Some(holdout_id) = input.holdout_eval_suite_id {
-        authorize_eval_admin(&state, &headers, "eval_dataset", Some(holdout_id)).await?;
-    }
-
+    let target_kind = input.target_kind.unwrap_or_default();
     let objective = EvolveObjective::parse(&input.objective)?;
     validate_evolve_constraints(&input.constraints)?;
-    let allowed_mutation_fields = normalize_allowed_mutation_fields(input.allowed_mutation_fields)?;
 
     let max_rounds = input.max_rounds.unwrap_or(3);
     if !(1..=50).contains(&max_rounds) {
@@ -1707,7 +1733,234 @@ async fn create_evolve_job_handler(
         ));
     }
 
-    let agent = state.get_agent(input.agent_id).await?;
+    if target_kind.is_compute() {
+        if input.delivery_mode == Some(EvolveDeliveryMode::BehaviorConfigOnly) {
+            return Err(AppError::conflict(
+                "artifact_backed_delivery_required: compute_ml and compute_optimizer evolve jobs require delivery_mode='artifact_backed'",
+            ));
+        }
+        if input.agent_id.is_some()
+            || input.baseline_version_id.is_some()
+            || input.eval_suite_id.is_some()
+            || input.holdout_eval_suite_id.is_some()
+        {
+            return Err(AppError::bad_request(
+                "compute_ml/compute_optimizer evolve jobs must not specify agent_id, baseline_version_id, eval_suite_id, or holdout_eval_suite_id",
+            ));
+        }
+        let foundry_mcp_server_id = input.foundry_mcp_server_id.ok_or_else(|| {
+            AppError::bad_request(
+                "foundry_mcp_server_id is required for compute_ml/compute_optimizer evolve jobs",
+            )
+        })?;
+        let training_compute_endpoint_id = input.training_compute_endpoint_id.ok_or_else(|| {
+            AppError::bad_request(
+                "training_compute_endpoint_id is required for compute_ml/compute_optimizer evolve jobs",
+            )
+        })?;
+        let inference_compute_endpoint_id = input.inference_compute_endpoint_id.ok_or_else(|| {
+            AppError::bad_request(
+                "inference_compute_endpoint_id is required for compute_ml/compute_optimizer evolve jobs",
+            )
+        })?;
+        let holdout_dataset_config_raw = input.holdout_dataset_config.as_ref().ok_or_else(|| {
+            AppError::bad_request(
+                "holdout_dataset_config is required for compute_ml/compute_optimizer evolve jobs",
+            )
+        })?;
+
+        authorize_eval_admin(&state, &headers, "mcp_server", Some(foundry_mcp_server_id)).await?;
+        let server = state.get_mcp_server_by_id(foundry_mcp_server_id).await?;
+        if server.status != "active" {
+            return Err(AppError::bad_request(format!(
+                "Foundry MCP server '{}' must be active",
+                server.name
+            )));
+        }
+        let team_id = match input.team_id {
+            Some(req_team) if req_team != server.team_id => {
+                return Err(AppError::forbidden(
+                    "team_id does not match Foundry MCP server team_id",
+                ));
+            }
+            Some(req_team) => {
+                state.get_team(req_team).await?;
+                Some(req_team)
+            }
+            None => Some(server.team_id),
+        };
+
+        if let Some(max_usd) = input.max_compute_budget_usd
+            && (!max_usd.is_finite() || max_usd <= 0.0)
+        {
+            return Err(AppError::bad_request(
+                "max_compute_budget_usd must be finite and > 0",
+            ));
+        }
+
+        let baseline_model_digest = match optional_trimmed(input.baseline_model_digest.as_deref()) {
+            Some(raw) => Some(strip_sha256_prefix(&raw).ok_or_else(|| {
+                AppError::bad_request("baseline_model_digest must be a valid 64-hex SHA-256 digest")
+            })?),
+            None => None,
+        };
+        let baseline_model_artifact_id =
+            optional_trimmed(input.baseline_model_artifact_id.as_deref());
+
+        let holdout_cfg = parse_and_validate_holdout_dataset_config(holdout_dataset_config_raw)?;
+        let drift_policy_json = match input.drift_policy.as_ref() {
+            Some(raw) => {
+                let parsed = parse_and_validate_drift_policy(raw)?;
+                Some(serde_json::to_value(parsed)?)
+            }
+            None => None,
+        };
+
+        let allowed_mutation_fields =
+            normalize_compute_allowed_mutation_fields(input.allowed_mutation_fields)?;
+
+        let mut exec_map = match input.execution_config {
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(AppError::bad_request(
+                    "execution_config must be a JSON object",
+                ));
+            }
+            None => serde_json::Map::new(),
+        };
+        if let Some(bounds) = input.parameter_bounds {
+            exec_map.insert("parameter_bounds".to_string(), bounds);
+        }
+        if let Some(base_hp) = input.baseline_hyperparams {
+            exec_map.insert("baseline_hyperparams".to_string(), base_hp);
+        }
+        if let Some(model_name) = input.model_name {
+            exec_map.insert("model_name".to_string(), json!(model_name));
+        }
+        if let Some(artifact_kind) = input.artifact_kind {
+            exec_map.insert("artifact_kind".to_string(), json!(artifact_kind));
+        }
+        if let Some(ontology_release) = input.ontology_release {
+            exec_map.insert("ontology_release".to_string(), json!(ontology_release));
+        }
+        if let Some(bundle_policy) = input.bundle_policy {
+            exec_map.insert("bundle_policy".to_string(), json!(bundle_policy));
+        }
+        let exec_value = Value::Object(exec_map);
+        reject_forbidden_compute_config_value(&exec_value, "execution_config")?;
+        let parsed_exec_cfg = parse_and_validate_compute_execution_config(
+            &exec_value,
+            target_kind,
+            &allowed_mutation_fields,
+        )?;
+
+        let now = Utc::now();
+        let job = state
+            .create_evolve_job(EvolveJob {
+                id: Uuid::new_v4(),
+                tenant_id: state.current_tenant_id(),
+                team_id,
+                target_kind: target_kind.as_str().to_string(),
+                agent_id: None,
+                baseline_version_id: None,
+                eval_suite_id: None,
+                holdout_eval_suite_id: None,
+                objective: objective.as_str().to_string(),
+                delivery_mode: EvolveDeliveryMode::ArtifactBacked.as_str().to_string(),
+                constraints_json: serde_json::to_value(&input.constraints)?,
+                execution_config_json: serde_json::to_value(&parsed_exec_cfg)?,
+                allowed_mutation_fields,
+                max_rounds,
+                trials_per_candidate,
+                max_token_budget,
+                max_duration_secs,
+                status: "queued".to_string(),
+                current_round: 0,
+                tokens_used: 0,
+                baseline_eval_run_id: None,
+                baseline_eval_run_ids_json: json!([]),
+                baseline_aggregate_metrics_json: None,
+                baseline_holdout_eval_run_id: None,
+                winning_version_id: None,
+                winning_eval_run_id: None,
+                winning_holdout_eval_run_id: None,
+                winning_candidate_digest: None,
+                proposal_id: None,
+                stop_reason: None,
+                post_deploy_observation_json: None,
+                foundry_mcp_server_id: Some(foundry_mcp_server_id),
+                training_compute_endpoint_id: Some(training_compute_endpoint_id),
+                inference_compute_endpoint_id: Some(inference_compute_endpoint_id),
+                holdout_eval_compute_endpoint_id: input.holdout_eval_compute_endpoint_id,
+                baseline_model_artifact_id,
+                baseline_model_digest,
+                holdout_dataset_config_json: Some(serde_json::to_value(&holdout_cfg)?),
+                drift_policy_json,
+                max_compute_budget_usd: input.max_compute_budget_usd,
+                compute_cost_used_usd: 0.0,
+                parent_job_id: None,
+                retrain_chain_depth: 0,
+                winning_training_run_id: None,
+                winning_model_artifact_id: None,
+                winning_model_digest: None,
+                winning_candidate_bundle_digest: None,
+                compute_release_id: None,
+                active_binding_id: None,
+                last_feedback_cursor: None,
+                created_by: principal.subject_id.clone(),
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            })
+            .await?;
+
+        state
+            .append_audit_log(new_audit_log(
+                None,
+                "user",
+                None,
+                "eval.evolve_job_created",
+                "evolve_job",
+                Some(job.id),
+                json!({
+                    "subject": principal.subject_id,
+                    "target_kind": job.target_kind,
+                    "foundry_mcp_server_id": job.foundry_mcp_server_id,
+                    "training_compute_endpoint_id": job.training_compute_endpoint_id,
+                    "inference_compute_endpoint_id": job.inference_compute_endpoint_id,
+                    "objective": job.objective,
+                    "delivery_mode": job.delivery_mode,
+                    "allowed_mutation_fields": job.allowed_mutation_fields,
+                    "max_rounds": job.max_rounds,
+                    "max_compute_budget_usd": job.max_compute_budget_usd,
+                }),
+            ))
+            .await?;
+
+        return Ok(Json(EvolveJobDetail {
+            job,
+            rounds: Vec::new(),
+            proposal: None,
+            compute_release: None,
+        }));
+    }
+
+    // Standard agent_behavior target
+    let agent_id = input.agent_id.ok_or_else(|| {
+        AppError::bad_request("agent_id is required for agent_behavior evolve jobs")
+    })?;
+    let eval_suite_id = input.eval_suite_id.ok_or_else(|| {
+        AppError::bad_request("eval_suite_id is required for agent_behavior evolve jobs")
+    })?;
+    authorize_eval_admin(&state, &headers, "agent", Some(agent_id)).await?;
+    authorize_eval_admin(&state, &headers, "eval_dataset", Some(eval_suite_id)).await?;
+    if let Some(holdout_id) = input.holdout_eval_suite_id {
+        authorize_eval_admin(&state, &headers, "eval_dataset", Some(holdout_id)).await?;
+    }
+
+    let allowed_mutation_fields = normalize_allowed_mutation_fields(input.allowed_mutation_fields)?;
+
+    let agent = state.get_agent(agent_id).await?;
     let team_id = match (input.team_id, agent.team_id) {
         (Some(req_team), Some(agent_team)) if req_team != agent_team => {
             return Err(AppError::bad_request(
@@ -1723,22 +1976,22 @@ async fn create_evolve_job_handler(
 
     let baseline_version = match input.baseline_version_id {
         Some(version_id) => state
-            .get_agent_version_by_id(input.agent_id, version_id)
+            .get_agent_version_by_id(agent_id, version_id)
             .await
             .map_err(|_| {
                 AppError::bad_request("baseline_version_id does not belong to agent_id")
             })?,
-        None => state.current_agent_version(input.agent_id).await?,
+        None => state.current_agent_version(agent_id).await?,
     };
 
-    let primary_cases = state.list_eval_cases(input.eval_suite_id).await?;
+    let primary_cases = state.list_eval_cases(eval_suite_id).await?;
     if primary_cases.is_empty() {
         return Err(AppError::bad_request(
             "eval_suite_id must contain at least one eval case",
         ));
     }
     if let Some(holdout_id) = input.holdout_eval_suite_id {
-        if holdout_id == input.eval_suite_id {
+        if holdout_id == eval_suite_id {
             return Err(AppError::bad_request(
                 "holdout_eval_suite_id must differ from eval_suite_id",
             ));
@@ -1793,9 +2046,10 @@ async fn create_evolve_job_handler(
             id: Uuid::new_v4(),
             tenant_id: state.current_tenant_id(),
             team_id,
-            agent_id: input.agent_id,
-            baseline_version_id: baseline_version.id,
-            eval_suite_id: input.eval_suite_id,
+            target_kind: EvolveTargetKind::AgentBehavior.as_str().to_string(),
+            agent_id: Some(agent_id),
+            baseline_version_id: Some(baseline_version.id),
+            eval_suite_id: Some(eval_suite_id),
             holdout_eval_suite_id: input.holdout_eval_suite_id,
             objective: objective.as_str().to_string(),
             delivery_mode: delivery_mode.as_str().to_string(),
@@ -1820,6 +2074,25 @@ async fn create_evolve_job_handler(
             proposal_id: None,
             stop_reason: None,
             post_deploy_observation_json: None,
+            foundry_mcp_server_id: None,
+            training_compute_endpoint_id: None,
+            inference_compute_endpoint_id: None,
+            holdout_eval_compute_endpoint_id: None,
+            baseline_model_artifact_id: None,
+            baseline_model_digest: None,
+            holdout_dataset_config_json: None,
+            drift_policy_json: None,
+            max_compute_budget_usd: None,
+            compute_cost_used_usd: 0.0,
+            parent_job_id: None,
+            retrain_chain_depth: 0,
+            winning_training_run_id: None,
+            winning_model_artifact_id: None,
+            winning_model_digest: None,
+            winning_candidate_bundle_digest: None,
+            compute_release_id: None,
+            active_binding_id: None,
+            last_feedback_cursor: None,
             created_by: principal.subject_id.clone(),
             created_at: now,
             updated_at: now,
@@ -1837,6 +2110,7 @@ async fn create_evolve_job_handler(
             Some(job.id),
             json!({
                 "subject": principal.subject_id,
+                "target_kind": job.target_kind,
                 "agent_id": job.agent_id,
                 "baseline_version_id": job.baseline_version_id,
                 "eval_suite_id": job.eval_suite_id,
@@ -1855,6 +2129,7 @@ async fn create_evolve_job_handler(
         job,
         rounds: Vec::new(),
         proposal: None,
+        compute_release: None,
     }))
 }
 
@@ -1927,4 +2202,110 @@ async fn observe_evolve_job_live_handler(
     let detail =
         record_live_observation_for_evolve_job(&state, id, input, &principal.subject_id).await?;
     Ok(Json(detail))
+}
+
+async fn request_evolve_compute_release_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<RequestEvolveComputeRelease>>,
+) -> Result<Json<EvolveComputeRelease>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "evolve_job", Some(id)).await?;
+    let job = state.get_evolve_job(id).await?;
+    if let Some(server_id) = job.foundry_mcp_server_id {
+        authorize_eval_admin(&state, &headers, "mcp_server", Some(server_id)).await?;
+    }
+    let input = input.map(|Json(body)| body).unwrap_or_default();
+    let release =
+        request_evolve_compute_release(&state, id, input, principal.subject_id.clone()).await?;
+    Ok(Json(release))
+}
+
+async fn get_evolve_compute_release_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<EvolveComputeRelease>, AppError> {
+    authorize_eval_admin(&state, &headers, "evolve_compute_release", Some(id)).await?;
+    Ok(Json(state.get_evolve_compute_release(id).await?))
+}
+
+async fn approve_evolve_compute_release_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<DecideEvolveComputeReleaseRequest>>,
+) -> Result<Json<EvolveComputeRelease>, AppError> {
+    let principal =
+        authorize_eval_admin(&state, &headers, "evolve_compute_release", Some(id)).await?;
+    let release = state.get_evolve_compute_release(id).await?;
+    authorize_eval_admin(&state, &headers, "evolve_job", Some(release.evolve_job_id)).await?;
+    authorize_eval_admin(
+        &state,
+        &headers,
+        "mcp_server",
+        Some(release.foundry_mcp_server_id),
+    )
+    .await?;
+    let input = input.map(|Json(body)| body).unwrap_or_default();
+    let promoted =
+        approve_evolve_compute_release(&state, id, input, principal.subject_id.clone()).await?;
+    Ok(Json(promoted))
+}
+
+async fn reject_evolve_compute_release_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<DecideEvolveComputeReleaseRequest>>,
+) -> Result<Json<EvolveComputeRelease>, AppError> {
+    let principal =
+        authorize_eval_admin(&state, &headers, "evolve_compute_release", Some(id)).await?;
+    let reason = input
+        .and_then(|Json(body)| optional_trimmed(body.reason.as_deref()))
+        .unwrap_or_else(|| "rejected by operator".to_string());
+    let rejected =
+        reject_evolve_compute_release(&state, id, reason, principal.subject_id.clone()).await?;
+    Ok(Json(rejected))
+}
+
+async fn rollback_evolve_compute_release_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<RollbackEvolveComputeReleaseRequest>>,
+) -> Result<Json<EvolveComputeRelease>, AppError> {
+    let principal =
+        authorize_eval_admin(&state, &headers, "evolve_compute_release", Some(id)).await?;
+    let release = state.get_evolve_compute_release(id).await?;
+    authorize_eval_admin(&state, &headers, "evolve_job", Some(release.evolve_job_id)).await?;
+    authorize_eval_admin(
+        &state,
+        &headers,
+        "mcp_server",
+        Some(release.foundry_mcp_server_id),
+    )
+    .await?;
+    let input = input.map(|Json(body)| body).unwrap_or_default();
+    let rolled_back =
+        rollback_evolve_compute_release(&state, id, input, principal.subject_id.clone()).await?;
+    Ok(Json(rolled_back))
+}
+
+async fn ingest_ml_feedback_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    input: Option<Json<IngestMlFeedbackRequest>>,
+) -> Result<Json<IngestMlFeedbackResponse>, AppError> {
+    let principal = authorize_eval_admin(&state, &headers, "evolve_job", Some(id)).await?;
+    let job = state.get_evolve_job(id).await?;
+    if let Some(server_id) = job.foundry_mcp_server_id {
+        authorize_eval_admin(&state, &headers, "mcp_server", Some(server_id)).await?;
+    }
+    let input = input.map(|Json(body)| body).unwrap_or_default();
+    let response =
+        ingest_ml_prediction_outcomes_for_evolve_job(&state, id, input, &principal.subject_id)
+            .await?;
+    Ok(Json(response))
 }

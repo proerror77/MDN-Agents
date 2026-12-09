@@ -14,6 +14,9 @@ pub const FOUNDRY_RID_TYPES: &[&str] = &[
     "data-connection",
     "pipeline",
     "compute-endpoint",
+    "training-run",
+    "model-artifact",
+    "endpoint-model-binding",
     "function",
     "action",
     "agent-profile",
@@ -30,6 +33,7 @@ pub const AGENTS_RID_TYPES: &[&str] = &[
     "eval-dataset",
     "eval-run",
     "evolve-proposal",
+    "evolve-job",
     "workflow-definition",
     "workflow-run",
     "mcp-server",
@@ -177,6 +181,27 @@ pub fn agents_eval_run_rid(eval_run_id: Uuid) -> String {
     format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.eval-run.{eval_run_id}")
 }
 
+pub fn agents_evolve_job_rid(job_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.evolve-job.{job_id}")
+}
+
+pub fn foundry_compute_endpoint_rid(endpoint_id: Uuid) -> String {
+    format!("{MDN_RID_PREFIX}.foundry.{DEFAULT_RID_INSTANCE}.compute-endpoint.{endpoint_id}")
+}
+
+pub fn foundry_training_run_rid(training_run_id: &str) -> Option<String> {
+    foundry_id_rid("training-run", training_run_id)
+}
+
+pub fn foundry_model_artifact_rid(artifact_digest: &str) -> Option<String> {
+    let normalized = artifact_digest.trim().to_ascii_lowercase();
+    foundry_id_rid("model-artifact", &normalized)
+}
+
+pub fn foundry_endpoint_model_binding_rid(binding_id: &str) -> Option<String> {
+    foundry_id_rid("endpoint-model-binding", binding_id)
+}
+
 pub fn agents_workflow_definition_rid(workflow_definition_id: Uuid) -> String {
     format!(
         "{MDN_RID_PREFIX}.agents.{DEFAULT_RID_INSTANCE}.workflow-definition.{workflow_definition_id}"
@@ -273,5 +298,40 @@ mod tests {
         assert!(!is_valid_mdn_rid(
             "rid.mdn.foundry.main.function.CatalogOps/Bad"
         ));
+
+        let job_id = Uuid::parse_str("00000000-0000-4000-8000-000000000009").unwrap();
+        let job_rid = agents_evolve_job_rid(job_id);
+        assert_eq!(
+            job_rid,
+            "rid.mdn.agents.main.evolve-job.00000000-0000-4000-8000-000000000009"
+        );
+        assert!(is_valid_mdn_rid(&job_rid));
+
+        let ep_id = Uuid::parse_str("00000000-0000-4000-8000-000000000010").unwrap();
+        let ep_rid = foundry_compute_endpoint_rid(ep_id);
+        assert_eq!(
+            ep_rid,
+            "rid.mdn.foundry.main.compute-endpoint.00000000-0000-4000-8000-000000000010"
+        );
+        assert!(is_valid_mdn_rid(&ep_rid));
+
+        let digest_hex = "a".repeat(64);
+        let model_rid = foundry_model_artifact_rid(&digest_hex).unwrap();
+        assert_eq!(
+            model_rid,
+            format!("rid.mdn.foundry.main.model-artifact.{digest_hex}")
+        );
+        assert!(is_valid_mdn_rid(&model_rid));
+
+        let tr_rid = foundry_training_run_rid("tr-123").unwrap();
+        assert_eq!(tr_rid, "rid.mdn.foundry.main.training-run.tr-123");
+        assert!(is_valid_mdn_rid(&tr_rid));
+
+        let binding_rid = foundry_endpoint_model_binding_rid("bind-456").unwrap();
+        assert_eq!(
+            binding_rid,
+            "rid.mdn.foundry.main.endpoint-model-binding.bind-456"
+        );
+        assert!(is_valid_mdn_rid(&binding_rid));
     }
 }

@@ -957,10 +957,33 @@ async fn resource_scope(
         }
         "evolve_job" => {
             let job = state.get_evolve_job(resource_id).await?;
-            let agent = state.get_agent(job.agent_id).await?;
+            if let Some(agent_id) = job.agent_id {
+                let agent = state.get_agent(agent_id).await?;
+                Ok(ResourceScope::TeamProject {
+                    team_id: job.team_id.or(agent.team_id),
+                    project_id: agent.project_id,
+                })
+            } else {
+                let server_team = match job.foundry_mcp_server_id {
+                    Some(server_id) => Some(state.get_mcp_server_by_id(server_id).await?.team_id),
+                    None => None,
+                };
+                Ok(ResourceScope::TeamProject {
+                    team_id: job.team_id.or(server_team),
+                    project_id: None,
+                })
+            }
+        }
+        "evolve_compute_release" => {
+            let release = state.get_evolve_compute_release(resource_id).await?;
+            let server_team = state
+                .get_mcp_server_by_id(release.foundry_mcp_server_id)
+                .await
+                .map(|server| server.team_id)
+                .ok();
             Ok(ResourceScope::TeamProject {
-                team_id: job.team_id.or(agent.team_id),
-                project_id: agent.project_id,
+                team_id: release.team_id.or(server_team),
+                project_id: None,
             })
         }
         "execution_job" => {

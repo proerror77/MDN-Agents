@@ -1895,10 +1895,15 @@ async fn load_job_detail(state: &AppState, job: EvolveJob) -> Result<EvolveJobDe
         Some(proposal_id) => state.get_eval_evolve_proposal(proposal_id).await.ok(),
         None => None,
     };
+    let compute_release = match job.compute_release_id {
+        Some(release_id) => state.get_evolve_compute_release(release_id).await.ok(),
+        None => None,
+    };
     Ok(EvolveJobDetail {
         job,
         rounds,
         proposal,
+        compute_release,
     })
 }
 
@@ -1933,10 +1938,13 @@ async fn build_feedback_from_persisted_round(
             .get_agent_version_by_id(agent_id, vid)
             .await
             .unwrap_or_else(|_| baseline_version.clone()),
-        None => state
-            .get_agent_version_by_id(agent_id, round.parent_version_id)
-            .await
-            .unwrap_or_else(|_| baseline_version.clone()),
+        None => match round.parent_version_id {
+            Some(parent_vid) => state
+                .get_agent_version_by_id(agent_id, parent_vid)
+                .await
+                .unwrap_or_else(|_| baseline_version.clone()),
+            None => baseline_version.clone(),
+        },
     };
     let aggregate_metrics = parse_round_metrics(round);
     let mut per_case_diagnostics = Vec::new();
@@ -2060,10 +2068,14 @@ fn build_auto_verified_proposal(
     EvalEvolveProposal {
         id: Uuid::new_v4(),
         tenant_id: job.tenant_id,
-        dataset_id: job.eval_suite_id,
+        dataset_id: job
+            .eval_suite_id
+            .expect("agent_behavior evolve job has eval_suite_id"),
         baseline_eval_run_id: job.baseline_eval_run_id.unwrap_or(winning_eval_run_id),
         candidate_eval_run_id: Some(winning_eval_run_id),
-        agent_id: job.agent_id,
+        agent_id: job
+            .agent_id
+            .expect("agent_behavior evolve job has agent_id"),
         title,
         summary,
         status: "verified".to_string(),
@@ -2079,7 +2091,7 @@ fn build_auto_verified_proposal(
     }
 }
 
-fn evolve_job_locks() -> &'static AsyncRwLock<HashMap<Uuid, Arc<AsyncMutex<()>>>> {
+pub(crate) fn evolve_job_locks() -> &'static AsyncRwLock<HashMap<Uuid, Arc<AsyncMutex<()>>>> {
     static LOCKS: OnceLock<AsyncRwLock<HashMap<Uuid, Arc<AsyncMutex<()>>>>> = OnceLock::new();
     LOCKS.get_or_init(|| AsyncRwLock::new(HashMap::new()))
 }
@@ -2095,6 +2107,17 @@ pub(crate) async fn execute_evolve_job(
     actor_subject: &str,
     max_rounds_this_run: Option<i32>,
 ) -> Result<EvolveJobDetail, AppError> {
+    let initial_job = state.get_evolve_job(job_id).await?;
+    if crate::EvolveTargetKind::parse(&initial_job.target_kind)?.is_compute() {
+        return crate::execute_compute_ml_evolve_job(
+            state,
+            job_id,
+            actor_subject,
+            max_rounds_this_run,
+        )
+        .await;
+    }
+
     // Serialize execution per job_id to prevent concurrent duplicate rounds.
     let job_lock = {
         let mut locks = evolve_job_locks().write().await;
@@ -2120,6 +2143,16 @@ pub(crate) async fn execute_evolve_job(
         ));
     }
 
+    let job_agent_id = job
+        .agent_id
+        .ok_or_else(|| AppError::internal("agent_behavior evolve job missing agent_id"))?;
+    let job_baseline_version_id = job.baseline_version_id.ok_or_else(|| {
+        AppError::internal("agent_behavior evolve job missing baseline_version_id")
+    })?;
+    let job_eval_suite_id = job
+        .eval_suite_id
+        .ok_or_else(|| AppError::internal("agent_behavior evolve job missing eval_suite_id"))?;
+
     let objective = EvolveObjective::parse(&job.objective)?;
     let constraints: EvolveConstraints = serde_json::from_value(job.constraints_json.clone())
         .map_err(|error| AppError::internal(format!("corrupt evolve job constraints: {error}")))?;
@@ -2134,10 +2167,10 @@ pub(crate) async fn execute_evolve_job(
     }
 
     let baseline_version = state
-        .get_agent_version_by_id(job.agent_id, job.baseline_version_id)
+        .get_agent_version_by_id(job_agent_id, job_baseline_version_id)
         .await?;
     let provider_record = state.provider_by_name(&baseline_version.provider).await?;
-    let primary_cases = state.list_eval_cases(job.eval_suite_id).await?;
+    let primary_cases = state.list_eval_cases(job_eval_suite_id).await?;
     if primary_cases.is_empty() {
         job.status = "failed".to_string();
         job.stop_reason = Some("eval_suite_id contains 0 cases".to_string());
@@ -2189,10 +2222,10 @@ pub(crate) async fn execute_evolve_job(
             }
             let (baseline_runs, metrics) = match run_multi_trial_eval(
                 state,
-                job.eval_suite_id,
+                job_eval_suite_id,
                 &primary_cases,
-                job.agent_id,
-                job.baseline_version_id,
+                job_agent_id,
+                job_baseline_version_id,
                 "evolve-baseline",
                 job.trials_per_candidate,
                 &exec_cfg,
@@ -2251,7 +2284,7 @@ pub(crate) async fn execute_evolve_job(
             evaluated_digests.insert(digest.clone());
         }
         prior_feedbacks.push(
-            build_feedback_from_persisted_round(state, job.agent_id, &baseline_version, round)
+            build_feedback_from_persisted_round(state, job_agent_id, &baseline_version, round)
                 .await,
         );
     }
@@ -2315,7 +2348,7 @@ pub(crate) async fn execute_evolve_job(
             .find_map(|r| r.candidate_version_id)
         {
             Some(vid) => state
-                .get_agent_version_by_id(job.agent_id, vid)
+                .get_agent_version_by_id(job_agent_id, vid)
                 .await
                 .unwrap_or_else(|_| baseline_version.clone()),
             None => baseline_version.clone(),
@@ -2355,7 +2388,7 @@ pub(crate) async fn execute_evolve_job(
                     tenant_id: job.tenant_id,
                     job_id: job.id,
                     round_number,
-                    parent_version_id: parent_version.id,
+                    parent_version_id: Some(parent_version.id),
                     candidate_version_id: None,
                     candidate_digest: None,
                     mutation_summary_json: json!({
@@ -2370,6 +2403,17 @@ pub(crate) async fn execute_evolve_job(
                     selected_as_best: false,
                     selection_reason: reason,
                     tokens_used: 0,
+                    round_state: "failed".to_string(),
+                    training_invocation_id: None,
+                    training_run_id: None,
+                    training_idempotency_key: None,
+                    model_artifact_id: None,
+                    model_artifact_digest: None,
+                    holdout_invocation_id: None,
+                    holdout_metrics_json: None,
+                    candidate_bundle_digest: None,
+                    hyperparams_json: json!({}),
+                    compute_cost_usd: 0.0,
                     created_at: round_started_at,
                     completed_at: Some(Utc::now()),
                 };
@@ -2377,7 +2421,7 @@ pub(crate) async fn execute_evolve_job(
                 prior_feedbacks.push(
                     build_feedback_from_persisted_round(
                         state,
-                        job.agent_id,
+                        job_agent_id,
                         &baseline_version,
                         &saved,
                     )
@@ -2409,7 +2453,7 @@ pub(crate) async fn execute_evolve_job(
                     tenant_id: job.tenant_id,
                     job_id: job.id,
                     round_number,
-                    parent_version_id: parent_version.id,
+                    parent_version_id: Some(parent_version.id),
                     candidate_version_id: None,
                     candidate_digest: None,
                     mutation_summary_json: json!({
@@ -2427,6 +2471,17 @@ pub(crate) async fn execute_evolve_job(
                     selected_as_best: false,
                     selection_reason,
                     tokens_used: synth_tokens,
+                    round_state: "completed".to_string(),
+                    training_invocation_id: None,
+                    training_run_id: None,
+                    training_idempotency_key: None,
+                    model_artifact_id: None,
+                    model_artifact_digest: None,
+                    holdout_invocation_id: None,
+                    holdout_metrics_json: None,
+                    candidate_bundle_digest: None,
+                    hyperparams_json: json!({}),
+                    compute_cost_usd: 0.0,
                     created_at: round_started_at,
                     completed_at: Some(Utc::now()),
                 };
@@ -2434,7 +2489,7 @@ pub(crate) async fn execute_evolve_job(
                 prior_feedbacks.push(
                     build_feedback_from_persisted_round(
                         state,
-                        job.agent_id,
+                        job_agent_id,
                         &baseline_version,
                         &saved,
                     )
@@ -2463,7 +2518,7 @@ pub(crate) async fn execute_evolve_job(
                 tenant_id: job.tenant_id,
                 job_id: job.id,
                 round_number,
-                parent_version_id: parent_version.id,
+                parent_version_id: Some(parent_version.id),
                 candidate_version_id: None,
                 candidate_digest: Some(preview_digest),
                 mutation_summary_json: validated_mutation.mutation_summary_json,
@@ -2475,12 +2530,23 @@ pub(crate) async fn execute_evolve_job(
                 selected_as_best: false,
                 selection_reason: format!("skipped: {dup_reason}"),
                 tokens_used: synth_tokens,
+                round_state: "completed".to_string(),
+                training_invocation_id: None,
+                training_run_id: None,
+                training_idempotency_key: None,
+                model_artifact_id: None,
+                model_artifact_digest: None,
+                holdout_invocation_id: None,
+                holdout_metrics_json: None,
+                candidate_bundle_digest: None,
+                hyperparams_json: json!({}),
+                compute_cost_usd: 0.0,
                 created_at: round_started_at,
                 completed_at: Some(Utc::now()),
             };
             let saved = state.insert_evolve_job_round(dup_round).await?;
             prior_feedbacks.push(
-                build_feedback_from_persisted_round(state, job.agent_id, &baseline_version, &saved)
+                build_feedback_from_persisted_round(state, job_agent_id, &baseline_version, &saved)
                     .await,
             );
             persisted_rounds.push(saved);
@@ -2503,7 +2569,7 @@ pub(crate) async fn execute_evolve_job(
             validated_mutation.next_model.clone(),
         );
         let candidate_version = match state
-            .create_candidate_agent_version(job.agent_id, create_version_input)
+            .create_candidate_agent_version(job_agent_id, create_version_input)
             .await
         {
             Ok(version) => version,
@@ -2514,7 +2580,7 @@ pub(crate) async fn execute_evolve_job(
                     tenant_id: job.tenant_id,
                     job_id: job.id,
                     round_number,
-                    parent_version_id: parent_version.id,
+                    parent_version_id: Some(parent_version.id),
                     candidate_version_id: None,
                     candidate_digest: None,
                     mutation_summary_json: validated_mutation.mutation_summary_json,
@@ -2526,6 +2592,17 @@ pub(crate) async fn execute_evolve_job(
                     selected_as_best: false,
                     selection_reason: err_reason,
                     tokens_used: synth_tokens,
+                    round_state: "failed".to_string(),
+                    training_invocation_id: None,
+                    training_run_id: None,
+                    training_idempotency_key: None,
+                    model_artifact_id: None,
+                    model_artifact_digest: None,
+                    holdout_invocation_id: None,
+                    holdout_metrics_json: None,
+                    candidate_bundle_digest: None,
+                    hyperparams_json: json!({}),
+                    compute_cost_usd: 0.0,
                     created_at: round_started_at,
                     completed_at: Some(Utc::now()),
                 };
@@ -2533,7 +2610,7 @@ pub(crate) async fn execute_evolve_job(
                 prior_feedbacks.push(
                     build_feedback_from_persisted_round(
                         state,
-                        job.agent_id,
+                        job_agent_id,
                         &baseline_version,
                         &saved,
                     )
@@ -2559,9 +2636,9 @@ pub(crate) async fn execute_evolve_job(
         // Evaluate candidate across `trials_per_candidate` trials on frozen primary cases.
         let (trial_runs, round_metrics) = run_multi_trial_eval(
             state,
-            job.eval_suite_id,
+            job_eval_suite_id,
             &primary_cases,
-            job.agent_id,
+            job_agent_id,
             candidate_version.id,
             &format!("evolve-round-{round_number}"),
             job.trials_per_candidate,
@@ -2681,7 +2758,7 @@ pub(crate) async fn execute_evolve_job(
             tenant_id: job.tenant_id,
             job_id: job.id,
             round_number,
-            parent_version_id: parent_version.id,
+            parent_version_id: Some(parent_version.id),
             candidate_version_id: Some(candidate_version.id),
             candidate_digest: Some(candidate_digest),
             mutation_summary_json: validated_mutation.mutation_summary_json,
@@ -2693,6 +2770,17 @@ pub(crate) async fn execute_evolve_job(
             selected_as_best: is_new_best,
             selection_reason: selection_reason.clone(),
             tokens_used: round_tokens,
+            round_state: "completed".to_string(),
+            training_invocation_id: None,
+            training_run_id: None,
+            training_idempotency_key: None,
+            model_artifact_id: None,
+            model_artifact_digest: None,
+            holdout_invocation_id: None,
+            holdout_metrics_json: None,
+            candidate_bundle_digest: None,
+            hyperparams_json: json!({}),
+            compute_cost_usd: 0.0,
             created_at: round_started_at,
             completed_at: Some(Utc::now()),
         };
@@ -2865,8 +2953,8 @@ pub(crate) async fn execute_evolve_job(
                     state,
                     holdout_suite_id,
                     &holdout_cases,
-                    job.agent_id,
-                    job.baseline_version_id,
+                    job_agent_id,
+                    job_baseline_version_id,
                     "evolve-holdout-baseline",
                     job.trials_per_candidate,
                     &exec_cfg,
@@ -2902,7 +2990,7 @@ pub(crate) async fn execute_evolve_job(
                 state,
                 holdout_suite_id,
                 &holdout_cases,
-                job.agent_id,
+                job_agent_id,
                 candidate_version_id,
                 &format!("evolve-holdout-round-{}", candidate_round.round_number),
                 job.trials_per_candidate,
@@ -3010,7 +3098,7 @@ pub(crate) async fn execute_evolve_job(
         })
         .ok_or_else(|| AppError::internal("winning round missing eval run id"))?;
     let winning_version = state
-        .get_agent_version_by_id(job.agent_id, winning_version_id)
+        .get_agent_version_by_id(job_agent_id, winning_version_id)
         .await?;
     let winning_candidate_digest = winning_round
         .candidate_digest
@@ -3124,6 +3212,14 @@ pub(crate) async fn record_live_observation_for_evolve_job(
     }
 
     let job = state.get_evolve_job(job_id).await?;
+    if crate::EvolveTargetKind::parse(&job.target_kind)?.is_compute() {
+        return Err(AppError::bad_request(
+            "compute_ml/compute_optimizer jobs use POST /api/evolve/jobs/{id}/ingest-ml-feedback for live prediction outcome observation",
+        ));
+    }
+    let job_agent_id = job
+        .agent_id
+        .ok_or_else(|| AppError::internal("agent_behavior evolve job missing agent_id"))?;
     if job.status != "completed_winner" {
         return Err(AppError::bad_request(format!(
             "post-deploy live observation requires a completed_winner job, got status '{}'",
@@ -3146,7 +3242,7 @@ pub(crate) async fn record_live_observation_for_evolve_job(
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    let releases = state.list_agent_releases(job.agent_id).await?;
+    let releases = state.list_agent_releases(job_agent_id).await?;
     let matched_release = if let Some(release_id) = input.release_id {
         let release = releases
             .into_iter()
@@ -3254,7 +3350,7 @@ pub(crate) async fn record_live_observation_for_evolve_job(
         });
         match crate::verify_agent_release_identity_readback(
             state,
-            job.agent_id,
+            job_agent_id,
             release.id,
             input.session_id,
             Some(should_verify_apollo),

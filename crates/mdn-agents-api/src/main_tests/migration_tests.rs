@@ -95,6 +95,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0095_aifde_blocked_loop_scoping_and_assistant.sql"));
     assert!(names.contains(&"0096_evolve_jobs.sql"));
     assert!(names.contains(&"0097_evolve_release_identity_and_readback.sql"));
+    assert!(names.contains(&"0098_evolve_compute_ml_loop.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -178,6 +179,32 @@ fn evolve_release_identity_and_readback_migration_enforces_artifact_digest_check
             .contains("(delivery_mode <> 'artifact_backed' OR apollo_archive_digest IS NOT NULL)")
     );
     assert!(migration.contains("idx_agent_releases_tenant_candidate_digest"));
+}
+
+#[test]
+fn evolve_compute_ml_loop_migration_enforces_polymorphic_checks_four_eyes_and_rls() {
+    let migration = include_str!("../../../../db/migrations/0098_evolve_compute_ml_loop.sql");
+    assert!(migration.contains("ALTER TABLE evolve_jobs"));
+    assert!(migration.contains("ALTER COLUMN agent_id DROP NOT NULL"));
+    assert!(migration.contains("chk_evolve_jobs_target_kind"));
+    assert!(migration.contains("chk_evolve_jobs_polymorphic_target"));
+    assert!(migration.contains("delivery_mode = 'artifact_backed'"));
+    assert!(migration.contains("ALTER TABLE evolve_job_rounds"));
+    assert!(migration.contains("ALTER COLUMN parent_version_id DROP NOT NULL"));
+    assert!(migration.contains("trg_evolve_job_rounds_target_check"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS evolve_compute_releases"));
+    assert!(migration.contains(
+        "model_artifact_digest TEXT NOT NULL CHECK (model_artifact_digest ~ '^[0-9a-f]{64}$')"
+    ));
+    assert!(migration.contains(
+        "apollo_archive_digest TEXT NOT NULL CHECK (apollo_archive_digest ~ '^[0-9a-f]{64}$')"
+    ));
+    assert!(migration.contains("delivery_mode TEXT NOT NULL DEFAULT 'artifact_backed' CHECK (delivery_mode = 'artifact_backed')"));
+    assert!(migration.contains("chk_evolve_compute_releases_four_eyes"));
+    assert!(migration.contains("rollback_partial_manual_required"));
+    assert!(migration.contains("ALTER TABLE evolve_compute_releases ENABLE ROW LEVEL SECURITY"));
+    assert!(migration.contains("ALTER TABLE evolve_compute_releases FORCE ROW LEVEL SECURITY"));
+    assert!(migration.contains("tenant_isolation_evolve_compute_releases"));
 }
 
 #[test]
@@ -1328,6 +1355,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0089_foundry_ontology_dependencies.sql"),
         include_str!("../../../../db/migrations/0090_fde_proposals.sql"),
         include_str!("../../../../db/migrations/0096_evolve_jobs.sql"),
+        include_str!("../../../../db/migrations/0098_evolve_compute_ml_loop.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));
