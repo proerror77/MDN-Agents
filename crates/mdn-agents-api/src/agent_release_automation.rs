@@ -1926,22 +1926,42 @@ fn verify_evolve_provenance_matches(
 }
 
 fn parse_tar_octal(field: &[u8]) -> Result<u64, (&'static str, String)> {
-    let trimmed = field
-        .iter()
-        .copied()
-        .take_while(|&b| b != 0)
-        .collect::<Vec<_>>();
-    let text = std::str::from_utf8(&trimmed)
-        .map_err(|_| {
-            (
-                "invalid_archive",
-                "tar header contains non-UTF-8 numeric field".to_string(),
-            )
-        })?
-        .trim();
-    if text.is_empty() {
-        return Ok(0);
+    let raw = match field.iter().position(|&b| b == 0) {
+        Some(nul_idx) => {
+            if field[nul_idx + 1..].iter().any(|&b| !matches!(b, 0 | b' ')) {
+                return Err((
+                    "invalid_archive",
+                    "tar header numeric field contains trailing non-NUL/non-space bytes"
+                        .to_string(),
+                ));
+            }
+            &field[..nul_idx]
+        }
+        None => field,
+    };
+    // Trim ONLY ASCII spaces (b' ') — never `\n`, `\r`, `\t`, or signs (`+`/`-`).
+    let mut start = 0usize;
+    let mut end = raw.len();
+    while start < end && raw[start] == b' ' {
+        start += 1;
     }
+    while end > start && raw[end - 1] == b' ' {
+        end -= 1;
+    }
+    let digits = &raw[start..end];
+    if digits.is_empty() || !digits.iter().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err((
+            "invalid_archive",
+            "tar header numeric field must contain non-empty ASCII octal digits (0-7) only"
+                .to_string(),
+        ));
+    }
+    let text = std::str::from_utf8(digits).map_err(|_| {
+        (
+            "invalid_archive",
+            "tar header contains non-UTF-8 numeric field".to_string(),
+        )
+    })?;
     u64::from_str_radix(text, 8).map_err(|_| {
         (
             "invalid_archive",
@@ -1955,7 +1975,6 @@ fn tar_header_checksum_valid(header: &[u8; 512]) -> bool {
         return false;
     };
     let mut unsigned_sum: u64 = 0;
-    let mut signed_sum: i64 = 0;
     for (idx, &byte) in header.iter().enumerate() {
         let b = if (148..156).contains(&idx) {
             b' '
@@ -1963,9 +1982,8 @@ fn tar_header_checksum_valid(header: &[u8; 512]) -> bool {
             byte
         };
         unsigned_sum += b as u64;
-        signed_sum += (b as i8) as i64;
     }
-    unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u64 == expected)
+    unsigned_sum == expected
 }
 
 fn parse_tar_cstr(field: &[u8]) -> Result<String, (&'static str, String)> {
@@ -1998,6 +2016,12 @@ fn validate_safe_tar_entry_path(
         return Err((
             "archive_path_traversal",
             format!("refusing unsafe tar archive entry path '{raw}'"),
+        ));
+    }
+    if !is_dir && raw.ends_with('/') {
+        return Err((
+            "archive_unsafe_entry_type",
+            format!("refusing regular tar file entry '{raw}' with trailing '/'"),
         ));
     }
     let mut segments: Vec<&str> = Vec::new();
@@ -2144,9 +2168,24 @@ fn verify_archive_bytes_provenance_inner(
                 "tar archive header checksum verification failed".to_string(),
             ));
         }
+        if &header[257..263] != b"ustar\0" || &header[263..265] != b"00" {
+            return Err((
+                "invalid_archive",
+                "tar archive header must use strict POSIX USTAR format (magic=\"ustar\\0\", version=\"00\")"
+                    .to_string(),
+            ));
+        }
         let typeflag = header[156];
         let name = parse_tar_cstr(&header[0..100])?;
         let prefix = parse_tar_cstr(&header[345..500])?;
+        if name.is_empty() || name.starts_with('/') || prefix.starts_with('/') {
+            return Err((
+                "archive_path_traversal",
+                format!(
+                    "refusing tar archive entry with empty name or leading '/' (prefix='{prefix}', name='{name}')"
+                ),
+            ));
+        }
         let full_name = if prefix.is_empty() {
             name
         } else {
@@ -2171,7 +2210,8 @@ fn verify_archive_bytes_provenance_inner(
             ));
         }
         let (canonical_path, normalized_name) = validate_safe_tar_entry_path(&full_name, is_dir)?;
-        let size = parse_tar_octal(&header[124..136])? as usize;
+        let size = usize::try_from(parse_tar_octal(&header[124..136])?)
+            .map_err(|_| ("invalid_archive", "tar entry size overflow".to_string()))?;
         if is_dir && size != 0 {
             return Err((
                 "invalid_archive",
@@ -10289,7 +10329,247 @@ mod tests {
         .expect_err("unsolicited optional provenance fields must fail closed");
         assert_eq!(injected_err.0, "evolve_provenance_mismatch");
 
-        // 11. Gzip decompression bomb (> 64 MiB decompressed) fails closed.
+        // 11. Round-2 P1-R2-1, P1-R2-2, P2-R2-1 regression vectors (1E-1J):
+        {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            use std::io::Write;
+
+            type CustomTarEntry<'a> = (
+                &'a str,
+                &'a str,
+                u8,
+                &'a [u8; 6],
+                &'a [u8; 2],
+                Option<&'a [u8; 12]>,
+                &'a [u8],
+            );
+            let build_custom_tar_gz = |entries: &[CustomTarEntry<'_>]| -> Vec<u8> {
+                let mut tar = Vec::new();
+                for (name, prefix, typeflag, magic, version, custom_size, data) in entries {
+                    let mut header = [0u8; 512];
+                    let nb = name.as_bytes();
+                    header[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+                    let pb = prefix.as_bytes();
+                    header[345..345 + pb.len().min(155)].copy_from_slice(&pb[..pb.len().min(155)]);
+                    header[100..108].copy_from_slice(b"0000644\0");
+                    header[108..116].copy_from_slice(b"0000000\0");
+                    header[116..124].copy_from_slice(b"0000000\0");
+                    if let Some(sz) = custom_size {
+                        header[124..136].copy_from_slice(*sz);
+                    } else {
+                        let size_oct = format!("{:011o}\0", data.len());
+                        header[124..136].copy_from_slice(size_oct.as_bytes());
+                    }
+                    header[136..148].copy_from_slice(b"00000000000\0");
+                    header[148..156].fill(b' ');
+                    header[156] = *typeflag;
+                    header[257..263].copy_from_slice(*magic);
+                    header[263..265].copy_from_slice(*version);
+                    let sum: u32 = header.iter().map(|&b| b as u32).sum();
+                    let chk = format!("{sum:06o}\0 ");
+                    header[148..156].copy_from_slice(chk.as_bytes());
+                    tar.extend_from_slice(&header);
+                    tar.extend_from_slice(data);
+                    let rem = data.len() % 512;
+                    if rem != 0 {
+                        tar.resize(tar.len() + (512 - rem), 0);
+                    }
+                }
+                tar.extend_from_slice(&[0u8; 1024]);
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(&tar).unwrap();
+                enc.finish().unwrap()
+            };
+
+            let ustar_magic = b"ustar\0";
+            let ustar_ver = b"00";
+
+            // Positive control: valid POSIX USTAR with directory (`packs/`) + regular `release.json` passes!
+            let dir_ok_gz = build_custom_tar_gz(&[
+                ("packs/", "", b'5', ustar_magic, ustar_ver, None, b""),
+                (
+                    "release.json",
+                    "",
+                    b'0',
+                    ustar_magic,
+                    ustar_ver,
+                    None,
+                    &valid_manifest,
+                ),
+            ]);
+            let dir_ok_digest = hex::encode(Sha256::digest(&dir_ok_gz));
+            assert!(
+                verify_archive_bytes_evolve_provenance(&dir_ok_gz, &dir_ok_digest, &expected_prov)
+                    .is_ok()
+            );
+
+            // 1E: V7 magic with prefix="decoy" + name="release.json" -> rejected (`invalid_archive`)!
+            let v7_gz = build_custom_tar_gz(&[
+                (
+                    "release.json",
+                    "",
+                    b'0',
+                    ustar_magic,
+                    ustar_ver,
+                    None,
+                    &valid_manifest,
+                ),
+                (
+                    "release.json",
+                    "decoy",
+                    b'0',
+                    b"\0\0\0\0\0\0",
+                    b"\0\0",
+                    None,
+                    &wrong_manifest,
+                ),
+            ]);
+            let v7_digest = hex::encode(Sha256::digest(&v7_gz));
+            let v7_err = verify_archive_bytes_evolve_provenance(&v7_gz, &v7_digest, &expected_prov)
+                .expect_err("V7 non-USTAR header must fail closed");
+            assert_eq!(v7_err.0, "invalid_archive", "{v7_err:?}");
+
+            // 1F: old-GNU magic (`"ustar "` + `" \0"`) with prefix="decoy" + name="release.json" -> rejected!
+            let gnu_gz = build_custom_tar_gz(&[
+                (
+                    "release.json",
+                    "",
+                    b'0',
+                    ustar_magic,
+                    ustar_ver,
+                    None,
+                    &valid_manifest,
+                ),
+                (
+                    "release.json",
+                    "decoy",
+                    b'0',
+                    b"ustar ",
+                    b" \0",
+                    None,
+                    &wrong_manifest,
+                ),
+            ]);
+            let gnu_digest = hex::encode(Sha256::digest(&gnu_gz));
+            let gnu_err =
+                verify_archive_bytes_evolve_provenance(&gnu_gz, &gnu_digest, &expected_prov)
+                    .expect_err("old-GNU non-USTAR header must fail closed");
+            assert_eq!(gnu_err.0, "invalid_archive", "{gnu_err:?}");
+
+            // 1G (V7): V7 magic with prefix="decoy" + name="/tmp/pwned-abs.txt" -> rejected!
+            let v7_abs_gz = build_custom_tar_gz(&[
+                (
+                    "release.json",
+                    "",
+                    b'0',
+                    ustar_magic,
+                    ustar_ver,
+                    None,
+                    &valid_manifest,
+                ),
+                (
+                    "/tmp/pwned-abs.txt",
+                    "decoy",
+                    b'0',
+                    b"\0\0\0\0\0\0",
+                    b"\0\0",
+                    None,
+                    b"pwned",
+                ),
+            ]);
+            let v7_abs_digest = hex::encode(Sha256::digest(&v7_abs_gz));
+            let v7_abs_err =
+                verify_archive_bytes_evolve_provenance(&v7_abs_gz, &v7_abs_digest, &expected_prov)
+                    .expect_err("V7 absolute name must fail closed");
+            assert_eq!(v7_abs_err.0, "invalid_archive", "{v7_abs_err:?}");
+
+            // 1G (USTAR): Valid USTAR with leading `/` on `name` OR `prefix` -> rejected (`archive_path_traversal`)!
+            for (label, name, prefix) in [
+                ("ustar_abs_name_with_prefix", "/tmp/pwned-abs.txt", "decoy"),
+                ("ustar_abs_prefix", "benign.txt", "/decoy"),
+            ] {
+                let abs_gz = build_custom_tar_gz(&[
+                    (
+                        "release.json",
+                        "",
+                        b'0',
+                        ustar_magic,
+                        ustar_ver,
+                        None,
+                        &valid_manifest,
+                    ),
+                    (name, prefix, b'0', ustar_magic, ustar_ver, None, b"pwned"),
+                ]);
+                let abs_digest = hex::encode(Sha256::digest(&abs_gz));
+                let err =
+                    verify_archive_bytes_evolve_provenance(&abs_gz, &abs_digest, &expected_prov)
+                        .expect_err(&format!("{label} must fail closed"));
+                assert_eq!(err.0, "archive_path_traversal", "{label}: {err:?}");
+            }
+
+            // 1H & 1I: Octal size smuggling (`+`, `\n`, `-`, `\r`, `\t`, empty/space-only, post-NUL garbage) -> rejected (`invalid_archive`)!
+            let smuggled_body = vec![0u8; 2048];
+            for (label, bad_size) in [
+                ("plus_sign_size", *b"+0000004000\0"),
+                ("newline_size", *b"\n0000002000\0"),
+                ("minus_sign_size", *b"-0000000000\0"),
+                ("cr_size", *b"\r0000000000\0"),
+                ("tab_size", *b"\t0000000000\0"),
+                ("space_only_size", *b"           \0"),
+                ("post_nul_garbage_size", *b"000\0BAD\0\0\0\0\0"),
+            ] {
+                let smuggle_gz = build_custom_tar_gz(&[
+                    (
+                        "release.json",
+                        "",
+                        b'0',
+                        ustar_magic,
+                        ustar_ver,
+                        None,
+                        &valid_manifest,
+                    ),
+                    (
+                        "decoy.txt",
+                        "",
+                        b'0',
+                        ustar_magic,
+                        ustar_ver,
+                        Some(&bad_size),
+                        &smuggled_body,
+                    ),
+                ]);
+                let smuggle_digest = hex::encode(Sha256::digest(&smuggle_gz));
+                let err = verify_archive_bytes_evolve_provenance(
+                    &smuggle_gz,
+                    &smuggle_digest,
+                    &expected_prov,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+                assert_eq!(err.0, "invalid_archive", "{label}: {err:?}");
+            }
+
+            // 1J: Regular file (`typeflag = '0'`) with trailing `/` (`"release.json/"`) -> rejected (`archive_unsafe_entry_type`)!
+            let trailing_slash_gz = build_custom_tar_gz(&[(
+                "release.json/",
+                "",
+                b'0',
+                ustar_magic,
+                ustar_ver,
+                None,
+                &valid_manifest,
+            )]);
+            let trailing_slash_digest = hex::encode(Sha256::digest(&trailing_slash_gz));
+            let ts_err = verify_archive_bytes_evolve_provenance(
+                &trailing_slash_gz,
+                &trailing_slash_digest,
+                &expected_prov,
+            )
+            .expect_err("regular file with trailing '/' must fail closed");
+            assert_eq!(ts_err.0, "archive_unsafe_entry_type", "{ts_err:?}");
+        }
+
+        // 12. Gzip decompression bomb (> 64 MiB decompressed) fails closed.
         {
             use flate2::Compression;
             use flate2::write::GzEncoder;
