@@ -4292,3 +4292,552 @@ async fn postgres_evolve_compute_ml_migration_0098_constraints_and_forced_tenant
     mcp_handle.abort();
     vault_handle.abort();
 }
+
+/// Round-3 regressions for R2-01 (forbid rollback to promoted release model_artifact_digest) and
+/// R2-02 (preserve persistent forward watermark when pages_truncated==true or explicit since_observed_at).
+#[tokio::test]
+async fn compute_ml_r2_01_forbids_rollback_to_promoted_digest_and_r2_02_preserves_watermark() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (vault_url, vault_handle) =
+        spawn_mock_compute_vault("vault-compute-r2-01-token", MOCK_FOUNDRY_BEARER).await;
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_vaddr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &vault_url);
+    let _g_vmount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_vtok = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-compute-r2-01-token");
+
+    let training_ep_id = Uuid::new_v4();
+    let inference_ep_id = Uuid::new_v4();
+    let baseline_digest = "c".repeat(64);
+    let foundry_state = MockFoundryComputeState::new(
+        training_ep_id,
+        inference_ep_id,
+        "art-baseline-v0",
+        &baseline_digest,
+        false,
+    );
+    let (mcp_url, mcp_handle) = spawn_mock_foundry_compute_mcp(foundry_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (team, server) =
+        setup_team_and_foundry_mcp_server(&app, &mcp_url, all_compute_ml_tool_allowlist()).await;
+
+    let created: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            json!({
+                "target_kind": "compute_ml",
+                "team_id": team.id,
+                "foundry_mcp_server_id": server.id,
+                "training_compute_endpoint_id": training_ep_id,
+                "inference_compute_endpoint_id": inference_ep_id,
+                "baseline_model_artifact_id": "art-baseline-v0",
+                "baseline_model_digest": baseline_digest,
+                "objective": "maximize_quality",
+                "max_rounds": 1,
+                "allowed_mutation_fields": ["learning_rate"],
+                "parameter_bounds": {
+                    "learning_rate": { "kind": "float", "min": 0.01, "max": 0.3, "step": 0.05, "default": 0.1 }
+                },
+                "baseline_hyperparams": { "learning_rate": 0.1 },
+                "holdout_dataset_config": {
+                    "holdout_snapshot_digest": "snap-holdout-frozen-001",
+                    "training_snapshot_digest": "snap-train-001",
+                    "primary_metric": "auc",
+                    "higher_is_better": true,
+                    "min_samples": 100
+                },
+                "drift_policy": {
+                    "min_sample_count": 20,
+                    "metric_name": "mae",
+                    "direction": "higher_is_worse",
+                    "retrain_threshold": 0.15,
+                    "cooldown_secs": 3600,
+                    "max_auto_retrain_chains": 2,
+                    "auto_queue_retrain": false
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "r2-requester"),
+            ],
+        ),
+    )
+    .await;
+    let finished: EvolveJobDetail = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/run", created.job.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "r2-requester"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(finished.job.status, "completed_winner");
+    let winner_digest = finished.job.winning_model_digest.clone().unwrap();
+    let winner_tr_id = finished.job.winning_training_run_id.clone().unwrap();
+    let holdout_inv_id = finished
+        .rounds
+        .iter()
+        .find(|r| r.selected_as_best)
+        .and_then(|r| r.holdout_invocation_id)
+        .map(|u| u.to_string());
+
+    let prov = ApolloEvolveProvenance {
+        candidate_digest: winner_digest.clone(),
+        proposal_id: finished.job.id.to_string(),
+        eval_run_id: winner_tr_id,
+        holdout_eval_run_id: holdout_inv_id,
+        agent_version_id: None,
+        delivery_mode: "artifact_backed".to_string(),
+    };
+    let manifest_bytes = serde_json::to_vec(&json!({ "evolve_provenance": prov })).unwrap();
+    let (archive_bytes, archive_digest) =
+        build_test_ustar_gzip_archive(&[("release.json", &manifest_bytes)]);
+    let (apollo_url, _hub, apollo_handle) =
+        spawn_mock_compute_apollo_hub(&archive_digest, archive_bytes, &prov).await;
+    let _g_apollo_mode = EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_CONTROLLER_MODE", "apollo");
+    let _g_apollo_url = EnvVarGuard::set("MDN_AGENTS_APOLLO_HUB_URL", &apollo_url);
+
+    let rel: EvolveComputeRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/evolve/jobs/{}/request-compute-release",
+                finished.job.id
+            ),
+            json!({
+                "environment": "production",
+                "artifact_digest": archive_digest,
+                "apollo": {
+                    "solution": "ml-risk-runtime",
+                    "solution_version": "2.0.0",
+                    "installation_id": "prod-ml-spoke-1"
+                }
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "r2-requester"),
+            ],
+        ),
+    )
+    .await;
+    let promoted: EvolveComputeRelease = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/compute-releases/{}/approve", rel.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "r2-approver"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(promoted.status, "promoted");
+
+    // R2-01: Rolling back to the release's own promoted digest (bare or sha256:-prefixed) MUST
+    // return 400 Bad Request, leave release status == "promoted", and skip any rollback short-circuit!
+    let calls_before_r2_01 = foundry_state.calls.lock().await.len();
+    for bad_target in [winner_digest.clone(), format!("sha256:{winner_digest}")] {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/evolve/compute-releases/{}/rollback", promoted.id),
+                json!({ "target_artifact_digest": bad_target }),
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "r2-approver"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.to_string()
+                .contains("target_model_artifact_digest must differ from promoted release model_artifact_digest"),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        state
+            .get_evolve_compute_release(promoted.id)
+            .await
+            .unwrap()
+            .status,
+        "promoted",
+        "R2-01: release must remain 'promoted' after rejected same-digest rollback"
+    );
+    assert_eq!(
+        foundry_state.calls.lock().await.len(),
+        calls_before_r2_01,
+        "R2-01: must reject same-digest rollback before touching Foundry endpoints or bindings"
+    );
+
+    // R2-02: Establish initial watermark at T5, then inject burst [T6(poisoned), T7, T8, T9].
+    *foundry_state.outcomes.lock().await = vec![json!({
+        "id": "00000000-0000-4000-8000-000000000005",
+        "invocationId": Uuid::new_v4(),
+        "endpointId": inference_ep_id,
+        "modelArtifactDigest": winner_digest,
+        "observedAt": "2026-12-09T10:00:05.000000Z",
+        "errorMetrics": { "mae": 0.08 }
+    })];
+    let init_fb: IngestMlFeedbackResponse = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
+            json!({ "page_limit": 2, "max_pages": 5 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(init_fb.outcomes_fetched, 1);
+    assert_eq!(
+        init_fb.next_cursor.as_deref(),
+        Some("2026-12-09T10:00:05.000000Z")
+    );
+
+    // Append burst: T6 (cross-scope poison!), T7, T8, T9.
+    {
+        let mut outcomes = foundry_state.outcomes.lock().await;
+        outcomes.push(json!({
+            "id": "00000000-0000-4000-8000-000000000006",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": Uuid::new_v4(),
+            "modelArtifactDigest": "0".repeat(64),
+            "observedAt": "2026-12-09T10:00:06.000000Z",
+            "errorMetrics": { "mae": 0.99 }
+        }));
+        for (sec, id_suffix) in [(7, "0007"), (8, "0008"), (9, "0009")] {
+            outcomes.push(json!({
+                "id": format!("00000000-0000-4000-8000-00000000{id_suffix}"),
+                "invocationId": Uuid::new_v4(),
+                "endpointId": inference_ep_id,
+                "modelArtifactDigest": winner_digest,
+                "observedAt": format!("2026-12-09T10:00:0{sec}.000000Z"),
+                "errorMetrics": { "mae": 0.08 }
+            }));
+        }
+    }
+
+    // Call A (limit=2, max_pages=1 -> pages_truncated=true): fetches T9, T8 ONLY, and MUST keep
+    // job.last_feedback_cursor pinned at T5 (NEVER advance to T9!).
+    let trunc_fb: IngestMlFeedbackResponse = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
+            json!({ "page_limit": 2, "max_pages": 1 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(trunc_fb.outcomes_fetched, 2);
+    assert_eq!(
+        trunc_fb
+            .job
+            .post_deploy_observation_json
+            .as_ref()
+            .and_then(|v| v.get("pages_truncated"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        trunc_fb.next_cursor.as_deref(),
+        Some("2026-12-09T10:00:05.000000Z"),
+        "R2-02: pages_truncated==true must NOT advance persistent watermark to T9"
+    );
+
+    // Call B (limit=2, max_pages=10): drains all remaining outcomes from T5 -> MUST detect cross-scope T6!
+    let (st_poison, poison_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
+            json!({ "page_limit": 2, "max_pages": 10 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_poison, StatusCode::CONFLICT, "{poison_body}");
+    assert!(
+        poison_body.to_string().contains("feedback_scope_mismatch"),
+        "{poison_body}"
+    );
+
+    // Replace poisoned T6 with valid in-scope T6, then verify explicit since_observed_at does NOT
+    // mutate persistent job.last_feedback_cursor!
+    {
+        let mut outcomes = foundry_state.outcomes.lock().await;
+        outcomes[1] = json!({
+            "id": "00000000-0000-4000-8000-000000000006",
+            "invocationId": Uuid::new_v4(),
+            "endpointId": inference_ep_id,
+            "modelArtifactDigest": winner_digest,
+            "observedAt": "2026-12-09T10:00:06.000000Z",
+            "errorMetrics": { "mae": 0.08 }
+        });
+    }
+    let adhoc_fb: IngestMlFeedbackResponse = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
+            json!({
+                "since_observed_at": "2026-12-09T10:00:08.000000Z",
+                "page_limit": 2,
+                "max_pages": 5
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(adhoc_fb.outcomes_fetched, 2);
+    assert_eq!(
+        adhoc_fb.next_cursor.as_deref(),
+        Some("2026-12-09T10:00:05.000000Z"),
+        "R2-02: explicit since_observed_at must NOT advance persistent watermark past unread T6/T7"
+    );
+
+    // Call C (untruncated full drain): fetches all 4 new outcomes T9, T8, T7, T6 (deduping T5)
+    // and now advances persistent watermark cleanly to T9!
+    let drained_fb: IngestMlFeedbackResponse = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/jobs/{}/ingest-ml-feedback", finished.job.id),
+            json!({ "page_limit": 2, "max_pages": 10 }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(drained_fb.outcomes_fetched, 4, "{drained_fb:?}");
+    assert_eq!(
+        drained_fb.next_cursor.as_deref(),
+        Some("2026-12-09T10:00:09.000000Z")
+    );
+
+    apollo_handle.abort();
+    mcp_handle.abort();
+    vault_handle.abort();
+}
+
+/// Round-3 regression for R2-03: blocks holdout anti-leakage bypasses via `allowed_mutation_fields`,
+/// `baseline_hyperparams`, `parameter_bounds` (reserved keys & holdout values), URI dot-segments
+/// (`/./`, `/../`), percent-encoding (`%2d`, `%252d`), and embedded `@sha256:<64hex>` digests.
+#[tokio::test]
+async fn compute_ml_r2_03_blocks_hyperparam_and_uri_canonicalization_holdout_leakage() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (vault_url, vault_handle) =
+        spawn_mock_compute_vault("vault-compute-r2-03-token", MOCK_FOUNDRY_BEARER).await;
+    let _g_insecure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_provider = EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault");
+    let _g_vaddr = EnvVarGuard::set("MDN_AGENTS_VAULT_ADDR", &vault_url);
+    let _g_vmount = EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret");
+    let _g_vtok = EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "vault-compute-r2-03-token");
+
+    let training_ep_id = Uuid::new_v4();
+    let inference_ep_id = Uuid::new_v4();
+    let baseline_digest = "d".repeat(64);
+    let foundry_state = MockFoundryComputeState::new(
+        training_ep_id,
+        inference_ep_id,
+        "art-baseline-v0",
+        &baseline_digest,
+        false,
+    );
+    let (mcp_url, mcp_handle) = spawn_mock_foundry_compute_mcp(foundry_state).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state);
+    let (team, server) =
+        setup_team_and_foundry_mcp_server(&app, &mcp_url, all_compute_ml_tool_allowlist()).await;
+
+    let base_payload = || {
+        json!({
+            "target_kind": "compute_ml",
+            "team_id": team.id,
+            "foundry_mcp_server_id": server.id,
+            "training_compute_endpoint_id": training_ep_id,
+            "inference_compute_endpoint_id": inference_ep_id,
+            "objective": "maximize_quality",
+            "max_rounds": 1,
+            "allowed_mutation_fields": ["learning_rate"],
+            "parameter_bounds": {
+                "learning_rate": { "kind": "float", "min": 0.01, "max": 0.3, "step": 0.05, "default": 0.1 }
+            },
+            "baseline_hyperparams": { "learning_rate": 0.1 },
+            "holdout_dataset_config": {
+                "holdout_snapshot_digest": "s3://ml-bucket/datasets/fwa-v1",
+                "training_snapshot_digest": "s3://ml-bucket/datasets/train-v1",
+                "holdout_split_name": "holdout_gold",
+                "training_split_name": "train_silver",
+                "primary_metric": "auc",
+                "higher_is_better": true,
+                "min_samples": 100
+            }
+        })
+    };
+
+    // 1. Reserved key in allowed_mutation_fields rejected (400).
+    let mut p = base_payload();
+    p["allowed_mutation_fields"] = json!(["datasetSnapshotDigest"]);
+    p["parameter_bounds"] = json!({
+        "datasetSnapshotDigest": { "kind": "enum", "allowed_values": ["snap-a"], "default": "snap-a" }
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 2. Reserved key in baseline_hyperparams rejected (400).
+    let mut p = base_payload();
+    p["baseline_hyperparams"] = json!({
+        "learning_rate": 0.1,
+        "datasetSnapshotDigest": "snap-train-safe",
+        "holdoutSplitName": "train_silver"
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 3. Reserved key in parameter_bounds rejected (400).
+    let mut p = base_payload();
+    p["parameter_bounds"]["holdoutSplitName"] = json!({
+        "kind": "enum",
+        "allowed_values": ["train_silver"],
+        "default": "train_silver"
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 4. Custom non-reserved key in baseline_hyperparams carrying holdout snapshot/split rejected (400).
+    for leaked_val in [
+        "s3://ml-bucket/datasets/fwa-v1",
+        "s3://ml-bucket/datasets/sub/../fwa%2dv1",
+        "holdout_gold",
+        "holdout%5fgold",
+    ] {
+        let mut p = base_payload();
+        p["baseline_hyperparams"] = json!({ "learning_rate": 0.1, "custom_src": leaked_val });
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/evolve/jobs",
+                p,
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "baseline_hyperparams={leaked_val}: {body}"
+        );
+    }
+
+    // 5. Enum parameter_bounds allowed_values / default carrying holdout snapshot or split rejected (400).
+    let mut p = base_payload();
+    p["allowed_mutation_fields"] = json!(["learning_rate", "feature_tag"]);
+    p["parameter_bounds"]["feature_tag"] = json!({
+        "kind": "enum",
+        "allowed_values": ["safe_tag", "s3://ml-bucket/datasets/./fwa%2dv1"],
+        "default": "safe_tag"
+    });
+    let (st, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/jobs",
+            p,
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // 6. URI dot-segments (/./, /../) and percent-encoding (%2d, %252d) rejected (400).
+    for alias in [
+        "s3://ml-bucket/datasets/./fwa-v1",
+        "s3://ml-bucket/datasets/sub/../fwa-v1",
+        "s3://ml-bucket/datasets/fwa%2dv1",
+        "s3://ml-bucket/datasets/fwa%252dv1",
+        "s3://ml-bucket/datasets/sub%2f..%2ffwa%2Dv1?part=1#top",
+    ] {
+        let mut p = base_payload();
+        p["holdout_dataset_config"]["training_snapshot_digest"] = json!(alias);
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/evolve/jobs",
+                p,
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "URI alias={alias}: {body}");
+    }
+
+    // 7. Embedded 64-hex SHA-256 digest (oci://...@sha256:<hex> vs bare <hex>, both directions) rejected (400).
+    let hex_b = "b".repeat(64);
+    let oci_wrapped = format!("oci://registry.internal/ds@sha256:{hex_b}");
+    for (h_snap, t_snap) in [(&hex_b, &oci_wrapped), (&oci_wrapped, &hex_b)] {
+        let mut p = base_payload();
+        p["holdout_dataset_config"]["holdout_snapshot_digest"] = json!(h_snap);
+        p["holdout_dataset_config"]["training_snapshot_digest"] = json!(t_snap);
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/evolve/jobs",
+                p,
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "h={h_snap} t={t_snap}: {body}");
+    }
+
+    mcp_handle.abort();
+    vault_handle.abort();
+}

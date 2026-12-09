@@ -265,62 +265,147 @@ fn is_valid_sha256_hex_lower(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Safely percent-decodes `%XX` sequences (iteratively up to 4 passes to collapse multi-encoding
+/// such as `%252d` -> `%2d` -> `-`) without panicking on invalid UTF-8 sequences.
+fn percent_decode_bounded(raw: &str) -> String {
+    let mut current = raw.to_string();
+    for _ in 0..4 {
+        let bytes = current.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+                changed = true;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+        current = String::from_utf8_lossy(&out).into_owned();
+    }
+    current
+}
+
+fn normalize_path_segments_remove_dots(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+            continue;
+        }
+        segments.push(seg);
+    }
+    segments.join("/")
+}
+
+/// Extracts all standalone or embedded 64-hex SHA-256 digests (maximal contiguous `[0-9a-f]` runs
+/// of length 64, such as `oci://registry.internal/ds@sha256:<64hex>` or `<64hex>`).
+fn extract_embedded_sha256_digests(canonical_lower: &str) -> Vec<String> {
+    let bytes = canonical_lower.as_bytes();
+    let mut digests = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 64 {
+                digests.push(canonical_lower[start..i].to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    digests
+}
+
 /// Canonicalizes a dataset/snapshot identifier before holdout anti-leakage comparisons:
-/// strips case-insensitive `sha256:` prefixes, URI `?query` and `#fragment` suffixes,
-/// collapses duplicate `/` separators, trims trailing `/` and whitespace, and lowercases.
+/// strips `#fragment` / `?query`, percent-decodes `%XX` escapes, strips case-insensitive `sha256:`
+/// prefixes, resolves `.` / `..` URI path segments (RFC 3986), collapses duplicate `/` separators,
+/// trims trailing `/` and whitespace, and lowercases.
 pub(crate) fn canonicalize_dataset_identifier(raw: &str) -> String {
-    let mut s = raw.trim();
+    fn strip_query_frag(input: &str) -> &str {
+        let s = input.split_once('#').map_or(input, |(before, _)| before);
+        s.split_once('?').map_or(s, |(before, _)| before)
+    }
+    let pre_stripped = strip_query_frag(raw.trim());
+    let decoded = percent_decode_bounded(pre_stripped);
+    let mut s = strip_query_frag(decoded.trim()).trim();
     while s.len() >= 7 && s[..7].eq_ignore_ascii_case("sha256:") {
         s = s[7..].trim();
     }
-    if let Some((before_frag, _)) = s.split_once('#') {
-        s = before_frag;
-    }
-    if let Some((before_query, _)) = s.split_once('?') {
-        s = before_query;
-    }
     let lowered = s.trim().to_ascii_lowercase();
-    let collapse_slashes = |segment: &str| -> String {
-        let mut out = String::with_capacity(segment.len());
-        let mut prev_slash = false;
-        for ch in segment.chars() {
-            if ch == '/' {
-                if !prev_slash {
-                    out.push(ch);
-                }
-                prev_slash = true;
-            } else {
-                out.push(ch);
-                prev_slash = false;
-            }
-        }
-        out.trim_end_matches('/').to_string()
-    };
     if let Some((scheme, rest)) = lowered.split_once("://") {
-        format!("{scheme}://{}", collapse_slashes(rest))
+        let rest_trimmed = rest.trim_start_matches('/');
+        if let Some((authority, path)) = rest_trimmed.split_once('/') {
+            let norm_path = normalize_path_segments_remove_dots(path);
+            if norm_path.is_empty() {
+                format!("{scheme}://{authority}")
+            } else {
+                format!("{scheme}://{authority}/{norm_path}")
+            }
+        } else {
+            format!("{scheme}://{rest_trimmed}")
+        }
     } else {
-        collapse_slashes(&lowered)
+        normalize_path_segments_remove_dots(&lowered)
     }
 }
 
 fn canonical_dataset_ids_equal(lhs: &str, rhs: &str) -> bool {
     let a = canonicalize_dataset_identifier(lhs);
     let b = canonicalize_dataset_identifier(rhs);
-    !a.is_empty() && a == b
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let digests_a = extract_embedded_sha256_digests(&a);
+    let digests_b = extract_embedded_sha256_digests(&b);
+    digests_a.iter().any(|da| digests_b.contains(da))
 }
 
 fn canonicalize_split_name(raw: &str) -> String {
-    raw.trim().trim_matches('/').to_ascii_lowercase()
+    percent_decode_bounded(raw)
+        .trim()
+        .trim_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn is_reserved_compute_input_key(key: &str) -> bool {
+    RESERVED_COMPUTE_INPUT_KEYS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(key))
 }
 
 fn reject_reserved_compute_input_keys_in_value(value: &Value, path: &str) -> Result<(), AppError> {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                if RESERVED_COMPUTE_INPUT_KEYS
-                    .iter()
-                    .any(|reserved| reserved.eq_ignore_ascii_case(key))
-                {
+                if is_reserved_compute_input_key(key) {
                     return Err(AppError::bad_request(format!(
                         "reserved_compute_input_field: '{path}.{key}' is a system-managed dataset/split/model field and cannot be supplied in custom input overrides"
                     )));
@@ -342,6 +427,7 @@ fn reject_reserved_compute_input_keys_in_value(value: &Value, path: &str) -> Res
 fn reject_holdout_reference_in_training_value(
     value: &Value,
     path: &str,
+    raw_holdout_snapshot: &str,
     canonical_holdout_snapshot: &str,
     canonical_holdout_split: Option<&str>,
 ) -> Result<(), AppError> {
@@ -351,6 +437,7 @@ fn reject_holdout_reference_in_training_value(
                 reject_holdout_reference_in_training_value(
                     child,
                     &format!("{path}.{key}"),
+                    raw_holdout_snapshot,
                     canonical_holdout_snapshot,
                     canonical_holdout_split,
                 )?;
@@ -362,6 +449,7 @@ fn reject_holdout_reference_in_training_value(
                 reject_holdout_reference_in_training_value(
                     item,
                     &format!("{path}[{idx}]"),
+                    raw_holdout_snapshot,
                     canonical_holdout_snapshot,
                     canonical_holdout_split,
                 )?;
@@ -371,7 +459,7 @@ fn reject_holdout_reference_in_training_value(
         Value::String(text) => {
             let canonical_val = canonicalize_dataset_identifier(text);
             if !canonical_holdout_snapshot.is_empty()
-                && (canonical_val == canonical_holdout_snapshot
+                && (canonical_dataset_ids_equal(text, raw_holdout_snapshot)
                     || (canonical_holdout_snapshot.len() >= 8
                         && canonical_val.contains(canonical_holdout_snapshot)))
             {
@@ -399,8 +487,13 @@ pub(crate) fn validate_compute_training_input_anti_leakage(
 ) -> Result<(), AppError> {
     let base_val = Value::Object(exec_cfg.training_input_base.clone());
     reject_reserved_compute_input_keys_in_value(&base_val, "execution_config.training_input_base")?;
-    let canonical_holdout_snapshot =
-        canonicalize_dataset_identifier(&holdout_cfg.holdout_snapshot_digest);
+    let baseline_hp_val = Value::Object(exec_cfg.baseline_hyperparams.clone());
+    reject_reserved_compute_input_keys_in_value(
+        &baseline_hp_val,
+        "execution_config.baseline_hyperparams",
+    )?;
+    let raw_holdout_snapshot = holdout_cfg.holdout_snapshot_digest.as_str();
+    let canonical_holdout_snapshot = canonicalize_dataset_identifier(raw_holdout_snapshot);
     let canonical_holdout_split = holdout_cfg
         .holdout_split_name
         .as_deref()
@@ -408,9 +501,50 @@ pub(crate) fn validate_compute_training_input_anti_leakage(
     reject_holdout_reference_in_training_value(
         &base_val,
         "execution_config.training_input_base",
+        raw_holdout_snapshot,
         &canonical_holdout_snapshot,
         canonical_holdout_split.as_deref(),
-    )
+    )?;
+    reject_holdout_reference_in_training_value(
+        &baseline_hp_val,
+        "execution_config.baseline_hyperparams",
+        raw_holdout_snapshot,
+        &canonical_holdout_snapshot,
+        canonical_holdout_split.as_deref(),
+    )?;
+    for (field, spec) in &exec_cfg.parameter_bounds {
+        if is_reserved_compute_input_key(field) {
+            return Err(AppError::bad_request(format!(
+                "reserved_compute_input_field: 'execution_config.parameter_bounds.{field}' is a system-managed dataset/split/model field and cannot be used as a hyperparameter"
+            )));
+        }
+        if let Some(ref def_val) = spec.default {
+            let def_path = format!("execution_config.parameter_bounds.{field}.default");
+            reject_reserved_compute_input_keys_in_value(def_val, &def_path)?;
+            reject_holdout_reference_in_training_value(
+                def_val,
+                &def_path,
+                raw_holdout_snapshot,
+                &canonical_holdout_snapshot,
+                canonical_holdout_split.as_deref(),
+            )?;
+        }
+        if let Some(ref allowed) = spec.allowed_values {
+            for (idx, item) in allowed.iter().enumerate() {
+                let item_path =
+                    format!("execution_config.parameter_bounds.{field}.allowed_values[{idx}]");
+                reject_reserved_compute_input_keys_in_value(item, &item_path)?;
+                reject_holdout_reference_in_training_value(
+                    item,
+                    &item_path,
+                    raw_holdout_snapshot,
+                    &canonical_holdout_snapshot,
+                    canonical_holdout_split.as_deref(),
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_valid_compute_param_name(raw: &str) -> bool {
@@ -508,6 +642,11 @@ pub(crate) fn normalize_compute_allowed_mutation_fields(
         {
             return Err(AppError::bad_request(format!(
                 "forbidden compute mutation field '{trimmed}'"
+            )));
+        }
+        if is_reserved_compute_input_key(trimmed) {
+            return Err(AppError::bad_request(format!(
+                "reserved_compute_input_field: allowed_mutation_fields cannot include system-managed field '{trimmed}'"
             )));
         }
         if seen.insert(trimmed.to_string()) {
@@ -805,8 +944,17 @@ pub(crate) fn parse_and_validate_compute_execution_config(
                 "invalid parameter_bounds key '{field}'"
             )));
         }
+        if is_reserved_compute_input_key(field) {
+            return Err(AppError::bad_request(format!(
+                "reserved_compute_input_field: parameter_bounds cannot include system-managed field '{field}'"
+            )));
+        }
         validate_compute_mutation_field_spec(field, spec)?;
     }
+    reject_reserved_compute_input_keys_in_value(
+        &Value::Object(cfg.baseline_hyperparams.clone()),
+        "execution_config.baseline_hyperparams",
+    )?;
     reject_reserved_compute_input_keys_in_value(
         &Value::Object(cfg.training_input_base.clone()),
         "execution_config.training_input_base",
@@ -3670,6 +3818,7 @@ async fn execute_compensating_rollback(
     client: &dyn FoundryComputeMlClient,
     endpoint: &FoundryComputeEndpoint,
     release_id: Uuid,
+    disallowed_promoted_digest: &str,
     previous_binding: Option<&FoundryEndpointModelBinding>,
     verify_reload: bool,
     reload_idempotency_key: &str,
@@ -3695,6 +3844,18 @@ async fn execute_compensating_rollback(
                 "attempted": false,
                 "status": "rollback_partial_manual_required",
                 "reason": "previous binding snapshot contains invalid 64-hex artifactDigest",
+            }),
+        );
+    }
+    let disallowed_digest = disallowed_promoted_digest.trim().to_ascii_lowercase();
+    if !disallowed_digest.is_empty() && constant_time_digest_eq(&prev_digest, &disallowed_digest) {
+        return (
+            false,
+            None,
+            json!({
+                "attempted": false,
+                "status": "rollback_partial_manual_required",
+                "reason": "target_model_artifact_digest must differ from promoted release model_artifact_digest",
             }),
         );
     }
@@ -4572,6 +4733,7 @@ pub(crate) async fn approve_evolve_compute_release(
                     &client,
                     &inference_endpoint,
                     release.id,
+                    &release.model_artifact_digest,
                     previous_binding.as_ref(),
                     verify_reload,
                     &rollback_idem_key,
@@ -4757,6 +4919,13 @@ pub(crate) async fn rollback_evolve_compute_release(
             })?
     };
 
+    let promoted_digest = release.model_artifact_digest.trim().to_ascii_lowercase();
+    if constant_time_digest_eq(&target_digest, &promoted_digest) {
+        return Err(AppError::bad_request(
+            "target_model_artifact_digest must differ from promoted release model_artifact_digest",
+        ));
+    }
+
     let client = McpFoundryComputeMlClient::new(state.clone(), server.clone());
     let endpoints = client
         .list_compute_endpoints(&FoundryListComputeEndpointsInput {
@@ -4824,6 +4993,7 @@ pub(crate) async fn rollback_evolve_compute_release(
         &client,
         &inference_endpoint,
         release.id,
+        &release.model_artifact_digest,
         Some(&synthetic_prev),
         verify_reload,
         &rollback_idem_key,
@@ -5073,23 +5243,32 @@ pub(crate) async fn ingest_ml_prediction_outcomes_for_evolve_job(
     }
 
     let pages_truncated = page_cursor.is_some();
+    // Never advance the persistent forward watermark when pagination was truncated under Foundry's
+    // newest-first (`ORDER BY observed_at DESC, id DESC`) ordering, or when the caller supplied an
+    // explicit `since_observed_at` window: advancing past unseen older outcomes in
+    // `[prev_watermark, oldest_fetched)` would permanently skip both outcomes and cross-scope checks.
+    let preserve_existing_watermark = pages_truncated || input.since_observed_at.is_some();
     let (next_watermark, next_boundary_ids): (Option<DateTime<Utc>>, Vec<String>) =
-        match (prev_watermark, max_observed_at) {
-            (Some(prev), Some(seen)) if seen > prev => {
-                (Some(seen), max_boundary_ids.into_iter().collect())
-            }
-            (Some(prev), Some(seen)) if seen == prev => {
-                let mut merged = prev_boundary_ids;
-                for id in max_boundary_ids {
-                    if merged.len() < 500 {
-                        merged.insert(id);
-                    }
+        if preserve_existing_watermark {
+            (prev_watermark, prev_boundary_ids.into_iter().collect())
+        } else {
+            match (prev_watermark, max_observed_at) {
+                (Some(prev), Some(seen)) if seen > prev => {
+                    (Some(seen), max_boundary_ids.into_iter().collect())
                 }
-                (Some(prev), merged.into_iter().collect())
+                (Some(prev), Some(seen)) if seen == prev => {
+                    let mut merged = prev_boundary_ids;
+                    for id in max_boundary_ids {
+                        if merged.len() < 500 {
+                            merged.insert(id);
+                        }
+                    }
+                    (Some(prev), merged.into_iter().collect())
+                }
+                (Some(prev), _) => (Some(prev), prev_boundary_ids.into_iter().collect()),
+                (None, Some(seen)) => (Some(seen), max_boundary_ids.into_iter().collect()),
+                (None, None) => (None, Vec::new()),
             }
-            (Some(prev), _) => (Some(prev), prev_boundary_ids.into_iter().collect()),
-            (None, Some(seen)) => (Some(seen), max_boundary_ids.into_iter().collect()),
-            (None, None) => (None, Vec::new()),
         };
     let next_watermark_str =
         next_watermark.map(|dt| dt.to_rfc3339_opts(SecondsFormat::Micros, true));
