@@ -237,7 +237,7 @@ collect_b_stale_completion_file="$(fetch_json PATCH "/api/workflow-step-runs/$co
   api-workflow-runtime-proof-step-collect-b-stale-completion 403 managed-workflow-lease-drill-a)"
 
 fetch_json PATCH "/api/workflow-step-runs/$collect_a_step_id" \
-  '{"status":"failed","output_payload":{"error":"transient source failure for retry proof"}}' \
+  '{"status":"failed","output_payload":{"http_status":503,"error":"service unavailable before step start"}}' \
   api-workflow-runtime-proof-step-collect-a-failed >/dev/null
 
 scheduler_run_file=""
