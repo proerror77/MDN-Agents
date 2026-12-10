@@ -1201,6 +1201,24 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
     child_thread: &SessionThread,
     artifact_ids: Vec<Uuid>,
 ) -> Result<Option<(WorkflowStepRun, TaskGrant)>, AppError> {
+    if let Some(step) = state.workflow_step_for_handoff(handoff.id).await? {
+        let grant_id = step
+            .task_grant_id
+            .ok_or_else(|| AppError::conflict("handoff workflow step has no task grant"))?;
+        let run = state.get_workflow_run(step.workflow_run_id).await?;
+        let grant = state.get_task_grant(grant_id).await?;
+        // Replay the initial evidence even if the worker has since used the grant.
+        let mut initial_grant = grant.clone();
+        initial_grant.status = "active".to_string();
+        initial_grant.turns_used = 0;
+        initial_grant.tool_calls_used = 0;
+        initial_grant.cost_usd_micros_used = 0;
+        let mut initial_step = step.clone();
+        initial_step.status = assignment_handoff_step_status(assignment).to_string();
+        record_task_grant_issued(state, &initial_grant, run.primary_session_id).await?;
+        record_workflow_step_run_created(state, &run, &initial_step).await?;
+        return Ok(Some((step, grant)));
+    }
     let Some((run, parent_grant)) =
         active_task_grant_for_session(state, handoff.source_session_id).await?
     else {
@@ -1311,11 +1329,7 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
         handoff_id: Some(handoff.id),
         task_grant_id: Some(child_grant.id),
         environment_id: specialist_session.environment_id,
-        status: if assignment.status == "waiting_remote_computer" {
-            "requires_action".to_string()
-        } else {
-            "queued".to_string()
-        },
+        status: assignment_handoff_step_status(assignment).to_string(),
         input_payload: json!({
             "agent_handoff_assignment_id": assignment.id,
             "agent_handoff_event_id": handoff.id,
@@ -1348,6 +1362,14 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
     record_task_grant_issued(state, &child_grant, run.primary_session_id).await?;
     record_workflow_step_run_created(state, &run, &step).await?;
     Ok(Some((step, child_grant)))
+}
+
+fn assignment_handoff_step_status(assignment: &AgentHandoffAssignment) -> &'static str {
+    if assignment.status == "waiting_remote_computer" {
+        "requires_action"
+    } else {
+        "queued"
+    }
 }
 
 /// Only materialize durable, content-bearing artifacts. Local paths and
@@ -1396,6 +1418,7 @@ pub(crate) async fn materialize_handoff_artifacts(
 ) -> Result<Vec<Uuid>, AppError> {
     let mut ids = Vec::new();
     let mut artifacts = state.list_artifacts(assignment.source_session_id).await?;
+    artifacts.retain(|artifact| artifact.created_at <= assignment.created_at);
     artifacts.sort_by_key(|artifact| (artifact.created_at, artifact.id));
     for artifact in artifacts {
         let Some(content) = transferable_handoff_artifact(&artifact) else {
@@ -1434,12 +1457,16 @@ pub(crate) async fn materialize_handoff_artifacts(
 pub(crate) async fn start_assigned_handoff_work(
     state: &AppState,
     assignment: &AgentHandoffAssignment,
+    remote_attachment: bool,
 ) -> Result<(), AppError> {
-    if assignment.status != "assigned" {
-        return Ok(());
-    }
     let session = state.get_session(assignment.specialist_session_id).await?;
-    if session.status == SessionStatus::Idle {
+    if assignment.status == "assigned"
+        && session.status == SessionStatus::Idle
+        && !state.list_events(session.id).await?.iter().any(|event| {
+            event.event_type == "session.status_running"
+                && event.payload["reason"] == json!("agent handoff assignment started")
+        })
+    {
         set_managed_session_status(
             state,
             session.id,
@@ -1448,14 +1475,36 @@ pub(crate) async fn start_assigned_handoff_work(
         )
         .await?;
     }
-    // A directly assigned workflow step is already on its workflow queue.
-    // Remote attachment and standalone handoffs work through the session loop.
+    // PostgreSQL projects user.message to the session loop at insertion time.
+    // Publish the original input only after the assignment projections exist.
+    let initial_input = if let Some(message) = assignment.initial_message.as_ref() {
+        Some(
+            state
+                .append_event_once(
+                    deterministic_record_id(assignment.id, "handoff-initial-message", &[]),
+                    "user",
+                    None,
+                    session.id,
+                    "user.message",
+                    json!({"message": message}),
+                )
+                .await?,
+        )
+    } else {
+        None
+    };
+    // Keep the original message visible on waiting assignments. The session
+    // loop already waits for Remote Computer attachment before model execution.
+    if assignment.status != "assigned" {
+        return Ok(());
+    }
     let step = state
         .workflow_step_for_handoff(assignment.agent_handoff_event_id)
         .await?;
-    if step
-        .as_ref()
-        .is_none_or(|step| step.status == "requires_action")
+    // A directly assigned workflow step is already on its workflow queue.
+    // Remote attachment and standalone handoffs work through the session loop.
+    if step.is_none()
+        || (remote_attachment && step.is_some_and(|step| step.status == "requires_action"))
     {
         let event = state
             .append_event_once(
@@ -1467,8 +1516,27 @@ pub(crate) async fn start_assigned_handoff_work(
                 json!({"agent_handoff_assignment_id": assignment.id}),
             )
             .await?;
-        if session_accepts_worker_execution(state, session.id).await? {
-            project_session_event_to_loop_from(state, &event, Some(1)).await?;
+        let event = if remote_attachment {
+            &event
+        } else {
+            initial_input.as_ref().unwrap_or(&event)
+        };
+        if session_accepts_worker_execution(state, session.id).await?
+            && (remote_attachment
+                || !state
+                    .list_session_loop_jobs_for_session(session.id)
+                    .await?
+                    .iter()
+                    .any(|job| {
+                        job.trigger_event_id == Some(event.id)
+                            || job.processed_event_seq.is_some_and(|seq| seq >= event.seq)
+                            || job
+                                .pending_event_seq_start
+                                .zip(job.pending_event_seq_end)
+                                .is_some_and(|(start, end)| (start..=end).contains(&event.seq))
+                    }))
+        {
+            project_session_event_to_loop_from(state, event, Some(1)).await?;
         }
     }
     Ok(())
@@ -1524,6 +1592,14 @@ pub(crate) async fn validate_handoff_completion_scope(
     delivers_result: bool,
 ) -> Result<(), AppError> {
     if let Some(assignment) = assignment {
+        if !from_worker
+            && assignment.request_digest.is_some()
+            && assignment.audit_trace_id.is_none()
+        {
+            return Err(AppError::conflict(
+                "agent handoff assignment initialization in progress",
+            ));
+        }
         if assignment.status != "assigned" {
             return Err(AppError::conflict(
                 "handoff is waiting for Remote Computer assignment",
@@ -2306,7 +2382,8 @@ pub(crate) async fn record_agent_handoff_assignment_audit_and_events(
         "metadata": assignment.metadata,
     });
     state
-        .append_event(
+        .append_event_once(
+            deterministic_record_id(assignment.id, "handoff-assigned", &[]),
             "agent",
             Some(assignment.source_agent_id),
             assignment.source_session_id,
@@ -2315,7 +2392,8 @@ pub(crate) async fn record_agent_handoff_assignment_audit_and_events(
         )
         .await?;
     state
-        .append_event(
+        .append_event_once(
+            deterministic_record_id(assignment.id, "handoff-assignment-received", &[]),
             "agent",
             Some(assignment.source_agent_id),
             assignment.specialist_session_id,
@@ -2323,17 +2401,17 @@ pub(crate) async fn record_agent_handoff_assignment_audit_and_events(
             details.clone(),
         )
         .await?;
-    state
-        .append_audit_log(new_audit_log(
-            Some(assignment.source_session_id),
-            "agent",
-            Some(assignment.source_agent_id),
-            "agent_handoff.assigned",
-            "agent_handoff_assignment",
-            Some(assignment.id),
-            details,
-        ))
-        .await
+    let mut audit = new_audit_log(
+        Some(assignment.source_session_id),
+        "agent",
+        Some(assignment.source_agent_id),
+        "agent_handoff.assigned",
+        "agent_handoff_assignment",
+        Some(assignment.id),
+        details,
+    );
+    audit.id = deterministic_record_id(assignment.id, "handoff-assignment-audit", &[]);
+    state.append_audit_log(audit).await
 }
 
 pub(crate) async fn record_agent_handoff_assignment_remote_computer_event(

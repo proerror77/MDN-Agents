@@ -358,7 +358,7 @@ impl AppState {
                 let rows = match session_id {
                     Some(session_id) => {
                         sqlx::query(
-                            "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                            "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                              FROM agent_handoff_assignments
                              WHERE tenant_id = $1
                                AND (source_session_id = $2 OR specialist_session_id = $2)
@@ -371,7 +371,7 @@ impl AppState {
                     }
                     None => {
                         sqlx::query(
-                            "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                            "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                              FROM agent_handoff_assignments
                              WHERE tenant_id = $1
                              ORDER BY created_at ASC",
@@ -402,7 +402,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("agent handoff assignment not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                    "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                      FROM agent_handoff_assignments
                      WHERE tenant_id = $1 AND id = $2",
                 )
@@ -430,7 +430,7 @@ impl AppState {
                 .cloned()),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                    "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                      FROM agent_handoff_assignments
                      WHERE tenant_id = $1 AND agent_handoff_event_id = $2",
                 )
@@ -479,9 +479,9 @@ impl AppState {
                 }
                 let row = sqlx::query(
                     "INSERT INTO agent_handoff_assignments
-                        (id, tenant_id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-                     RETURNING id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
+                        (id, tenant_id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at, request_digest, initial_message)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                     RETURNING id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
                 )
                 .bind(assignment.id)
                 .bind(self.current_tenant_id())
@@ -501,6 +501,8 @@ impl AppState {
                 .bind(assignment.audit_trace_id)
                 .bind(assignment.created_at)
                 .bind(assignment.updated_at)
+                .bind(&assignment.request_digest)
+                .bind(&assignment.initial_message)
                 .fetch_one(pool)
                 .await?;
                 agent_handoff_assignment_from_row(row)
@@ -531,7 +533,7 @@ impl AppState {
                      SET audit_trace_id = $3,
                          updated_at = $4
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
+                     RETURNING id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)
@@ -575,7 +577,7 @@ impl AppState {
                          metadata = metadata || $4::jsonb,
                          updated_at = $5
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
+                     RETURNING id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)
