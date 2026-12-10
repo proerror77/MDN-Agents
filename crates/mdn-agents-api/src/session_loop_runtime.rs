@@ -1041,6 +1041,11 @@ pub(crate) async fn build_harness_context(
         truncated_fields,
         dropped_history_items,
     );
+    if serde_json::to_vec(&context)?.len() > policy.defaults.max_context_bytes {
+        return Err(AppError::bad_request(
+            "required harness context exceeds the configured byte budget",
+        ));
+    }
     Ok(context)
 }
 
@@ -1808,7 +1813,7 @@ async fn enforce_env_fallback_provider_budget(
         let used =
             env_fallback_estimated_cost_cents_since(state, provider_name, pricing, since).await?;
         let next_request_cost = pricing.per_request_cents;
-        if used + next_request_cost > limit {
+        if used >= limit || used + next_request_cost > limit {
             return Err(AppError::forbidden(format!(
                 "provider {provider_name} exceeded daily cost budget {limit:.2} cents"
             )));

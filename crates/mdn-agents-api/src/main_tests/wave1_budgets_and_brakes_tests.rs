@@ -333,9 +333,11 @@ fn workflow_pack_projects_observability_budget_into_root_task_grant_clamped_by_p
         budget.max_turns = Some(999);
         budget.max_tokens = Some(42_000);
     }
-    let mut strict_defaults = PolicyDefaults::default();
-    strict_defaults.max_turns = 8;
-    strict_defaults.max_total_tokens = 30_000;
+    let strict_defaults = PolicyDefaults {
+        max_turns: 8,
+        max_total_tokens: 30_000,
+        ..PolicyDefaults::default()
+    };
     let clamped_rules = workflow_pack_workflow_handoff_rules_with_policy_defaults(
         &manifest,
         workflow,
@@ -994,7 +996,49 @@ async fn workflow_retry_classifier_and_hard_ceilings_fail_closed() {
         "failed"
     );
 
-    // Run B: HTTP 503 Service Unavailable -> retries up to max_attempts = 3.
+    // A 503 from a started attempt is ambiguous and must not replay.
+    let started_run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let started_step = state
+        .list_workflow_step_runs(started_run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let path = format!("/api/workflow-step-runs/{}", started_step.id);
+    for input in [
+        json!({"status": "running"}),
+        json!({"status": "failed", "output_payload": {
+            "http_status": 503, "retryable": true, "error": "upstream response lost"
+        }}),
+    ] {
+        let _: Value = request_json(
+            app.clone(),
+            json_request_with_headers("PATCH", &path, input, &[("x-mdn-agents-roles", "operator")]),
+        )
+        .await;
+    }
+    assert_eq!(
+        state
+            .list_workflow_step_runs(started_run.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        state.get_workflow_run(started_run.id).await.unwrap().status,
+        "failed"
+    );
+
+    // A 503 before a native step was claimed can safely schedule another attempt.
     let run_503: WorkflowRun = request_json(
         app.clone(),
         json_request_with_headers(
