@@ -7452,6 +7452,18 @@ async fn backend_coder_demo_proves_managed_agent_os_flow() {
         Some(remote_assignment.id)
     );
     assert_eq!(bound_assignment.status, "assigned");
+    let started: Session = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!(
+                "/api/sessions/{}",
+                assignment.specialist_session_id
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(started.status, SessionStatus::Running);
 
     let artifact_result: Value = request_json(
         app.clone(),
@@ -7487,6 +7499,26 @@ async fn backend_coder_demo_proves_managed_agent_os_flow() {
     )
     .await;
     assert_eq!(completed_handoff.status, "completed");
+    let completion = completed_handoff
+        .completion
+        .expect("record original remote assignment");
+    assert_eq!(completion.assignment_id, Some(assignment.id));
+    let parent_artifacts: Vec<Artifact> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/sessions/{}/artifacts", manager_session.id))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(parent_artifacts.iter().any(|artifact| {
+        artifact.name == "backend-coder-demo.json"
+            && artifact.content["validation_only"] == true
+            && completion
+                .artifacts
+                .iter()
+                .any(|reference| reference.parent_artifact_id == artifact.id)
+    }));
 
     let artifacts: Vec<Artifact> = request_json(
         app.clone(),
@@ -15817,6 +15849,32 @@ async fn assert_workflow_handoff_result(state: AppState) {
         delivered.content,
         json!({"markdown":"synthetic review","source_artifact_id":output_artifact.id})
     );
+    if let StoreBackend::Postgres(pool) = &state.store {
+        let mut foreign_state = state.clone();
+        foreign_state.tenant_id = Uuid::new_v4();
+        seed_demo_tenant(pool, foreign_state.tenant_id)
+            .await
+            .unwrap();
+        let foreign_app = build_router(foreign_state);
+        let (status, error) = request_value(
+            foreign_app.clone(),
+            Request::builder()
+                .uri(format!("/api/agent-handoffs/{}", handoff.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        let (status, error) = request_value(
+            foreign_app,
+            Request::builder()
+                .uri(format!("/api/sessions/{manager_session_id}/artifacts"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    }
     let replay: AgentHandoffEvent = request_json(
         app.clone(),
         json_request(
