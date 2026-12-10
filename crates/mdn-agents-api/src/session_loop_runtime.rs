@@ -2683,7 +2683,7 @@ pub(crate) async fn run_session_loop(
         && explicit_definition_cost_budget
         && configured_pricing.is_none()
     {
-        let reason = "task grant cost budget requires a stored provider with pricing or configured environment fallback pricing";
+        let reason = "task grant cost budget requires a stored provider with pricing";
         record_task_grant_denied(
             state,
             id,
