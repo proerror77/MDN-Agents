@@ -729,6 +729,7 @@ pub(crate) fn session_loop_reason_for_event(event_type: &str) -> Option<&str> {
         | "tool.result"
         | FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE
         | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => Some(event_type),
+        "agent_handoff.started" => Some("agent handoff started"),
         "approval.approved" => Some("approval approved"),
         "approval.rejected" => Some("approval rejected"),
         "execution.completed" => Some("approved execution completed"),
@@ -1466,24 +1467,8 @@ pub(crate) async fn start_assigned_handoff_work(
                 json!({"agent_handoff_assignment_id": assignment.id}),
             )
             .await?;
-        if session_accepts_worker_execution(state, session.id).await?
-            && !state
-                .list_session_loop_jobs_for_session(session.id)
-                .await?
-                .iter()
-                .any(|job| {
-                    job.trigger_event_id == Some(event.id)
-                        || job.processed_event_seq.is_some_and(|seq| seq >= event.seq)
-                })
-        {
-            state
-                .enqueue_session_loop_job_from(
-                    session.id,
-                    Some(event.id),
-                    "agent handoff started",
-                    Some(1),
-                )
-                .await?;
+        if session_accepts_worker_execution(state, session.id).await? {
+            project_session_event_to_loop_from(state, &event, Some(1)).await?;
         }
     }
     Ok(())
