@@ -1446,10 +1446,12 @@ pub(crate) async fn apply_provider_completion_with_step(
         Err(error) => return Err(error),
     };
     state.emit_committed_session_events(&events).await;
-    if matches!(
-        session.status,
-        SessionStatus::Terminated | SessionStatus::Failed
-    ) {
+    if handoff_output.is_none()
+        && matches!(
+            session.status,
+            SessionStatus::Terminated | SessionStatus::Failed
+        )
+    {
         cleanup_remote_computer_session_runtimes(state, session.id, summary).await?;
     }
     Ok(session)
@@ -2543,6 +2545,9 @@ pub(crate) async fn run_session_loop(
     state.ensure_session_runnable(id).await?;
     let session = state.get_session(id).await?;
     let specialist_handoff = specialist_handoff_for_session(state, id).await?;
+    if specialist_handoff.is_none() && job.reason == "agent handoff started" {
+        return Ok(session);
+    }
     if specialist_handoff
         .as_ref()
         .is_some_and(|(assignment, _)| assignment.status == "waiting_remote_computer")
@@ -3059,7 +3064,8 @@ pub(crate) async fn run_session_loop(
                 .await;
             }
             if let Err(error) =
-                validate_handoff_completion_scope(state, handoff, Some(assignment), true).await
+                validate_handoff_completion_scope(state, handoff, Some(assignment), true, true)
+                    .await
             {
                 if error.status == axum::http::StatusCode::CONFLICT {
                     return set_managed_session_status(

@@ -152,7 +152,7 @@ impl AppState {
                     .agent_handoff_events
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
-                if event.status != expected_status {
+                if event.status != expected_status || event.completion.is_some() {
                     return Err(AppError::conflict("handoff status changed"));
                 }
                 event.status = status.to_string();
@@ -184,7 +184,7 @@ impl AppState {
                             ELSE human_escalation_status
                          END,
                          updated_at = $5
-                     WHERE tenant_id = $1 AND id = $2 AND status = $6
+                     WHERE tenant_id = $1 AND id = $2 AND status = $6 AND completion IS NULL
                      RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
@@ -216,13 +216,11 @@ impl AppState {
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
                 match event.status.as_str() {
-                    "accepted" => {
-                        event.status = "completed".to_string();
+                    "accepted" if event.completion.is_none() => {
                         event.completion = Some(completion);
-                        event.audit_trace_id = None;
                         event.updated_at = Utc::now();
                     }
-                    "completed" => {}
+                    "accepted" | "completed" => {}
                     _ => return Err(AppError::conflict("handoff status changed")),
                 }
                 Ok(event.clone())
@@ -230,8 +228,8 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let updated = sqlx::query(
                     "UPDATE agent_handoff_events
-                     SET status = 'completed', completion = $3, audit_trace_id = NULL, updated_at = $4
-                     WHERE tenant_id = $1 AND id = $2 AND status = 'accepted'
+                     SET completion = $3, updated_at = $4
+                     WHERE tenant_id = $1 AND id = $2 AND status = 'accepted' AND completion IS NULL
                      RETURNING *",
                 )
                 .bind(self.current_tenant_id())
@@ -244,7 +242,7 @@ impl AppState {
                     return agent_handoff_event_from_row(row);
                 }
                 let current = self.get_agent_handoff_event(id).await?;
-                if current.status != "completed" {
+                if current.completion.is_none() && current.status != "completed" {
                     return Err(AppError::conflict("handoff status changed"));
                 }
                 Ok(current)
@@ -265,12 +263,13 @@ impl AppState {
                     .get_mut(&id)
                     .filter(|event| event.completion.is_some())
                     .ok_or_else(|| AppError::not_found("handoff completion not found"))?;
+                event.status = "completed".to_string();
                 event.audit_trace_id = Some(audit_id);
                 Ok(event.clone())
             }
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "UPDATE agent_handoff_events SET audit_trace_id = $3
+                    "UPDATE agent_handoff_events SET status = 'completed', audit_trace_id = $3
                      WHERE tenant_id = $1 AND id = $2 AND completion IS NOT NULL
                      RETURNING *",
                 )
