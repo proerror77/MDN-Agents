@@ -1274,6 +1274,7 @@ impl AppState {
         distinct
     }
 
+    #[cfg(test)]
     pub(crate) async fn create_session(&self, input: CreateSession) -> Result<Session, AppError> {
         self.create_session_with_scope(input, None, None, None, SessionOrigin::default())
             .await
@@ -1350,23 +1351,33 @@ impl AppState {
         .await
     }
 
+    pub(crate) async fn create_workflow_session(
+        &self,
+        input: CreateSession,
+        workflow_definition_id: Uuid,
+        agent_version_id: Option<Uuid>,
+    ) -> Result<Session, AppError> {
+        let origin = SessionOrigin::workflow(workflow_definition_id);
+        if let Some(agent_version_id) = agent_version_id {
+            self.create_session_for_agent_version(input, agent_version_id, origin)
+                .await
+        } else {
+            self.create_session_with_scope(input, None, None, None, origin)
+                .await
+        }
+    }
+
     pub(crate) async fn create_session_for_agent_version(
         &self,
         input: CreateSession,
         agent_version_id: Uuid,
+        origin: SessionOrigin,
     ) -> Result<Session, AppError> {
         let agent_version = self
             .runnable_pinned_agent_version(input.agent_id, agent_version_id, input.environment_id)
             .await?;
-        self.persist_session(
-            input,
-            agent_version,
-            None,
-            None,
-            None,
-            SessionOrigin::default(),
-        )
-        .await
+        self.persist_session(input, agent_version, None, None, None, origin)
+            .await
     }
 
     pub(crate) async fn update_session_mode(
