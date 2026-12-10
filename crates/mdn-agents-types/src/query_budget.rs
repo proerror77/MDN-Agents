@@ -39,7 +39,7 @@ impl TryFrom<u64> for QueryBudgetInt {
     type Error = &'static str;
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
-        if value <= (1 << 53) - 1 {
+        if value < (1 << 53) {
             Ok(Self(value))
         } else {
             Err("query budget integer exceeds JSON safe range")
