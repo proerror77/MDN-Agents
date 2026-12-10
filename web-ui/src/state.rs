@@ -28,6 +28,7 @@ pub(crate) enum View {
     Overview,
     Wizard,
     Agents,
+    AgentManager,
     Board,
     Workflows,
     Semantic,
@@ -37,10 +38,11 @@ pub(crate) enum View {
 }
 
 impl View {
-    pub(crate) const ALL: [View; 9] = [
+    pub(crate) const ALL: [View; 10] = [
         View::Overview,
         View::Wizard,
         View::Agents,
+        View::AgentManager,
         View::Board,
         View::Workflows,
         View::Semantic,
@@ -49,9 +51,10 @@ impl View {
         View::Settings,
     ];
 
-    pub(crate) const PRIMARY_NAV: [View; 6] = [
+    pub(crate) const PRIMARY_NAV: [View; 7] = [
         View::Overview,
         View::Agents,
+        View::AgentManager,
         View::Workflows,
         View::Semantic,
         View::Packs,
@@ -63,6 +66,7 @@ impl View {
             View::Overview => "overview",
             View::Wizard => "wizard",
             View::Agents => "agents",
+            View::AgentManager => "agent-manager",
             View::Board => "board",
             View::Workflows => "workflows",
             View::Semantic => "semantic",
@@ -78,6 +82,7 @@ impl View {
                 View::Overview => "Overview",
                 View::Wizard => "Setup",
                 View::Agents => "Managed Agents",
+                View::AgentManager => "Agent Manager",
                 View::Board => "Task Board",
                 View::Workflows => "Runs & Tasks",
                 View::Semantic => "Semantic",
@@ -89,6 +94,7 @@ impl View {
                 View::Overview => "总览",
                 View::Wizard => "系统设置",
                 View::Agents => "托管智能体",
+                View::AgentManager => "智能体管理器",
                 View::Board => "任务板",
                 View::Workflows => "运行与任务",
                 View::Semantic => "语义与记忆",
@@ -105,6 +111,7 @@ impl View {
                 View::Overview => "Overview / 总览",
                 View::Wizard => "Setup / 系统设置",
                 View::Agents => "Managed Agents / 托管智能体",
+                View::AgentManager => "Agent Manager / 智能体管理器",
                 View::Board => "Task Board / 任务板",
                 View::Workflows => "Runs & Tasks / 运行与任务",
                 View::Semantic => "Semantic & Memory / 语义与记忆",
@@ -116,6 +123,7 @@ impl View {
                 View::Overview => "总览 / Overview",
                 View::Wizard => "系统设置 / Setup",
                 View::Agents => "托管智能体 / Managed Agents",
+                View::AgentManager => "智能体管理器 / Agent Manager",
                 View::Board => "任务板 / Task Board",
                 View::Workflows => "运行与任务 / Runs & Tasks",
                 View::Semantic => "语义与记忆 / Semantic & Memory",
@@ -131,6 +139,7 @@ impl View {
         match value {
             "managed-agents" | "agents" => View::Agents,
             "runs-tasks" | "runs" | "tasks" | "workflows" => View::Workflows,
+            "agent-manager" => View::AgentManager,
             "board" => View::Board,
             "semantic" | "memory" => View::Semantic,
             "capabilities" | "packs" => View::Packs,

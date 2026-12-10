@@ -306,6 +306,7 @@ async fn create_session(
             input.mode,
             input.mcp_server_id,
             input.target_ontology,
+            crate::types::session::SessionOrigin::api(),
         )
         .await?;
     ensure_primary_session_thread(&state, session.id).await?;
