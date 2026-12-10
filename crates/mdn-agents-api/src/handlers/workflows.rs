@@ -1519,11 +1519,23 @@ async fn create_workflow_step_run(
     Ok(Json(step))
 }
 
+fn has_workflow_step_execution_evidence(step: &WorkflowStepRun) -> bool {
+    !step.artifact_ids.is_empty()
+        || !step.approval_ids.is_empty()
+        || !step.tool_call_ids.is_empty()
+        || step.output_payload.get("worker_execution").is_some()
+        || step.handoff_id.is_some()
+        || step.active_attempt_id.is_some()
+        || step.external_run_ref.is_some()
+        || step.runtime_event_cursor.is_some()
+        || step.resume_after_event_seq.is_some()
+}
+
 async fn update_workflow_step_run(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(mut input): Json<UpdateWorkflowStepRun>,
+    Json(input): Json<UpdateWorkflowStepRun>,
 ) -> Result<Json<WorkflowStepRun>, AppError> {
     let current = state.get_workflow_step_run(id).await?;
     let run = state.get_workflow_run(current.workflow_run_id).await?;
@@ -1559,8 +1571,8 @@ async fn update_workflow_step_run(
                 &current.step_type,
             )?;
         }
-        if let Some(submitted) = input.output_payload.as_mut() {
-            let fields = submitted.as_object_mut().ok_or_else(|| {
+        if let Some(submitted) = input.output_payload.as_ref() {
+            let fields = submitted.as_object().ok_or_else(|| {
                 AppError::bad_request("workflow step output_payload must be a JSON object")
             })?;
             let evidence = current.output_payload.get("worker_execution");
@@ -1570,9 +1582,6 @@ async fn update_workflow_step_run(
                 return Err(AppError::bad_request(
                     "worker_execution is recorded by the workflow worker",
                 ));
-            }
-            if let Some(evidence) = evidence {
-                fields.insert("worker_execution".into(), evidence.clone());
             }
         }
         let output = input
@@ -1607,17 +1616,14 @@ async fn update_workflow_step_run(
     };
     // Only a never-claimed native step can report a transient scheduling
     // failure. Use the snapshot update to fence a concurrent worker claim.
-    let execution_never_started = next_status == "failed"
+    let failed_before_claim = next_status == "failed"
         && run.execution_strategy == "native_steps"
         && current.status == "queued"
         && current.claimed_by_worker.is_none()
         && current.started_at.is_none()
-        && current.tool_call_ids.is_empty()
-        && current.approval_ids.is_empty()
-        && current.artifact_ids.is_empty()
-        && current.handoff_id.is_none()
         && !matches!(current.step_type.as_str(), "delegated_runtime" | "handoff");
-    let snapshot = (execution_never_started
+    let no_prior_execution_evidence = !has_workflow_step_execution_evidence(&current);
+    let snapshot = (failed_before_claim
         || current
             .input_payload
             .pointer("/graph_step/output_schema")
@@ -1625,11 +1631,12 @@ async fn update_workflow_step_run(
     .then(|| current.clone());
     let mut next = current;
     next.status = next_status;
-    if let Some(output_payload) = input.output_payload {
-        if !output_payload.is_object() {
-            return Err(AppError::bad_request(
-                "workflow step output_payload must be a JSON object",
-            ));
+    if let Some(mut output_payload) = input.output_payload {
+        let fields = output_payload.as_object_mut().ok_or_else(|| {
+            AppError::bad_request("workflow step output_payload must be a JSON object")
+        })?;
+        if let Some(evidence) = next.output_payload.get("worker_execution") {
+            fields.insert("worker_execution".into(), evidence.clone());
         }
         next.output_payload = output_payload;
     }
@@ -1663,7 +1670,10 @@ async fn update_workflow_step_run(
         state.update_workflow_step_run(next).await?
     };
     record_workflow_step_run_updated(&state, &run, &updated, &previous_status).await?;
-    if execution_never_started {
+    if failed_before_claim
+        && no_prior_execution_evidence
+        && !has_workflow_step_execution_evidence(&updated)
+    {
         crate::advance_workflow_graph_after_step_failure(&state, &run, &updated, true).await?;
     } else if previous_status != updated.status {
         advance_workflow_graph_after_step_update(&state, &run, &updated).await?;

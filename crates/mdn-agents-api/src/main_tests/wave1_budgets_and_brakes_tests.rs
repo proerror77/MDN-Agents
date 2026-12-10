@@ -1041,6 +1041,126 @@ async fn workflow_retry_classifier_and_hard_ceilings_fail_closed() {
         "failed"
     );
 
+    // Attach a single valid reference per failure so each evidence field independently blocks replay.
+    for field in [
+        "artifact_ids",
+        "approval_ids",
+        "tool_call_ids",
+        "worker_execution",
+    ] {
+        let run: WorkflowRun = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/workflow-runs",
+                json!({"workflow_definition_id": def["id"]}),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        let mut step = state
+            .list_workflow_step_runs(run.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(step.status, "queued");
+        let evidence_id = Uuid::new_v4();
+        let mut input = json!({"status": "failed", "output_payload": {"http_status": 503}});
+        let now = Utc::now();
+        match field {
+            "artifact_ids" => {
+                state
+                    .insert_artifact(Artifact {
+                        id: evidence_id,
+                        session_id: run.primary_session_id,
+                        artifact_type: "json".into(),
+                        name: "attempt.json".into(),
+                        path: None,
+                        content: json!({}),
+                        created_at: now,
+                    })
+                    .await
+                    .unwrap();
+            }
+            "approval_ids" => {
+                state
+                    .insert_approval(Approval {
+                        id: evidence_id,
+                        session_id: run.primary_session_id,
+                        tool_call_id: None,
+                        action: "manual.review".into(),
+                        risk_level: "low".into(),
+                        reason: "synthetic review".into(),
+                        evidence: json!({}),
+                        decision_payload: json!({}),
+                        status: "pending".into(),
+                        expires_at: None,
+                        created_at: now,
+                        decided_at: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            "tool_call_ids" => {
+                state
+                    .insert_tool_call(ToolCall {
+                        id: evidence_id,
+                        session_id: run.primary_session_id,
+                        event_id: None,
+                        tool_name: "file.read".into(),
+                        args: json!({}),
+                        task_grant_id: run.root_task_grant_id,
+                        normalized_args_hash: None,
+                        target_binding: json!({}),
+                        status: "completed".into(),
+                        risk_level: "low".into(),
+                        policy_decision: json!({}),
+                        result: Some(json!({})),
+                        error: None,
+                        started_at: Some(now),
+                        completed_at: Some(now),
+                        created_at: now,
+                    })
+                    .await
+                    .unwrap();
+            }
+            "worker_execution" => {
+                step.output_payload[field] = json!({"worker_id": "synthetic-worker"});
+                state.update_workflow_step_run(step.clone()).await.unwrap();
+            }
+            _ => unreachable!(),
+        }
+        if field != "worker_execution" {
+            input[field] = json!([evidence_id]);
+        }
+        let updated: Value = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "PATCH",
+                &format!("/api/workflow-step-runs/{}", step.id),
+                input,
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        let persisted = state.list_workflow_step_runs(run.id).await.unwrap();
+        assert_eq!(persisted.len(), 1, "{field} must prevent a retry");
+        assert_eq!(persisted[0].status, "failed");
+        assert_eq!(
+            state.get_workflow_run(run.id).await.unwrap().status,
+            "failed"
+        );
+        let persisted = serde_json::to_value(&persisted[0]).unwrap();
+        if field == "worker_execution" {
+            let marker = &step.output_payload[field];
+            assert_eq!(&updated["output_payload"][field], marker);
+            assert_eq!(&persisted["output_payload"][field], marker);
+        } else {
+            assert_eq!(updated[field], json!([evidence_id]));
+            assert_eq!(persisted[field], json!([evidence_id]));
+        }
+    }
+
     // A 503 before a native step was claimed can safely schedule another attempt.
     let run_503: WorkflowRun = request_json(
         app.clone(),
