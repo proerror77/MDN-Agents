@@ -15,9 +15,9 @@ use uuid::Uuid;
 use crate::{
     AgentHandoffAssignment, AgentHandoffEvent, AppError, AppState,
     AttachAgentHandoffRemoteComputerAssignment, CreateAgentHandoffAssignment,
-    CreateAgentHandoffEvent, CreateSession, EscalateAgentHandoffEvent, Permission,
-    TransitionAgentHandoffEvent, active_task_grant_for_session, authorize_collection_request,
-    authorize_request, create_agent_handoff_event_for_session, create_handoff_session_thread,
+    CreateAgentHandoffEvent, EscalateAgentHandoffEvent, Permission, TransitionAgentHandoffEvent,
+    active_task_grant_for_session, authorize_collection_request, authorize_request,
+    create_agent_handoff_event_for_session, create_handoff_session_thread,
     default_handoff_assignment_message, ensure_primary_session_thread,
     materialize_handoff_artifacts, materialize_workflow_handoff_assignment,
     normalize_handoff_human_escalation_status, normalize_optional_text,
@@ -420,6 +420,7 @@ async fn assign_agent_handoff_event(
             default_handoff_assignment_message(&handoff, &manager_plan, &target_agent)
         })
     });
+    let new_specialist = existing.is_none() && input.specialist_session_id.is_none();
     let specialist_session = match (existing.as_ref(), input.specialist_session_id) {
         (Some(assignment), explicit_session_id) => {
             if let Some(session_id) = explicit_session_id {
@@ -482,21 +483,31 @@ async fn assign_agent_handoff_event(
             session
         }
         (None, None) => {
-            state
-                .create_session(CreateSession {
-                    agent_id: handoff.target_agent_id,
-                    environment_id: source_session.environment_id,
-                    title: input.title.unwrap_or_else(|| {
-                        format!("Handoff {} for {}", handoff.intent, target_agent.name)
-                    }),
-                    message: None,
-                })
-                .await?
+            let now = Utc::now();
+            crate::Session {
+                id: Uuid::new_v4(),
+                agent_id: handoff.target_agent_id,
+                agent_version_id: Some(expected_target_version.id),
+                environment_id: source_session.environment_id,
+                title: input.title.unwrap_or_else(|| {
+                    format!("Handoff {} for {}", handoff.intent, target_agent.name)
+                }),
+                status: crate::SessionStatus::Idle,
+                mode: None,
+                mcp_server_id: None,
+                target_ontology: None,
+                created_at: now,
+                updated_at: now,
+            }
         }
     };
-    let specialist_version = state
-        .agent_version_for_session(specialist_session.id)
-        .await?;
+    let specialist_version = if new_specialist {
+        expected_target_version
+    } else {
+        state
+            .agent_version_for_session(specialist_session.id)
+            .await?
+    };
     if release_enforced {
         if specialist_session.agent_version_id != Some(specialist_version.id)
             || specialist_version.agent_id != handoff.target_agent_id
@@ -511,45 +522,73 @@ async fn assign_agent_handoff_event(
             ));
         }
     }
-    ensure_primary_session_thread(&state, specialist_session.id).await?;
     let now = Utc::now();
     let assignment = if let Some(assignment) = existing {
         assignment
     } else {
         state
-            .create_agent_handoff_assignment(AgentHandoffAssignment {
-                id: Uuid::new_v4(),
-                request_digest: Some(request_digest),
-                initial_message,
-                agent_handoff_event_id: handoff.id,
-                manager_plan_id,
-                source_session_id: handoff.source_session_id,
-                specialist_session_id: specialist_session.id,
-                source_agent_id: handoff.source_agent_id,
-                target_agent_id: handoff.target_agent_id,
-                semantic_scopes: handoff.semantic_scopes.clone(),
-                runtime_profile_id: if release_enforced {
-                    None
-                } else {
-                    handoff.runtime_profile_id
+            .create_agent_handoff_assignment(
+                AgentHandoffAssignment {
+                    id: Uuid::new_v4(),
+                    request_digest: Some(request_digest),
+                    initial_message,
+                    agent_handoff_event_id: handoff.id,
+                    manager_plan_id,
+                    source_session_id: handoff.source_session_id,
+                    specialist_session_id: specialist_session.id,
+                    source_agent_id: handoff.source_agent_id,
+                    target_agent_id: handoff.target_agent_id,
+                    semantic_scopes: handoff.semantic_scopes.clone(),
+                    runtime_profile_id: if release_enforced {
+                        None
+                    } else {
+                        handoff.runtime_profile_id
+                    },
+                    remote_computer_required: handoff.remote_computer_required,
+                    remote_computer_job_assignment_id: input.remote_computer_job_assignment_id,
+                    status: if handoff.remote_computer_required
+                        && input.remote_computer_job_assignment_id.is_none()
+                    {
+                        "waiting_remote_computer".to_string()
+                    } else {
+                        "assigned".to_string()
+                    },
+                    assigned_by: input.assigned_by.and_then(normalize_optional_text),
+                    metadata: input.metadata,
+                    audit_trace_id: None,
+                    created_at: now,
+                    updated_at: now,
                 },
-                remote_computer_required: handoff.remote_computer_required,
-                remote_computer_job_assignment_id: input.remote_computer_job_assignment_id,
-                status: if handoff.remote_computer_required
-                    && input.remote_computer_job_assignment_id.is_none()
-                {
-                    "waiting_remote_computer".to_string()
-                } else {
-                    "assigned".to_string()
-                },
-                assigned_by: input.assigned_by.and_then(normalize_optional_text),
-                metadata: input.metadata,
-                audit_trace_id: None,
-                created_at: now,
-                updated_at: now,
-            })
+                new_specialist.then_some(&specialist_session),
+            )
             .await?
     };
+    // The primary thread and environment evidence can be repaired once the
+    // new session and assignment have committed together.
+    if input.specialist_session_id.is_none()
+        && let Some(environment_id) = specialist_session.environment_id
+        && (new_specialist
+            || !state
+                .list_events(specialist_session.id)
+                .await?
+                .iter()
+                .any(|event| {
+                    event.event_type == "session.environment_bound"
+                        && event.payload["environment_id"] == serde_json::json!(environment_id)
+                }))
+    {
+        state
+            .append_event_once(
+                crate::deterministic_record_id(assignment.id, "handoff-environment", &[]),
+                "system",
+                None,
+                specialist_session.id,
+                "session.environment_bound",
+                serde_json::json!({"environment_id":environment_id}),
+            )
+            .await?;
+    }
+    ensure_primary_session_thread(&state, specialist_session.id).await?;
     let audit =
         record_agent_handoff_assignment_audit_and_events(&state, &assignment, &handoff).await?;
     let child_thread = create_handoff_session_thread(

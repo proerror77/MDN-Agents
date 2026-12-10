@@ -15413,7 +15413,11 @@ async fn workflow_fan_out_max_parallel_defers_extra_ready_steps() {
 
 #[tokio::test]
 async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
-    assert_workflow_handoff_result(test_state_with_worker(Arc::new(InlineExecutionWorker))).await;
+    assert_workflow_handoff_result(
+        test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -15421,11 +15425,22 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
 async fn postgres_workflow_handoff_result_and_artifact_readback() {
     assert_workflow_handoff_result(
         workflow_store_postgres_tests::postgres_workflow_store_state().await,
+        false,
     )
     .await;
 }
 
-async fn assert_workflow_handoff_result(state: AppState) {
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_handoff_recovers_worker_finalization_after_workflow_completion() {
+    assert_workflow_handoff_result(
+        workflow_store_postgres_tests::postgres_workflow_store_state().await,
+        true,
+    )
+    .await;
+}
+
+async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) {
     state.seed_demo_agent().await.expect("seed demo agent");
     let app = build_router(state.clone());
     let specialist: Agent = request_json(
@@ -15485,6 +15500,13 @@ async fn assert_workflow_handoff_result(state: AppState) {
         ),
     )
     .await;
+    let mut graph = vec![
+        json!({"key":"intake", "agent_role":"manager"}),
+        json!({"key":"review_contract","agent_role":"specialist","depends_on":["intake"]}),
+    ];
+    if !worker_recovery {
+        graph.push(json!({"key":"receive_review","depends_on":["review_contract"]}));
+    }
     let definition: Value = request_json(
         app.clone(),
         json_request_with_headers(
@@ -15492,16 +15514,10 @@ async fn assert_workflow_handoff_result(state: AppState) {
             "/api/workflow-definitions",
             json!({
                 "name": "Contract review managed agent",
-                "entrypoint": "contract-review",
+                "entrypoint": if worker_recovery {"contract-recovery"} else {"contract-review"},
                 "trigger_type": "manual",
                 "default_agent_id": manager.id,
-                "step_graph": {
-                    "steps": [
-                        {"key": "intake", "agent_role": "manager"},
-                        {"key": "review_contract", "agent_role": "specialist", "depends_on": ["intake"]},
-                        {"key": "receive_review", "depends_on": ["review_contract"]}
-                    ]
-                },
+                "step_graph": {"steps": graph},
                 "handoff_rules": {
                     "root_task_grant": {
                         "max_turns": 5,
@@ -15649,9 +15665,60 @@ async fn assert_workflow_handoff_result(state: AppState) {
     let assignment_input =
         json!({"assigned_by":"manager-agent","message":"Review synthetic intake"});
     let mut recovered = None;
-    if let StoreBackend::Postgres(pool) = &state.store {
+    if let StoreBackend::Postgres(pool) = &state.store
+        && !worker_recovery
+    {
+        let before_sessions = state.list_sessions().await.unwrap().len();
         let suffix = handoff.id.simple();
         let fail = format!("handoff_fault_{suffix}");
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                IF NEW.agent_handoff_event_id = '{}' THEN
+                    IF NOT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = NEW.tenant_id AND id = NEW.specialist_session_id) THEN
+                        RAISE EXCEPTION 'expected specialist before assignment insert';
+                    END IF;
+                    RAISE EXCEPTION 'synthetic assignment insert fault';
+                END IF;
+                RETURN NEW;
+             END; $$;
+             CREATE TRIGGER {fail} BEFORE INSERT ON agent_handoff_assignments
+             FOR EACH ROW EXECUTE FUNCTION {fail}();",
+            handoff.id
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        let (status, error) = request_value(
+            app.clone(),
+            json_request("POST", &assignment_path, assignment_input.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic assignment insert fault")
+        );
+        sqlx::raw_sql(&format!(
+            "DROP TRIGGER {fail} ON agent_handoff_assignments; DROP FUNCTION {fail}();"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(
+            state
+                .get_agent_handoff_assignment_for_handoff(handoff.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state.list_sessions().await.unwrap().len(),
+            before_sessions,
+            "failed assignment left an orphan session"
+        );
         // Fail both immediately after assignment insert and after durable graph
         // creation. The trigger is limited to this fixture's handoff.
         for (event, key, id) in [
@@ -15829,6 +15896,14 @@ async fn assert_workflow_handoff_result(state: AppState) {
                 1
             );
         }
+        let threads = state.list_session_threads(Some(session_id)).await.unwrap();
+        assert_eq!(
+            threads
+                .iter()
+                .filter(|thread| thread.thread_kind == "primary")
+                .count(),
+            1
+        );
         let jobs = state
             .list_session_loop_jobs_for_session(session_id)
             .await
@@ -16056,7 +16131,17 @@ async fn assert_workflow_handoff_result(state: AppState) {
             "accepted"
         );
     }
-    let completed: AgentHandoffEvent = request_json(
+    let completed: AgentHandoffEvent = if worker_recovery {
+        assert_worker_handoff_finalization_recovery(
+            &state,
+            &handoff,
+            &assignment,
+            handoff_step,
+            &steps,
+        )
+        .await
+    } else {
+        request_json(
         app.clone(),
         json_request(
             "POST",
@@ -16064,7 +16149,8 @@ async fn assert_workflow_handoff_result(state: AppState) {
             json!({"reason": "specialist review completed", "result":{"disposition":"reviewed"}}),
         ),
     )
-    .await;
+    .await
+    };
     assert_eq!(completed.status, "completed");
     let completion = completed.completion.as_ref().expect("original completion");
     assert_eq!(completion.result, Some(json!({"disposition":"reviewed"})));
@@ -16181,11 +16267,209 @@ async fn assert_workflow_handoff_result(state: AppState) {
             .status,
         "completed"
     );
-    assert!(
-        closed_steps
-            .iter()
-            .any(|step| step.step_key == "receive_review" && step.status == "queued")
+    if !worker_recovery {
+        assert!(
+            closed_steps
+                .iter()
+                .any(|step| step.step_key == "receive_review" && step.status == "queued")
+        );
+    }
+}
+
+async fn assert_worker_handoff_finalization_recovery(
+    state: &AppState,
+    handoff: &AgentHandoffEvent,
+    assignment: &AgentHandoffAssignment,
+    specialist_step: &WorkflowStepRun,
+    steps: &[WorkflowStepRun],
+) -> AgentHandoffEvent {
+    let StoreBackend::Postgres(pool) = &state.store else {
+        panic!("requires postgres")
+    };
+    let mut intake = steps
+        .iter()
+        .find(|step| step.step_key == "intake")
+        .unwrap()
+        .clone();
+    intake.status = "completed".into();
+    state.update_workflow_step_run(intake).await.unwrap();
+
+    let computer = state
+        .create_remote_computer(
+            serde_json::from_value(
+                json!({"name":"synthetic handoff recovery lease", "profile":"synthetic"}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let lease = state
+        .create_remote_computer_lease(
+            computer.id,
+            serde_json::from_value(json!({"session_id":assignment.specialist_session_id})).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let jobs = state
+        .list_session_loop_jobs_for_session(assignment.specialist_session_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = state
+        .start_session_loop_job(jobs[0].id, "original-worker")
+        .await
+        .unwrap();
+    let output = json!({"disposition":"reviewed"});
+    let session_result = apply_provider_completion_with_step(
+        state,
+        assignment.specialist_session_id,
+        specialist_step.task_grant_id,
+        "completed",
+        "review finished",
+        None,
+        None,
+        Some((handoff.id, job.id, &output)),
+    )
+    .await;
+    assert_eq!(
+        session_result.as_ref().unwrap().status,
+        SessionStatus::Terminated
     );
+    let call = successful_provider_completion_for_job(state, &job)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let fault = format!("handoff_cleanup_{}", handoff.id.simple());
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION {fault}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF NEW.id = '{}' THEN RAISE EXCEPTION 'synthetic remote cleanup fault'; END IF;
+            RETURN NEW;
+         END; $$;
+         CREATE TRIGGER {fault} BEFORE UPDATE ON remote_computer_leases
+         FOR EACH ROW EXECUTE FUNCTION {fault}();",
+        lease.id
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    let failure =
+        settle_session_loop_attempt(state, &job, "original-worker", &session_result, None)
+            .await
+            .err()
+            .expect("cleanup fault must interrupt settlement");
+    assert!(failure.message.contains("synthetic remote cleanup fault"));
+    assert_eq!(
+        state
+            .get_workflow_run(specialist_step.workflow_run_id)
+            .await
+            .unwrap()
+            .status,
+        "completed"
+    );
+    assert_eq!(
+        state
+            .get_workflow_step_run(specialist_step.id)
+            .await
+            .unwrap()
+            .status,
+        "completed"
+    );
+    let pending = state.get_agent_handoff_event(handoff.id).await.unwrap();
+    assert_eq!(pending.status, "accepted");
+    assert_eq!(
+        pending.completion.unwrap().source_tool_call_id,
+        Some(call.id)
+    );
+    assert_eq!(
+        state
+            .session_thread_for_handoff(handoff.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "running"
+    );
+
+    sqlx::raw_sql(&format!(
+        "DROP TRIGGER {fault} ON remote_computer_leases; DROP FUNCTION {fault}();"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE session_loop_jobs SET lease_expires_at = now() - interval '1 second' WHERE tenant_id = $1 AND id = $2")
+        .bind(state.current_tenant_id()).bind(job.id).execute(pool).await.unwrap();
+    let retry = state
+        .start_session_loop_job(job.id, "replacement-worker")
+        .await
+        .unwrap();
+    let recovered = Ok(resume_recorded_workflow_completion(state, &retry)
+        .await
+        .unwrap()
+        .unwrap());
+    let settled =
+        settle_session_loop_attempt(state, &retry, "replacement-worker", &recovered, None)
+            .await
+            .unwrap();
+    assert_eq!(settled.job.status, SessionLoopJobStatus::Completed);
+    let completed = state.get_agent_handoff_event(handoff.id).await.unwrap();
+    assert_eq!(
+        completed.status, "completed",
+        "terminal workflow swallowed incomplete handoff finalization"
+    );
+    assert_eq!(
+        completed.completion.as_ref().unwrap().source_tool_call_id,
+        Some(call.id)
+    );
+    let audit = state
+        .list_audit_logs(Some(handoff.source_session_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == "agent_handoff.completed" && log.resource_id == Some(handoff.id)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(completed.audit_trace_id, Some(audit[0].id));
+    assert_eq!(audit[0].details["result"], output);
+    for thread in [
+        state
+            .primary_session_thread(handoff.source_session_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        state
+            .primary_session_thread(assignment.specialist_session_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        state
+            .session_thread_for_handoff(handoff.id)
+            .await
+            .unwrap()
+            .unwrap(),
+    ] {
+        assert_eq!(thread.status, "terminated");
+    }
+    let leases = state.list_remote_computer_leases().await.unwrap();
+    assert_eq!(
+        leases
+            .iter()
+            .find(|record| record.id == lease.id)
+            .unwrap()
+            .status,
+        "released"
+    );
+    let calls = state
+        .list_tool_calls(Some(assignment.specialist_session_id))
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, call.id);
+    completed
 }
 
 #[tokio::test]

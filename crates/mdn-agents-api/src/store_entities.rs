@@ -12,6 +12,32 @@ use crate::{
     CreateSession, Environment, Principal, Role, Session, SessionListFilter, SessionStatus,
 };
 
+pub(super) async fn insert_session_row<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    tenant_id: Uuid,
+    session: &Session,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(session.id)
+    .bind(tenant_id)
+    .bind(session.agent_id)
+    .bind(session.agent_version_id)
+    .bind(session.environment_id)
+    .bind(&session.title)
+    .bind(session.status.as_str())
+    .bind(&session.mode)
+    .bind(session.mcp_server_id)
+    .bind(&session.target_ontology)
+    .bind(session.created_at)
+    .bind(session.updated_at)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 fn validate_agent_version_json(value: &Value, field: &str) -> Result<(), AppError> {
     if !value.is_object() {
         return Err(AppError::bad_request(format!(
@@ -1417,24 +1443,7 @@ impl AppState {
                     .insert(session.id, session.clone());
             }
             StoreBackend::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-                )
-                .bind(session.id)
-                .bind(self.current_tenant_id())
-                .bind(session.agent_id)
-                .bind(session.agent_version_id)
-                .bind(session.environment_id)
-                .bind(&session.title)
-                .bind(session.status.as_str())
-                .bind(&session.mode)
-                .bind(session.mcp_server_id)
-                .bind(&session.target_ontology)
-                .bind(session.created_at)
-                .bind(session.updated_at)
-                .execute(pool)
-                .await?;
+                insert_session_row(pool, self.current_tenant_id(), &session).await?;
             }
         }
         if let Some(environment_id) = session.environment_id {
