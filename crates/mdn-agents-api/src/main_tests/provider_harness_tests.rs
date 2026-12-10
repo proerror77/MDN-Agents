@@ -2354,6 +2354,7 @@ async fn assert_terminal_typed_recovery(
         "Ready",
         Some((&contract, job.id, Some(&json!(true)))),
         None,
+        None,
     )
     .await
     .unwrap();

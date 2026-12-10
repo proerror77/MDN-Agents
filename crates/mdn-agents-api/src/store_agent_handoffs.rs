@@ -4,7 +4,9 @@ use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{agent_handoff_assignment_from_row, agent_handoff_event_from_row};
-use crate::{AgentHandoffAssignment, AgentHandoffEvent, AppError, AppState};
+use crate::{
+    AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState, Session,
+};
 
 impl AppState {
     pub(crate) async fn list_agent_handoff_events(
@@ -31,7 +33,7 @@ impl AppState {
                 let rows = match source_session_id {
                     Some(session_id) => {
                         sqlx::query(
-                            "SELECT id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at
+                            "SELECT id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at
                              FROM agent_handoff_events
                              WHERE tenant_id = $1 AND source_session_id = $2
                              ORDER BY created_at ASC",
@@ -43,7 +45,7 @@ impl AppState {
                     }
                     None => {
                         sqlx::query(
-                            "SELECT id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at
+                            "SELECT id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at
                              FROM agent_handoff_events
                              WHERE tenant_id = $1
                              ORDER BY created_at ASC",
@@ -72,7 +74,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("agent handoff event not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at
+                    "SELECT id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at
                      FROM agent_handoff_events
                      WHERE tenant_id = $1 AND id = $2",
                 )
@@ -102,9 +104,9 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
                     "INSERT INTO agent_handoff_events
-                        (id, tenant_id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
-                     RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
+                        (id, tenant_id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+                     RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(event.id)
                 .bind(self.current_tenant_id())
@@ -115,6 +117,8 @@ impl AppState {
                 .bind(&event.intent)
                 .bind(&event.payload)
                 .bind(&event.schema_version)
+                .bind(&event.result_schema)
+                .bind(event.completion.as_ref().map(sqlx::types::Json))
                 .bind(&event.risk_level)
                 .bind(event.approval_required)
                 .bind(&event.semantic_scopes)
@@ -136,6 +140,7 @@ impl AppState {
     pub(crate) async fn update_agent_handoff_event_status(
         &self,
         id: Uuid,
+        expected_status: &str,
         status: &str,
         audit_trace_id: Option<Uuid>,
     ) -> Result<AgentHandoffEvent, AppError> {
@@ -147,6 +152,9 @@ impl AppState {
                     .agent_handoff_events
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                if event.status != expected_status || event.completion.is_some() {
+                    return Err(AppError::conflict("handoff status changed"));
+                }
                 event.status = status.to_string();
                 event.audit_trace_id = audit_trace_id;
                 if status == "accepted" {
@@ -176,17 +184,101 @@ impl AppState {
                             ELSE human_escalation_status
                          END,
                          updated_at = $5
-                     WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
+                     WHERE tenant_id = $1 AND id = $2 AND status = $6 AND completion IS NULL
+                     RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)
                 .bind(status)
                 .bind(audit_trace_id)
                 .bind(updated_at)
+                .bind(expected_status)
                 .fetch_optional(pool)
                 .await?
-                .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                .ok_or_else(|| AppError::conflict("handoff status changed"))?;
+                agent_handoff_event_from_row(row)
+            }
+        }
+    }
+
+    // The first completion fixes result and provenance. A retry only projects
+    // the saved completion into events, artifacts and the workflow.
+    pub(crate) async fn save_agent_handoff_completion(
+        &self,
+        id: Uuid,
+        completion: AgentHandoffCompletion,
+    ) -> Result<AgentHandoffEvent, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let event = store
+                    .agent_handoff_events
+                    .get_mut(&id)
+                    .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                match event.status.as_str() {
+                    "accepted" if event.completion.is_none() => {
+                        event.completion = Some(completion);
+                        event.updated_at = Utc::now();
+                    }
+                    "accepted" | "completed" => {}
+                    _ => return Err(AppError::conflict("handoff status changed")),
+                }
+                Ok(event.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let updated = sqlx::query(
+                    "UPDATE agent_handoff_events
+                     SET completion = $3, updated_at = $4
+                     WHERE tenant_id = $1 AND id = $2 AND status = 'accepted' AND completion IS NULL
+                     RETURNING *",
+                )
+                .bind(self.current_tenant_id())
+                .bind(id)
+                .bind(sqlx::types::Json(completion))
+                .bind(Utc::now())
+                .fetch_optional(pool)
+                .await?;
+                if let Some(row) = updated {
+                    return agent_handoff_event_from_row(row);
+                }
+                let current = self.get_agent_handoff_event(id).await?;
+                if current.completion.is_none() && current.status != "completed" {
+                    return Err(AppError::conflict("handoff status changed"));
+                }
+                Ok(current)
+            }
+        }
+    }
+
+    pub(crate) async fn link_agent_handoff_completion_audit(
+        &self,
+        id: Uuid,
+        audit_id: Uuid,
+    ) -> Result<AgentHandoffEvent, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let event = store
+                    .agent_handoff_events
+                    .get_mut(&id)
+                    .filter(|event| event.completion.is_some())
+                    .ok_or_else(|| AppError::not_found("handoff completion not found"))?;
+                event.status = "completed".to_string();
+                event.audit_trace_id = Some(audit_id);
+                Ok(event.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "UPDATE agent_handoff_events SET status = 'completed', audit_trace_id = $3
+                     WHERE tenant_id = $1 AND id = $2 AND completion IS NOT NULL
+                     RETURNING *",
+                )
+                .bind(self.current_tenant_id())
+                .bind(id)
+                .bind(audit_id)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| AppError::not_found("handoff completion not found"))?;
                 agent_handoff_event_from_row(row)
             }
         }
@@ -225,7 +317,7 @@ impl AppState {
                          audit_trace_id = $4,
                          updated_at = $5
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
+                     RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)
@@ -266,7 +358,7 @@ impl AppState {
                 let rows = match session_id {
                     Some(session_id) => {
                         sqlx::query(
-                            "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                            "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                              FROM agent_handoff_assignments
                              WHERE tenant_id = $1
                                AND (source_session_id = $2 OR specialist_session_id = $2)
@@ -279,7 +371,7 @@ impl AppState {
                     }
                     None => {
                         sqlx::query(
-                            "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                            "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                              FROM agent_handoff_assignments
                              WHERE tenant_id = $1
                              ORDER BY created_at ASC",
@@ -310,7 +402,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("agent handoff assignment not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                    "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                      FROM agent_handoff_assignments
                      WHERE tenant_id = $1 AND id = $2",
                 )
@@ -338,7 +430,7 @@ impl AppState {
                 .cloned()),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
+                    "SELECT id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at
                      FROM agent_handoff_assignments
                      WHERE tenant_id = $1 AND agent_handoff_event_id = $2",
                 )
@@ -354,6 +446,7 @@ impl AppState {
     pub(crate) async fn create_agent_handoff_assignment(
         &self,
         assignment: AgentHandoffAssignment,
+        new_specialist_session: Option<&Session>,
     ) -> Result<AgentHandoffAssignment, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -365,12 +458,16 @@ impl AppState {
                         "agent handoff already has an assignment",
                     ));
                 }
+                if let Some(session) = new_specialist_session {
+                    store.sessions.insert(session.id, session.clone());
+                }
                 store
                     .agent_handoff_assignments
                     .insert(assignment.id, assignment.clone());
                 Ok(assignment)
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
                 let duplicate = sqlx::query(
                     "SELECT id
                      FROM agent_handoff_assignments
@@ -378,18 +475,26 @@ impl AppState {
                 )
                 .bind(self.current_tenant_id())
                 .bind(assignment.agent_handoff_event_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
                 if duplicate.is_some() {
                     return Err(AppError::bad_request(
                         "agent handoff already has an assignment",
                     ));
                 }
+                if let Some(session) = new_specialist_session {
+                    crate::store_entities::insert_session_row(
+                        &mut *tx,
+                        self.current_tenant_id(),
+                        session,
+                    )
+                    .await?;
+                }
                 let row = sqlx::query(
                     "INSERT INTO agent_handoff_assignments
-                        (id, tenant_id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-                     RETURNING id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
+                        (id, tenant_id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at, request_digest, initial_message)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                     RETURNING id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
                 )
                 .bind(assignment.id)
                 .bind(self.current_tenant_id())
@@ -409,9 +514,13 @@ impl AppState {
                 .bind(assignment.audit_trace_id)
                 .bind(assignment.created_at)
                 .bind(assignment.updated_at)
-                .fetch_one(pool)
+                .bind(&assignment.request_digest)
+                .bind(&assignment.initial_message)
+                .fetch_one(&mut *tx)
                 .await?;
-                agent_handoff_assignment_from_row(row)
+                let assignment = agent_handoff_assignment_from_row(row)?;
+                tx.commit().await?;
+                Ok(assignment)
             }
         }
     }
@@ -439,7 +548,7 @@ impl AppState {
                      SET audit_trace_id = $3,
                          updated_at = $4
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
+                     RETURNING id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)
@@ -483,7 +592,7 @@ impl AppState {
                          metadata = metadata || $4::jsonb,
                          updated_at = $5
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
+                     RETURNING id, request_digest, initial_message, agent_handoff_event_id, manager_plan_id, source_session_id, specialist_session_id, source_agent_id, target_agent_id, semantic_scopes, runtime_profile_id, remote_computer_required, remote_computer_job_assignment_id, status, assigned_by, metadata, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)

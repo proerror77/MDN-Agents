@@ -2966,6 +2966,8 @@ pub(crate) async fn successful_provider_completion_for_job(
     let call = state.get_tool_call(call_id).await?;
     Ok((call.session_id == job.session_id
         && call.tool_name == "complete_task"
+        && (call.args.get("agent_handoff_id").is_none()
+            || call.args["handoff_session_loop_job_id"] == json!(job.id))
         && (call.args.get("workflow_step_run_id").is_none()
             || call.args["session_loop_job_id"] == json!(job.id))
         && call.status == "completed"

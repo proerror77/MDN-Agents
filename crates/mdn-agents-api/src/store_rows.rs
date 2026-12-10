@@ -397,6 +397,10 @@ pub(crate) fn event_from_row(row: PgRow) -> Result<SessionEvent, AppError> {
 
 pub(crate) fn agent_handoff_event_from_row(row: PgRow) -> Result<AgentHandoffEvent, AppError> {
     Ok(AgentHandoffEvent {
+        result_schema: row.try_get("result_schema")?,
+        completion: row
+            .try_get::<Option<sqlx::types::Json<_>>, _>("completion")?
+            .map(|value| value.0),
         id: row.try_get("id")?,
         source_session_id: row.try_get("source_session_id")?,
         source_agent_id: row.try_get("source_agent_id")?,
@@ -423,6 +427,8 @@ pub(crate) fn agent_handoff_assignment_from_row(
     row: PgRow,
 ) -> Result<AgentHandoffAssignment, AppError> {
     Ok(AgentHandoffAssignment {
+        request_digest: row.try_get("request_digest")?,
+        initial_message: row.try_get("initial_message")?,
         id: row.try_get("id")?,
         agent_handoff_event_id: row.try_get("agent_handoff_event_id")?,
         manager_plan_id: row.try_get("manager_plan_id")?,
