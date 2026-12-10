@@ -102,6 +102,40 @@ pub struct QueryBudgetRef {
     pub intent_fingerprint: QueryIntentFingerprint,
 }
 
+impl QueryBudgetRef {
+    /// Validate reference invariants after decoding or server-side construction.
+    /// Authentication, stored binding, and the live dispatch window are separate checks.
+    pub fn validate(&self) -> Result<(), QueryBudgetError> {
+        let ids = [
+            self.tenant_id,
+            self.original_run_id,
+            self.root_grant_id,
+            self.operation_id,
+            self.attempt_id,
+            self.lease_id,
+        ];
+        if ids.iter().any(Uuid::is_nil)
+            || self
+                .child_grant_id
+                .is_some_and(|id| id.is_nil() || id == self.root_grant_id)
+            || self.reservation_generation.0 == 0
+            || self.lease_expires_at_unix_ms.0 == 0
+            || self.deadline_unix_ms.0 == 0
+            || [&self.actor_id, &self.installation_id, &self.ontology_id]
+                .into_iter()
+                .any(|id| {
+                    id.is_empty()
+                        || id.len() > 200
+                        || id.contains('\0')
+                        || id.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}') != id
+                })
+        {
+            return Err(QueryBudgetError::InvalidReference);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryResourceUsage {
@@ -216,7 +250,7 @@ impl QueryReservation {
                 Err(QueryBudgetError::ReservationConflict)
             };
         }
-        self.validate_ref()?;
+        self.budget_ref.validate()?;
         self.check_window(now_unix_ms)?;
 
         let covered = self
@@ -233,34 +267,6 @@ impl QueryReservation {
             return Err(QueryBudgetError::InsufficientCapacity);
         }
         Ok(ReserveDecision::Reserve)
-    }
-
-    fn validate_ref(&self) -> Result<(), QueryBudgetError> {
-        let reference = &self.budget_ref;
-        let ids = [
-            reference.tenant_id,
-            reference.original_run_id,
-            reference.root_grant_id,
-            reference.operation_id,
-            reference.attempt_id,
-            reference.lease_id,
-        ];
-        if ids.iter().any(Uuid::is_nil)
-            || reference
-                .child_grant_id
-                .is_some_and(|id| id.is_nil() || id == reference.root_grant_id)
-            || reference.reservation_generation.0 == 0
-            || [
-                &reference.actor_id,
-                &reference.installation_id,
-                &reference.ontology_id,
-            ]
-            .into_iter()
-            .any(|id| id.is_empty() || id.trim() != id)
-        {
-            return Err(QueryBudgetError::InvalidReference);
-        }
-        Ok(())
     }
 
     fn check_window(&self, now_unix_ms: QueryBudgetInt) -> Result<(), QueryBudgetError> {

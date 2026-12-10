@@ -298,3 +298,52 @@ fn retry_requires_terminal_evidence_and_reserves_again_under_the_original_scope(
         Err(QueryBudgetError::InsufficientCapacity)
     );
 }
+
+#[test]
+fn reference_conforms_to_shared_identity_and_fence_vectors() {
+    #[derive(Deserialize)]
+    struct Vector {
+        name: String,
+        field: String,
+        value: Value,
+        valid: bool,
+    }
+
+    let vectors: Vec<Vector> =
+        serde_json::from_str(include_str!("budget-ref-v1-vectors.json")).unwrap();
+    let wire: Value = serde_json::from_str(WIRE).unwrap();
+    let (reservation, _) = fixture();
+    for vector in vectors {
+        let mut reference = wire["budget_ref"].clone();
+        reference[&vector.field] = vector.value;
+        match serde_json::from_value::<QueryBudgetRef>(reference) {
+            Ok(budget_ref) => {
+                let candidate = QueryReservation {
+                    budget_ref,
+                    held: reservation.held,
+                };
+                let (expected_validation, expected_reserve) = if vector.valid {
+                    (Ok(()), Ok(ReserveDecision::Reserve))
+                } else {
+                    (
+                        Err(QueryBudgetError::InvalidReference),
+                        Err(QueryBudgetError::InvalidReference),
+                    )
+                };
+                assert_eq!(
+                    candidate.budget_ref.validate(),
+                    expected_validation,
+                    "{}",
+                    vector.name
+                );
+                assert_eq!(
+                    candidate.reserve(None, int(1_800_000_000_000), candidate.held),
+                    expected_reserve,
+                    "{}",
+                    vector.name
+                );
+            }
+            Err(error) => assert!(!vector.valid, "{}: {error}", vector.name),
+        }
+    }
+}
