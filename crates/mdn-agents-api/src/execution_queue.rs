@@ -722,6 +722,8 @@ pub(crate) struct ExecutionJob {
     pub(crate) completed_at: Option<DateTime<Utc>>,
     pub(crate) worker_id: Option<String>,
     pub(crate) lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) available_at: Option<DateTime<Utc>>,
     pub(crate) claim_generation: i64,
     pub(crate) finalization_details: Value,
     pub(crate) attempt_count: i32,
@@ -805,12 +807,49 @@ fn new_execution_job(request: ExecutionJobRequest) -> ExecutionJob {
         completed_at: None,
         worker_id: None,
         lease_expires_at: None,
+        available_at: None,
         claim_generation: 0,
         finalization_details: json!({}),
         attempt_count: 0,
         max_attempts,
         last_error: None,
     }
+}
+
+const DEFAULT_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS: u64 = 2_000;
+const DEFAULT_EXECUTION_JOB_RETRY_BACKOFF_MAX_MS: u64 = 300_000;
+
+pub(crate) fn execution_job_retry_backoff_bounds_ms() -> (u64, u64) {
+    let base_ms = std::env::var("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS)
+        .min(DEFAULT_EXECUTION_JOB_RETRY_BACKOFF_MAX_MS);
+    let max_ms = std::env::var("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_MAX_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_EXECUTION_JOB_RETRY_BACKOFF_MAX_MS)
+        .min(DEFAULT_EXECUTION_JOB_RETRY_BACKOFF_MAX_MS);
+    (base_ms, max_ms)
+}
+
+pub(crate) fn execution_job_retry_backoff_duration_with_bounds(
+    attempt_count: i32,
+    base_ms: u64,
+    max_ms: u64,
+) -> chrono::Duration {
+    if base_ms == 0 || max_ms == 0 {
+        return chrono::Duration::zero();
+    }
+    let exp = attempt_count.saturating_sub(1).clamp(0, 30) as u32;
+    let multiplier = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+    let delay_ms = base_ms.saturating_mul(multiplier).min(max_ms);
+    chrono::Duration::milliseconds(delay_ms.min(i64::MAX as u64) as i64)
+}
+
+pub(crate) fn execution_job_retry_backoff_duration(attempt_count: i32) -> chrono::Duration {
+    let (base_ms, max_ms) = execution_job_retry_backoff_bounds_ms();
+    execution_job_retry_backoff_duration_with_bounds(attempt_count, base_ms, max_ms)
 }
 
 fn default_execution_job_max_attempts() -> i32 {
@@ -849,6 +888,7 @@ fn execution_job_from_row(row: PgRow) -> Result<ExecutionJob, AppError> {
         completed_at: row.try_get("completed_at")?,
         worker_id: row.try_get("worker_id")?,
         lease_expires_at: row.try_get("lease_expires_at")?,
+        available_at: row.try_get("available_at")?,
         claim_generation: row.try_get("claim_generation")?,
         finalization_details: row.try_get("finalization_details")?,
         attempt_count: row.try_get("attempt_count")?,
@@ -1041,14 +1081,22 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
         if job.last_error.is_none() {
             job.status = ExecutionJobStatus::Completed;
             job.completed_at = Some(now);
+            job.available_at = None;
         } else if retryable_failure && job.attempt_count < job.max_attempts {
             job.status = ExecutionJobStatus::Queued;
             job.started_at = None;
             job.completed_at = None;
             job.worker_id = None;
+            let backoff = execution_job_retry_backoff_duration(job.attempt_count);
+            job.available_at = if backoff > chrono::Duration::zero() {
+                Some(now + backoff)
+            } else {
+                None
+            };
         } else {
             job.status = ExecutionJobStatus::Failed;
             job.completed_at = Some(now);
+            job.available_at = None;
         }
         job.lease_expires_at = None;
         Ok(job.clone())
@@ -1316,6 +1364,7 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             .iter_mut()
             .find(|job| job.id == job_id)
             .ok_or_else(|| AppError::not_found("execution job not found"))?;
+        let now = Utc::now();
         job.last_error = Some(error.to_string());
         if job.attempt_count < job.max_attempts {
             job.status = ExecutionJobStatus::Queued;
@@ -1323,10 +1372,17 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             job.completed_at = None;
             job.worker_id = None;
             job.lease_expires_at = None;
+            let backoff = execution_job_retry_backoff_duration(job.attempt_count);
+            job.available_at = if backoff > chrono::Duration::zero() {
+                Some(now + backoff)
+            } else {
+                None
+            };
         } else {
             job.status = ExecutionJobStatus::Failed;
-            job.completed_at = Some(Utc::now());
+            job.completed_at = Some(now);
             job.lease_expires_at = None;
+            job.available_at = None;
         }
         Ok(job.clone())
     }
@@ -1398,21 +1454,26 @@ impl MemoryExecutionQueue {
             .iter_mut()
             .find(|job| job.id == job_id)
             .ok_or_else(|| AppError::not_found("execution job not found"))?;
+        let now = Utc::now();
         if status == ExecutionJobStatus::Running
-            && !(job.status == ExecutionJobStatus::Queued
+            && !((job.status == ExecutionJobStatus::Queued
+                && job
+                    .available_at
+                    .is_none_or(|available_at| available_at <= now))
                 || (job.status == ExecutionJobStatus::Running
                     && job
                         .lease_expires_at
-                        .is_none_or(|lease_expires_at| lease_expires_at <= Utc::now())))
+                        .is_none_or(|lease_expires_at| lease_expires_at <= now)))
         {
             return Err(AppError::not_found("execution job not found"));
         }
         job.status = status;
         match job.status {
             ExecutionJobStatus::Running => {
-                job.started_at = Some(Utc::now());
+                job.started_at = Some(now);
                 job.worker_id = worker_id.map(str::to_string);
-                job.lease_expires_at = Some(Utc::now() + chrono::Duration::minutes(5));
+                job.lease_expires_at = Some(now + chrono::Duration::minutes(5));
+                job.available_at = None;
                 job.claim_generation += 1;
                 job.attempt_count += 1;
                 job.last_error = None;
@@ -1456,8 +1517,8 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         let job = new_execution_job(request);
         sqlx::query(
             "INSERT INTO execution_jobs
-                (id, tenant_id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+                (id, tenant_id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
         )
         .bind(job.id)
         .bind(self.current_tenant_id())
@@ -1472,6 +1533,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         .bind(job.completed_at)
         .bind(&job.worker_id)
         .bind(job.lease_expires_at)
+        .bind(job.available_at)
         .bind(job.claim_generation)
         .bind(&job.finalization_details)
         .bind(job.attempt_count)
@@ -1514,7 +1576,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND worker_id = $3
                AND claim_generation = $4
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(self.current_tenant_id())
         .bind(job_id)
@@ -1545,7 +1607,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND worker_id = $4
                AND claim_generation = $5
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(error)
         .bind(self.current_tenant_id())
@@ -1575,7 +1637,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND worker_id = $5
                AND claim_generation = $6
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(error)
         .bind(finalization_details)
@@ -1603,7 +1665,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND id = $3
                AND status = 'finalizing'
                AND (lease_expires_at IS NULL OR lease_expires_at <= now())
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(worker_id)
         .bind(self.current_tenant_id())
@@ -1633,7 +1695,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND id = $5
                AND status = 'executing'
                AND (lease_expires_at IS NULL OR lease_expires_at <= now())
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(worker_id)
         .bind(error)
@@ -1653,6 +1715,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         claim_generation: i64,
         retryable_failure: bool,
     ) -> Result<ExecutionJob, AppError> {
+        let (base_ms, max_ms) = execution_job_retry_backoff_bounds_ms();
         let row = sqlx::query(
             "UPDATE execution_jobs
              SET status = CASE
@@ -1673,6 +1736,16 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                      WHEN last_error IS NOT NULL AND $5 AND attempt_count < max_attempts THEN NULL
                      ELSE worker_id
                  END,
+                 available_at = CASE
+                     WHEN last_error IS NOT NULL AND $5 AND attempt_count < max_attempts AND $6::bigint > 0 AND $7::bigint > 0
+                         THEN now() + (
+                             LEAST(
+                                 $7::double precision,
+                                 ($6::double precision) * power(2.0, LEAST(GREATEST(attempt_count - 1, 0), 30))
+                             ) * interval '1 millisecond'
+                         )
+                     ELSE NULL
+                 END,
                  lease_expires_at = NULL
              WHERE tenant_id = $1
                AND id = $2
@@ -1680,13 +1753,15 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND worker_id = $3
                AND claim_generation = $4
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(self.current_tenant_id())
         .bind(job_id)
         .bind(worker_id)
         .bind(claim_generation)
         .bind(retryable_failure)
+        .bind(base_ms.min(i64::MAX as u64) as i64)
+        .bind(max_ms.min(i64::MAX as u64) as i64)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| AppError::not_found("execution job not found"))?;
@@ -1709,7 +1784,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND worker_id = $4
                AND claim_generation = $5
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(lease_seconds)
         .bind(self.current_tenant_id())
@@ -1739,7 +1814,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND worker_id = $5
                AND claim_generation = $6
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(error)
         .bind(finalization_details)
@@ -1773,7 +1848,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND claim_generation = $5
                AND finalization_details ->> 'stage' = 'outcome_reconciliation'
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(error)
         .bind(self.current_tenant_id())
@@ -1796,7 +1871,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
              SET status = 'cancel_requested',
                  finalization_details = finalization_details || '{\"stage\":\"cancellation_pending\"}'::jsonb
              WHERE tenant_id = $1 AND id = $2 AND status IN ('queued', 'running')
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(self.current_tenant_id())
         .bind(job_id)
@@ -1824,7 +1899,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND claim_generation = $4
                AND finalization_details ->> 'stage' = 'cancellation_cleanup'
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(self.current_tenant_id())
         .bind(job_id)
@@ -1854,7 +1929,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND claim_generation = $4
                AND finalization_details ->> 'stage' = 'cancellation_pending'
                AND lease_expires_at > now()
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(self.current_tenant_id())
         .bind(job_id)
@@ -1881,7 +1956,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                AND id = $3
                AND status = 'cancel_requested'
                AND (lease_expires_at IS NULL OR lease_expires_at <= now())
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(worker_id)
         .bind(self.current_tenant_id())
@@ -1893,20 +1968,33 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
     }
 
     async fn retry_or_fail(&self, job_id: Uuid, error: &str) -> Result<ExecutionJob, AppError> {
+        let (base_ms, max_ms) = execution_job_retry_backoff_bounds_ms();
         let row = sqlx::query(
             "UPDATE execution_jobs
              SET status = CASE WHEN attempt_count < max_attempts THEN 'queued' ELSE 'failed' END,
                  started_at = CASE WHEN attempt_count < max_attempts THEN NULL ELSE started_at END,
                  completed_at = CASE WHEN attempt_count < max_attempts THEN NULL ELSE COALESCE(completed_at, now()) END,
                  worker_id = CASE WHEN attempt_count < max_attempts THEN NULL ELSE worker_id END,
+                 available_at = CASE
+                     WHEN attempt_count < max_attempts AND $4::bigint > 0 AND $5::bigint > 0
+                         THEN now() + (
+                             LEAST(
+                                 $5::double precision,
+                                 ($4::double precision) * power(2.0, LEAST(GREATEST(attempt_count - 1, 0), 30))
+                             ) * interval '1 millisecond'
+                         )
+                     ELSE NULL
+                 END,
                  lease_expires_at = NULL,
                  last_error = $1
              WHERE tenant_id = $2 AND id = $3
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(error)
         .bind(self.current_tenant_id())
         .bind(job_id)
+        .bind(base_ms.min(i64::MAX as u64) as i64)
+        .bind(max_ms.min(i64::MAX as u64) as i64)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| AppError::not_found("execution job not found"))?;
@@ -1915,7 +2003,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
 
     async fn list(&self) -> Result<Vec<ExecutionJob>, AppError> {
         let rows = sqlx::query(
-            "SELECT id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error
+            "SELECT id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error
              FROM execution_jobs
              WHERE tenant_id = $1
              ORDER BY enqueued_at ASC",
@@ -1928,7 +2016,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
 
     async fn list_for_session(&self, session_id: Uuid) -> Result<Vec<ExecutionJob>, AppError> {
         let rows = sqlx::query(
-            "SELECT id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error
+            "SELECT id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error
              FROM execution_jobs
              WHERE tenant_id = $1 AND session_id = $2
              ORDER BY enqueued_at ASC",
@@ -1942,7 +2030,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
 
     async fn get(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
         let row = sqlx::query(
-            "SELECT id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error
+            "SELECT id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error
              FROM execution_jobs
              WHERE tenant_id = $1 AND id = $2",
         )
@@ -1965,11 +2053,14 @@ impl PostgresExecutionQueue {
         let row = match status {
             ExecutionJobStatus::Running => sqlx::query(
                 "UPDATE execution_jobs
-                 SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL
+                 SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', available_at = NULL, claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL
                  WHERE tenant_id = $2
                    AND id = $3
-                   AND (status = 'queued' OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now())))
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+                   AND (
+                       (status = 'queued' AND (available_at IS NULL OR available_at <= now()))
+                       OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
+                   )
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
             )
             .bind(worker_id.unwrap_or("api"))
             .bind(self.current_tenant_id())
@@ -1983,7 +2074,7 @@ impl PostgresExecutionQueue {
                 "UPDATE execution_jobs
                  SET status = $1, completed_at = COALESCE(completed_at, now()), lease_expires_at = NULL
                  WHERE tenant_id = $2 AND id = $3
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
             )
             .bind(status.as_str())
             .bind(self.current_tenant_id())
@@ -1994,7 +2085,7 @@ impl PostgresExecutionQueue {
                 "UPDATE execution_jobs
                  SET status = 'queued', started_at = NULL, completed_at = NULL, worker_id = NULL, lease_expires_at = NULL
                  WHERE tenant_id = $1 AND id = $2
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
             )
             .bind(self.current_tenant_id())
             .bind(job_id)

@@ -8,7 +8,9 @@ use uuid::Uuid;
 use crate::store_backend::{MemoryStore, StoreBackend};
 use crate::store_events::{POSTGRES_SESSION_EVENT_CHANNEL, session_event_notify_payload};
 use crate::store_rows::{task_grant_from_row, tool_call_from_row};
-use crate::store_workflows::{TASK_GRANT_COLUMNS, task_grant_tool_call_reservation_denial};
+use crate::store_workflows::{
+    TASK_GRANT_COLUMNS, task_grant_tool_call_reservation_denial_with_defaults,
+};
 use crate::{
     AppError, AppState, AuditLog, SessionEvent, SessionStatus, TaskGrant, ToolCall, new_audit_log,
     workflow_run_execution_denial, workflow_step_status_terminal,
@@ -269,6 +271,10 @@ impl AppState {
         agent_version_id: Uuid,
         agent_version: i32,
     ) -> Result<(ToolCall, Option<TaskGrant>), AppError> {
+        let policy_defaults = self
+            .policy_for_session(tool_call.session_id)
+            .await?
+            .defaults;
         let (task_grant, events) = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -303,7 +309,11 @@ impl AppState {
                     }
                     for grant in &lineage {
                         if let Some((message, expire)) =
-                            task_grant_tool_call_reservation_denial(grant, now)
+                            task_grant_tool_call_reservation_denial_with_defaults(
+                                grant,
+                                now,
+                                &policy_defaults,
+                            )
                         {
                             if expire
                                 && let Some(stored) = store.task_grants.get_mut(&grant.id)
@@ -411,7 +421,11 @@ impl AppState {
                     }
                     for grant in &lineage {
                         if let Some((message, expire)) =
-                            task_grant_tool_call_reservation_denial(grant, now)
+                            task_grant_tool_call_reservation_denial_with_defaults(
+                                grant,
+                                now,
+                                &policy_defaults,
+                            )
                         {
                             if expire {
                                 sqlx::query(

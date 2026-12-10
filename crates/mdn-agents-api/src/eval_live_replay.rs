@@ -329,6 +329,9 @@ pub(crate) fn build_live_eval_harness_context(
         recent_execution_completed: Vec::new(),
         recent_execution_failed: Vec::new(),
         recent_goal_events: Vec::new(),
+        truncation_metadata: None,
+        max_output_tokens: None,
+        max_context_bytes: None,
     }
 }
 

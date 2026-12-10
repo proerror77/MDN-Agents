@@ -416,18 +416,22 @@ fn session_loop_job_ready_for_worker(
     job: &crate::SessionLoopJob,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    job.status == crate::SessionLoopJobStatus::Queued
-        || (job.status == crate::SessionLoopJobStatus::Running
-            && job
-                .lease_expires_at
-                .is_none_or(|lease_expires_at| lease_expires_at <= now))
+    job.attempt_count < job.max_attempts
+        && (job.status == crate::SessionLoopJobStatus::Queued
+            || (job.status == crate::SessionLoopJobStatus::Running
+                && job
+                    .lease_expires_at
+                    .is_none_or(|lease_expires_at| lease_expires_at <= now)))
 }
 
 fn execution_job_ready_for_worker(
     job: &crate::execution_queue::ExecutionJob,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    job.status == crate::ExecutionJobStatus::Queued
+    (job.status == crate::ExecutionJobStatus::Queued
+        && job
+            .available_at
+            .is_none_or(|available_at| available_at <= now))
         || (job.status == crate::ExecutionJobStatus::Completed
             && job.finalization_details["stage"] == "completion_pending")
         || (job.status == crate::ExecutionJobStatus::Failed
@@ -471,6 +475,7 @@ mod tests {
             completed_at: None,
             worker_id: None,
             lease_expires_at,
+            available_at: None,
             claim_generation: 1,
             finalization_details: serde_json::json!({}),
             attempt_count: 0,

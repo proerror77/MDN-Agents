@@ -27,7 +27,7 @@ use crate::{
     build_agent_inbox_snapshot, build_task_board_snapshot, build_workflow_run_graph_console,
     claim_workflow_step_run as claim_workflow_step_run_inner, collect_session_runtime_refs,
     enforce_resource_scope, enforce_worker_environment_binding, enforce_worker_pool_binding,
-    enqueue_session_loop, ensure_child_task_grant_within_parent,
+    enqueue_session_loop, ensure_child_task_grant_within_parent_with_defaults,
     ensure_http_execution_process_role, ensure_primary_session_thread, ensure_session_event_exists,
     ensure_worker_process_role, issue_root_task_grant_for_workflow_run,
     materialize_workflow_graph_start_steps, new_audit_log, normalize_event_ingestion_policy,
@@ -38,13 +38,13 @@ use crate::{
     record_workflow_run_foundry_trace_correlation, record_workflow_step_run_created,
     record_workflow_step_run_updated, record_workflow_step_worker_started, require_non_empty,
     run_session_loop_with_lease_renewal, run_workflow_compensation_adapter_step,
-    run_workflow_delegated_runtime_step, set_managed_session_status, task_grant_session_matches,
-    validate_retired_materialization_provenance_update, validate_task_grant_scope_objects,
-    validate_workflow_execution_binding, validate_workflow_graph_definition,
-    visible_session_ids_for_principal, visible_work_items_for_principal,
-    workflow_definition_agent_version_id, workflow_definition_step_graph_for_execution,
-    workflow_graph_step_agent_id, workflow_graph_step_by_key,
-    workflow_graph_step_keys_visible_to_agents,
+    run_workflow_delegated_runtime_step, set_managed_session_status, task_grant_remaining_budgets,
+    task_grant_session_matches, validate_retired_materialization_provenance_update,
+    validate_task_grant_scope_objects, validate_workflow_execution_binding,
+    validate_workflow_graph_definition_with_policy_defaults, visible_session_ids_for_principal,
+    visible_work_items_for_principal, workflow_definition_agent_version_id,
+    workflow_definition_step_graph_for_execution, workflow_graph_step_agent_id,
+    workflow_graph_step_by_key, workflow_graph_step_keys_visible_to_agents,
     workflow_graph_step_requires_isolated_handoff_context,
     workflow_handoff_rules_has_retired_materialization, workflow_input_digest,
     workflow_run_execution_denial, workflow_run_owns_session, workflow_run_runtime_envelope,
@@ -387,7 +387,8 @@ async fn create_workflow_definition(
         &mut input_graph,
     )
     .await?;
-    validate_workflow_graph_definition(&input_graph)?;
+    let active_policy = state.active_policy().await?;
+    validate_workflow_graph_definition_with_policy_defaults(&input_graph, &active_policy.defaults)?;
     if !input.handoff_rules.is_object() {
         return Err(AppError::bad_request(
             "workflow definition handoff_rules must be a JSON object",
@@ -534,7 +535,11 @@ async fn update_workflow_definition(
             &mut step_graph,
         )
         .await?;
-        validate_workflow_graph_definition(&step_graph)?;
+        let active_policy = state.active_policy().await?;
+        validate_workflow_graph_definition_with_policy_defaults(
+            &step_graph,
+            &active_policy.defaults,
+        )?;
         definition.step_graph = step_graph;
         changed_fields.push("step_graph");
     }
@@ -1600,11 +1605,24 @@ async fn update_workflow_step_run(
     } else {
         None
     };
-    let snapshot = current
-        .input_payload
-        .pointer("/graph_step/output_schema")
-        .is_some()
-        .then(|| current.clone());
+    // Only a never-claimed native step can report a transient scheduling
+    // failure. Use the snapshot update to fence a concurrent worker claim.
+    let execution_never_started = next_status == "failed"
+        && run.execution_strategy == "native_steps"
+        && current.status == "queued"
+        && current.claimed_by_worker.is_none()
+        && current.started_at.is_none()
+        && current.tool_call_ids.is_empty()
+        && current.approval_ids.is_empty()
+        && current.artifact_ids.is_empty()
+        && current.handoff_id.is_none()
+        && !matches!(current.step_type.as_str(), "delegated_runtime" | "handoff");
+    let snapshot = (execution_never_started
+        || current
+            .input_payload
+            .pointer("/graph_step/output_schema")
+            .is_some())
+    .then(|| current.clone());
     let mut next = current;
     next.status = next_status;
     if let Some(output_payload) = input.output_payload {
@@ -1645,7 +1663,9 @@ async fn update_workflow_step_run(
         state.update_workflow_step_run(next).await?
     };
     record_workflow_step_run_updated(&state, &run, &updated, &previous_status).await?;
-    if previous_status != updated.status {
+    if execution_never_started {
+        crate::advance_workflow_graph_after_step_failure(&state, &run, &updated, true).await?;
+    } else if previous_status != updated.status {
         advance_workflow_graph_after_step_update(&state, &run, &updated).await?;
     }
     Ok(Json(updated))
@@ -1829,6 +1849,16 @@ async fn create_workflow_task_grant(
         state.get_policy_revision(policy_revision_id).await?;
     }
     let now = Utc::now();
+    let policy_defaults = state.policy_for_session(session_id).await?.defaults;
+    let parent_lineage = state.task_grant_lineage(parent.id).await?;
+    let child_depth = parent_lineage.len();
+    if child_depth > policy_defaults.max_delegation_depth {
+        return Err(AppError::forbidden(format!(
+            "task grant delegation depth {child_depth} exceeds maximum allowed depth {}",
+            policy_defaults.max_delegation_depth
+        )));
+    }
+    let remaining = task_grant_remaining_budgets(&parent, now)?;
     let issuer_subject = input
         .issuer_subject
         .filter(|subject| !subject.trim().is_empty())
@@ -1853,10 +1883,22 @@ async fn create_workflow_task_grant(
         risk_level: normalize_task_grant_risk_level(&input.risk_level)?,
         status: "active".to_string(),
         expires_at: input.expires_at,
-        max_turns: input.max_turns,
-        max_tool_calls: input.max_tool_calls,
-        max_runtime_seconds: input.max_runtime_seconds,
-        max_cost_usd_micros: input.max_cost_usd_micros,
+        max_turns: input
+            .max_turns
+            .or(remaining.max_turns)
+            .or(Some(policy_defaults.max_turns)),
+        max_tool_calls: input
+            .max_tool_calls
+            .or(remaining.max_tool_calls)
+            .or(Some(policy_defaults.max_tool_calls)),
+        max_runtime_seconds: input
+            .max_runtime_seconds
+            .or(remaining.max_runtime_seconds)
+            .or(Some(policy_defaults.max_runtime_seconds)),
+        max_cost_usd_micros: input
+            .max_cost_usd_micros
+            .or(remaining.max_cost_usd_micros)
+            .or(Some(policy_defaults.max_cost_usd_micros)),
         turns_used: 0,
         tool_calls_used: 0,
         cost_usd_micros_used: 0,
@@ -1876,7 +1918,7 @@ async fn create_workflow_task_grant(
         updated_at: now,
     };
     validate_task_grant_scope_objects(&grant)?;
-    ensure_child_task_grant_within_parent(&parent, &grant)?;
+    ensure_child_task_grant_within_parent_with_defaults(&parent, &grant, &policy_defaults)?;
     let grant = state.create_task_grant(grant).await?;
     record_task_grant_issued(&state, &grant, session_id).await?;
     Ok(Json(grant))

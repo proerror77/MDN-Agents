@@ -1209,6 +1209,18 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
         .await?;
     let step_id = Uuid::new_v4();
     let now = Utc::now();
+    let policy_defaults = state
+        .policy_for_session(specialist_session.id)
+        .await?
+        .defaults;
+    let parent_lineage = state.task_grant_lineage(parent_grant.id).await?;
+    let child_depth = parent_lineage.len();
+    if child_depth > policy_defaults.max_delegation_depth {
+        return Err(AppError::forbidden(format!(
+            "task grant delegation depth {child_depth} exceeds maximum allowed depth {}",
+            policy_defaults.max_delegation_depth
+        )));
+    }
     let remaining_budgets = task_grant_remaining_budgets(&parent_grant, now)?;
     let (connector_scope, external_effects) = child_connector_scopes_for_agent_version(
         &parent_grant.connector_scope,
@@ -1242,10 +1254,22 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
         risk_level: handoff.risk_level.clone(),
         status: "active".to_string(),
         expires_at: parent_grant.expires_at,
-        max_turns: remaining_budgets.max_turns,
-        max_tool_calls: remaining_budgets.max_tool_calls,
-        max_runtime_seconds: remaining_budgets.max_runtime_seconds,
-        max_cost_usd_micros: remaining_budgets.max_cost_usd_micros,
+        max_turns: remaining_budgets
+            .max_turns
+            .map(|v| v.min(policy_defaults.max_turns))
+            .or(Some(policy_defaults.max_turns)),
+        max_tool_calls: remaining_budgets
+            .max_tool_calls
+            .map(|v| v.min(policy_defaults.max_tool_calls))
+            .or(Some(policy_defaults.max_tool_calls)),
+        max_runtime_seconds: remaining_budgets
+            .max_runtime_seconds
+            .map(|v| v.min(policy_defaults.max_runtime_seconds))
+            .or(Some(policy_defaults.max_runtime_seconds)),
+        max_cost_usd_micros: remaining_budgets
+            .max_cost_usd_micros
+            .map(|v| v.min(policy_defaults.max_cost_usd_micros))
+            .or(Some(policy_defaults.max_cost_usd_micros)),
         turns_used: 0,
         tool_calls_used: 0,
         cost_usd_micros_used: 0,
@@ -1263,7 +1287,11 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
         updated_at: now,
     };
     validate_task_grant_scope_objects(&child_grant)?;
-    ensure_child_task_grant_within_parent(&parent_grant, &child_grant)?;
+    ensure_child_task_grant_within_parent_with_defaults(
+        &parent_grant,
+        &child_grant,
+        &policy_defaults,
+    )?;
 
     let agent_version_id = specialist_session.agent_version_id;
     let step = WorkflowStepRun {

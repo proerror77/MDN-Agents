@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::*;
@@ -91,11 +92,52 @@ pub(crate) const MAX_HARNESS_TOOL_RESULTS: usize = 10;
 pub(crate) const MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_HARNESS_FOUNDRY_CHANGES: usize = 10;
 const MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES: usize = 8 * 1024;
+const MAX_HARNESS_EXECUTION_EVENTS: usize = 10;
+const MAX_HARNESS_EXECUTION_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
+const MAX_HARNESS_EXECUTION_EVENTS_TOTAL_BYTES: usize = 32 * 1024;
+const MAX_HARNESS_CUSTOM_TOOL_RESULTS: usize = 10;
+const MAX_HARNESS_CUSTOM_TOOL_RESULT_PAYLOAD_BYTES: usize = 8 * 1024;
+const MAX_HARNESS_CUSTOM_TOOL_RESULTS_TOTAL_BYTES: usize = 32 * 1024;
+const MAX_HARNESS_GOAL_EVENTS: usize = 10;
+const MAX_HARNESS_GOAL_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
+const MAX_HARNESS_GOAL_EVENTS_TOTAL_BYTES: usize = 32 * 1024;
+const MAX_HARNESS_LAST_USER_MESSAGE_BYTES: usize = 32 * 1024;
+const MAX_HARNESS_LATEST_GOAL_EVENT_BYTES: usize = 8 * 1024;
 
-pub(crate) fn bound_harness_tool_result_content(content: &Value, max_bytes: usize) -> Value {
+/// Returns the largest byte index `<= max_bytes` on a valid UTF-8 char boundary.
+pub(crate) fn utf8_floor_char_boundary(input: &str, max_bytes: usize) -> usize {
+    if max_bytes >= input.len() {
+        return input.len();
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !input.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+/// Truncates a UTF-8 string so its byte length never exceeds `max_bytes`,
+/// strictly honoring UTF-8 character boundaries and appending a marker when space permits.
+pub(crate) fn truncate_utf8_str_bytes(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_string(), false);
+    }
+    const SUFFIX: &str = "...[truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let end = utf8_floor_char_boundary(input, max_bytes);
+        return (input[..end].to_string(), true);
+    }
+    let end = utf8_floor_char_boundary(input, max_bytes - SUFFIX.len());
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&input[..end]);
+    out.push_str(SUFFIX);
+    (out, true)
+}
+
+pub(crate) fn bound_harness_json_value(content: &Value, max_bytes: usize) -> (Value, bool) {
     let serialized = serde_json::to_string(content).unwrap_or_default();
     if serialized.len() <= max_bytes {
-        return content.clone();
+        return (content.clone(), false);
     }
     let original_bytes = serialized.len();
     let empty_wrapper_bytes = serde_json::to_string(&json!({
@@ -120,11 +162,324 @@ pub(crate) fn bound_harness_tool_result_content(content: &Value, max_bytes: usiz
         escaped_bytes += char_escaped_len;
         end = idx + ch.len_utf8();
     }
-    json!({
-        "truncated": true,
-        "original_bytes": original_bytes,
-        "preview": &serialized[..end],
-    })
+    (
+        json!({
+            "truncated": true,
+            "original_bytes": original_bytes,
+            "preview": &serialized[..end],
+        }),
+        true,
+    )
+}
+
+pub(crate) fn bound_harness_tool_result_content(content: &Value, max_bytes: usize) -> Value {
+    bound_harness_json_value(content, max_bytes).0
+}
+
+fn bound_harness_array_total_bytes(
+    items: Vec<Value>,
+    max_total_bytes: usize,
+) -> (Vec<Value>, usize) {
+    let mut kept = Vec::new();
+    let mut used_bytes = 2usize; // `[]`
+    let mut dropped = 0usize;
+    for item in items {
+        let item_bytes = serde_json::to_string(&item)
+            .map(|s| s.len() + 1)
+            .unwrap_or(max_total_bytes + 1);
+        if used_bytes + item_bytes > max_total_bytes {
+            dropped += 1;
+            continue;
+        }
+        used_bytes += item_bytes;
+        kept.push(item);
+    }
+    (kept, dropped)
+}
+
+fn serialized_vec_bytes(items: &[Value]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    serde_json::to_string(items).map(|s| s.len()).unwrap_or(0)
+}
+
+pub(crate) fn enforce_harness_context_byte_budget(
+    context: &mut HarnessContext,
+    max_bytes: usize,
+    mut truncated_fields: BTreeSet<String>,
+    mut dropped_history_items: BTreeMap<String, usize>,
+) {
+    let effective_max_bytes = max_bytes.max(1024);
+    let original_bytes = serde_json::to_string(context).map(|s| s.len()).unwrap_or(0);
+    let mut trimmed_for_total_cap = false;
+
+    loop {
+        let current_bytes = serde_json::to_string(context).map(|s| s.len()).unwrap_or(0);
+        if current_bytes <= effective_max_bytes {
+            break;
+        }
+        trimmed_for_total_cap = true;
+        // Drop the oldest item (tail of rev-ordered history vecs) from the largest history array first.
+        let candidates = [
+            (
+                "recent_tool_results",
+                serialized_vec_bytes(&context.recent_tool_results),
+            ),
+            (
+                "recent_foundry_changes",
+                serialized_vec_bytes(&context.recent_foundry_changes),
+            ),
+            (
+                "recent_custom_tool_results",
+                serialized_vec_bytes(&context.recent_custom_tool_results),
+            ),
+            (
+                "recent_execution_completed",
+                serialized_vec_bytes(&context.recent_execution_completed),
+            ),
+            (
+                "recent_execution_failed",
+                serialized_vec_bytes(&context.recent_execution_failed),
+            ),
+            (
+                "recent_goal_events",
+                serialized_vec_bytes(&context.recent_goal_events),
+            ),
+        ];
+        if let Some((largest_field, largest_size)) = candidates
+            .into_iter()
+            .filter(|(_, size)| *size > 0)
+            .max_by_key(|(_, size)| *size)
+            && largest_size > 0
+        {
+            match largest_field {
+                "recent_tool_results" => {
+                    context.recent_tool_results.pop();
+                }
+                "recent_foundry_changes" => {
+                    context.recent_foundry_changes.pop();
+                }
+                "recent_custom_tool_results" => {
+                    context.recent_custom_tool_results.pop();
+                }
+                "recent_execution_completed" => {
+                    context.recent_execution_completed.pop();
+                }
+                "recent_execution_failed" => {
+                    context.recent_execution_failed.pop();
+                }
+                "recent_goal_events" => {
+                    context.recent_goal_events.pop();
+                }
+                _ => {}
+            }
+            truncated_fields.insert(largest_field.to_string());
+            *dropped_history_items
+                .entry(largest_field.to_string())
+                .or_insert(0) += 1;
+            continue;
+        }
+
+        // All history arrays are empty; trim remaining large scalar/JSON fields deterministically.
+        let mut made_progress = false;
+        if let Some(goal) = context.latest_goal_event.take() {
+            let goal_len = serde_json::to_string(&goal).map(|s| s.len()).unwrap_or(0);
+            if goal_len > 256 {
+                let (bounded, _) = bound_harness_json_value(&goal, 256);
+                let bounded_len = serde_json::to_string(&bounded)
+                    .map(|s| s.len())
+                    .unwrap_or(goal_len);
+                if bounded_len < goal_len {
+                    context.latest_goal_event = Some(bounded);
+                }
+            }
+            truncated_fields.insert("latest_goal_event".to_string());
+            made_progress = true;
+        } else if let Some(msg) = context.last_user_message.as_ref()
+            && msg.len() > 128
+        {
+            let target = (msg.len() / 2).max(128);
+            let (bounded, _) = truncate_utf8_str_bytes(msg, target);
+            if bounded.len() < msg.len() {
+                context.last_user_message = Some(bounded);
+                truncated_fields.insert("last_user_message".to_string());
+                made_progress = true;
+            }
+        } else if let Some(packet) = context.rendered_context_packet.take() {
+            let packet_len = serde_json::to_string(&packet).map(|s| s.len()).unwrap_or(0);
+            if packet_len > 512 {
+                let target = (packet_len / 2).max(256);
+                let (bounded, _) = bound_harness_json_value(&packet, target);
+                let bounded_len = serde_json::to_string(&bounded)
+                    .map(|s| s.len())
+                    .unwrap_or(packet_len);
+                if bounded_len < packet_len {
+                    context.rendered_context_packet = Some(bounded);
+                }
+            }
+            truncated_fields.insert("rendered_context_packet".to_string());
+            made_progress = true;
+        } else if context.system_prompt.len() > 256 {
+            let target = (context.system_prompt.len() / 2).max(256);
+            let (bounded, _) = truncate_utf8_str_bytes(&context.system_prompt, target);
+            if bounded.len() < context.system_prompt.len() {
+                context.system_prompt = bounded;
+                truncated_fields.insert("system_prompt".to_string());
+                made_progress = true;
+            }
+        } else if let Some(msg) = context.last_user_message.as_ref()
+            && !msg.is_empty()
+        {
+            let (bounded, _) = truncate_utf8_str_bytes(msg, msg.len() / 2);
+            if bounded.len() < msg.len() {
+                context.last_user_message = Some(bounded);
+                truncated_fields.insert("last_user_message".to_string());
+                made_progress = true;
+            }
+        } else if !context.system_prompt.is_empty() {
+            let (bounded, _) =
+                truncate_utf8_str_bytes(&context.system_prompt, context.system_prompt.len() / 2);
+            if bounded.len() < context.system_prompt.len() {
+                context.system_prompt = bounded;
+                truncated_fields.insert("system_prompt".to_string());
+                made_progress = true;
+            }
+        }
+
+        if !made_progress {
+            break;
+        }
+    }
+
+    if trimmed_for_total_cap || !truncated_fields.is_empty() || !dropped_history_items.is_empty() {
+        let metadata = json!({
+            "truncated": true,
+            "max_context_bytes": effective_max_bytes,
+            "original_bytes": original_bytes,
+            "truncated_fields": truncated_fields.into_iter().collect::<Vec<_>>(),
+            "dropped_history_items": dropped_history_items,
+        });
+        context.truncation_metadata = Some(metadata);
+        // Ensure adding truncation_metadata itself never pushes serialized bytes over the cap.
+        while serde_json::to_string(context).map(|s| s.len()).unwrap_or(0) > effective_max_bytes {
+            if !context.recent_tool_results.is_empty() {
+                context.recent_tool_results.pop();
+            } else if !context.recent_foundry_changes.is_empty() {
+                context.recent_foundry_changes.pop();
+            } else if !context.recent_custom_tool_results.is_empty() {
+                context.recent_custom_tool_results.pop();
+            } else if !context.recent_execution_completed.is_empty() {
+                context.recent_execution_completed.pop();
+            } else if !context.recent_execution_failed.is_empty() {
+                context.recent_execution_failed.pop();
+            } else if !context.recent_goal_events.is_empty() {
+                context.recent_goal_events.pop();
+            } else if let Some(msg) = context.last_user_message.as_ref()
+                && msg.len() > 64
+            {
+                let (bounded, _) = truncate_utf8_str_bytes(msg, msg.len() / 2);
+                context.last_user_message = Some(bounded);
+            } else if context.rendered_context_packet.is_some() {
+                context.rendered_context_packet = None;
+            } else if context.latest_goal_event.is_some() {
+                context.latest_goal_event = None;
+            } else if context.system_prompt.len() > 64 {
+                let (bounded, _) = truncate_utf8_str_bytes(
+                    &context.system_prompt,
+                    context.system_prompt.len() / 2,
+                );
+                context.system_prompt = bounded;
+            } else {
+                // Keep minimal truncation flag if budget is extremely tight.
+                context.truncation_metadata = Some(json!({"truncated": true}));
+                break;
+            }
+        }
+    }
+}
+
+/// Recursively sorts JSON object keys so semantically identical arguments
+/// produce the exact same canonical JSON digest regardless of key insertion order.
+pub(crate) fn canonicalize_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (key, val) in map {
+                sorted.insert(key.clone(), canonicalize_json_value(val));
+            }
+            let mut out = serde_json::Map::new();
+            for (key, val) in sorted {
+                out.insert(key, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn canonical_json_args_sha256(args: &Value) -> String {
+    let canonical = canonicalize_json_value(args);
+    let serialized = serde_json::to_string(&canonical).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(serialized.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn normalize_tool_error_signature(message: &str) -> String {
+    let collapsed = message
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_utf8_str_bytes(&collapsed, 256).0
+}
+
+pub(crate) fn extract_tool_result_error_signature(result: &Value) -> Option<String> {
+    let top_is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let nested_result = result.get("result");
+    let nested_is_error = nested_result
+        .and_then(|value| value.get("isError"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let status_is_error = result
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| matches!(status, "failed" | "error" | "denied" | "circuit_broken"));
+    if !top_is_error && !nested_is_error && !status_is_error {
+        return None;
+    }
+    let error_text = result
+        .get("error")
+        .and_then(Value::as_str)
+        .or_else(|| result.get("reason").and_then(Value::as_str))
+        .or_else(|| result.get("message").and_then(Value::as_str))
+        .or_else(|| {
+            nested_result
+                .and_then(|value| value.get("error"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            nested_result
+                .and_then(|value| value.get("content"))
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            result
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string(result).unwrap_or_default());
+    Some(normalize_tool_error_signature(&error_text))
 }
 
 fn harness_recent_tool_results(
@@ -349,7 +704,10 @@ pub(crate) async fn build_harness_context(
         } else {
             events.iter().filter(trusted).collect()
         };
-    let last_user_message = if context_events
+    let mut truncated_fields = BTreeSet::new();
+    let mut dropped_history_items = BTreeMap::new();
+    let policy = state.policy_for_session(session_id).await?;
+    let raw_last_user_message = if context_events
         .iter()
         .any(|event| event.event_type == "user.message")
     {
@@ -369,6 +727,14 @@ pub(crate) async fn build_harness_context(
             .and_then(Value::as_str)
             .map(str::to_string)
     };
+    let last_user_message = raw_last_user_message.map(|message| {
+        let (bounded, was_truncated) =
+            truncate_utf8_str_bytes(&message, MAX_HARNESS_LAST_USER_MESSAGE_BYTES);
+        if was_truncated {
+            truncated_fields.insert("last_user_message".to_string());
+        }
+        bounded
+    });
     let approved_event_result_count = context_events
         .iter()
         .filter(|event| {
@@ -400,32 +766,71 @@ pub(crate) async fn build_harness_context(
                 && event.payload.get("origin").and_then(Value::as_str) == Some("manual")
         })
         .count();
-    let execution_completed_events = context_events
+    let mut execution_completed_any_truncated = false;
+    let raw_execution_completed_events = context_events
         .iter()
         .filter(|event| event.event_type == "execution.completed")
         .rev()
-        .take(10)
+        .take(MAX_HARNESS_EXECUTION_EVENTS)
         .map(|event| {
+            let (payload, truncated) =
+                bound_harness_json_value(&event.payload, MAX_HARNESS_EXECUTION_EVENT_PAYLOAD_BYTES);
+            if truncated {
+                execution_completed_any_truncated = true;
+            }
             json!({
                 "event_id": event.id,
                 "created_at": event.created_at,
-                "payload": event.payload,
+                "payload": payload,
             })
         })
         .collect::<Vec<_>>();
-    let execution_failed_events = context_events
+    let execution_completed_count = raw_execution_completed_events.len();
+    let (execution_completed_events, dropped_exec_completed) = bound_harness_array_total_bytes(
+        raw_execution_completed_events,
+        MAX_HARNESS_EXECUTION_EVENTS_TOTAL_BYTES,
+    );
+    if execution_completed_any_truncated || dropped_exec_completed > 0 {
+        truncated_fields.insert("recent_execution_completed".to_string());
+    }
+    if dropped_exec_completed > 0 {
+        dropped_history_items.insert(
+            "recent_execution_completed".to_string(),
+            dropped_exec_completed,
+        );
+    }
+
+    let mut execution_failed_any_truncated = false;
+    let raw_execution_failed_events = context_events
         .iter()
         .filter(|event| event.event_type == "execution.failed")
         .rev()
-        .take(10)
+        .take(MAX_HARNESS_EXECUTION_EVENTS)
         .map(|event| {
+            let (payload, truncated) =
+                bound_harness_json_value(&event.payload, MAX_HARNESS_EXECUTION_EVENT_PAYLOAD_BYTES);
+            if truncated {
+                execution_failed_any_truncated = true;
+            }
             json!({
                 "event_id": event.id,
                 "created_at": event.created_at,
-                "payload": event.payload,
+                "payload": payload,
             })
         })
         .collect::<Vec<_>>();
+    let execution_failed_count = raw_execution_failed_events.len();
+    let (execution_failed_events, dropped_exec_failed) = bound_harness_array_total_bytes(
+        raw_execution_failed_events,
+        MAX_HARNESS_EXECUTION_EVENTS_TOTAL_BYTES,
+    );
+    if execution_failed_any_truncated || dropped_exec_failed > 0 {
+        truncated_fields.insert("recent_execution_failed".to_string());
+    }
+    if dropped_exec_failed > 0 {
+        dropped_history_items.insert("recent_execution_failed".to_string(), dropped_exec_failed);
+    }
+
     let recent_tool_results = harness_recent_tool_results(
         events,
         &execution_jobs,
@@ -440,37 +845,90 @@ pub(crate) async fn build_harness_context(
         pending_event_seq_start,
         pending_event_seq_end,
     );
-    let recent_custom_tool_results = context_events
+
+    let mut custom_tool_any_truncated = false;
+    let raw_custom_tool_results = context_events
         .iter()
         .filter(|event| event.event_type == "user.custom_tool_result")
         .rev()
-        .take(10)
+        .take(MAX_HARNESS_CUSTOM_TOOL_RESULTS)
         .map(|event| {
+            let (payload, truncated) = bound_harness_json_value(
+                &event.payload,
+                MAX_HARNESS_CUSTOM_TOOL_RESULT_PAYLOAD_BYTES,
+            );
+            if truncated {
+                custom_tool_any_truncated = true;
+            }
             json!({
                 "event_id": event.id,
                 "created_at": event.created_at,
-                "payload": event.payload,
+                "payload": payload,
             })
         })
         .collect::<Vec<_>>();
-    let recent_goal_events = context_events
+    let custom_tool_result_count = raw_custom_tool_results.len();
+    let (recent_custom_tool_results, dropped_custom_tools) = bound_harness_array_total_bytes(
+        raw_custom_tool_results,
+        MAX_HARNESS_CUSTOM_TOOL_RESULTS_TOTAL_BYTES,
+    );
+    if custom_tool_any_truncated || dropped_custom_tools > 0 {
+        truncated_fields.insert("recent_custom_tool_results".to_string());
+    }
+    if dropped_custom_tools > 0 {
+        dropped_history_items.insert(
+            "recent_custom_tool_results".to_string(),
+            dropped_custom_tools,
+        );
+    }
+
+    let mut goal_events_any_truncated = false;
+    let raw_goal_events = context_events
         .iter()
         .filter(|event| is_session_goal_event(&event.event_type))
         .rev()
-        .take(10)
+        .take(MAX_HARNESS_GOAL_EVENTS)
         .map(|event| {
+            let (payload, truncated) =
+                bound_harness_json_value(&event.payload, MAX_HARNESS_GOAL_EVENT_PAYLOAD_BYTES);
+            if truncated {
+                goal_events_any_truncated = true;
+            }
             json!({
                 "event_id": event.id,
                 "event_type": event.event_type,
                 "created_at": event.created_at,
-                "payload": event.payload,
+                "payload": payload,
             })
         })
         .collect::<Vec<_>>();
+    let (recent_goal_events, dropped_goal_events) =
+        bound_harness_array_total_bytes(raw_goal_events, MAX_HARNESS_GOAL_EVENTS_TOTAL_BYTES);
+    if goal_events_any_truncated || dropped_goal_events > 0 {
+        truncated_fields.insert("recent_goal_events".to_string());
+    }
+    if dropped_goal_events > 0 {
+        dropped_history_items.insert("recent_goal_events".to_string(), dropped_goal_events);
+    }
+
     let latest_goal_event = recent_goal_events.first().cloned().or_else(|| {
-        events.iter().rev().find(|event| is_session_goal_event(&event.event_type)).map(|event| json!({
-            "event_id": event.id, "event_type": event.event_type, "created_at": event.created_at, "payload": event.payload,
-        }))
+        events
+            .iter()
+            .rev()
+            .find(|event| is_session_goal_event(&event.event_type))
+            .map(|event| {
+                let (payload, truncated) =
+                    bound_harness_json_value(&event.payload, MAX_HARNESS_LATEST_GOAL_EVENT_BYTES);
+                if truncated {
+                    truncated_fields.insert("latest_goal_event".to_string());
+                }
+                json!({
+                    "event_id": event.id,
+                    "event_type": event.event_type,
+                    "created_at": event.created_at,
+                    "payload": payload,
+                })
+            })
     });
     let refresh_context = pending_events.iter().any(|event| {
         event.event_type == "user.message" || is_foundry_change_wake_event(&event.event_type)
@@ -533,7 +991,7 @@ pub(crate) async fn build_harness_context(
     } else {
         None
     };
-    Ok(HarnessContext {
+    let mut context = HarnessContext {
         interaction,
         step_output,
         session_id,
@@ -554,9 +1012,9 @@ pub(crate) async fn build_harness_context(
         approved_tool_result_count: approved_event_result_count,
         rejected_tool_result_count: rejected_event_result_count,
         manual_tool_result_count,
-        execution_completed_count: execution_completed_events.len(),
-        execution_failed_count: execution_failed_events.len(),
-        custom_tool_result_count: recent_custom_tool_results.len(),
+        execution_completed_count,
+        execution_failed_count,
+        custom_tool_result_count,
         recent_native_connector_outcomes: native_connector_readbacks(
             state,
             &context_events,
@@ -570,7 +1028,20 @@ pub(crate) async fn build_harness_context(
         recent_execution_completed: execution_completed_events,
         recent_execution_failed: execution_failed_events,
         recent_goal_events,
-    })
+        truncation_metadata: None,
+        max_output_tokens: Some(policy.defaults.max_output_tokens),
+        max_context_bytes: Some(policy.defaults.max_context_bytes),
+    };
+    let context_budget = policy.defaults.max_context_bytes.saturating_sub(
+        crate::provider::PROVIDER_HARNESS_RUNTIME_CONTRACT.len() + context.system_prompt.len() + 2,
+    );
+    enforce_harness_context_byte_budget(
+        &mut context,
+        context_budget,
+        truncated_fields,
+        dropped_history_items,
+    );
+    Ok(context)
 }
 
 pub(crate) async fn build_provider_context_packet(
@@ -983,14 +1454,22 @@ pub(crate) async fn run_provider_harness(
     provider_label: &str,
     pending_event_seq_start: Option<i64>,
     pending_event_seq_end: Option<i64>,
+    remaining_output_tokens: Option<u32>,
 ) -> Result<ProviderTurn, AppError> {
-    let context = build_harness_context(
+    let mut context = build_harness_context(
         state,
         session_id,
         pending_event_seq_start,
         pending_event_seq_end,
     )
     .await?;
+    if let Some(remaining) = remaining_output_tokens {
+        context.max_output_tokens = Some(
+            context
+                .max_output_tokens
+                .map_or(remaining, |limit| limit.min(remaining)),
+        );
+    }
     let span_id = Uuid::new_v4();
     state
         .append_event(
@@ -1107,6 +1586,7 @@ pub(crate) async fn provider_client_for_session(
     session_id: Uuid,
 ) -> Result<(String, Box<dyn ProviderClient>), AppError> {
     let agent_version = state.agent_version_for_session(session_id).await?;
+    let policy = state.policy_for_session(session_id).await?;
     if let Some(provider) = state.provider_by_name(&agent_version.provider).await? {
         if provider.status != "active" {
             return Err(AppError::forbidden(format!(
@@ -1140,12 +1620,18 @@ pub(crate) async fn provider_client_for_session(
                 .flatten()
                 .unwrap_or(agent_version.model);
             let api_key = stored_provider_api_key(&provider).await?;
-            return Ok((
-                provider.name,
-                Box::new(OpenAiCompatibleProviderClient::from_parts(
-                    base_url, api_key, model,
-                )?),
-            ));
+            let max_output_tokens = provider
+                .config
+                .get("max_output_tokens")
+                .or_else(|| provider.config.get("max_tokens"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .map(|v| v.min(policy.defaults.max_output_tokens))
+                .unwrap_or(policy.defaults.max_output_tokens);
+            let client = OpenAiCompatibleProviderClient::from_parts(base_url, api_key, model)?
+                .with_budget_limits(max_output_tokens, policy.defaults.max_context_bytes);
+            return Ok((provider.name, Box::new(client)));
         }
         return Err(AppError::bad_request(format!(
             "provider type {} is not supported",
@@ -1158,8 +1644,177 @@ pub(crate) async fn provider_client_for_session(
             agent_version.provider
         )));
     }
-    let fallback = provider_client_from_env().await?;
-    Ok((agent_version.provider, fallback))
+    let fallback_label = "environment-fallback";
+    enforce_env_fallback_provider_budget(state, fallback_label).await?;
+    let fallback = provider_client_from_env_with_budget(&policy.defaults).await?;
+    Ok((fallback_label.to_string(), fallback))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EnvFallbackPricing {
+    per_request_cents: f64,
+    per_1k_prompt_tokens_cents: Option<f64>,
+    per_1k_completion_tokens_cents: Option<f64>,
+}
+
+const CONSERVATIVE_FALLBACK_PROMPT_CENTS_PER_1K: f64 = 0.1;
+const CONSERVATIVE_FALLBACK_COMPLETION_CENTS_PER_1K: f64 = 0.3;
+
+fn env_fallback_explicit_pricing() -> Option<EnvFallbackPricing> {
+    let per_request = std::env::var("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let per_1k_prompt = std::env::var("MDN_AGENTS_PROVIDER_PER_1K_PROMPT_TOKENS_CENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let per_1k_completion = std::env::var("MDN_AGENTS_PROVIDER_PER_1K_COMPLETION_TOKENS_CENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    if per_request.is_none() && per_1k_prompt.is_none() && per_1k_completion.is_none() {
+        return None;
+    }
+    Some(EnvFallbackPricing {
+        per_request_cents: per_request.unwrap_or(0.0),
+        per_1k_prompt_tokens_cents: per_1k_prompt,
+        per_1k_completion_tokens_cents: per_1k_completion,
+    })
+}
+
+fn env_fallback_effective_pricing() -> EnvFallbackPricing {
+    env_fallback_explicit_pricing().unwrap_or(EnvFallbackPricing {
+        per_request_cents: 0.0,
+        per_1k_prompt_tokens_cents: Some(CONSERVATIVE_FALLBACK_PROMPT_CENTS_PER_1K),
+        per_1k_completion_tokens_cents: Some(CONSERVATIVE_FALLBACK_COMPLETION_CENTS_PER_1K),
+    })
+}
+
+fn env_pricing_cost_usd_micros(
+    pricing: EnvFallbackPricing,
+    usage: Option<&crate::provider::ProviderTokenUsage>,
+) -> Result<i64, AppError> {
+    let mut cost_cents = pricing.per_request_cents;
+    if let Some(usage) = usage {
+        cost_cents += token_cost_cents(usage.prompt_tokens, pricing.per_1k_prompt_tokens_cents);
+        cost_cents += token_cost_cents(
+            usage.completion_tokens,
+            pricing.per_1k_completion_tokens_cents,
+        );
+    }
+    if !cost_cents.is_finite() || cost_cents < 0.0 {
+        return Err(AppError::bad_request(
+            "env fallback provider pricing produced an invalid cost",
+        ));
+    }
+    let micros = (cost_cents * 10_000.0).ceil();
+    if micros > i64::MAX as f64 {
+        return Err(AppError::bad_request(
+            "env fallback provider pricing exceeds cost range",
+        ));
+    }
+    Ok(micros as i64)
+}
+
+async fn env_fallback_estimated_cost_cents_since(
+    state: &AppState,
+    provider_name: &str,
+    pricing: EnvFallbackPricing,
+    since: DateTime<Utc>,
+) -> Result<f64, AppError> {
+    let mut cost = 0.0;
+    for session in state.list_sessions().await? {
+        for event in state.list_events(session.id).await? {
+            if event.created_at < since {
+                continue;
+            }
+            if event.payload.get("provider").and_then(Value::as_str) != Some(provider_name) {
+                continue;
+            }
+            if event.event_type == "llm.request" {
+                cost += pricing.per_request_cents;
+            }
+            if event.event_type == "llm.response" {
+                let prompt_tokens = event
+                    .payload
+                    .get("usage")
+                    .and_then(|usage| usage.get("prompt_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let completion_tokens = event
+                    .payload
+                    .get("usage")
+                    .and_then(|usage| usage.get("completion_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                cost += token_cost_cents(prompt_tokens, pricing.per_1k_prompt_tokens_cents);
+                cost += token_cost_cents(completion_tokens, pricing.per_1k_completion_tokens_cents);
+            }
+        }
+    }
+    Ok(cost)
+}
+
+async fn enforce_env_fallback_provider_budget(
+    state: &AppState,
+    provider_name: &str,
+) -> Result<(), AppError> {
+    if let Ok(env_base_url) = std::env::var("MDN_AGENTS_PROVIDER_BASE_URL") {
+        let normalized_env_url = env_base_url.trim().trim_end_matches('/');
+        if !normalized_env_url.is_empty() {
+            for stored in state.list_providers().await? {
+                if stored
+                    .base_url
+                    .as_deref()
+                    .map(|u| u.trim().trim_end_matches('/'))
+                    == Some(normalized_env_url)
+                {
+                    if stored.status != "active" {
+                        return Err(AppError::forbidden(format!(
+                            "provider {} is not active",
+                            stored.name
+                        )));
+                    }
+                    return Err(AppError::forbidden(format!(
+                        "environment fallback cannot use endpoint registered as provider {}",
+                        stored.name
+                    )));
+                }
+            }
+        }
+    }
+    let since = Utc::now() - chrono::Duration::hours(24);
+    if let Some(limit) = std::env::var("MDN_AGENTS_PROVIDER_DAILY_REQUEST_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|limit| *limit >= 0)
+    {
+        let used = state
+            .provider_request_count_since(provider_name, since)
+            .await?;
+        if used >= limit {
+            return Err(AppError::forbidden(format!(
+                "provider {provider_name} exceeded daily request budget {limit}"
+            )));
+        }
+    }
+    if let Some(limit) = std::env::var("MDN_AGENTS_PROVIDER_DAILY_COST_LIMIT_CENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|limit| limit.is_finite() && *limit >= 0.0)
+    {
+        let pricing = env_fallback_effective_pricing();
+        let used =
+            env_fallback_estimated_cost_cents_since(state, provider_name, pricing, since).await?;
+        let next_request_cost = pricing.per_request_cents;
+        if used + next_request_cost > limit {
+            return Err(AppError::forbidden(format!(
+                "provider {provider_name} exceeded daily cost budget {limit:.2} cents"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn provider_runtime_production_mode() -> bool {
@@ -1374,12 +2029,22 @@ pub(crate) async fn provider_estimated_cost_cents_since(
     Ok(cost)
 }
 
-pub(crate) async fn provider_client_from_env() -> Result<Box<dyn ProviderClient>, AppError> {
+pub(crate) async fn provider_client_from_env_with_budget(
+    policy_defaults: &crate::policy::PolicyDefaults,
+) -> Result<Box<dyn ProviderClient>, AppError> {
     if let Some(provider) = OpenAiCompatibleProviderClient::from_env().await? {
-        Ok(Box::new(provider))
+        Ok(Box::new(provider.with_budget_limits(
+            policy_defaults.max_output_tokens,
+            policy_defaults.max_context_bytes,
+        )))
     } else {
         Ok(Box::new(MockProviderClient))
     }
+}
+
+#[allow(dead_code)]
+pub(crate) async fn provider_client_from_env() -> Result<Box<dyn ProviderClient>, AppError> {
+    provider_client_from_env_with_budget(&crate::policy::PolicyDefaults::default()).await
 }
 
 pub(crate) async fn enqueue_session_loop(
@@ -1668,6 +2333,169 @@ pub(crate) fn execution_failure_event_matches_job(
         && event.payload["claim_generation"] == json!(job.claim_generation)
 }
 
+enum TaskGrantCostMeteringMode {
+    Stored(ProviderRecord),
+    EnvPricing(EnvFallbackPricing),
+    FallbackEstimate(EnvFallbackPricing),
+    MockZero,
+}
+
+fn tool_call_failure_signature(call: &ToolCall) -> Option<(String, String, String)> {
+    let args_sha256 = canonical_json_args_sha256(&call.args);
+    match call.status.as_str() {
+        "failed" | "denied" => {
+            let err_text = call
+                .error
+                .as_ref()
+                .and_then(|value| {
+                    value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| serde_json::to_string(value).ok())
+                })
+                .or_else(|| {
+                    call.result.as_ref().and_then(|value| {
+                        value
+                            .get("reason")
+                            .or_else(|| value.get("error"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                })
+                .unwrap_or_else(|| call.status.clone());
+            Some((
+                call.tool_name.clone(),
+                args_sha256,
+                normalize_tool_error_signature(&err_text),
+            ))
+        }
+        "completed" => {
+            let result = call.result.as_ref()?;
+            let err_sig = extract_tool_result_error_signature(result)?;
+            Some((call.tool_name.clone(), args_sha256, err_sig))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct RepeatedToolFailureTracker {
+    last_signature: Option<(String, String, String)>,
+    consecutive_count: usize,
+}
+
+impl RepeatedToolFailureTracker {
+    fn from_recent_tool_calls_desc(calls_desc: &[ToolCall]) -> Self {
+        let mut iter = calls_desc.iter();
+        let Some(first) = iter.next() else {
+            return Self::default();
+        };
+        let Some(first_sig) = tool_call_failure_signature(first) else {
+            return Self::default();
+        };
+        let mut count = 1usize;
+        for call in iter {
+            if tool_call_failure_signature(call).as_ref() == Some(&first_sig) {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        Self {
+            last_signature: Some(first_sig),
+            consecutive_count: count,
+        }
+    }
+
+    fn is_pre_call_tripped(
+        &self,
+        tool_name: &str,
+        args_sha256: &str,
+        threshold: usize,
+    ) -> Option<&str> {
+        if self.consecutive_count < threshold {
+            return None;
+        }
+        let (last_tool, last_args, last_err) = self.last_signature.as_ref()?;
+        if last_tool == tool_name && last_args == args_sha256 {
+            Some(last_err.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn record_failure(
+        &mut self,
+        tool_name: String,
+        args_sha256: String,
+        error_sig: String,
+    ) -> usize {
+        let sig = (tool_name, args_sha256, error_sig);
+        if self.last_signature.as_ref() == Some(&sig) {
+            self.consecutive_count += 1;
+        } else {
+            self.last_signature = Some(sig);
+            self.consecutive_count = 1;
+        }
+        self.consecutive_count
+    }
+
+    fn reset(&mut self) {
+        self.last_signature = None;
+        self.consecutive_count = 0;
+    }
+}
+
+async fn emit_loop_stall_circuit_broken(
+    state: &AppState,
+    session_id: Uuid,
+    tool_name: &str,
+    args_sha256: &str,
+    error_signature: &str,
+    consecutive_failures: usize,
+    threshold: usize,
+) -> Result<(), AppError> {
+    let payload = json!({
+        "circuit_broken": true,
+        "retryable": false,
+        "reason": "repeated_identical_tool_error",
+        "tool": tool_name,
+        "args_sha256": args_sha256,
+        "error_signature": error_signature,
+        "consecutive_failures": consecutive_failures,
+        "threshold": threshold,
+    });
+    state
+        .append_event(
+            "system",
+            None,
+            session_id,
+            "loop_stall_circuit_broken",
+            payload.clone(),
+        )
+        .await?;
+    state
+        .append_audit_log(new_audit_log(
+            Some(session_id),
+            "system",
+            None,
+            "loop_stall_circuit_broken",
+            "session",
+            Some(session_id),
+            payload,
+        ))
+        .await?;
+    set_managed_session_status(
+        state,
+        session_id,
+        SessionStatus::Failed,
+        "loop_stall_circuit_broken",
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn run_session_loop(
     state: &AppState,
     job: &SessionLoopJob,
@@ -1682,11 +2510,100 @@ pub(crate) async fn run_session_loop(
         return Ok(session);
     }
     state.ensure_session_runnable(id).await?;
+    let session = state.get_session(id).await?;
+    let policy = state.policy_for_session(id).await?;
+    let policy_defaults = policy.defaults.clone();
     let active_task_grant = if crate::store_entities::agent_release_enforcement_required() {
         Some(require_active_task_grant_for_session(state, id).await?)
     } else {
         active_task_grant_for_session(state, id).await?
     };
+
+    // Enforce platform PolicyConfig.defaults across both granted and standalone sessions
+    // (including non-production and env-fallback paths).
+    let prior_events = state.list_events(id).await?;
+    let prior_turns = prior_events
+        .iter()
+        .filter(|event| event.event_type == "llm.request")
+        .count();
+    let prior_total_tokens: i64 = prior_events
+        .iter()
+        .filter(|event| event.event_type == "llm.response")
+        .map(|event| {
+            let usage = event.payload.get("usage");
+            let total = usage
+                .and_then(|u| u.get("total_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let prompt = usage
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion = usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            total.max(prompt.saturating_add(completion)).max(0)
+        })
+        .fold(0i64, i64::saturating_add);
+    let workflow_definition_for_run = match active_task_grant.as_ref() {
+        Some((run, _)) => Some(
+            state
+                .get_workflow_definition(run.workflow_definition_id)
+                .await?,
+        ),
+        None => None,
+    };
+    let explicit_definition_cost_budget = workflow_definition_for_run
+        .as_ref()
+        .and_then(|definition| {
+            workflow_definition_root_task_grant_budget_i64(definition, "max_cost_usd_micros")
+                .ok()
+                .flatten()
+        })
+        .is_some();
+    let effective_max_tokens = workflow_definition_for_run
+        .as_ref()
+        .and_then(|definition| {
+            workflow_definition_root_task_grant_budget_i64(definition, "max_tokens")
+                .ok()
+                .flatten()
+        })
+        .map_or(policy_defaults.max_total_tokens, |limit| {
+            limit.min(policy_defaults.max_total_tokens)
+        });
+    if active_task_grant.is_none() {
+        let elapsed_seconds = Utc::now()
+            .signed_duration_since(session.created_at)
+            .num_seconds()
+            .max(0);
+        if elapsed_seconds >= i64::from(policy_defaults.max_runtime_seconds) {
+            return Err(AppError::forbidden(
+                "session runtime budget exceeded policy default",
+            ));
+        }
+        if prior_turns >= policy_defaults.max_turns as usize {
+            return Err(AppError::forbidden(
+                "session turn budget exceeded policy default",
+            ));
+        }
+    }
+    if prior_total_tokens >= effective_max_tokens {
+        let reason = "session token budget exhausted";
+        if let Some((run, grant)) = active_task_grant.as_ref() {
+            record_task_grant_denied(
+                state,
+                id,
+                Some(grant),
+                Some(run.id),
+                "session_loop.tokens",
+                reason,
+            )
+            .await?;
+        }
+        return Err(AppError::forbidden(reason));
+    }
+
     let active_task_grant = match active_task_grant {
         Some((run, grant)) => {
             let reserved = match state.reserve_task_grant_turn(grant.id).await {
@@ -1723,27 +2640,83 @@ pub(crate) async fn run_session_loop(
         .await?;
 
     let (provider_label, provider) = provider_client_for_session(state, id).await?;
-    let cost_metering_provider = if let Some((run, grant)) = active_task_grant.as_ref()
-        && grant.max_cost_usd_micros.is_some()
+    let is_mock_provider = provider.name() == "mock-openai-compatible";
+    let standalone_fallback_pricing = (!is_mock_provider).then(env_fallback_effective_pricing);
+    let prior_standalone_cost_micros = if active_task_grant.is_none()
+        && let Some(pricing) = standalone_fallback_pricing
     {
+        let mut total_micros = 0i64;
+        for event in &prior_events {
+            if event.event_type == "llm.request" {
+                total_micros =
+                    total_micros.saturating_add(env_pricing_cost_usd_micros(pricing, None)?);
+            } else if event.event_type == "llm.response" {
+                let prompt_tokens = event
+                    .payload
+                    .get("usage")
+                    .and_then(|u| u.get("prompt_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let completion_tokens = event
+                    .payload
+                    .get("usage")
+                    .and_then(|u| u.get("completion_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let usage = crate::provider::ProviderTokenUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                };
+                let token_only = EnvFallbackPricing {
+                    per_request_cents: 0.0,
+                    per_1k_prompt_tokens_cents: pricing.per_1k_prompt_tokens_cents,
+                    per_1k_completion_tokens_cents: pricing.per_1k_completion_tokens_cents,
+                };
+                total_micros = total_micros
+                    .saturating_add(env_pricing_cost_usd_micros(token_only, Some(&usage))?);
+            }
+        }
+        if total_micros >= policy_defaults.max_cost_usd_micros {
+            return Err(AppError::forbidden(
+                "session cost budget exceeded policy default",
+            ));
+        }
+        total_micros
+    } else {
+        0
+    };
+
+    let cost_metering_mode = if let Some((run, grant)) = active_task_grant.as_ref() {
         match task_grant_cost_metering_provider(state, &provider_label).await {
-            Ok(provider) => Some(provider),
+            Ok(stored_provider) => Some(TaskGrantCostMeteringMode::Stored(stored_provider)),
             Err(error) => {
-                record_task_grant_denied(
-                    state,
-                    id,
-                    Some(grant),
-                    Some(run.id),
-                    "session_loop.provider",
-                    &error.message,
-                )
-                .await?;
-                return Err(error);
+                if !is_mock_provider && let Some(env_pricing) = env_fallback_explicit_pricing() {
+                    Some(TaskGrantCostMeteringMode::EnvPricing(env_pricing))
+                } else if explicit_definition_cost_budget {
+                    record_task_grant_denied(
+                        state,
+                        id,
+                        Some(grant),
+                        Some(run.id),
+                        "session_loop.provider",
+                        &error.message,
+                    )
+                    .await?;
+                    return Err(error);
+                } else if !is_mock_provider {
+                    Some(TaskGrantCostMeteringMode::FallbackEstimate(
+                        env_fallback_effective_pricing(),
+                    ))
+                } else {
+                    Some(TaskGrantCostMeteringMode::MockZero)
+                }
             }
         }
     } else {
         None
     };
+
     let ProviderTurn {
         response: provider_response,
         requested_output,
@@ -1755,38 +2728,87 @@ pub(crate) async fn run_session_loop(
         &provider_label,
         job.pending_event_seq_start,
         job.pending_event_seq_end,
+        Some(u32::try_from(effective_max_tokens - prior_total_tokens).unwrap_or(u32::MAX)),
     )
     .await?;
 
-    if let Some((run, grant)) = active_task_grant.as_ref() {
-        if let Some(provider) = cost_metering_provider.as_ref()
-            && provider_uses_token_pricing(provider)
-            && provider_response.usage.is_none()
-        {
-            let reason = "task grant cost budget requires provider token usage";
+    let turn_tokens = provider_response
+        .usage
+        .as_ref()
+        .map(|u| {
+            u.total_tokens
+                .max(u.prompt_tokens.saturating_add(u.completion_tokens))
+                .max(0)
+        })
+        .unwrap_or(0);
+    if prior_total_tokens.saturating_add(turn_tokens) > effective_max_tokens {
+        let reason = "session token budget exceeded by provider response";
+        if let Some((run, grant)) = active_task_grant.as_ref() {
             record_task_grant_denied(
                 state,
                 id,
                 Some(grant),
                 Some(run.id),
-                "session_loop.provider",
+                "session_loop.tokens",
                 reason,
             )
             .await?;
-            return Err(AppError::forbidden(reason));
         }
-        let cost_usd_micros = cost_metering_provider
-            .as_ref()
-            .map(|provider| {
-                provider_response_cost_usd_micros(provider, provider_response.usage.as_ref())
-            })
-            .transpose()?
-            .unwrap_or(0);
+        return Err(AppError::forbidden(reason));
+    }
+
+    if let Some((run, grant)) = active_task_grant.as_ref() {
+        let cost_usd_micros = match cost_metering_mode.as_ref() {
+            Some(TaskGrantCostMeteringMode::Stored(stored_provider)) => {
+                if provider_uses_token_pricing(stored_provider) && provider_response.usage.is_none()
+                {
+                    let reason = "task grant cost budget requires provider token usage";
+                    record_task_grant_denied(
+                        state,
+                        id,
+                        Some(grant),
+                        Some(run.id),
+                        "session_loop.provider",
+                        reason,
+                    )
+                    .await?;
+                    return Err(AppError::forbidden(reason));
+                }
+                provider_response_cost_usd_micros(
+                    stored_provider,
+                    provider_response.usage.as_ref(),
+                )?
+            }
+            Some(TaskGrantCostMeteringMode::EnvPricing(pricing)) => {
+                let uses_token_pricing = pricing.per_1k_prompt_tokens_cents.is_some()
+                    || pricing.per_1k_completion_tokens_cents.is_some();
+                if uses_token_pricing && provider_response.usage.is_none() {
+                    let reason = "task grant cost budget requires provider token usage";
+                    record_task_grant_denied(
+                        state,
+                        id,
+                        Some(grant),
+                        Some(run.id),
+                        "session_loop.provider",
+                        reason,
+                    )
+                    .await?;
+                    return Err(AppError::forbidden(reason));
+                }
+                env_pricing_cost_usd_micros(*pricing, provider_response.usage.as_ref())?
+            }
+            Some(TaskGrantCostMeteringMode::FallbackEstimate(pricing)) => {
+                env_pricing_cost_usd_micros(*pricing, provider_response.usage.as_ref())?
+            }
+            Some(TaskGrantCostMeteringMode::MockZero) | None => 0,
+        };
         let updated = state.add_task_grant_cost(grant.id, cost_usd_micros).await?;
-        if updated
+        let effective_cost_limit = updated
             .max_cost_usd_micros
-            .is_some_and(|limit| updated.cost_usd_micros_used > limit)
-        {
+            .map_or(policy_defaults.max_cost_usd_micros, |limit| {
+                limit.min(policy_defaults.max_cost_usd_micros)
+            });
+        if updated.cost_usd_micros_used > effective_cost_limit {
             let reason = "task grant cost budget exceeded by provider response";
             record_task_grant_denied(
                 state,
@@ -1798,6 +2820,16 @@ pub(crate) async fn run_session_loop(
             )
             .await?;
             return Err(AppError::forbidden(reason));
+        }
+    } else if let Some(pricing) = standalone_fallback_pricing {
+        let turn_cost_micros =
+            env_pricing_cost_usd_micros(pricing, provider_response.usage.as_ref())?;
+        if prior_standalone_cost_micros.saturating_add(turn_cost_micros)
+            > policy_defaults.max_cost_usd_micros
+        {
+            return Err(AppError::forbidden(
+                "session cost budget exceeded by provider response",
+            ));
         }
     }
 
@@ -1845,12 +2877,39 @@ pub(crate) async fn run_session_loop(
             .await;
         }
     }
+    let repeated_error_threshold = policy_defaults.repeated_error_threshold.max(1);
+    let prior_tool_calls = state.list_tool_calls(Some(id)).await?;
+    let mut failure_tracker =
+        RepeatedToolFailureTracker::from_recent_tool_calls_desc(&prior_tool_calls);
     let mut waiting_for_approval = false;
     for tool_call in &provider_response.tool_calls {
         if tool_call.tool_name == "complete_task" {
             continue;
         }
-        let result = execute_tool_invocation(
+        let args_sha256 = canonical_json_args_sha256(&tool_call.args);
+        if let Some(last_err_sig) = failure_tracker.is_pre_call_tripped(
+            &tool_call.tool_name,
+            &args_sha256,
+            repeated_error_threshold,
+        ) {
+            let last_err_sig = last_err_sig.to_string();
+            let count = failure_tracker.consecutive_count;
+            emit_loop_stall_circuit_broken(
+                state,
+                id,
+                &tool_call.tool_name,
+                &args_sha256,
+                &last_err_sig,
+                count,
+                repeated_error_threshold,
+            )
+            .await?;
+            return Err(AppError::conflict(format!(
+                "loop_stall_circuit_broken: repeated identical tool error for {} ({count} consecutive failures)",
+                tool_call.tool_name
+            )));
+        }
+        match execute_tool_invocation(
             state,
             &tool_call.tool_name,
             ExecuteTool {
@@ -1860,10 +2919,64 @@ pub(crate) async fn run_session_loop(
             },
             ToolInvocationOrigin::SessionLoop,
         )
-        .await?;
-        if result.get("status").and_then(Value::as_str) == Some("approval_required") {
-            waiting_for_approval = true;
-            break;
+        .await
+        {
+            Ok(result) => {
+                if result.get("status").and_then(Value::as_str) == Some("approval_required") {
+                    waiting_for_approval = true;
+                    break;
+                }
+                if let Some(err_sig) = extract_tool_result_error_signature(&result) {
+                    let count = failure_tracker.record_failure(
+                        tool_call.tool_name.clone(),
+                        args_sha256.clone(),
+                        err_sig.clone(),
+                    );
+                    if count >= repeated_error_threshold {
+                        emit_loop_stall_circuit_broken(
+                            state,
+                            id,
+                            &tool_call.tool_name,
+                            &args_sha256,
+                            &err_sig,
+                            count,
+                            repeated_error_threshold,
+                        )
+                        .await?;
+                        return Err(AppError::conflict(format!(
+                            "loop_stall_circuit_broken: repeated identical tool error for {} ({count} consecutive failures)",
+                            tool_call.tool_name
+                        )));
+                    }
+                } else {
+                    failure_tracker.reset();
+                }
+            }
+            Err(error) => {
+                let err_sig = normalize_tool_error_signature(&error.message);
+                let count = failure_tracker.record_failure(
+                    tool_call.tool_name.clone(),
+                    args_sha256.clone(),
+                    err_sig.clone(),
+                );
+                if count >= repeated_error_threshold {
+                    emit_loop_stall_circuit_broken(
+                        state,
+                        id,
+                        &tool_call.tool_name,
+                        &args_sha256,
+                        &err_sig,
+                        count,
+                        repeated_error_threshold,
+                    )
+                    .await?;
+                    return Err(AppError::conflict(format!(
+                        "loop_stall_circuit_broken: repeated identical tool error for {} ({count} consecutive failures): {}",
+                        tool_call.tool_name, error.message
+                    )));
+                }
+                return Err(error);
+            }
         }
     }
 

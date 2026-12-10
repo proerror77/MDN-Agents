@@ -322,8 +322,13 @@ pub(crate) async fn workflow_pack_materialized_bindings_with_runtime_targets(
 ) -> Result<WorkflowPackRuntimeMaterialization, AppError> {
     let mut bindings = workflow_pack_materialized_bindings(installation, profile_assets, "staged")?;
     let agent_targets = workflow_pack_materialize_agents(state, installation).await?;
-    let workflow_definitions =
-        workflow_pack_materialize_workflow_definitions(installation, &agent_targets, &bindings)?;
+    let policy = state.active_policy().await?;
+    let workflow_definitions = workflow_pack_materialize_workflow_definitions_with_policy_defaults(
+        installation,
+        &agent_targets,
+        &bindings,
+        &policy.defaults,
+    )?;
     for binding in &mut bindings {
         match binding.binding_type.as_str() {
             "agent" => {
@@ -701,10 +706,25 @@ pub(crate) fn workflow_pack_risk_level_slug(risk_level: &workflow_pack::RiskLeve
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn workflow_pack_materialize_workflow_definitions(
     installation: &WorkflowPackInstallation,
     agent_targets: &BTreeMap<String, WorkflowPackAgentRuntimeTarget>,
     bindings: &[WorkflowPackBinding],
+) -> Result<BTreeMap<String, WorkflowDefinition>, AppError> {
+    workflow_pack_materialize_workflow_definitions_with_policy_defaults(
+        installation,
+        agent_targets,
+        bindings,
+        &PolicyConfig::default().defaults,
+    )
+}
+
+pub(crate) fn workflow_pack_materialize_workflow_definitions_with_policy_defaults(
+    installation: &WorkflowPackInstallation,
+    agent_targets: &BTreeMap<String, WorkflowPackAgentRuntimeTarget>,
+    bindings: &[WorkflowPackBinding],
+    policy_defaults: &crate::policy::PolicyDefaults,
 ) -> Result<BTreeMap<String, WorkflowDefinition>, AppError> {
     let (manifest, package_dir) = workflow_pack_manifest_and_dir_from_installation(installation)?;
     let mut definitions = BTreeMap::new();
@@ -793,12 +813,13 @@ pub(crate) fn workflow_pack_materialize_workflow_definitions(
             input_schema_ref: workflow_file.input_schema_ref.clone(),
             output_schema_ref: workflow_pack_workflow_output_schema_ref(&workflow_file),
             step_graph,
-            handoff_rules: workflow_pack_workflow_handoff_rules(
+            handoff_rules: workflow_pack_workflow_handoff_rules_with_policy_defaults(
                 &manifest,
                 workflow,
                 &workflow_file,
                 &semantic_scopes,
                 &package_dir,
+                policy_defaults,
             )?,
             execution_strategy,
             runtime_adapter,
@@ -1307,12 +1328,31 @@ pub(crate) fn workflow_pack_workflow_semantic_scopes(
     ))
 }
 
+#[allow(dead_code)]
 pub(crate) fn workflow_pack_workflow_handoff_rules(
     manifest: &workflow_pack::WorkflowPackManifest,
     workflow: &workflow_pack::WorkflowRef,
     workflow_file: &WorkflowPackWorkflowFile,
     semantic_scopes: &Value,
     package_dir: &FsPath,
+) -> Result<Value, AppError> {
+    workflow_pack_workflow_handoff_rules_with_policy_defaults(
+        manifest,
+        workflow,
+        workflow_file,
+        semantic_scopes,
+        package_dir,
+        &PolicyConfig::default().defaults,
+    )
+}
+
+pub(crate) fn workflow_pack_workflow_handoff_rules_with_policy_defaults(
+    manifest: &workflow_pack::WorkflowPackManifest,
+    workflow: &workflow_pack::WorkflowRef,
+    workflow_file: &WorkflowPackWorkflowFile,
+    semantic_scopes: &Value,
+    package_dir: &FsPath,
+    policy_defaults: &crate::policy::PolicyDefaults,
 ) -> Result<Value, AppError> {
     let tool_scope = workflow_pack_workflow_tool_scope(manifest, workflow, workflow_file);
     let workflow_agent_refs = workflow_pack_workflow_agent_refs(manifest, workflow, workflow_file);
@@ -1382,9 +1422,136 @@ pub(crate) fn workflow_pack_workflow_handoff_rules(
                     false,
                 )?;
             }
+            workflow_pack_project_observability_budget_into_root_grant(
+                root_task_grant,
+                workflow_file
+                    .observability
+                    .as_ref()
+                    .and_then(|obs| obs.budget.as_ref()),
+                policy_defaults,
+            )?;
         }
     }
     Ok(rules)
+}
+
+fn workflow_pack_project_observability_budget_into_root_grant(
+    root_task_grant: &mut serde_json::Map<String, Value>,
+    pack_budget: Option<&WorkflowPackWorkflowBudget>,
+    policy_defaults: &crate::policy::PolicyDefaults,
+) -> Result<(), AppError> {
+    let project_required = |root: &mut serde_json::Map<String, Value>,
+                            key: &str,
+                            pack_value: Option<i64>,
+                            platform_cap: i64|
+     -> Result<(), AppError> {
+        let explicit_value = match root.get(key) {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let parsed = value.as_i64().ok_or_else(|| {
+                    AppError::bad_request(format!(
+                        "workflow pack root task grant {key} must be a positive integer"
+                    ))
+                })?;
+                if parsed <= 0 {
+                    return Err(AppError::bad_request(format!(
+                        "workflow pack root task grant {key} must be a positive integer"
+                    )));
+                }
+                Some(parsed)
+            }
+        };
+        if let Some(pack_val) = pack_value
+            && pack_val <= 0
+        {
+            return Err(AppError::bad_request(format!(
+                "workflow pack observability.budget.{key} must be a positive integer"
+            )));
+        }
+        let mut effective = platform_cap;
+        if let Some(pack_val) = pack_value {
+            effective = effective.min(pack_val);
+        }
+        if let Some(explicit_val) = explicit_value {
+            effective = effective.min(explicit_val);
+        }
+        root.insert(key.to_string(), json!(effective));
+        Ok(())
+    };
+
+    let project_optional = |root: &mut serde_json::Map<String, Value>,
+                            key: &str,
+                            pack_value: Option<i64>,
+                            platform_cap: i64|
+     -> Result<(), AppError> {
+        let explicit_value = match root.get(key) {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let parsed = value.as_i64().ok_or_else(|| {
+                    AppError::bad_request(format!(
+                        "workflow pack root task grant {key} must be a positive integer"
+                    ))
+                })?;
+                if parsed <= 0 {
+                    return Err(AppError::bad_request(format!(
+                        "workflow pack root task grant {key} must be a positive integer"
+                    )));
+                }
+                Some(parsed)
+            }
+        };
+        if let Some(pack_val) = pack_value
+            && pack_val <= 0
+        {
+            return Err(AppError::bad_request(format!(
+                "workflow pack observability.budget.{key} must be a positive integer"
+            )));
+        }
+        if pack_value.is_none() && explicit_value.is_none() {
+            return Ok(());
+        }
+        let mut effective = platform_cap;
+        if let Some(pack_val) = pack_value {
+            effective = effective.min(pack_val);
+        }
+        if let Some(explicit_val) = explicit_value {
+            effective = effective.min(explicit_val);
+        }
+        root.insert(key.to_string(), json!(effective));
+        Ok(())
+    };
+
+    project_required(
+        root_task_grant,
+        "max_turns",
+        pack_budget.and_then(|b| b.max_turns),
+        i64::from(policy_defaults.max_turns),
+    )?;
+    project_required(
+        root_task_grant,
+        "max_tool_calls",
+        pack_budget.and_then(|b| b.max_tool_calls),
+        i64::from(policy_defaults.max_tool_calls),
+    )?;
+    project_required(
+        root_task_grant,
+        "max_runtime_seconds",
+        pack_budget.and_then(|b| b.max_runtime_seconds),
+        i64::from(policy_defaults.max_runtime_seconds),
+    )?;
+    project_optional(
+        root_task_grant,
+        "max_cost_usd_micros",
+        pack_budget.and_then(|b| b.max_cost_usd_micros),
+        policy_defaults.max_cost_usd_micros,
+    )?;
+    project_optional(
+        root_task_grant,
+        "max_tokens",
+        pack_budget.and_then(|b| b.max_tokens),
+        policy_defaults.max_total_tokens,
+    )?;
+    Ok(())
 }
 
 fn workflow_pack_insert_or_validate_root_scope(

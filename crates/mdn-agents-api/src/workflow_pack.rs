@@ -290,6 +290,8 @@ struct WorkflowBudgetContract {
     max_runtime_seconds: Option<i64>,
     #[serde(default)]
     max_cost_usd_micros: Option<i64>,
+    #[serde(default)]
+    max_tokens: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -911,10 +913,12 @@ impl WorkflowPackManifest {
             "max_cost_usd_micros",
             budget.max_cost_usd_micros,
         )?;
+        validate_positive_optional_budget(workflow_id, "max_tokens", budget.max_tokens)?;
         if budget.max_turns.is_none()
             && budget.max_tool_calls.is_none()
             && budget.max_runtime_seconds.is_none()
             && budget.max_cost_usd_micros.is_none()
+            && budget.max_tokens.is_none()
         {
             bail!(
                 "workflow {} observability budget must declare at least one limit",

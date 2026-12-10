@@ -435,16 +435,41 @@ pub(crate) fn task_grant_remaining_budgets(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn ensure_child_task_grant_within_parent(
     parent: &TaskGrant,
     child: &TaskGrant,
 ) -> Result<(), AppError> {
+    ensure_child_task_grant_within_parent_with_defaults(
+        parent,
+        child,
+        &crate::policy::PolicyDefaults::default(),
+    )
+}
+
+pub(crate) fn ensure_child_task_grant_within_parent_with_defaults(
+    parent: &TaskGrant,
+    child: &TaskGrant,
+    defaults: &crate::policy::PolicyDefaults,
+) -> Result<(), AppError> {
     let remaining = task_grant_remaining_budgets(parent, child.created_at)?;
     let within_parent = child.workflow_run_id == parent.workflow_run_id
-        && limit_within_parent(remaining.max_turns, child.max_turns)
-        && limit_within_parent(remaining.max_tool_calls, child.max_tool_calls)
-        && limit_within_parent(remaining.max_runtime_seconds, child.max_runtime_seconds)
-        && limit_within_parent(remaining.max_cost_usd_micros, child.max_cost_usd_micros)
+        && limit_within_parent_or_default(remaining.max_turns, child.max_turns, defaults.max_turns)
+        && limit_within_parent_or_default(
+            remaining.max_tool_calls,
+            child.max_tool_calls,
+            defaults.max_tool_calls,
+        )
+        && limit_within_parent_or_default(
+            remaining.max_runtime_seconds,
+            child.max_runtime_seconds,
+            defaults.max_runtime_seconds,
+        )
+        && limit_within_parent_or_default(
+            remaining.max_cost_usd_micros,
+            child.max_cost_usd_micros,
+            defaults.max_cost_usd_micros,
+        )
         && json_scope_contains(&parent.semantic_scopes, &child.semantic_scopes)
         && json_scope_contains(&parent.memory_scope, &child.memory_scope)
         && json_scope_contains(&parent.tool_scope, &child.tool_scope)
@@ -460,14 +485,21 @@ pub(crate) fn ensure_child_task_grant_within_parent(
     }
 }
 
-pub(crate) fn limit_within_parent<T>(parent: Option<T>, child: Option<T>) -> bool
+pub(crate) fn limit_within_parent_or_default<T>(
+    parent: Option<T>,
+    child: Option<T>,
+    platform_default: T,
+) -> bool
 where
-    T: PartialOrd,
+    T: PartialOrd + Copy,
 {
-    match (parent, child) {
-        (Some(parent), Some(child)) => child <= parent,
-        (Some(_), None) => false,
-        (None, _) => true,
+    let effective_parent = match parent {
+        Some(limit) if limit <= platform_default => limit,
+        _ => platform_default,
+    };
+    match child {
+        Some(child) => child <= effective_parent,
+        None => false,
     }
 }
 
@@ -802,7 +834,18 @@ pub(crate) async fn materialize_workflow_graph_start_steps(
     session: &Session,
     root_grant: &TaskGrant,
 ) -> Result<WorkflowRun, AppError> {
+    let policy = state.policy_for_session(session.id).await?;
     let start_steps = workflow_graph_start_steps(&definition.step_graph)?;
+    let limit = workflow_graph_fan_out_max_parallel_with_cap(
+        &definition.step_graph,
+        policy.defaults.max_fan_out_parallel,
+    )?
+    .unwrap_or(policy.defaults.max_fan_out_parallel);
+    if start_steps.len() > limit {
+        return Err(AppError::bad_request(
+            "workflow start steps exceed fan-out limit",
+        ));
+    }
     let mut materialized = Vec::new();
     for graph_step in start_steps {
         let step = materialize_workflow_graph_step(
@@ -1147,6 +1190,7 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
             .into_iter()
             .find(|version| version.id == agent_version_id)
             .ok_or_else(|| AppError::not_found("workflow step agent version not found"))?;
+        let policy_defaults = state.policy_for_session(session.id).await?.defaults;
         let remaining_budgets = task_grant_remaining_budgets(root_grant, now)?;
         let (connector_scope, external_effects) = child_connector_scopes_for_agent_version(
             &root_grant.connector_scope,
@@ -1176,10 +1220,22 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
             risk_level,
             status: "active".to_string(),
             expires_at: root_grant.expires_at,
-            max_turns: remaining_budgets.max_turns,
-            max_tool_calls: remaining_budgets.max_tool_calls,
-            max_runtime_seconds: remaining_budgets.max_runtime_seconds,
-            max_cost_usd_micros: remaining_budgets.max_cost_usd_micros,
+            max_turns: remaining_budgets
+                .max_turns
+                .map(|v| v.min(policy_defaults.max_turns))
+                .or(Some(policy_defaults.max_turns)),
+            max_tool_calls: remaining_budgets
+                .max_tool_calls
+                .map(|v| v.min(policy_defaults.max_tool_calls))
+                .or(Some(policy_defaults.max_tool_calls)),
+            max_runtime_seconds: remaining_budgets
+                .max_runtime_seconds
+                .map(|v| v.min(policy_defaults.max_runtime_seconds))
+                .or(Some(policy_defaults.max_runtime_seconds)),
+            max_cost_usd_micros: remaining_budgets
+                .max_cost_usd_micros
+                .map(|v| v.min(policy_defaults.max_cost_usd_micros))
+                .or(Some(policy_defaults.max_cost_usd_micros)),
             turns_used: 0,
             tool_calls_used: 0,
             cost_usd_micros_used: 0,
@@ -1198,7 +1254,11 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
         };
         validate_task_grant_scope_objects(&child_grant)?;
         validate_task_grant_budgets(&child_grant)?;
-        ensure_child_task_grant_within_parent(root_grant, &child_grant)?;
+        ensure_child_task_grant_within_parent_with_defaults(
+            root_grant,
+            &child_grant,
+            &policy_defaults,
+        )?;
         let child_session = state
             .create_session_for_agent_version(
                 CreateSession {
@@ -1375,9 +1435,23 @@ pub(crate) fn workflow_graph_start_steps(step_graph: &Value) -> Result<Vec<&Valu
     })?])
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_workflow_graph_definition(step_graph: &Value) -> Result<(), AppError> {
+    validate_workflow_graph_definition_with_policy_defaults(
+        step_graph,
+        &crate::policy::PolicyDefaults::default(),
+    )
+}
+
+pub(crate) fn validate_workflow_graph_definition_with_policy_defaults(
+    step_graph: &Value,
+    policy_defaults: &crate::policy::PolicyDefaults,
+) -> Result<(), AppError> {
     let Some(steps_value) = step_graph.get("steps") else {
-        workflow_graph_fan_out_max_parallel(step_graph)?;
+        workflow_graph_fan_out_max_parallel_with_cap(
+            step_graph,
+            policy_defaults.max_fan_out_parallel,
+        )?;
         return Ok(());
     };
     let Some(steps) = steps_value.as_array() else {
@@ -1429,16 +1503,26 @@ pub(crate) fn validate_workflow_graph_definition(step_graph: &Value) -> Result<(
                 )));
             }
         }
-        workflow_graph_step_retry_policy(step)?;
+        workflow_graph_step_retry_policy_with_cap(step, policy_defaults.max_retry_attempts)?;
         workflow_graph_fan_in_readiness(step, &dependencies, &HashMap::new())?;
         if let Some(condition) = step.get("condition").or_else(|| step.get("when")) {
             validate_workflow_graph_condition(condition, &keys)?;
         }
     }
-    for start in workflow_graph_start_steps(step_graph)? {
+    let start_steps = workflow_graph_start_steps(step_graph)?;
+    let limit = workflow_graph_fan_out_max_parallel_with_cap(
+        step_graph,
+        policy_defaults.max_fan_out_parallel,
+    )?
+    .unwrap_or(policy_defaults.max_fan_out_parallel);
+    if start_steps.len() > limit {
+        return Err(AppError::bad_request(
+            "workflow start steps exceed fan-out limit",
+        ));
+    }
+    for start in start_steps {
         workflow_graph_step_key(start)?;
     }
-    workflow_graph_fan_out_max_parallel(step_graph)?;
     Ok(())
 }
 
@@ -1683,9 +1767,21 @@ pub(crate) fn workflow_graph_string_or_string_array(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn workflow_graph_step_retry_policy(
     step: &Value,
 ) -> Result<WorkflowGraphRetryPolicy, AppError> {
+    workflow_graph_step_retry_policy_with_cap(
+        step,
+        crate::policy::DEFAULT_POLICY_MAX_RETRY_ATTEMPTS,
+    )
+}
+
+pub(crate) fn workflow_graph_step_retry_policy_with_cap(
+    step: &Value,
+    max_retry_cap: usize,
+) -> Result<WorkflowGraphRetryPolicy, AppError> {
+    let effective_cap = max_retry_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_RETRY_ATTEMPTS);
     let Some(policy) = step.get("retry").or_else(|| step.get("retry_policy")) else {
         return Ok(WorkflowGraphRetryPolicy {
             max_attempts: 1,
@@ -1705,6 +1801,11 @@ pub(crate) fn workflow_graph_step_retry_policy(
     let max_attempts = usize::try_from(max_attempts).map_err(|_| {
         AppError::bad_request("workflow graph step retry.max_attempts is too large")
     })?;
+    if max_attempts > effective_cap {
+        return Err(AppError::bad_request(format!(
+            "workflow graph step retry.max_attempts cannot exceed platform ceiling {effective_cap}"
+        )));
+    }
     let delay_seconds = workflow_graph_retry_delay_seconds(policy)?;
     Ok(WorkflowGraphRetryPolicy {
         max_attempts,
@@ -2165,9 +2266,22 @@ pub(crate) fn workflow_graph_fan_in_payload(fan_in: &WorkflowGraphFanInReadiness
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn workflow_graph_fan_out_max_parallel(
     step_graph: &Value,
 ) -> Result<Option<usize>, AppError> {
+    workflow_graph_fan_out_max_parallel_with_cap(
+        step_graph,
+        crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL,
+    )
+}
+
+pub(crate) fn workflow_graph_fan_out_max_parallel_with_cap(
+    step_graph: &Value,
+    max_parallel_cap: usize,
+) -> Result<Option<usize>, AppError> {
+    let effective_cap =
+        max_parallel_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL);
     let Some(policy) = step_graph
         .get("fan_out")
         .or_else(|| step_graph.get("fanout"))
@@ -2192,9 +2306,14 @@ pub(crate) fn workflow_graph_fan_out_max_parallel(
             "workflow graph fan_out.max_parallel must be at least 1",
         ));
     }
-    usize::try_from(max_parallel)
-        .map(Some)
-        .map_err(|_| AppError::bad_request("workflow graph fan_out.max_parallel is too large"))
+    let max_parallel = usize::try_from(max_parallel)
+        .map_err(|_| AppError::bad_request("workflow graph fan_out.max_parallel is too large"))?;
+    if max_parallel > effective_cap {
+        return Err(AppError::bad_request(format!(
+            "workflow graph fan_out.max_parallel cannot exceed platform ceiling {effective_cap}"
+        )));
+    }
+    Ok(Some(max_parallel))
 }
 
 pub(crate) fn workflow_graph_active_parallel_count(existing_steps: &[WorkflowStepRun]) -> usize {

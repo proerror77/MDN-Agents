@@ -206,7 +206,7 @@ async fn scheduler_due_run_activates_workflow_scheduled_retry_steps() {
             &format!("/api/workflow-step-runs/{normalize_step_id}"),
             json!({
                 "status": "failed",
-                "output_payload": {"error": "temporary source outage"}
+                "output_payload": {"http_status": 503, "error": "service unavailable before step start"}
             }),
             &[("x-mdn-agents-roles", "operator")],
         ),

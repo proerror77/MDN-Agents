@@ -24,21 +24,35 @@ struct QueueJob {
     status: String,
     lease_expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    available_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    attempt_count: Option<i32>,
+    #[serde(default)]
+    max_attempts: Option<i32>,
+    #[serde(default)]
     finalization_details: serde_json::Value,
 }
 
 impl QueueJob {
     fn claimable(&self) -> bool {
-        self.status == "queued"
+        let now = Utc::now();
+        let has_remaining_attempts = self
+            .attempt_count
+            .zip(self.max_attempts)
+            .is_none_or(|(attempts, max)| attempts < max);
+        (self.status == "queued"
+            && has_remaining_attempts
+            && self.available_at.is_none_or(|at| at <= now))
             || (self.status == "completed"
                 && self.finalization_details["stage"] == "completion_pending")
             || (self.status == "failed" && self.finalization_details["stage"] == "failure_pending")
+            || (self.status == "running"
+                && has_remaining_attempts
+                && self.lease_expires_at.is_none_or(|deadline| deadline <= now))
             || (matches!(
                 self.status.as_str(),
-                "running" | "executing" | "finalizing" | "cancel_requested"
-            ) && self
-                .lease_expires_at
-                .is_none_or(|deadline| deadline <= Utc::now()))
+                "executing" | "finalizing" | "cancel_requested"
+            ) && self.lease_expires_at.is_none_or(|deadline| deadline <= now))
     }
 
     fn executing(&self) -> bool {

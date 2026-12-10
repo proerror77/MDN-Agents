@@ -171,6 +171,7 @@ pub(crate) async fn worker_list_session_loop_jobs(
         visible_session_ids,
         environment_filter,
     };
+    let _ = state.expire_exhausted_session_loop_jobs().await?;
     state
         .list_active_session_loop_jobs_scoped(
             &scope,
