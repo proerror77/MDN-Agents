@@ -85,16 +85,10 @@ fn format_double(value: f64) -> String {
         return "0".to_string();
     }
     let sign = if value.is_sign_negative() { "-" } else { "" };
-    // `{:e}` prints the shortest digits that round-trip: `<d>[.<digits>]e<exponent>`.
-    let scientific = format!("{:e}", value.abs());
-    let Some((mantissa, exponent)) = scientific.split_once('e') else {
+    let Some((digits, exponent)) = shortest_digits(value.abs()) else {
         return value.to_string();
     };
-    let Ok(exponent) = exponent.parse::<i32>() else {
-        return value.to_string();
-    };
-    let digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
-    let digits = digits.trim_end_matches('0');
+    let digits = digits.as_str();
     let digit_count = digits.len() as i32;
     let point = exponent + 1;
 
@@ -122,6 +116,64 @@ fn format_double(value: f64) -> String {
             shown.unsigned_abs()
         )
     }
+}
+
+/// The shortest significant digits that round-trip to `magnitude` (positive and finite), and the
+/// decimal exponent of the first digit. When two shortest digit strings are equally close to the
+/// exact value, ECMAScript takes the one whose last digit is even, while Rust's `{:e}` takes the
+/// larger one; such ties are settled here. `1000000000000000.25` is `1000000000000000.2`.
+fn shortest_digits(magnitude: f64) -> Option<(String, i32)> {
+    let (digits, exponent) = scientific_digits(&format!("{magnitude:e}"))?;
+    // Two candidates one unit apart can both round-trip only with at least 16 significant digits.
+    if digits.len() < 16 {
+        return Some((digits, exponent));
+    }
+    // The exact decimal expansion of a double has at most 767 significant digits.
+    let (exact, exact_exponent) = scientific_digits(&format!("{magnitude:.800e}"))?;
+    let (Some(lower), Some(rest)) = (exact.get(..digits.len()), exact.get(digits.len()..)) else {
+        return Some((digits, exponent));
+    };
+    if exact_exponent != exponent || rest != "5" {
+        return Some((digits, exponent));
+    }
+    let round_trips = |candidate: &str| {
+        let text = format!("{}.{}e{exponent}", &candidate[..1], &candidate[1..]);
+        text.parse::<f64>().ok() == Some(magnitude)
+    };
+    let upper = increment_digits(lower).filter(|upper| upper.len() == lower.len());
+    let lower_is_even = lower.bytes().last().is_some_and(|digit| digit % 2 == 0);
+    let chosen = match (round_trips(lower), upper.filter(|upper| round_trips(upper))) {
+        (true, Some(upper)) if !lower_is_even => upper,
+        (true, _) => lower.to_string(),
+        (false, Some(upper)) => upper,
+        (false, None) => return Some((digits, exponent)),
+    };
+    Some((chosen.trim_end_matches('0').to_string(), exponent))
+}
+
+/// Splits Rust scientific notation (`<d>[.<digits>]e<exponent>`) into its significant digits,
+/// without trailing zeros, and its exponent.
+fn scientific_digits(text: &str) -> Option<(String, i32)> {
+    let (mantissa, exponent) = text.split_once('e')?;
+    let digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
+    Some((
+        digits.trim_end_matches('0').to_string(),
+        exponent.parse().ok()?,
+    ))
+}
+
+/// Adds one to a decimal digit string; `None` when every digit is `9`.
+fn increment_digits(digits: &str) -> Option<String> {
+    let mut bytes = digits.as_bytes().to_vec();
+    for digit in bytes.iter_mut().rev() {
+        if *digit == b'9' {
+            *digit = b'0';
+        } else {
+            *digit += 1;
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
 }
 
 /// The serializer `compute_artifact_digest` used before `mdn-jcs-v1`: keys sorted by UTF-8
