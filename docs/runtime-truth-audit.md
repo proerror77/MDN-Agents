@@ -76,6 +76,11 @@ concurrency, queue fairness, and finite-batch outcomes share one implementation.
   primary sessions stay open between steps and close after the graph completes.
   Recovery consumes existing completion evidence without rerunning the model or
   tools, and later cancellation prevents graph continuation.
+- After a partial handoff assignment, the same authenticated caller can resend
+  the original assignment request. The endpoint returns HTTP 200 with the
+  original assignment and specialist session IDs after recovering initialization.
+  A conflicting request, a fully initialized assignment, or a legacy assignment
+  without an original request digest retains the duplicate-request error.
 - Both managed and delegated paths receive the full task and step input as data;
   the console summary is only used for control metadata, not as the task itself.
 - Harness input reads the current event window plus historical task markers and

@@ -427,6 +427,8 @@ pub(crate) fn agent_handoff_assignment_from_row(
     row: PgRow,
 ) -> Result<AgentHandoffAssignment, AppError> {
     Ok(AgentHandoffAssignment {
+        request_digest: row.try_get("request_digest")?,
+        initial_message: row.try_get("initial_message")?,
         id: row.try_get("id")?,
         agent_handoff_event_id: row.try_get("agent_handoff_event_id")?,
         manager_plan_id: row.try_get("manager_plan_id")?,

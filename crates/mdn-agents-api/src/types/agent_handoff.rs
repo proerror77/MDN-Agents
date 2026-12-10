@@ -49,6 +49,10 @@ pub(crate) struct HandoffArtifact {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentHandoffAssignment {
+    #[serde(skip)]
+    pub(crate) request_digest: Option<String>,
+    #[serde(skip)]
+    pub(crate) initial_message: Option<String>,
     pub(crate) id: Uuid,
     pub(crate) agent_handoff_event_id: Uuid,
     pub(crate) manager_plan_id: Uuid,
@@ -146,7 +150,7 @@ pub(crate) struct EscalateAgentHandoffEvent {
     pub(crate) status: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct CreateAgentHandoffAssignment {
     #[serde(default)]
     pub(crate) specialist_session_id: Option<Uuid>,

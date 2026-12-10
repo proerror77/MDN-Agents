@@ -15645,15 +15645,258 @@ async fn assert_workflow_handoff_result(state: AppState) {
         })
         .await
         .unwrap();
+    let assignment_path = format!("/api/agent-handoffs/{}/assignment", handoff.id);
+    let assignment_input =
+        json!({"assigned_by":"manager-agent","message":"Review synthetic intake"});
+    let mut recovered = None;
+    if let StoreBackend::Postgres(pool) = &state.store {
+        let suffix = handoff.id.simple();
+        let fail = format!("handoff_fault_{suffix}");
+        // Fail both immediately after assignment insert and after durable graph
+        // creation. The trigger is limited to this fixture's handoff.
+        for (event, key, id) in [
+            (
+                "agent_handoff.assigned",
+                "agent_handoff_event_id",
+                handoff.id.to_string(),
+            ),
+            (
+                "workflow.step.created",
+                "handoff_id",
+                handoff.id.to_string(),
+            ),
+        ] {
+            sqlx::raw_sql(&format!(
+                "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                    IF NEW.event_type = '{event}' AND NEW.payload->>'{key}' = '{id}' THEN
+                        RAISE EXCEPTION 'synthetic handoff projection fault';
+                    END IF;
+                    RETURN NEW;
+                 END; $$;
+                 CREATE TRIGGER {fail} BEFORE INSERT ON session_events
+                 FOR EACH ROW EXECUTE FUNCTION {fail}();"
+            ))
+            .execute(pool)
+            .await
+            .unwrap();
+            let (status, error) = request_value(
+                app.clone(),
+                json_request("POST", &assignment_path, assignment_input.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+            let persisted = state
+                .get_agent_handoff_assignment_for_handoff(handoff.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(persisted.audit_trace_id.is_none());
+            if let Some((id, session_id)) = recovered {
+                assert_eq!(
+                    (persisted.id, persisted.specialist_session_id),
+                    (id, session_id)
+                );
+                assert!(
+                    state
+                        .workflow_step_for_handoff(handoff.id)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            } else {
+                recovered = Some((persisted.id, persisted.specialist_session_id));
+                assert!(
+                    state
+                        .session_thread_for_handoff(handoff.id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    state
+                        .list_artifacts(persisted.specialist_session_id)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    state
+                        .workflow_step_for_handoff(handoff.id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    state
+                        .list_session_loop_jobs_for_session(persisted.specialist_session_id)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            sqlx::raw_sql(&format!(
+                "DROP TRIGGER {fail} ON session_events; DROP FUNCTION {fail}();"
+            ))
+            .execute(pool)
+            .await
+            .unwrap();
+            if event == "agent_handoff.assigned" {
+                let conflicting = [
+                    (
+                        json_request(
+                            "POST",
+                            &assignment_path,
+                            json!({"assigned_by":"manager-agent","message":"A different task"}),
+                        ),
+                        StatusCode::BAD_REQUEST,
+                    ),
+                    (
+                        json_request_with_headers(
+                            "POST",
+                            &assignment_path,
+                            assignment_input.clone(),
+                            &[
+                                ("x-mdn-agents-subject", "different-operator"),
+                                ("x-mdn-agents-roles", "operator"),
+                            ],
+                        ),
+                        StatusCode::BAD_REQUEST,
+                    ),
+                    (
+                        json_request_with_headers(
+                            "POST",
+                            &assignment_path,
+                            assignment_input.clone(),
+                            &[("x-mdn-agents-roles", "viewer")],
+                        ),
+                        StatusCode::FORBIDDEN,
+                    ),
+                ];
+                for (request, expected) in conflicting {
+                    let (status, error) = request_value(app.clone(), request).await;
+                    assert_eq!(status, expected, "{error}");
+                }
+                assert!(
+                    state
+                        .session_thread_for_handoff(handoff.id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    state
+                        .list_artifacts(persisted.specialist_session_id)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+    let session_count = state.list_sessions().await.unwrap().len();
+    let original_step = state.workflow_step_for_handoff(handoff.id).await.unwrap();
     let assignment: AgentHandoffAssignment = request_json(
         app.clone(),
-        json_request(
-            "POST",
-            &format!("/api/agent-handoffs/{}/assignment", handoff.id),
-            json!({"assigned_by": "manager-agent"}),
-        ),
+        json_request("POST", &assignment_path, assignment_input.clone()),
     )
     .await;
+    if let Some((assignment_id, session_id)) = recovered {
+        assert_eq!(assignment.id, assignment_id);
+        assert_eq!(assignment.specialist_session_id, session_id);
+        assert_eq!(state.list_sessions().await.unwrap().len(), session_count);
+        let current_step = state
+            .workflow_step_for_handoff(handoff.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let original_step = original_step.unwrap();
+        assert_eq!(current_step.id, original_step.id);
+        assert_eq!(current_step.task_grant_id, original_step.task_grant_id);
+        let thread = state
+            .session_thread_for_handoff(handoff.id)
+            .await
+            .unwrap()
+            .unwrap();
+        for sid in [manager_session_id, session_id] {
+            let events = state.list_events(sid).await.unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.event_type == "thread.started"
+                        && event.actor_id == Some(thread.id))
+                    .count(),
+                1
+            );
+        }
+        let jobs = state
+            .list_session_loop_jobs_for_session(session_id)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        let specialist_events = state.list_events(session_id).await.unwrap();
+        let input_events = specialist_events
+            .iter()
+            .filter(|event| event.event_type == "user.message")
+            .collect::<Vec<_>>();
+        assert_eq!(input_events.len(), 1);
+        assert_eq!(
+            input_events[0].payload["message"],
+            "Review synthetic intake"
+        );
+        assert_eq!(jobs[0].trigger_event_id, Some(input_events[0].id));
+        let parent_events = state.list_events(manager_session_id).await.unwrap();
+        assert_eq!(
+            parent_events
+                .iter()
+                .filter(|event| event.event_type == "workflow.step.created"
+                    && event.actor_id == Some(current_step.id))
+                .count(),
+            1
+        );
+        assert_eq!(
+            parent_events
+                .iter()
+                .filter(|event| event.event_type == "task_grant.issued"
+                    && event.actor_id == current_step.task_grant_id)
+                .count(),
+            1
+        );
+        let matching_audit = state
+            .list_audit_logs(Some(manager_session_id))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                entry.action == "agent_handoff.assigned" && entry.resource_id == Some(assignment_id)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(matching_audit.len(), 1);
+        assert_eq!(assignment.audit_trace_id, Some(matching_audit[0].id));
+        for (sid, action) in [
+            (manager_session_id, "agent_handoff.assigned"),
+            (session_id, "agent_handoff.assignment_received"),
+            (session_id, "agent_handoff.artifacts_materialized"),
+            (session_id, "session.status_running"),
+        ] {
+            let events = state.list_events(sid).await.unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.event_type == action)
+                    .count(),
+                1,
+                "{action}"
+            );
+        }
+    }
+    let (status, error) = request_value(
+        app.clone(),
+        json_request("POST", &assignment_path, assignment_input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"], "agent handoff already has an assignment");
 
     let steps: Vec<WorkflowStepRun> = request_json(
         app.clone(),
