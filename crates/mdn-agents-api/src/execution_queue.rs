@@ -701,9 +701,10 @@ mod tests {
             .expect_err("committed execution cannot be reclaimed");
         assert_eq!(replay.status, axum::http::StatusCode::NOT_FOUND);
         let reconciling = queue
-            .recover_expired_executing(
+            .claim_expired_for_finalization(
                 job.id,
                 "worker-b",
+                ExecutionJobStatus::Executing,
                 None,
                 json!({"stage": "outcome_reconciliation"}),
             )
