@@ -15852,7 +15852,11 @@ async fn assert_workflow_handoff_result(state: AppState) {
     if let StoreBackend::Postgres(pool) = &state.store {
         let mut foreign_state = state.clone();
         foreign_state.tenant_id = Uuid::new_v4();
-        seed_demo_tenant(pool, foreign_state.tenant_id)
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(foreign_state.tenant_id)
+            .bind("Foreign handoff test tenant")
+            .bind(format!("handoff-{}", foreign_state.tenant_id.simple()))
+            .execute(pool)
             .await
             .unwrap();
         let foreign_app = build_router(foreign_state);
