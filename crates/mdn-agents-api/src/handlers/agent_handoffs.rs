@@ -91,6 +91,7 @@ async fn list_agent_handoff_events(
             .await?
             .into_iter()
             .filter(|event| visible_session_ids.contains(&event.source_session_id))
+            .map(handoff_readback)
             .collect(),
     ))
 }
@@ -102,7 +103,14 @@ async fn get_agent_handoff_event(
 ) -> Result<Json<AgentHandoffEvent>, AppError> {
     let event = state.get_agent_handoff_event(id).await?;
     authorize_handoff_read(&state, &headers, &event).await?;
-    Ok(Json(event))
+    Ok(Json(handoff_readback(event)))
+}
+
+fn handoff_readback(mut event: AgentHandoffEvent) -> AgentHandoffEvent {
+    if event.status != "completed" {
+        event.completion = None;
+    }
+    event
 }
 
 async fn authorize_handoff_read(
@@ -151,7 +159,14 @@ async fn list_session_agent_handoff_events(
         Some(id),
     )
     .await?;
-    Ok(Json(state.list_agent_handoff_events(Some(id)).await?))
+    Ok(Json(
+        state
+            .list_agent_handoff_events(Some(id))
+            .await?
+            .into_iter()
+            .map(handoff_readback)
+            .collect(),
+    ))
 }
 
 async fn create_agent_handoff_event(
@@ -238,7 +253,7 @@ async fn assign_agent_handoff_event(
         Some(handoff.source_session_id),
     )
     .await?;
-    if handoff.status != "accepted" {
+    if handoff.status != "accepted" || handoff.completion.is_some() {
         return Err(AppError::bad_request(
             "agent handoff must be accepted before assignment",
         ));
@@ -522,7 +537,7 @@ async fn attach_agent_handoff_remote_computer_assignment(
     let handoff = state
         .get_agent_handoff_event(assignment.agent_handoff_event_id)
         .await?;
-    if handoff.status != "accepted" {
+    if handoff.status != "accepted" || handoff.completion.is_some() {
         return Err(AppError::conflict("handoff is no longer accepted"));
     }
     if assignment.remote_computer_job_assignment_id == Some(remote_assignment.id) {
@@ -583,7 +598,7 @@ async fn escalate_agent_handoff_event(
         Some(current.source_session_id),
     )
     .await?;
-    if matches!(current.status.as_str(), "completed" | "rejected") {
+    if matches!(current.status.as_str(), "completed" | "rejected") || current.completion.is_some() {
         return Err(AppError::bad_request(
             "completed or rejected handoffs cannot be escalated",
         ));

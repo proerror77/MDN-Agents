@@ -1352,15 +1352,41 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
 /// Only materialize durable, content-bearing artifacts. Local paths and
 /// runtime transport metadata do not confer read access in the receiving session.
 fn transferable_handoff_artifact(artifact: &Artifact) -> Option<Value> {
-    let key = match artifact.artifact_type.as_str() {
-        "file" => "text",
-        "markdown" => "markdown",
+    let mut content = match artifact.artifact_type.as_str() {
+        "file" => json!({"text": artifact.content.get("text")?.as_str()?}),
+        "markdown" => json!({"markdown": artifact.content.get("markdown")?.as_str()?}),
+        "json" => {
+            let mut value = artifact.content.clone();
+            strip_handoff_diagnostics(&mut value);
+            if value.is_object() {
+                value
+            } else {
+                json!({"value": value})
+            }
+        }
         _ => return None,
     };
-    let text = artifact.content.get(key)?.as_str()?;
-    let mut content = json!({"source_artifact_id": artifact.id});
-    content[key] = json!(text);
+    content["source_artifact_id"] = json!(artifact.id);
     Some(content)
+}
+
+fn strip_handoff_diagnostics(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|name, value| {
+                if matches!(
+                    name.as_str(),
+                    "stdout" | "stderr" | "logs" | "raw_events" | "raw_output"
+                ) {
+                    return false;
+                }
+                strip_handoff_diagnostics(value);
+                true
+            });
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_handoff_diagnostics),
+        _ => {}
+    }
 }
 
 pub(crate) async fn materialize_handoff_artifacts(
@@ -1510,6 +1536,7 @@ pub(crate) async fn validate_handoff_completion_scope(
     handoff: &AgentHandoffEvent,
     assignment: Option<&AgentHandoffAssignment>,
     from_worker: bool,
+    delivers_result: bool,
 ) -> Result<(), AppError> {
     if let Some(assignment) = assignment {
         if assignment.status != "assigned" {
@@ -1528,7 +1555,11 @@ pub(crate) async fn validate_handoff_completion_scope(
                 "handoff specialist session is owned by a worker",
             ));
         }
-        if handoff_has_unresolved_actions(state, assignment.specialist_session_id).await? {
+        // The legacy reason-only endpoint can close an administrative handoff
+        // without delivering a result. Business completion keeps the action fence.
+        if (from_worker || delivers_result || handoff.result_schema.is_some())
+            && handoff_has_unresolved_actions(state, assignment.specialist_session_id).await?
+        {
             return Err(AppError::conflict(
                 "handoff has unresolved specialist actions",
             ));
@@ -1586,8 +1617,8 @@ pub(crate) async fn finish_specialist_handoff_from_outputs(
                 .await?;
         }
     }
-    if handoff.status == "accepted" {
-        validate_handoff_completion_scope(state, &handoff, Some(&assignment), true).await?;
+    if handoff.status == "accepted" && handoff.completion.is_none() {
+        validate_handoff_completion_scope(state, &handoff, Some(&assignment), true, true).await?;
     }
     let (_, step) = commit_completed_handoff(
         state,
@@ -1603,7 +1634,6 @@ pub(crate) async fn finish_specialist_handoff_from_outputs(
     Ok(step)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn commit_completed_handoff(
     state: &AppState,
     mut handoff: AgentHandoffEvent,
@@ -1614,7 +1644,7 @@ async fn commit_completed_handoff(
     source_tool_call_id: Option<Uuid>,
     worker: Option<&str>,
 ) -> Result<(AgentHandoffEvent, Option<WorkflowStepRun>), AppError> {
-    if handoff.status != "completed" {
+    if handoff.status != "completed" && handoff.completion.is_none() {
         ensure_agent_handoff_transition(&handoff.status, "completed")?;
         validate_handoff_result_schema(result.as_ref(), handoff.result_schema.as_ref())?;
         let mut artifacts = Vec::new();
@@ -1662,6 +1692,7 @@ async fn commit_completed_handoff(
         // Rows completed before result delivery retain their original history.
         return Ok((handoff, None));
     };
+    handoff.status = "completed".to_string();
     if let Some(session_id) = completion.specialist_session_id {
         let source_artifacts = state.list_artifacts(session_id).await?;
         for reference in &completion.artifacts {
@@ -1693,17 +1724,25 @@ async fn commit_completed_handoff(
     )
     .await?;
     let step = close_completed_handoff_step(state, &handoff, completion, worker).await?;
-    if completion.source_tool_call_id.is_none()
-        && let Some(session_id) = completion.specialist_session_id
-        && session_accepts_worker_execution(state, session_id).await?
-    {
-        set_managed_session_status(
-            state,
-            session_id,
-            SessionStatus::Terminated,
-            "handoff completed by parent",
-        )
-        .await?;
+    if let Some(session_id) = completion.specialist_session_id {
+        if completion.source_tool_call_id.is_some() {
+            cleanup_remote_computer_session_runtimes(
+                state,
+                session_id,
+                "specialist handoff completed",
+            )
+            .await?;
+        } else if (completion.result.is_some() || handoff.result_schema.is_some())
+            && session_accepts_worker_execution(state, session_id).await?
+        {
+            set_managed_session_status(
+                state,
+                session_id,
+                SessionStatus::Terminated,
+                "handoff completed by parent",
+            )
+            .await?;
+        }
     }
     close_handoff_thread(state, &handoff, "terminated", true).await?;
     Ok((
@@ -2058,8 +2097,15 @@ pub(crate) async fn transition_agent_handoff_event(
         let assignment = state
             .get_agent_handoff_assignment_for_handoff(current.id)
             .await?;
-        if current.status != "completed" {
-            validate_handoff_completion_scope(&state, &current, assignment.as_ref(), false).await?;
+        if current.status != "completed" && current.completion.is_none() {
+            validate_handoff_completion_scope(
+                &state,
+                &current,
+                assignment.as_ref(),
+                false,
+                input.result.is_some(),
+            )
+            .await?;
         }
         let (updated, _) = commit_completed_handoff(
             &state,
@@ -2186,11 +2232,9 @@ pub(crate) async fn record_agent_handoff_audit_and_event(
         details["source_tool_call_id"] = json!(completion.source_tool_call_id);
         details["source_subject"] = json!(completion.subject_id);
         details["artifacts"] = json!(completion.artifacts);
-        let actor_id = if completion.source_tool_call_id.is_some() {
-            handoff.target_agent_id
-        } else {
-            handoff.source_agent_id
-        };
+        let actor_id = completion
+            .source_tool_call_id
+            .map(|_| handoff.target_agent_id);
         let actor_type = if completion.source_tool_call_id.is_some() {
             "agent"
         } else {
@@ -2211,7 +2255,7 @@ pub(crate) async fn record_agent_handoff_audit_and_event(
                         &[&session_id.to_string()],
                     ),
                     actor_type,
-                    Some(actor_id),
+                    actor_id,
                     session_id,
                     action,
                     details.clone(),
@@ -2221,7 +2265,7 @@ pub(crate) async fn record_agent_handoff_audit_and_event(
         let mut audit = new_audit_log(
             Some(handoff.source_session_id),
             actor_type,
-            Some(actor_id),
+            actor_id,
             action,
             "agent_handoff_event",
             Some(handoff.id),
