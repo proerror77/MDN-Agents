@@ -380,11 +380,9 @@ pub(crate) struct TaskGrantRemainingBudgets {
 pub(crate) fn task_grant_remaining_budgets(
     grant: &TaskGrant,
     now: DateTime<Utc>,
+    defaults: &crate::policy::PolicyDefaults,
 ) -> Result<TaskGrantRemainingBudgets, AppError> {
-    let remaining_i32 = |name: &str, limit: Option<i32>, used: i32| {
-        let Some(limit) = limit else {
-            return Ok(None);
-        };
+    let remaining_i32 = |name: &str, limit: i32, used: i32| {
         let remaining = limit
             .checked_sub(used)
             .ok_or_else(|| AppError::forbidden(format!("task grant {name} budget is exhausted")))?;
@@ -395,43 +393,32 @@ pub(crate) fn task_grant_remaining_budgets(
         }
         Ok(Some(remaining))
     };
-    let max_runtime_seconds = match grant.max_runtime_seconds {
-        Some(limit) => {
-            let elapsed = now
-                .signed_duration_since(grant.created_at)
-                .num_seconds()
-                .max(0);
-            let remaining = i64::from(limit)
-                .checked_sub(elapsed)
-                .ok_or_else(|| AppError::forbidden("task grant runtime budget is exhausted"))?;
-            if remaining <= 0 {
-                return Err(AppError::forbidden(
-                    "task grant runtime budget is exhausted",
-                ));
-            }
-            Some(i32::try_from(remaining).map_err(|_| {
-                AppError::bad_request("task grant runtime budget exceeds supported range")
-            })?)
-        }
-        None => None,
-    };
-    let max_cost_usd_micros = match grant.max_cost_usd_micros {
-        Some(limit) => {
-            let remaining = limit
-                .checked_sub(grant.cost_usd_micros_used)
-                .ok_or_else(|| AppError::forbidden("task grant cost budget is exhausted"))?;
-            if remaining <= 0 {
-                return Err(AppError::forbidden("task grant cost budget is exhausted"));
-            }
-            Some(remaining)
-        }
-        None => None,
-    };
+    let elapsed = now
+        .signed_duration_since(grant.created_at)
+        .num_seconds()
+        .max(0);
+    let runtime_limit =
+        effective_grant_limit(grant.max_runtime_seconds, defaults.max_runtime_seconds);
+    let runtime_elapsed = i32::try_from(elapsed).unwrap_or(i32::MAX);
+    let max_runtime_seconds = remaining_i32("runtime", runtime_limit, runtime_elapsed)?;
+    let cost_limit = effective_grant_limit(grant.max_cost_usd_micros, defaults.max_cost_usd_micros);
+    let max_cost_usd_micros = cost_limit
+        .checked_sub(grant.cost_usd_micros_used)
+        .filter(|remaining| *remaining > 0)
+        .ok_or_else(|| AppError::forbidden("task grant cost budget is exhausted"))?;
     Ok(TaskGrantRemainingBudgets {
-        max_turns: remaining_i32("turn", grant.max_turns, grant.turns_used)?,
-        max_tool_calls: remaining_i32("tool call", grant.max_tool_calls, grant.tool_calls_used)?,
+        max_turns: remaining_i32(
+            "turn",
+            effective_grant_limit(grant.max_turns, defaults.max_turns),
+            grant.turns_used,
+        )?,
+        max_tool_calls: remaining_i32(
+            "tool call",
+            effective_grant_limit(grant.max_tool_calls, defaults.max_tool_calls),
+            grant.tool_calls_used,
+        )?,
         max_runtime_seconds,
-        max_cost_usd_micros,
+        max_cost_usd_micros: Some(max_cost_usd_micros),
     })
 }
 
@@ -452,7 +439,7 @@ pub(crate) fn ensure_child_task_grant_within_parent_with_defaults(
     child: &TaskGrant,
     defaults: &crate::policy::PolicyDefaults,
 ) -> Result<(), AppError> {
-    let remaining = task_grant_remaining_budgets(parent, child.created_at)?;
+    let remaining = task_grant_remaining_budgets(parent, child.created_at, defaults)?;
     let within_parent = child.workflow_run_id == parent.workflow_run_id
         && limit_within_parent_or_default(remaining.max_turns, child.max_turns, defaults.max_turns)
         && limit_within_parent_or_default(
@@ -493,13 +480,13 @@ pub(crate) fn limit_within_parent_or_default<T>(
 where
     T: PartialOrd + Copy,
 {
-    let effective_parent = match parent {
-        Some(limit) if limit <= platform_default => limit,
-        _ => platform_default,
-    };
-    match child {
-        Some(child) => child <= effective_parent,
-        None => false,
+    child.unwrap_or(platform_default) <= effective_grant_limit(parent, platform_default)
+}
+
+fn effective_grant_limit<T: PartialOrd + Copy>(limit: Option<T>, default: T) -> T {
+    match limit {
+        Some(limit) if limit <= default => limit,
+        _ => default,
     }
 }
 
@@ -1191,7 +1178,7 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
             .find(|version| version.id == agent_version_id)
             .ok_or_else(|| AppError::not_found("workflow step agent version not found"))?;
         let policy_defaults = state.policy_for_session(session.id).await?.defaults;
-        let remaining_budgets = task_grant_remaining_budgets(root_grant, now)?;
+        let remaining_budgets = task_grant_remaining_budgets(root_grant, now, &policy_defaults)?;
         let (connector_scope, external_effects) = child_connector_scopes_for_agent_version(
             &root_grant.connector_scope,
             &root_grant.external_effects,

@@ -28156,7 +28156,6 @@ async fn agent_cli_exec_requires_session_bound_runtime_profile() {
     .expect("agent CLI execution job queued")
     .id;
 
-    let _backoff_lock = env_lock().lock().expect("env lock");
     let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     for attempt in 1..=3 {
         let (status, body) = request_value(
@@ -28559,7 +28558,6 @@ async fn environment_runtime_profile_blocks_requested_profile_override() {
     .expect("agent CLI execution job queued")
     .id;
 
-    let _backoff_lock = env_lock().lock().expect("env lock");
     let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     for attempt in 1..=3 {
         let (status, body) = request_value(

@@ -460,7 +460,7 @@ async fn execute_bridge_subgrant(
             defaults.max_delegation_depth
         )));
     }
-    let remaining = task_grant_remaining_budgets(parent, now)?;
+    let remaining = task_grant_remaining_budgets(parent, now, defaults)?;
     let expires_at = match (parent.expires_at, req.expires_at) {
         (Some(parent_exp), Some(req_exp)) => {
             if req_exp > parent_exp {

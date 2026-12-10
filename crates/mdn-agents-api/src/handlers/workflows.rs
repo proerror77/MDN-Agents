@@ -1858,7 +1858,7 @@ async fn create_workflow_task_grant(
             policy_defaults.max_delegation_depth
         )));
     }
-    let remaining = task_grant_remaining_budgets(&parent, now)?;
+    let remaining = task_grant_remaining_budgets(&parent, now, &policy_defaults)?;
     let issuer_subject = input
         .issuer_subject
         .filter(|subject| !subject.trim().is_empty())

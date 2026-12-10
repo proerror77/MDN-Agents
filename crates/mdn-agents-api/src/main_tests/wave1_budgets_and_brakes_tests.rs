@@ -1083,8 +1083,8 @@ async fn workflow_retry_classifier_and_hard_ceilings_fail_closed() {
 
 #[tokio::test]
 async fn delegation_depth_cap_and_limit_within_parent_clamp_none_parent() {
-    // 1. limit_within_parent_or_default must NEVER allow unbounded child or child > platform default when parent is None.
-    assert!(!limit_within_parent_or_default::<i32>(None, None, 20));
+    // Legacy omitted limits inherit the platform ceiling. A tighter parent still denies expansion.
+    assert!(limit_within_parent_or_default::<i32>(None, None, 20));
     assert!(!limit_within_parent_or_default::<i32>(None, Some(21), 20));
     assert!(limit_within_parent_or_default::<i32>(None, Some(20), 20));
     assert!(limit_within_parent_or_default::<i32>(
@@ -1136,6 +1136,17 @@ async fn delegation_depth_cap_and_limit_within_parent_clamp_none_parent() {
     )
     .await;
     let mut parent_id = run.root_task_grant_id.expect("root grant");
+    let mut legacy = state.get_task_grant(parent_id).await.unwrap();
+    legacy.max_turns = None;
+    legacy.turns_used = 2;
+    let defaults = PolicyDefaults::default();
+    let remaining = task_grant_remaining_budgets(&legacy, legacy.created_at, &defaults).unwrap();
+    assert_eq!(remaining.max_turns, Some(defaults.max_turns - 2));
+    assert!(!limit_within_parent_or_default(
+        remaining.max_turns,
+        None,
+        defaults.max_turns
+    ));
     for depth in 1..=3 {
         let child: TaskGrant = request_json(
             app.clone(),

@@ -1221,7 +1221,7 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
             policy_defaults.max_delegation_depth
         )));
     }
-    let remaining_budgets = task_grant_remaining_budgets(&parent_grant, now)?;
+    let remaining_budgets = task_grant_remaining_budgets(&parent_grant, now, &policy_defaults)?;
     let (connector_scope, external_effects) = child_connector_scopes_for_agent_version(
         &parent_grant.connector_scope,
         &parent_grant.external_effects,
