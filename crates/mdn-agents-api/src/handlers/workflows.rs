@@ -1064,15 +1064,13 @@ async fn create_workflow_run(
         title,
         message: None,
     };
-    let session =
-        match workflow_definition_agent_version_id(&definition, definition.default_agent_id)? {
-            Some(agent_version_id) => {
-                state
-                    .create_session_for_agent_version(session_input, agent_version_id)
-                    .await?
-            }
-            None => state.create_session(session_input).await?,
-        };
+    let session = state
+        .create_workflow_session(
+            session_input,
+            definition.id,
+            workflow_definition_agent_version_id(&definition, definition.default_agent_id)?,
+        )
+        .await?;
     if let Err(error) = ensure_primary_session_thread(&state, session.id).await {
         let _ = set_managed_session_status(
             &state,

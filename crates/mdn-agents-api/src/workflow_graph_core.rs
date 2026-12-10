@@ -943,15 +943,13 @@ pub(crate) async fn create_workflow_run_from_definition(
         title,
         message: None,
     };
-    let session =
-        match workflow_definition_agent_version_id(definition, definition.default_agent_id)? {
-            Some(agent_version_id) => {
-                state
-                    .create_session_for_agent_version(session_input, agent_version_id)
-                    .await?
-            }
-            None => state.create_session(session_input).await?,
-        };
+    let session = state
+        .create_workflow_session(
+            session_input,
+            definition.id,
+            workflow_definition_agent_version_id(definition, definition.default_agent_id)?,
+        )
+        .await?;
     ensure_primary_session_thread(state, session.id).await?;
     let now = Utc::now();
     let input_digest = workflow_input_digest(&input_payload);
@@ -1262,14 +1260,15 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
             &policy_defaults,
         )?;
         let child_session = state
-            .create_session_for_agent_version(
+            .create_workflow_session(
                 CreateSession {
                     agent_id,
                     environment_id,
                     title: format!("{} / {}", run.id, step_key),
                     message: None,
                 },
-                agent_version_id,
+                definition.id,
+                Some(agent_version_id),
             )
             .await?;
         let child_thread = match ensure_primary_session_thread(state, child_session.id).await {
