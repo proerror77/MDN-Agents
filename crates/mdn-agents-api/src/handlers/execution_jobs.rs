@@ -279,6 +279,9 @@ async fn run_execution_job_as_worker(
         };
         return finalize_execution_cancellation(state, &claimed).await;
     }
+    if job.status == ExecutionJobStatus::Executing {
+        return recover_expired_execution_with_durable_outcome(state, &job, worker_id).await;
+    }
     let finished = run_execution_job_with_lease_renewal(state, id, worker_id).await?;
     if finished.status == ExecutionJobStatus::CancelRequested {
         return finalize_execution_cancellation(state, &finished).await;

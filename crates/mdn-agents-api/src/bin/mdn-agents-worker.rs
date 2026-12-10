@@ -46,12 +46,10 @@ impl QueueJob {
             || (self.status == "completed"
                 && self.finalization_details["stage"] == "completion_pending")
             || (self.status == "failed" && self.finalization_details["stage"] == "failure_pending")
-            || (self.status == "running"
-                && has_remaining_attempts
-                && self.lease_expires_at.is_none_or(|deadline| deadline <= now))
+            // Expired running jobs still need settlement when their attempt cap is reached.
             || (matches!(
                 self.status.as_str(),
-                "executing" | "finalizing" | "cancel_requested"
+                "running" | "executing" | "finalizing" | "cancel_requested"
             ) && self.lease_expires_at.is_none_or(|deadline| deadline <= now))
     }
 
@@ -459,6 +457,16 @@ mod tests {
                 "recoverable {status} must not occupy its session"
             );
         }
+        let exhausted: QueueJob = serde_json::from_value(json!({
+            "id":"job", "session_id":"session", "status":"running",
+            "attempt_count":3, "max_attempts":3
+        }))
+        .unwrap();
+        assert!(
+            exhausted.claimable(),
+            "schedule terminal settlement after lease expiry"
+        );
+        assert!(!exhausted.executing());
         for status in ["running", "executing", "finalizing", "cancel_requested"] {
             let job: QueueJob = serde_json::from_value(json!({"id":"job", "session_id":"session", "status":status, "lease_expires_at": Utc::now() + chrono::Duration::minutes(1)})).unwrap();
             assert!(!job.claimable());

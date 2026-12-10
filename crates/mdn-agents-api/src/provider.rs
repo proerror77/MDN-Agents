@@ -699,6 +699,16 @@ fn provider_api_key_secret_ref(value: &str) -> Result<Option<SecretRef>, AppErro
     Ok(Some(SecretRef::new(path, key)?))
 }
 
+pub(crate) fn render_harness_system_prompt(prompt: &str) -> String {
+    if prompt.trim().is_empty() {
+        PROVIDER_HARNESS_RUNTIME_CONTRACT.to_string()
+    } else {
+        format!(
+            "{prompt}\n\nMandatory MDN Agents runtime contract:\n{PROVIDER_HARNESS_RUNTIME_CONTRACT}"
+        )
+    }
+}
+
 #[async_trait]
 impl ProviderClient for OpenAiCompatibleProviderClient {
     fn name(&self) -> &'static str {
@@ -709,14 +719,7 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
         let tools =
             provider_tool_schemas(&context.provider_tool_names, context.step_output.as_ref());
-        let system_prompt = if context.system_prompt.trim().is_empty() {
-            PROVIDER_HARNESS_RUNTIME_CONTRACT.to_string()
-        } else {
-            format!(
-                "{}\n\nMandatory MDN Agents runtime contract:\n{}",
-                context.system_prompt, PROVIDER_HARNESS_RUNTIME_CONTRACT
-            )
-        };
+        let system_prompt = render_harness_system_prompt(&context.system_prompt);
         let effective_max_tokens = context
             .max_output_tokens
             .map(|limit| limit.min(self.max_output_tokens))
@@ -1404,23 +1407,20 @@ pub(crate) fn parse_openai_compatible_provider_response(
     })
 }
 
-fn parse_provider_token_usage(value: Option<&Value>) -> Option<ProviderTokenUsage> {
+pub(crate) fn parse_provider_token_usage(value: Option<&Value>) -> Option<ProviderTokenUsage> {
     let value = value?;
     let prompt_tokens = value
-        .get("prompt_tokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
+        .get("prompt_tokens")?
+        .as_i64()
+        .filter(|count| *count >= 0)?;
     let completion_tokens = value
-        .get("completion_tokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
+        .get("completion_tokens")?
+        .as_i64()
+        .filter(|count| *count >= 0)?;
     let sum = prompt_tokens.saturating_add(completion_tokens);
     let total_tokens = value
         .get("total_tokens")
         .and_then(Value::as_i64)
-        .map(|v| v.max(0))
         .unwrap_or(sum)
         .max(sum);
     Some(ProviderTokenUsage {

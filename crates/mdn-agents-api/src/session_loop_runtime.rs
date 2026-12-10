@@ -210,13 +210,12 @@ pub(crate) fn enforce_harness_context_byte_budget(
     mut truncated_fields: BTreeSet<String>,
     mut dropped_history_items: BTreeMap<String, usize>,
 ) {
-    let effective_max_bytes = max_bytes.max(1024);
     let original_bytes = serde_json::to_string(context).map(|s| s.len()).unwrap_or(0);
     let mut trimmed_for_total_cap = false;
 
     loop {
         let current_bytes = serde_json::to_string(context).map(|s| s.len()).unwrap_or(0);
-        if current_bytes <= effective_max_bytes {
+        if current_bytes <= max_bytes {
             break;
         }
         trimmed_for_total_cap = true;
@@ -355,14 +354,14 @@ pub(crate) fn enforce_harness_context_byte_budget(
     if trimmed_for_total_cap || !truncated_fields.is_empty() || !dropped_history_items.is_empty() {
         let metadata = json!({
             "truncated": true,
-            "max_context_bytes": effective_max_bytes,
+            "max_context_bytes": max_bytes,
             "original_bytes": original_bytes,
             "truncated_fields": truncated_fields.into_iter().collect::<Vec<_>>(),
             "dropped_history_items": dropped_history_items,
         });
         context.truncation_metadata = Some(metadata);
         // Ensure adding truncation_metadata itself never pushes serialized bytes over the cap.
-        while serde_json::to_string(context).map(|s| s.len()).unwrap_or(0) > effective_max_bytes {
+        while serde_json::to_string(context).map(|s| s.len()).unwrap_or(0) > max_bytes {
             if !context.recent_tool_results.is_empty() {
                 context.recent_tool_results.pop();
             } else if !context.recent_foundry_changes.is_empty() {
@@ -1033,7 +1032,7 @@ pub(crate) async fn build_harness_context(
         max_context_bytes: Some(policy.defaults.max_context_bytes),
     };
     let context_budget = policy.defaults.max_context_bytes.saturating_sub(
-        crate::provider::PROVIDER_HARNESS_RUNTIME_CONTRACT.len() + context.system_prompt.len() + 2,
+        crate::provider::render_harness_system_prompt(&context.system_prompt).len(),
     );
     enforce_harness_context_byte_budget(
         &mut context,
@@ -1586,10 +1585,19 @@ pub(crate) async fn run_provider_harness(
     })
 }
 
+pub(crate) struct SessionProvider {
+    label: String,
+    client: Box<dyn ProviderClient>,
+    stored: Option<ProviderRecord>,
+}
+
+const ENVIRONMENT_FALLBACK_PROVIDER: &str = "environment-fallback";
+const MOCK_PROVIDER_CLIENT: &str = "mock-openai-compatible";
+
 pub(crate) async fn provider_client_for_session(
     state: &AppState,
     session_id: Uuid,
-) -> Result<(String, Box<dyn ProviderClient>), AppError> {
+) -> Result<SessionProvider, AppError> {
     let agent_version = state.agent_version_for_session(session_id).await?;
     let policy = state.policy_for_session(session_id).await?;
     if let Some(provider) = state.provider_by_name(&agent_version.provider).await? {
@@ -1608,7 +1616,11 @@ pub(crate) async fn provider_client_for_session(
                     provider.name
                 )));
             }
-            return Ok((provider.name, Box::new(MockProviderClient)));
+            return Ok(SessionProvider {
+                label: provider.name.clone(),
+                client: Box::new(MockProviderClient),
+                stored: Some(provider),
+            });
         }
         if matches!(
             provider_type.as_str(),
@@ -1636,7 +1648,11 @@ pub(crate) async fn provider_client_for_session(
                 .unwrap_or(policy.defaults.max_output_tokens);
             let client = OpenAiCompatibleProviderClient::from_parts(base_url, api_key, model)?
                 .with_budget_limits(max_output_tokens, policy.defaults.max_context_bytes);
-            return Ok((provider.name, Box::new(client)));
+            return Ok(SessionProvider {
+                label: provider.name.clone(),
+                client: Box::new(client),
+                stored: Some(provider),
+            });
         }
         return Err(AppError::bad_request(format!(
             "provider type {} is not supported",
@@ -1649,14 +1665,17 @@ pub(crate) async fn provider_client_for_session(
             agent_version.provider
         )));
     }
-    let fallback_label = "environment-fallback";
-    enforce_env_fallback_provider_budget(state, fallback_label).await?;
-    let fallback = provider_client_from_env_with_budget(&policy.defaults).await?;
-    Ok((fallback_label.to_string(), fallback))
+    enforce_env_fallback_provider_budget(state, ENVIRONMENT_FALLBACK_PROVIDER).await?;
+    let client = provider_client_from_env_with_budget(&policy.defaults).await?;
+    Ok(SessionProvider {
+        label: ENVIRONMENT_FALLBACK_PROVIDER.to_string(),
+        client,
+        stored: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
-struct EnvFallbackPricing {
+struct ProviderPricing {
     per_request_cents: f64,
     per_1k_prompt_tokens_cents: Option<f64>,
     per_1k_completion_tokens_cents: Option<f64>,
@@ -1665,7 +1684,7 @@ struct EnvFallbackPricing {
 const CONSERVATIVE_FALLBACK_PROMPT_CENTS_PER_1K: f64 = 0.1;
 const CONSERVATIVE_FALLBACK_COMPLETION_CENTS_PER_1K: f64 = 0.3;
 
-fn env_fallback_explicit_pricing() -> Option<EnvFallbackPricing> {
+fn env_fallback_explicit_pricing() -> Option<ProviderPricing> {
     let per_request = std::env::var("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -1681,23 +1700,23 @@ fn env_fallback_explicit_pricing() -> Option<EnvFallbackPricing> {
     if per_request.is_none() && per_1k_prompt.is_none() && per_1k_completion.is_none() {
         return None;
     }
-    Some(EnvFallbackPricing {
+    Some(ProviderPricing {
         per_request_cents: per_request.unwrap_or(0.0),
         per_1k_prompt_tokens_cents: per_1k_prompt,
         per_1k_completion_tokens_cents: per_1k_completion,
     })
 }
 
-fn env_fallback_effective_pricing() -> EnvFallbackPricing {
-    env_fallback_explicit_pricing().unwrap_or(EnvFallbackPricing {
+fn env_fallback_effective_pricing() -> ProviderPricing {
+    env_fallback_explicit_pricing().unwrap_or(ProviderPricing {
         per_request_cents: 0.0,
         per_1k_prompt_tokens_cents: Some(CONSERVATIVE_FALLBACK_PROMPT_CENTS_PER_1K),
         per_1k_completion_tokens_cents: Some(CONSERVATIVE_FALLBACK_COMPLETION_CENTS_PER_1K),
     })
 }
 
-fn env_pricing_cost_usd_micros(
-    pricing: EnvFallbackPricing,
+fn provider_cost_usd_micros(
+    pricing: ProviderPricing,
     usage: Option<&crate::provider::ProviderTokenUsage>,
 ) -> Result<i64, AppError> {
     let mut cost_cents = pricing.per_request_cents;
@@ -1710,14 +1729,12 @@ fn env_pricing_cost_usd_micros(
     }
     if !cost_cents.is_finite() || cost_cents < 0.0 {
         return Err(AppError::bad_request(
-            "env fallback provider pricing produced an invalid cost",
+            "provider pricing produced an invalid cost",
         ));
     }
     let micros = (cost_cents * 10_000.0).ceil();
     if micros > i64::MAX as f64 {
-        return Err(AppError::bad_request(
-            "env fallback provider pricing exceeds cost range",
-        ));
+        return Err(AppError::bad_request("provider pricing exceeds cost range"));
     }
     Ok(micros as i64)
 }
@@ -1725,7 +1742,7 @@ fn env_pricing_cost_usd_micros(
 async fn env_fallback_estimated_cost_cents_since(
     state: &AppState,
     provider_name: &str,
-    pricing: EnvFallbackPricing,
+    pricing: ProviderPricing,
     since: DateTime<Utc>,
 ) -> Result<f64, AppError> {
     let mut cost = 0.0;
@@ -1926,17 +1943,8 @@ pub(crate) fn provider_completion_token_price_cents(provider: &ProviderRecord) -
         .and_then(Value::as_f64)
 }
 
-async fn task_grant_cost_metering_provider(
-    state: &AppState,
-    provider_name: &str,
-) -> Result<ProviderRecord, AppError> {
-    let provider = state
-        .provider_by_name(provider_name)
-        .await?
-        .ok_or_else(|| {
-            AppError::forbidden("task grant cost budget requires a stored provider with pricing")
-        })?;
-    let metered = provider
+fn provider_has_configured_pricing(provider: &ProviderRecord) -> bool {
+    provider
         .config
         .get("pricing")
         .and_then(Value::as_object)
@@ -1948,47 +1956,61 @@ async fn task_grant_cost_metering_provider(
             ]
             .iter()
             .any(|key| pricing.get(*key).and_then(Value::as_f64).is_some())
-        });
-    if !metered {
-        return Err(AppError::forbidden(
-            "task grant cost budget requires a stored provider with pricing",
-        ));
+        })
+}
+
+fn stored_provider_pricing(provider: &ProviderRecord) -> ProviderPricing {
+    ProviderPricing {
+        per_request_cents: provider_per_request_cost_cents(provider),
+        per_1k_prompt_tokens_cents: provider_prompt_token_price_cents(provider),
+        per_1k_completion_tokens_cents: provider_completion_token_price_cents(provider),
     }
-    Ok(provider)
 }
 
-fn provider_uses_token_pricing(provider: &ProviderRecord) -> bool {
-    provider_prompt_token_price_cents(provider).is_some()
-        || provider_completion_token_price_cents(provider).is_some()
-}
-
-fn provider_response_cost_usd_micros(
-    provider: &ProviderRecord,
-    usage: Option<&crate::provider::ProviderTokenUsage>,
+async fn prior_session_cost_usd_micros(
+    state: &AppState,
+    events: &[SessionEvent],
+    provider_label: &str,
+    current_pricing: Option<ProviderPricing>,
 ) -> Result<i64, AppError> {
-    let mut cost_cents = provider_per_request_cost_cents(provider);
-    if let Some(usage) = usage {
-        cost_cents += token_cost_cents(
-            usage.prompt_tokens,
-            provider_prompt_token_price_cents(provider),
-        );
-        cost_cents += token_cost_cents(
-            usage.completion_tokens,
-            provider_completion_token_price_cents(provider),
-        );
+    let mut prices = std::collections::HashMap::from([(provider_label, current_pricing)]);
+    let mut cost = 0i64;
+    for event in events {
+        if !matches!(event.event_type.as_str(), "llm.request" | "llm.response")
+            || event.payload["client"] == MOCK_PROVIDER_CLIENT
+        {
+            continue;
+        }
+        let label = event.payload["provider"].as_str().unwrap_or(provider_label);
+        let price = if let Some(price) = prices.get(label) {
+            *price
+        } else {
+            let price = if label == ENVIRONMENT_FALLBACK_PROVIDER {
+                env_fallback_effective_pricing()
+            } else {
+                let stored = state.provider_by_name(label).await?.ok_or_else(|| {
+                    AppError::forbidden("historical provider pricing is unavailable")
+                })?;
+                stored_provider_pricing(&stored)
+            };
+            prices.insert(label, Some(price));
+            Some(price)
+        };
+        if let Some(mut price) = price {
+            let usage = if event.event_type == "llm.response" {
+                price.per_request_cents = 0.0;
+                Some(
+                    provider::parse_provider_token_usage(event.payload.get("usage")).ok_or_else(
+                        || AppError::forbidden("historical provider token usage is unavailable"),
+                    )?,
+                )
+            } else {
+                None
+            };
+            cost = cost.saturating_add(provider_cost_usd_micros(price, usage.as_ref())?);
+        }
     }
-    if !cost_cents.is_finite() || cost_cents < 0.0 {
-        return Err(AppError::bad_request(
-            "provider pricing produced an invalid task grant cost",
-        ));
-    }
-    let micros = (cost_cents * 10_000.0).ceil();
-    if micros > i64::MAX as f64 {
-        return Err(AppError::bad_request(
-            "provider pricing exceeds task grant cost range",
-        ));
-    }
-    Ok(micros as i64)
+    Ok(cost)
 }
 
 pub(crate) async fn provider_estimated_cost_cents_since(
@@ -2338,13 +2360,6 @@ pub(crate) fn execution_failure_event_matches_job(
         && event.payload["claim_generation"] == json!(job.claim_generation)
 }
 
-enum TaskGrantCostMeteringMode {
-    Stored(ProviderRecord),
-    EnvPricing(EnvFallbackPricing),
-    FallbackEstimate(EnvFallbackPricing),
-    MockZero,
-}
-
 fn tool_call_failure_signature(call: &ToolCall) -> Option<(String, String, String)> {
     let args_sha256 = canonical_json_args_sha256(&call.args);
     match call.status.as_str() {
@@ -2531,26 +2546,29 @@ pub(crate) async fn run_session_loop(
         .iter()
         .filter(|event| event.event_type == "llm.request")
         .count();
-    let prior_total_tokens: i64 = prior_events
+    let mut prior_total_tokens = 0i64;
+    for event in prior_events
         .iter()
         .filter(|event| event.event_type == "llm.response")
-        .map(|event| {
-            let usage = event.payload.get("usage");
-            let total = usage
-                .and_then(|u| u.get("total_tokens"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let prompt = usage
-                .and_then(|u| u.get("prompt_tokens"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let completion = usage
-                .and_then(|u| u.get("completion_tokens"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            total.max(prompt.saturating_add(completion)).max(0)
-        })
-        .fold(0i64, i64::saturating_add);
+    {
+        if let Some(usage) = provider::parse_provider_token_usage(event.payload.get("usage")) {
+            prior_total_tokens = prior_total_tokens.saturating_add(usage.total_tokens);
+        } else if event.payload["client"] != MOCK_PROVIDER_CLIENT {
+            let reason = "historical provider token usage is unavailable";
+            if let Some((run, grant)) = active_task_grant.as_ref() {
+                record_task_grant_denied(
+                    state,
+                    id,
+                    Some(grant),
+                    Some(run.id),
+                    "session_loop.tokens",
+                    reason,
+                )
+                .await?;
+            }
+            return Err(AppError::forbidden(reason));
+        }
+    }
     let workflow_definition_for_run = match active_task_grant.as_ref() {
         Some((run, _)) => Some(
             state
@@ -2644,82 +2662,67 @@ pub(crate) async fn run_session_loop(
         ))
         .await?;
 
-    let (provider_label, provider) = provider_client_for_session(state, id).await?;
-    let is_mock_provider = provider.name() == "mock-openai-compatible";
-    let standalone_fallback_pricing = (!is_mock_provider).then(env_fallback_effective_pricing);
-    let prior_standalone_cost_micros = if active_task_grant.is_none()
-        && let Some(pricing) = standalone_fallback_pricing
-    {
-        let mut total_micros = 0i64;
-        for event in &prior_events {
-            if event.event_type == "llm.request" {
-                total_micros =
-                    total_micros.saturating_add(env_pricing_cost_usd_micros(pricing, None)?);
-            } else if event.event_type == "llm.response" {
-                let prompt_tokens = event
-                    .payload
-                    .get("usage")
-                    .and_then(|u| u.get("prompt_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let completion_tokens = event
-                    .payload
-                    .get("usage")
-                    .and_then(|u| u.get("completion_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let usage = crate::provider::ProviderTokenUsage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens.saturating_add(completion_tokens),
-                };
-                let token_only = EnvFallbackPricing {
-                    per_request_cents: 0.0,
-                    per_1k_prompt_tokens_cents: pricing.per_1k_prompt_tokens_cents,
-                    per_1k_completion_tokens_cents: pricing.per_1k_completion_tokens_cents,
-                };
-                total_micros = total_micros
-                    .saturating_add(env_pricing_cost_usd_micros(token_only, Some(&usage))?);
+    let SessionProvider {
+        label: provider_label,
+        client: provider,
+        stored,
+    } = provider_client_for_session(state, id).await?;
+    let is_mock_provider = provider.name() == MOCK_PROVIDER_CLIENT;
+    let configured_pricing = stored
+        .as_ref()
+        .filter(|record| provider_has_configured_pricing(record))
+        .map(stored_provider_pricing)
+        .or_else(|| {
+            if stored.is_none() && !is_mock_provider {
+                env_fallback_explicit_pricing()
+            } else {
+                None
             }
-        }
-        if total_micros >= policy_defaults.max_cost_usd_micros {
+        });
+    if let Some((run, grant)) = active_task_grant.as_ref()
+        && explicit_definition_cost_budget
+        && configured_pricing.is_none()
+    {
+        let reason = "task grant cost budget requires a stored provider with pricing or configured environment fallback pricing";
+        record_task_grant_denied(
+            state,
+            id,
+            Some(grant),
+            Some(run.id),
+            "session_loop.provider",
+            reason,
+        )
+        .await?;
+        return Err(AppError::forbidden(reason));
+    }
+    let pricing = if !is_mock_provider {
+        Some(
+            stored
+                .as_ref()
+                .map_or_else(env_fallback_effective_pricing, stored_provider_pricing),
+        )
+    } else if active_task_grant.is_some() {
+        configured_pricing
+    } else {
+        None
+    };
+    let prior_standalone_cost_micros = if active_task_grant.is_none() {
+        let used =
+            prior_session_cost_usd_micros(state, &prior_events, &provider_label, pricing).await?;
+        let next_request = pricing
+            .map(|price| provider_cost_usd_micros(price, None))
+            .transpose()?
+            .unwrap_or(0);
+        if used >= policy_defaults.max_cost_usd_micros
+            || used.saturating_add(next_request) > policy_defaults.max_cost_usd_micros
+        {
             return Err(AppError::forbidden(
                 "session cost budget exceeded policy default",
             ));
         }
-        total_micros
+        used
     } else {
         0
-    };
-
-    let cost_metering_mode = if let Some((run, grant)) = active_task_grant.as_ref() {
-        match task_grant_cost_metering_provider(state, &provider_label).await {
-            Ok(stored_provider) => Some(TaskGrantCostMeteringMode::Stored(stored_provider)),
-            Err(error) => {
-                if !is_mock_provider && let Some(env_pricing) = env_fallback_explicit_pricing() {
-                    Some(TaskGrantCostMeteringMode::EnvPricing(env_pricing))
-                } else if explicit_definition_cost_budget {
-                    record_task_grant_denied(
-                        state,
-                        id,
-                        Some(grant),
-                        Some(run.id),
-                        "session_loop.provider",
-                        &error.message,
-                    )
-                    .await?;
-                    return Err(error);
-                } else if !is_mock_provider {
-                    Some(TaskGrantCostMeteringMode::FallbackEstimate(
-                        env_fallback_effective_pricing(),
-                    ))
-                } else {
-                    Some(TaskGrantCostMeteringMode::MockZero)
-                }
-            }
-        }
-    } else {
-        None
     };
 
     let ProviderTurn {
@@ -2737,15 +2740,42 @@ pub(crate) async fn run_session_loop(
     )
     .await?;
 
+    if provider_response.usage.is_none() && !is_mock_provider {
+        let reason = "session token budget requires provider token usage";
+        if let Some((run, grant)) = active_task_grant.as_ref() {
+            if let Some(price) = pricing {
+                // Keep the known request charge even though token cost is unavailable.
+                state
+                    .add_task_grant_cost(grant.id, provider_cost_usd_micros(price, None)?)
+                    .await?;
+            }
+            record_task_grant_denied(
+                state,
+                id,
+                Some(grant),
+                Some(run.id),
+                "session_loop.tokens",
+                reason,
+            )
+            .await?;
+        }
+        state
+            .append_audit_log(new_audit_log(
+                Some(id),
+                "system",
+                None,
+                "provider.usage_missing",
+                "session",
+                Some(id),
+                json!({"provider": provider_label, "reason": reason}),
+            ))
+            .await?;
+        return Err(AppError::forbidden(reason));
+    }
     let turn_tokens = provider_response
         .usage
         .as_ref()
-        .map(|u| {
-            u.total_tokens
-                .max(u.prompt_tokens.saturating_add(u.completion_tokens))
-                .max(0)
-        })
-        .unwrap_or(0);
+        .map_or(0, |usage| usage.total_tokens);
     if prior_total_tokens.saturating_add(turn_tokens) > effective_max_tokens {
         let reason = "session token budget exceeded by provider response";
         if let Some((run, grant)) = active_task_grant.as_ref() {
@@ -2763,50 +2793,10 @@ pub(crate) async fn run_session_loop(
     }
 
     if let Some((run, grant)) = active_task_grant.as_ref() {
-        let cost_usd_micros = match cost_metering_mode.as_ref() {
-            Some(TaskGrantCostMeteringMode::Stored(stored_provider)) => {
-                if provider_uses_token_pricing(stored_provider) && provider_response.usage.is_none()
-                {
-                    let reason = "task grant cost budget requires provider token usage";
-                    record_task_grant_denied(
-                        state,
-                        id,
-                        Some(grant),
-                        Some(run.id),
-                        "session_loop.provider",
-                        reason,
-                    )
-                    .await?;
-                    return Err(AppError::forbidden(reason));
-                }
-                provider_response_cost_usd_micros(
-                    stored_provider,
-                    provider_response.usage.as_ref(),
-                )?
-            }
-            Some(TaskGrantCostMeteringMode::EnvPricing(pricing)) => {
-                let uses_token_pricing = pricing.per_1k_prompt_tokens_cents.is_some()
-                    || pricing.per_1k_completion_tokens_cents.is_some();
-                if uses_token_pricing && provider_response.usage.is_none() {
-                    let reason = "task grant cost budget requires provider token usage";
-                    record_task_grant_denied(
-                        state,
-                        id,
-                        Some(grant),
-                        Some(run.id),
-                        "session_loop.provider",
-                        reason,
-                    )
-                    .await?;
-                    return Err(AppError::forbidden(reason));
-                }
-                env_pricing_cost_usd_micros(*pricing, provider_response.usage.as_ref())?
-            }
-            Some(TaskGrantCostMeteringMode::FallbackEstimate(pricing)) => {
-                env_pricing_cost_usd_micros(*pricing, provider_response.usage.as_ref())?
-            }
-            Some(TaskGrantCostMeteringMode::MockZero) | None => 0,
-        };
+        let cost_usd_micros = pricing
+            .map(|price| provider_cost_usd_micros(price, provider_response.usage.as_ref()))
+            .transpose()?
+            .unwrap_or(0);
         let updated = state.add_task_grant_cost(grant.id, cost_usd_micros).await?;
         let effective_cost_limit = updated
             .max_cost_usd_micros
@@ -2826,9 +2816,8 @@ pub(crate) async fn run_session_loop(
             .await?;
             return Err(AppError::forbidden(reason));
         }
-    } else if let Some(pricing) = standalone_fallback_pricing {
-        let turn_cost_micros =
-            env_pricing_cost_usd_micros(pricing, provider_response.usage.as_ref())?;
+    } else if let Some(pricing) = pricing {
+        let turn_cost_micros = provider_cost_usd_micros(pricing, provider_response.usage.as_ref())?;
         if prior_standalone_cost_micros.saturating_add(turn_cost_micros)
             > policy_defaults.max_cost_usd_micros
         {

@@ -1616,4 +1616,234 @@ async fn postgres_session_loop_job_lease_reclaim_and_execution_job_retry_backoff
         .expect("Postgres execution_job claimable after backoff");
     assert_eq!(reclaimed.attempt_count, 2);
     assert!(reclaimed.available_at.is_none());
+
+    sqlx::query("UPDATE execution_jobs SET attempt_count=max_attempts, lease_expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(exec_job.id).execute(&pool).await.unwrap();
+    let app = build_router(state.clone());
+    let request = || {
+        json_request_with_headers(
+            "POST",
+            &format!("/api/execution-jobs/{}/run", exec_job.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin,operator,worker"),
+                ("x-mdn-agents-worker-id", "pg-http-recovery"),
+            ],
+        )
+    };
+    let settled: execution_queue::ExecutionJob = request_json(app.clone(), request()).await;
+    assert_eq!(settled.status, ExecutionJobStatus::Failed);
+    assert_eq!(settled.attempt_count, settled.max_attempts);
+    assert_eq!(request_value(app, request()).await.0, StatusCode::NOT_FOUND);
+    let events = state.list_events(session.id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| execution_failure_event_matches_job(event, &settled))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn stored_session_pricing_and_missing_provider_usage_fail_closed() {
+    let _lock = env_lock().lock().unwrap();
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_STORED_BUDGET_KEY", "synthetic");
+    let _env_price = EnvVarGuard::set("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS", "0");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_mock_openai_server(
+        Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        calls.clone(),
+        json!({"choices":[{"message":{"content":"uncounted output"}}], "usage":null}),
+    )
+    .await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    state.create_provider(CreateProviderRecord {
+        name: "openai-compatible".into(), provider_type: "openai_compatible".into(),
+        base_url: Some(format!("http://{addr}")), default_model: None,
+        config: json!({"api_key_env":"MDN_AGENTS_TEST_STORED_BUDGET_KEY","pricing":{"per_request_cents":6}}),
+    }).await.unwrap();
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_cost_usd_micros = 100_000;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let new_session = || {
+        state.create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "priced standalone".into(),
+            message: Some("read the fixture".into()),
+        })
+    };
+
+    let session = new_session().await.unwrap();
+    state
+        .append_event(
+            "agent",
+            None,
+            session.id,
+            "llm.request",
+            json!({
+                "provider":"openai-compatible", "client":"openai-compatible-http"
+            }),
+        )
+        .await
+        .unwrap();
+    let job = enqueue_session_loop(&state, session.id, None, "historical charge")
+        .await
+        .unwrap();
+    let error = run_session_loop(&state, &job).await.unwrap_err();
+    assert!(error.message.contains("session cost budget"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let session = new_session().await.unwrap();
+    let job = enqueue_session_loop(&state, session.id, None, "missing usage")
+        .await
+        .unwrap();
+    let error = run_session_loop(&state, &job).await.unwrap_err();
+    assert!(error.message.contains("requires provider token usage"));
+    let events = state.list_events(session.id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "llm.response" && event.payload["usage"].is_null())
+    );
+    assert!(!events.iter().any(|event| event.event_type == "agent.plan"));
+    assert!(
+        state
+            .list_audit_logs(Some(session.id))
+            .await
+            .unwrap()
+            .iter()
+            .any(|audit| audit.action == "provider.usage_missing")
+    );
+
+    let error = run_session_loop(&state, &job).await.unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("historical provider token usage is unavailable")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn grant_reservations_use_their_session_rollout_cohort() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let app = build_router(state.clone());
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let mut active = PolicyConfig::default();
+    active.defaults.max_turns = 1;
+    active.defaults.max_tool_calls = 1;
+    let mut staged = active.clone();
+    staged.defaults.max_turns = 2;
+    staged.defaults.max_tool_calls = 2;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), active, 100)
+        .await;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), staged, 99)
+        .await;
+    let definition: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({"name":"Rollout reservations","entrypoint":"rollout-reservations",
+            "default_agent_id":agent.id,"release_state":"released"}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let mut enrolled_grant = None;
+    for _ in 0..16 {
+        let run: WorkflowRun = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/workflow-runs",
+                json!({"workflow_definition_id":definition["id"]}),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        if state
+            .policy_for_session(run.primary_session_id)
+            .await
+            .unwrap()
+            .defaults
+            .max_turns
+            == 2
+        {
+            enrolled_grant = run.root_task_grant_id;
+            break;
+        }
+    }
+    let id = enrolled_grant.expect("session in the staged policy cohort");
+    assert_eq!(state.get_task_grant(id).await.unwrap().max_turns, Some(2));
+    for expected in [1, 2] {
+        assert_eq!(
+            state.reserve_task_grant_turn(id).await.unwrap().turns_used,
+            expected
+        );
+        assert_eq!(
+            state
+                .reserve_task_grant_tool_call(id)
+                .await
+                .unwrap()
+                .tool_calls_used,
+            expected
+        );
+    }
+    assert_eq!(
+        state.reserve_task_grant_turn(id).await.unwrap_err().status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        state
+            .reserve_task_grant_tool_call(id)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn harness_context_reserves_the_full_rendered_prompt_wrapper() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "tight prompt".into(),
+            message: Some("文🙂".repeat(600)),
+        })
+        .await
+        .unwrap();
+    let base = build_harness_context(&state, session.id, None, None)
+        .await
+        .unwrap();
+    let wire_bytes = |context: &HarnessContext| {
+        serde_json::to_vec(context).unwrap().len()
+            + crate::provider::render_harness_system_prompt(&context.system_prompt).len()
+    };
+    let mut policy = PolicyConfig::default();
+    let cap = wire_bytes(&base) - 20;
+    policy.defaults.max_context_bytes = cap;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let bounded = build_harness_context(&state, session.id, None, None)
+        .await
+        .unwrap();
+    assert!(wire_bytes(&bounded) <= cap);
+    assert!(bounded.truncation_metadata.is_some());
 }

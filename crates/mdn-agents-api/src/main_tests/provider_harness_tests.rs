@@ -1876,7 +1876,9 @@ async fn assert_managed_step_output(output: Option<Value>, branch_status: Option
         });
         async move {
             sender.send(body).unwrap();
-            Json(json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}]}))
+            Json(
+                json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
+            )
         }
     };
     let provider = Router::new().route("/v1/chat/completions", axum::routing::post(respond));

@@ -168,7 +168,29 @@ impl ExecutionQueue {
         finalization_details: Value,
     ) -> Result<ExecutionJob, AppError> {
         self.backend
-            .recover_expired_executing(job_id, worker_id, error, finalization_details)
+            .claim_expired_for_finalization(
+                job_id,
+                worker_id,
+                ExecutionJobStatus::Executing,
+                error,
+                finalization_details,
+            )
+            .await
+    }
+
+    pub(crate) async fn finalize_exhausted_running(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+    ) -> Result<ExecutionJob, AppError> {
+        self.backend
+            .claim_expired_for_finalization(
+                job_id,
+                worker_id,
+                ExecutionJobStatus::Running,
+                Some("execution job exhausted its attempts after lease expiry"),
+                json!({"stage": "precommit_lease_exhausted"}),
+            )
             .await
     }
 
@@ -326,10 +348,11 @@ pub(crate) trait ExecutionQueueBackend: Send + Sync {
         ))
     }
 
-    async fn recover_expired_executing(
+    async fn claim_expired_for_finalization(
         &self,
         _job_id: Uuid,
         _worker_id: &str,
+        _expected_status: ExecutionJobStatus,
         _error: Option<&str>,
         _finalization_details: Value,
     ) -> Result<ExecutionJob, AppError> {
@@ -1027,10 +1050,11 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
         Ok(job.clone())
     }
 
-    async fn recover_expired_executing(
+    async fn claim_expired_for_finalization(
         &self,
         job_id: Uuid,
         worker_id: &str,
+        expected_status: ExecutionJobStatus,
         error: Option<&str>,
         finalization_details: Value,
     ) -> Result<ExecutionJob, AppError> {
@@ -1041,7 +1065,9 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             .iter_mut()
             .find(|job| {
                 job.id == job_id
-                    && job.status == ExecutionJobStatus::Executing
+                    && job.status == expected_status
+                    && (expected_status != ExecutionJobStatus::Running
+                        || job.attempt_count >= job.max_attempts)
                     && job
                         .lease_expires_at
                         .is_none_or(|lease_expires_at| lease_expires_at <= now)
@@ -1456,14 +1482,15 @@ impl MemoryExecutionQueue {
             .ok_or_else(|| AppError::not_found("execution job not found"))?;
         let now = Utc::now();
         if status == ExecutionJobStatus::Running
-            && !((job.status == ExecutionJobStatus::Queued
-                && job
-                    .available_at
-                    .is_none_or(|available_at| available_at <= now))
-                || (job.status == ExecutionJobStatus::Running
+            && (job.attempt_count >= job.max_attempts
+                || !((job.status == ExecutionJobStatus::Queued
                     && job
-                        .lease_expires_at
-                        .is_none_or(|lease_expires_at| lease_expires_at <= now)))
+                        .available_at
+                        .is_none_or(|available_at| available_at <= now))
+                    || (job.status == ExecutionJobStatus::Running
+                        && job
+                            .lease_expires_at
+                            .is_none_or(|lease_expires_at| lease_expires_at <= now))))
         {
             return Err(AppError::not_found("execution job not found"));
         }
@@ -1676,10 +1703,11 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         execution_job_from_row(row)
     }
 
-    async fn recover_expired_executing(
+    async fn claim_expired_for_finalization(
         &self,
         job_id: Uuid,
         worker_id: &str,
+        expected_status: ExecutionJobStatus,
         error: Option<&str>,
         finalization_details: Value,
     ) -> Result<ExecutionJob, AppError> {
@@ -1693,7 +1721,8 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                  finalization_details = $3
              WHERE tenant_id = $4
                AND id = $5
-               AND status = 'executing'
+               AND status = $6
+               AND ($6 <> 'running' OR attempt_count >= max_attempts)
                AND (lease_expires_at IS NULL OR lease_expires_at <= now())
              RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
@@ -1702,6 +1731,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         .bind(finalization_details)
         .bind(self.current_tenant_id())
         .bind(job_id)
+        .bind(expected_status.as_str())
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| AppError::not_found("execution job not found"))?;
@@ -2056,6 +2086,7 @@ impl PostgresExecutionQueue {
                  SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', available_at = NULL, claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL
                  WHERE tenant_id = $2
                    AND id = $3
+                   AND attempt_count < max_attempts
                    AND (
                        (status = 'queued' AND (available_at IS NULL OR available_at <= now()))
                        OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))

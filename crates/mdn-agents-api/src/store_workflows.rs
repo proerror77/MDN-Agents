@@ -2838,7 +2838,12 @@ impl AppState {
         reservation: TaskGrantReservation,
     ) -> Result<TaskGrant, AppError> {
         let now = Utc::now();
-        let policy_defaults = self.active_policy().await?.defaults;
+        // Resolve the rollout cohort before acquiring the lineage write locks.
+        let grant = self.get_task_grant(grant_id).await?;
+        let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
+            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
+            None => self.active_policy().await?.defaults,
+        };
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
