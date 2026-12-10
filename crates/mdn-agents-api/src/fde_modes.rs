@@ -916,40 +916,25 @@ pub(crate) fn apply_fde_agent_profile(input: &mut CreateAgent) -> Result<Option<
     Ok(Some(normalized))
 }
 
-/// Deterministic canonical JSON serialization with recursively sorted object keys
-/// (matching `canonicalJson` in `scripts/pack-apollo-release.mjs` and MDN-Apollo).
-pub(crate) fn canonical_json_string(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
-        Value::Array(items) => {
-            let rendered: Vec<String> = items.iter().map(canonical_json_string).collect();
-            format!("[{}]", rendered.join(","))
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let rendered: Vec<String> = keys
-                .into_iter()
-                .map(|key| {
-                    let encoded_key =
-                        serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
-                    let encoded_val = canonical_json_string(&map[key]);
-                    format!("{encoded_key}:{encoded_val}")
-                })
-                .collect();
-            format!("{{{}}}", rendered.join(","))
-        }
-    }
+/// Lowercase 64-hex SHA-256 of the proposal artifact's `mdn-jcs-v1` (RFC 8785) canonical JSON.
+/// MDN-Foundry recomputes this digest before applying a proposal, so both sides must use JCS.
+pub(crate) fn compute_artifact_digest(artifact: &Value) -> String {
+    let canonical = crate::canonical_json::jcs_string(artifact);
+    hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
-/// Computes the deterministic lowercase 64-character SHA-256 hex digest of a
-/// canonical JSON representation of a proposal artifact.
-pub(crate) fn compute_artifact_digest(artifact: &Value) -> String {
-    let canonical = canonical_json_string(artifact);
+/// Digest that proposals persisted before the switch to `mdn-jcs-v1` carry.
+fn legacy_artifact_digest(artifact: &Value) -> String {
+    let canonical = crate::canonical_json::legacy_sorted_json_string(artifact);
     hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// Verifies a persisted proposal `artifact_digest` against its artifact. New proposals carry the
+/// `mdn-jcs-v1` digest; proposals persisted earlier carry the legacy digest, which stays accepted
+/// so their stored records remain verifiable.
+pub(crate) fn stored_artifact_digest_matches(artifact: &Value, stored_digest: &str) -> bool {
+    crate::constant_time_digest_eq(&compute_artifact_digest(artifact), stored_digest)
+        || crate::constant_time_digest_eq(&legacy_artifact_digest(artifact), stored_digest)
 }
 
 fn validate_optional_artifact_string_field(
@@ -1341,6 +1326,32 @@ pub(crate) fn validate_fde_proposal_verification_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_digest_is_jcs_for_integral_floats_and_integer_like_keys() {
+        let artifact: Value =
+            serde_json::from_str(r#"{"threshold":1.0,"steps":{"9":"a","10":"b"}}"#)
+                .expect("artifact parses");
+        let expected = hex::encode(Sha256::digest(
+            br#"{"steps":{"10":"b","9":"a"},"threshold":1}"#,
+        ));
+        assert_eq!(compute_artifact_digest(&artifact), expected);
+    }
+
+    #[test]
+    fn stored_artifact_digest_accepts_jcs_and_legacy_digests_but_rejects_tampering() {
+        let artifact: Value =
+            serde_json::from_str(r#"{"threshold":1.0,"steps":{"9":"a","10":"b"}}"#)
+                .expect("artifact parses");
+        let jcs = compute_artifact_digest(&artifact);
+        let legacy = legacy_artifact_digest(&artifact);
+        assert_ne!(jcs, legacy, "fixture must exercise a JCS/legacy difference");
+        assert!(stored_artifact_digest_matches(&artifact, &jcs));
+        assert!(stored_artifact_digest_matches(&artifact, &legacy));
+        assert!(!stored_artifact_digest_matches(&artifact, &"0".repeat(64)));
+        let other: Value = serde_json::from_str(r#"{"threshold":2.0}"#).expect("parses");
+        assert!(!stored_artifact_digest_matches(&other, &legacy));
+    }
 
     #[test]
     fn canonical_artifact_digest_is_deterministic_across_key_orders() {

@@ -121,6 +121,10 @@ fn canonicalize_json_value(value: &Value) -> Value {
 }
 
 /// Content-addressed canonical SHA-256 digest over an `AgentVersion`'s immutable configuration.
+///
+/// This is an internal identity (`mdn-agents-evolve-candidate-v1`): stored candidate digests are
+/// recomputed against it, so it keeps its sorted-key serde_json serialization and does not use the
+/// cross-repository `mdn-jcs-v1` contract. Change it only together with a versioned migration.
 pub(crate) fn compute_agent_version_digest(version: &AgentVersion) -> String {
     let payload = canonicalize_json_value(&json!({
         "agent_id": version.agent_id,
