@@ -12,6 +12,7 @@ use std::{
 };
 use uuid::Uuid;
 
+use crate::types::session::SessionOrigin;
 use crate::{
     AgentHandoffAssignment, AgentHandoffEvent, AppError, AppState,
     AttachAgentHandoffRemoteComputerAssignment, CreateAgentHandoffAssignment,
@@ -484,6 +485,7 @@ async fn assign_agent_handoff_event(
         }
         (None, None) => {
             let now = Utc::now();
+            let origin = SessionOrigin::handoff(source_session.id);
             crate::Session {
                 id: Uuid::new_v4(),
                 agent_id: handoff.target_agent_id,
@@ -493,8 +495,8 @@ async fn assign_agent_handoff_event(
                     format!("Handoff {} for {}", handoff.intent, target_agent.name)
                 }),
                 status: crate::SessionStatus::Idle,
-                origin: crate::types::session::SessionOriginKind::Unknown,
-                origin_ref: None,
+                origin: origin.kind,
+                origin_ref: origin.reference,
                 mode: None,
                 mcp_server_id: None,
                 target_ontology: None,

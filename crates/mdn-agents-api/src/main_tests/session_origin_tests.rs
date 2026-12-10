@@ -380,3 +380,138 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
     }
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_origin_upgrade_preserves_applied_migration_history() -> anyhow::Result<()>
+{
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::str::FromStr;
+
+    let url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin = PgPoolOptions::new().connect(&url).await?;
+    let database = format!("mdn_origin_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&admin)
+        .await?;
+    let options = PgConnectOptions::from_str(&url)?.database(&database);
+    let result = assert_session_origin_upgrade(options).await;
+    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&admin)
+        .await?;
+    result
+}
+
+async fn assert_session_origin_upgrade(
+    options: sqlx::postgres::PgConnectOptions,
+) -> anyhow::Result<()> {
+    use sqlx::postgres::PgPoolOptions;
+
+    let pool = PgPoolOptions::new().connect_with(options.clone()).await?;
+    let paths = migration_paths().await?;
+    let (baseline, tail): (Vec<_>, Vec<_>) = paths
+        .into_iter()
+        .partition(|path| path.file_name().unwrap().to_str().unwrap() < "0099");
+    let expected = [
+        "0099_execution_jobs_retry_backoff.sql",
+        "0100_session_origin.sql",
+        "0105_agent_handoff_completion.sql",
+        "0106_agent_handoff_assignment_request_digest.sql",
+    ];
+    let integration_tail = expected.map(|name| {
+        tail.iter()
+            .find(|path| path.ends_with(name))
+            .unwrap()
+            .clone()
+    });
+
+    run_migrations_from_paths(&pool, baseline).await?;
+    let [tenant, agent, legacy, unlinked, definition] = std::array::from_fn(|_| Uuid::new_v4());
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, 'Synthetic origin upgrade')")
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO agents (id, tenant_id, name, kind, provider, model, system_prompt)
+         VALUES ($1, $2, 'Legacy', 'assistant', 'mock', 'mock', '')",
+    )
+    .bind(agent)
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO sessions (id, tenant_id, agent_id, title, status, fde_mode)
+         VALUES ($1, $3, $4, 'Legacy workflow', 'idle', 'ontology_assistant'),
+                ($2, $3, $4, 'Unlinked legacy', 'idle', NULL)",
+    )
+    .bind(legacy)
+    .bind(unlinked)
+    .bind(tenant)
+    .bind(agent)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO workflow_definitions (id, tenant_id, name, entrypoint, default_agent_id)
+         VALUES ($1, $2, 'Legacy', 'origin-upgrade', $3)",
+    )
+    .bind(definition)
+    .bind(tenant)
+    .bind(agent)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO workflow_runs (id, tenant_id, workflow_definition_id, primary_session_id, input_digest)
+         VALUES (uuid_generate_v4(), $1, $2, $3, 'origin-upgrade')",
+    )
+    .bind(tenant)
+    .bind(definition)
+    .bind(legacy)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    run_migrations_from_paths(&pool, integration_tail[..1].to_vec()).await?;
+    let error = verify_migrations_applied(&pool, TenantRuntimeMode::SingleRuntimeTenant)
+        .await
+        .expect_err("worker startup must require 0100");
+    assert!(error.to_string().contains(expected[1]));
+    run_migrations_from_paths(&pool, integration_tail[1..2].to_vec()).await?;
+    run_migrations_from_paths(&pool, integration_tail[2..].to_vec()).await?;
+    run_migrations(&pool).await?;
+    let ledger = |pool: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT filename, checksum, xmin::text FROM schema_migrations ORDER BY filename",
+        )
+        .fetch_all(&pool)
+        .await
+    };
+    let applied = ledger(pool.clone()).await?;
+    pool.close().await;
+
+    let restarted = PgPoolOptions::new().connect_with(options).await?;
+    verify_migrations_applied(&restarted, TenantRuntimeMode::SingleRuntimeTenant).await?;
+    run_migrations(&restarted).await?;
+    assert_eq!(ledger(restarted.clone()).await?, applied);
+    for (id, kind, reference, mode) in [
+        (
+            legacy,
+            "workflow",
+            Some(definition.to_string()),
+            Some("ontology_assistant".to_string()),
+        ),
+        (unlinked, "unknown", None, None),
+    ] {
+        let actual = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT origin, origin_ref, fde_mode FROM sessions WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_one(&restarted)
+        .await?;
+        assert_eq!(actual, (kind.to_string(), reference, mode));
+    }
+
+    restarted.close().await;
+    Ok(())
+}

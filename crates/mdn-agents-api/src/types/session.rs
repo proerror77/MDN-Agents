@@ -73,6 +73,20 @@ impl SessionOrigin {
             reference: None,
         }
     }
+
+    pub(crate) fn workflow(definition_id: Uuid) -> Self {
+        Self {
+            kind: SessionOriginKind::Workflow,
+            reference: Some(definition_id.to_string()),
+        }
+    }
+
+    pub(crate) fn handoff(source_session_id: Uuid) -> Self {
+        Self {
+            kind: SessionOriginKind::Handoff,
+            reference: Some(source_session_id.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

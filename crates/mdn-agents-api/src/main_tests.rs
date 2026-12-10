@@ -4088,6 +4088,7 @@ async fn workflow_pack_release_requires_independent_production_agent_promotion()
                 message: None,
             },
             version.id,
+            crate::types::session::SessionOrigin::default(),
         )
         .await
         .expect("independently released pack AgentVersion must run in production");
@@ -6666,6 +6667,17 @@ async fn agent_handoff_records_manager_assignment_context() {
 
 #[tokio::test]
 async fn manager_handoff_assignment_creates_specialist_execution_entry() {
+    assert_manager_handoff_assignment_origin(false).await;
+}
+
+#[tokio::test]
+async fn handoff_reuse_preserves_existing_api_session_origin() {
+    assert_manager_handoff_assignment_origin(true).await;
+}
+
+async fn assert_manager_handoff_assignment_origin(reuse: bool) {
+    use crate::types::session::SessionOriginKind;
+
     let app = test_app().await;
     let runtime_profile: AgentRuntimeProfile = request_json(
         app.clone(),
@@ -6899,15 +6911,33 @@ async fn manager_handoff_assignment_creates_specialist_execution_entry() {
     .await;
     assert_eq!(sessions_after.len(), sessions_before.len());
 
+    let mut assignment_input = json!({
+        "assigned_by": "manager-agent",
+        "metadata": {"handoff_mode": "manager-to-specialist"},
+        "origin": "workflow",
+        "origin_ref": Uuid::new_v4()
+    });
+    let reused = if reuse {
+        let existing: Session = request_json(
+            app.clone(),
+            json_request(
+                "POST",
+                "/api/sessions",
+                json!({"agent_id": specialist.id, "title": "Existing specialist", "mode": "ontology_assistant"}),
+            ),
+        )
+        .await;
+        assignment_input["specialist_session_id"] = json!(existing.id);
+        Some(existing)
+    } else {
+        None
+    };
     let assignment: AgentHandoffAssignment = request_json(
         app.clone(),
         json_request(
             "POST",
             &format!("/api/agent-handoffs/{}/assignment", handoff.id),
-            json!({
-                "assigned_by": "manager-agent",
-                "metadata": {"handoff_mode": "manager-to-specialist"}
-            }),
+            assignment_input,
         ),
     )
     .await;
@@ -6938,6 +6968,21 @@ async fn manager_handoff_assignment_creates_specialist_execution_entry() {
     )
     .await;
     assert_eq!(specialist_session.agent_id, specialist.id);
+    let (expected_origin, expected_ref) = if let Some(existing) = reused {
+        assert_eq!(specialist_session.id, existing.id);
+        assert_eq!(
+            specialist_session.mode.as_deref(),
+            Some("ontology_assistant")
+        );
+        (SessionOriginKind::Api, None)
+    } else {
+        (
+            SessionOriginKind::Handoff,
+            Some(manager_session.id.to_string()),
+        )
+    };
+    assert_eq!(specialist_session.origin, expected_origin);
+    assert_eq!(specialist_session.origin_ref, expected_ref);
 
     let context_packet: ContextPacket = request_json(
         app.clone(),
@@ -7007,12 +7052,20 @@ async fn manager_handoff_assignment_creates_specialist_execution_entry() {
             .expect("valid request"),
     )
     .await;
-    assert!(specialist_events.iter().any(|event| {
-        event.event_type == "user.message"
-            && event.payload["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("Stage 4.5 assignment execution path"))
-    }));
+    if reuse {
+        assert!(
+            specialist_events
+                .iter()
+                .all(|event| event.event_type != "user.message")
+        );
+    } else {
+        assert!(specialist_events.iter().any(|event| {
+            event.event_type == "user.message"
+                && event.payload["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Stage 4.5 assignment execution path"))
+        }));
+    }
     assert!(specialist_events.iter().any(|event| {
         event.event_type == "agent_handoff.assignment_received"
             && event.payload["agent_handoff_assignment_id"] == json!(assignment.id)
@@ -15574,6 +15627,15 @@ async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) 
     )
     .await;
     let manager_session_id = Uuid::parse_str(run["primary_session_id"].as_str().unwrap()).unwrap();
+    let manager_session = state.get_session(manager_session_id).await.unwrap();
+    assert_eq!(
+        manager_session.origin,
+        crate::types::session::SessionOriginKind::Workflow
+    );
+    assert_eq!(
+        manager_session.origin_ref.as_deref(),
+        definition["id"].as_str()
+    );
     let root_task_grant_id = Uuid::parse_str(run["root_task_grant_id"].as_str().unwrap()).unwrap();
 
     let plan: ManagerAgentPlan = request_json(
@@ -15759,6 +15821,15 @@ async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) 
                 .unwrap()
                 .unwrap();
             assert!(persisted.audit_trace_id.is_none());
+            let stored = state
+                .get_session(persisted.specialist_session_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                stored.origin,
+                crate::types::session::SessionOriginKind::Handoff
+            );
+            assert_eq!(stored.origin_ref, Some(manager_session_id.to_string()));
             if let Some((id, session_id)) = recovered {
                 assert_eq!(
                     (persisted.id, persisted.specialist_session_id),
@@ -16010,6 +16081,14 @@ async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) 
     assert_eq!(
         handoff_step.agent_version_id,
         specialist_session.agent_version_id
+    );
+    assert_eq!(
+        specialist_session.origin,
+        crate::types::session::SessionOriginKind::Handoff
+    );
+    assert_eq!(
+        specialist_session.origin_ref,
+        Some(manager_session_id.to_string())
     );
     assert!(handoff_step.task_grant_id.is_some());
 
@@ -16556,6 +16635,11 @@ async fn workflow_run_initialization_failure_is_fail_closed() {
         .find(|session| session.id == failed_run.primary_session_id)
         .expect("failed workflow session must remain inspectable");
     assert_eq!(failed_session.status, SessionStatus::Failed);
+    assert_eq!(
+        failed_session.origin,
+        crate::types::session::SessionOriginKind::Workflow
+    );
+    assert_eq!(failed_session.origin_ref, Some(definition.id.to_string()));
 
     let grants: Vec<TaskGrant> = request_json(
         app.clone(),
@@ -16734,6 +16818,26 @@ async fn workflow_run_initialization_materializes_cross_agent_start_step_atomica
     assert_eq!(start_step.agent_id, Some(specialist.id));
     assert_eq!(start_step.agent_version_id, Some(specialist_version.id));
     assert_ne!(start_step.session_id, Some(run.primary_session_id));
+    let sessions: Vec<Session> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!(
+                "/api/sessions?origin=workflow&origin_ref={}",
+                definition.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let actual = sessions
+        .iter()
+        .map(|session| session.id)
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        actual,
+        HashSet::from([run.primary_session_id, start_step.session_id.unwrap()])
+    );
 
     let grants: Vec<TaskGrant> = request_json(
         app.clone(),

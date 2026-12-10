@@ -15,7 +15,11 @@ AI FDE and Evolve use the creation path to determine origin. An AI FDE request t
 
 `GET /api/sessions` applies its filters to sessions visible to the principal. `agent_version_id`, `origin`, `origin_ref` and the existing filters intersect. `origin_ref` matches the exact stored UUID text. Results sort by creation time and then session UUID, both descending. The optional `limit` is 1 through 500 and is applied to those sorted matches. Existing clients can omit the new parameters.
 
-The #121 foundation records API creation and backfills legacy workflow and handoff rows with tenant-matched evidence. Ambiguous or unlinked rows stay `unknown`. Assigning origins at new workflow and handoff creation sites is deferred until the Wave 1 workflow work and the #44 handoff port settle. Sessions created through those paths after this migration keep the default until their creation paths are wired and any interim rows are backfilled.
+Workflow creation records the definition UUID on both the primary session and any new graph step session. This includes a primary session created for delegated execution. A step that uses an existing session keeps its original origin. A new handoff specialist records the source session UUID in the same transaction as its assignment. Reusing a specialist or retrying assignment initialization keeps the existing session and its origin.
+
+Migration 0100 backfills existing workflow and handoff sessions from tenant-matched evidence. Ambiguous or unlinked rows stay `unknown`. New workflow sessions keep their recorded origin even if initialization fails before the workflow link is written. The migration ledger applies 0100 once, so legacy binaries writing new sessions after 0100 can leave those rows `unknown`.
+
+Apply the four migrations in order from 0098: Wave 1 adds 0099, Agent Manager adds 0100, and the handoff changes add 0105 and 0106. A fresh installation uses this same order. The ledger checks checksums by filename and can verify missing files at startup, but it does not establish that a missing lower-numbered migration is safe to apply after a higher-numbered one.
 
 ## Replay
 
