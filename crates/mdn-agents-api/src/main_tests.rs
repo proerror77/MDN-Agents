@@ -2343,6 +2343,8 @@ fn truncates_execution_output_on_utf8_boundary() {
 
 #[tokio::test]
 async fn execution_queue_tracks_job_lifecycle() {
+    let _backoff_lock = env_lock().lock().expect("env lock");
+    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     let queue = ExecutionQueue::default();
     let environment_id = Uuid::new_v4();
     let request = ExecutionJobRequest {
@@ -2482,8 +2484,6 @@ async fn execution_queue_tracks_job_lifecycle() {
         .await
         .expect("start retryable job");
     assert_eq!(first_attempt.attempt_count, 1);
-    let _backoff_lock = env_lock().lock().expect("env lock");
-    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     let requeued = queue
         .retry_or_fail(retryable.id, "transient app server status")
         .await
@@ -34750,6 +34750,7 @@ async fn legacy_message_and_run_routes_enqueue_session_loop_jobs() {
 #[tokio::test]
 async fn approved_shell_exec_requires_explicit_host_execution_gate() {
     let _env_guard = env_lock().lock().expect("env lock");
+    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     let _host_shell_exec = EnvVarGuard::remove("MDN_AGENTS_ALLOW_HOST_SHELL_EXEC");
     let app = test_app_with_worker(Arc::new(QueueBackedExecutionWorker)).await;
     let agents: Vec<Agent> = request_json(
