@@ -5780,13 +5780,12 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(artifact) = proposal.artifact.as_ref() {
-            let recomputed = crate::compute_artifact_digest(artifact);
-            if !constant_time_digest_eq(&recomputed, stored_digest) {
-                return Err(AppError::conflict(
-                    "artifact_digest_mismatch: stored proposal artifact no longer matches canonical artifact_digest",
-                ));
-            }
+        if let Some(artifact) = proposal.artifact.as_ref()
+            && !crate::stored_artifact_digest_matches(artifact, stored_digest)
+        {
+            return Err(AppError::conflict(
+                "artifact_digest_mismatch: stored proposal artifact no longer matches canonical artifact_digest",
+            ));
         }
         let Some(expected) = presented_digest else {
             return Err(AppError::conflict(
