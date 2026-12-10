@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
 
+use crate::types::session::SessionOriginKind;
 use crate::{
     Agent, AgentHandoffAssignment, AgentHandoffEvent, AgentRelease, AgentRuntimeProfile,
     AgentTeammate, AgentVersion, AppError, Approval, ApprovalCommitToken, ApprovalEscalationRule,
@@ -69,6 +70,8 @@ pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
         environment_id: row.try_get("environment_id").unwrap_or(None),
         title: row.try_get("title")?,
         status: SessionStatus::try_from(status.as_str())?,
+        origin: SessionOriginKind::parse(row.try_get("origin")?).unwrap_or_default(),
+        origin_ref: row.try_get("origin_ref")?,
         mode: row.try_get("fde_mode").unwrap_or(None),
         mcp_server_id: row.try_get("mcp_server_id").unwrap_or(None),
         target_ontology: row.try_get("target_ontology").unwrap_or(None),
