@@ -4817,6 +4817,8 @@ async fn terminal_handoff_can_close_after_source_agent_is_disabled() {
     let now = Utc::now();
     let handoff = state
         .create_agent_handoff_event(AgentHandoffEvent {
+            result_schema: None,
+            completion: None,
             id: Uuid::new_v4(),
             source_session_id: session.id,
             source_agent_id: agent.id,
@@ -15379,7 +15381,19 @@ async fn workflow_fan_out_max_parallel_defers_extra_ready_steps() {
 
 #[tokio::test]
 async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    assert_workflow_handoff_result(test_state_with_worker(Arc::new(InlineExecutionWorker))).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_workflow_handoff_result_and_artifact_readback() {
+    assert_workflow_handoff_result(
+        workflow_store_postgres_tests::postgres_workflow_store_state().await,
+    )
+    .await;
+}
+
+async fn assert_workflow_handoff_result(state: AppState) {
     state.seed_demo_agent().await.expect("seed demo agent");
     let app = build_router(state.clone());
     let specialist: Agent = request_json(
@@ -15421,7 +15435,12 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
                             "intents": ["review_contract"],
                             "schema_versions": ["handoff.v1"],
                             "risk_levels": ["medium"],
-                            "approval_required": false
+                            "approval_required": false,
+                            "result_schema": {
+                                "type": "object",
+                                "required": ["disposition"],
+                                "properties": {"disposition": {"type":"string", "enum":["reviewed"]}}
+                            }
                         }]
                     }
                 },
@@ -15447,7 +15466,8 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
                 "step_graph": {
                     "steps": [
                         {"key": "intake", "agent_role": "manager"},
-                        {"key": "review_contract", "agent_role": "specialist"}
+                        {"key": "review_contract", "agent_role": "specialist", "depends_on": ["intake"]},
+                        {"key": "receive_review", "depends_on": ["review_contract"]}
                     ]
                 },
                 "handoff_rules": {
@@ -15581,6 +15601,18 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
         .add_task_grant_cost(root_task_grant_id, 250)
         .await
         .expect("record manager cost");
+    let input_artifact = state
+        .insert_artifact(Artifact {
+            id: Uuid::new_v4(),
+            session_id: manager_session_id,
+            artifact_type: "file".into(),
+            name: "synthetic-intake.txt".into(),
+            path: Some("intake.txt".into()),
+            content: json!({"text":"synthetic intake", "stdout":"private input log"}),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
     let assignment: AgentHandoffAssignment = request_json(
         app.clone(),
         json_request(
@@ -15667,6 +15699,38 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
     assert_eq!(child_grant.tool_scope["read"], json!(["file.read"]));
     assert_eq!(child_grant.tool_scope["write"], json!(["agent_cli.exec"]));
 
+    let specialist_artifacts: Vec<Artifact> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!(
+                "/api/sessions/{}/artifacts",
+                assignment.specialist_session_id
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let copied_input = specialist_artifacts
+        .iter()
+        .find(|artifact| artifact.content["source_artifact_id"] == json!(input_artifact.id))
+        .expect("retrievable staged input");
+    assert_eq!(copied_input.content["text"], "synthetic intake");
+    assert!(copied_input.content.get("stdout").is_none());
+    assert_eq!(handoff_step.artifact_ids, [copied_input.id]);
+
+    let output_artifact = state
+        .insert_artifact(Artifact {
+            id: Uuid::new_v4(),
+            session_id: assignment.specialist_session_id,
+            artifact_type: "markdown".into(),
+            name: "synthetic-review.md".into(),
+            path: Some("synthetic-review.md".into()),
+            content: json!({"markdown":"synthetic review", "stderr":"private diagnostic"}),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
     let context_packet: ContextPacket = request_json(
         app.clone(),
         Request::builder()
@@ -15700,16 +15764,88 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
             && event.payload["parent_grant_id"] == json!(root_task_grant_id)
     }));
 
+    let path = format!("/api/agent-handoffs/{}/complete", handoff.id);
+    for invalid in [json!({}), json!({"result":{"disposition":"invalid"}})] {
+        let response = app
+            .clone()
+            .oneshot(json_request("POST", &path, invalid))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .get_agent_handoff_event(handoff.id)
+                .await
+                .unwrap()
+                .status,
+            "accepted"
+        );
+    }
     let completed: AgentHandoffEvent = request_json(
         app.clone(),
         json_request(
             "POST",
             &format!("/api/agent-handoffs/{}/complete", handoff.id),
-            json!({"reason": "specialist review completed"}),
+            json!({"reason": "specialist review completed", "result":{"disposition":"reviewed"}}),
         ),
     )
     .await;
     assert_eq!(completed.status, "completed");
+    let completion = completed.completion.as_ref().expect("original completion");
+    assert_eq!(completion.result, Some(json!({"disposition":"reviewed"})));
+    assert_eq!(completion.assignment_id, Some(assignment.id));
+    assert_eq!(
+        completion.specialist_session_id,
+        Some(assignment.specialist_session_id)
+    );
+    assert_eq!(completion.artifacts.len(), 1);
+    let artifact = &completion.artifacts[0];
+    assert_eq!(artifact.specialist_artifact_id, output_artifact.id);
+    let parent_artifacts: Vec<Artifact> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!("/api/sessions/{manager_session_id}/artifacts"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let delivered = parent_artifacts
+        .iter()
+        .find(|item| item.id == artifact.parent_artifact_id)
+        .expect("retrievable output artifact");
+    assert_eq!(
+        delivered.content,
+        json!({"markdown":"synthetic review","source_artifact_id":output_artifact.id})
+    );
+    let replay: AgentHandoffEvent = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            &path,
+            json!({"result":{"disposition":"ignored retry"}}),
+        ),
+    )
+    .await;
+    assert_eq!(replay.audit_trace_id, completed.audit_trace_id);
+    assert_eq!(replay.completion.unwrap().result, completion.result);
+    assert_eq!(
+        state
+            .list_artifacts(manager_session_id)
+            .await
+            .unwrap()
+            .len(),
+        parent_artifacts.len()
+    );
+    for id in [manager_session_id, assignment.specialist_session_id] {
+        let events = state.list_events(id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "agent_handoff.completed")
+                .count(),
+            1
+        );
+    }
     let closed_grant: TaskGrant = request_json(
         app.clone(),
         Request::builder()
@@ -15734,11 +15870,16 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
     .await;
     assert_eq!(
         closed_steps
-            .into_iter()
+            .iter()
             .find(|step| step.id == handoff_step.id)
             .expect("closed handoff step")
             .status,
         "completed"
+    );
+    assert!(
+        closed_steps
+            .iter()
+            .any(|step| step.step_key == "receive_review" && step.status == "queued")
     );
 }
 

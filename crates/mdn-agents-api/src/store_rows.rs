@@ -397,6 +397,10 @@ pub(crate) fn event_from_row(row: PgRow) -> Result<SessionEvent, AppError> {
 
 pub(crate) fn agent_handoff_event_from_row(row: PgRow) -> Result<AgentHandoffEvent, AppError> {
     Ok(AgentHandoffEvent {
+        result_schema: row.try_get("result_schema")?,
+        completion: row
+            .try_get::<Option<sqlx::types::Json<_>>, _>("completion")?
+            .map(|value| value.0),
         id: row.try_get("id")?,
         source_session_id: row.try_get("source_session_id")?,
         source_agent_id: row.try_get("source_agent_id")?,

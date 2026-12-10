@@ -352,10 +352,10 @@ pub(crate) use types::agent::{
     UpdateAgentRuntimeProfile, UpdateEnvironment,
 };
 pub(crate) use types::agent_handoff::{
-    AgentHandoffAssignment, AgentHandoffEvent, AttachAgentHandoffRemoteComputerAssignment,
-    CreateAgentHandoffAssignment, CreateAgentHandoffEvent, CreateManagerAgentPlan,
-    EscalateAgentHandoffEvent, ManagerAgentPlan, ReviewManagerAgentPlan,
-    TransitionAgentHandoffEvent,
+    AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent,
+    AttachAgentHandoffRemoteComputerAssignment, CreateAgentHandoffAssignment,
+    CreateAgentHandoffEvent, CreateManagerAgentPlan, EscalateAgentHandoffEvent, HandoffArtifact,
+    ManagerAgentPlan, ReviewManagerAgentPlan, TransitionAgentHandoffEvent,
 };
 pub(crate) use types::approval::{
     Approval, ApprovalCommitBinding, ApprovalCommitToken, ApprovalEscalationDueRun,

@@ -1822,6 +1822,31 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn workflow_step_for_handoff(
+        &self,
+        handoff_id: Uuid,
+    ) -> Result<Option<WorkflowStepRun>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => Ok(inner
+                .read()
+                .await
+                .workflow_step_runs
+                .values()
+                .find(|step| step.handoff_id == Some(handoff_id))
+                .cloned()),
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT * FROM workflow_step_runs WHERE tenant_id = $1 AND handoff_id = $2",
+                )
+                .bind(self.current_tenant_id())
+                .bind(handoff_id)
+                .fetch_optional(pool)
+                .await?;
+                row.map(workflow_step_run_from_row).transpose()
+            }
+        }
+    }
+
     pub(crate) async fn get_workflow_step_run(
         &self,
         id: uuid::Uuid,

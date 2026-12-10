@@ -39,6 +39,8 @@ pub(crate) struct HarnessContext {
     pub(crate) provider_tool_names: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) step_output: Option<StepOutputContract>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff_result_schema: Option<Value>,
     pub(crate) event_count: usize,
     pub(crate) pending_event_seq_start: Option<i64>,
     pub(crate) pending_event_seq_end: Option<i64>,
@@ -717,8 +719,11 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
 
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
-        let tools =
-            provider_tool_schemas(&context.provider_tool_names, context.step_output.as_ref());
+        let tools = provider_tool_schemas(
+            &context.provider_tool_names,
+            context.step_output.as_ref(),
+            context.handoff_result_schema.as_ref(),
+        );
         let system_prompt = render_harness_system_prompt(&context.system_prompt);
         let effective_max_tokens = context
             .max_output_tokens
@@ -1133,6 +1138,7 @@ pub(crate) struct StepOutputContract {
 fn provider_tool_schemas(
     allowed_tool_names: &[String],
     step_output: Option<&StepOutputContract>,
+    handoff_result_schema: Option<&Value>,
 ) -> Value {
     let allowed = allowed_tool_names
         .iter()
@@ -1159,6 +1165,13 @@ fn provider_tool_schemas(
                     } else {
                         contract.schema.clone()
                     };
+                }
+                if tool["function"]["name"] == "complete_task"
+                    && step_output.is_none()
+                    && let Some(schema) = handoff_result_schema
+                {
+                    tool["function"]["description"] = json!("Finish or block the specialist handoff. Supply output matching handoff_result_schema when configured. When blocked, give a summary and omit output.");
+                    tool["function"]["parameters"]["properties"]["output"] = schema.clone();
                 }
                 tool
             })
@@ -1521,6 +1534,7 @@ mod tests {
             context_packet_id: None,
             rendered_context_packet: None,
             step_output: None,
+            handoff_result_schema: None,
             provider_tool_names: Vec::new(),
             event_count: 0,
             pending_event_seq_start: None,
@@ -1625,12 +1639,14 @@ mod tests {
                 .any(|tool| tool == "native.connector.call")
         );
         assert_eq!(
-            provider_tool_schemas(&["native.connector.call".to_string()], None)[0]["function"]["name"],
+            provider_tool_schemas(&["native.connector.call".to_string()], None, None)[0]["function"]
+                ["name"],
             "native.connector.call"
         );
         assert!(default_tools.iter().any(|tool| tool == "mcp.call"));
         let mcp_only = provider_tool_schemas(
             &["mcp.call".to_string(), "custom.unknown".to_string()],
+            None,
             None,
         );
         assert_eq!(mcp_only.as_array().map(Vec::len), Some(1));

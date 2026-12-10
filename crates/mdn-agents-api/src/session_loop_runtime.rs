@@ -990,7 +990,11 @@ pub(crate) async fn build_harness_context(
     } else {
         None
     };
+    let handoff_result_schema = specialist_handoff_for_session(state, session_id)
+        .await?
+        .map(|(_, handoff)| handoff.result_schema.unwrap_or_else(|| json!({})));
     let mut context = HarnessContext {
+        handoff_result_schema,
         interaction,
         step_output,
         session_id,
@@ -1352,6 +1356,7 @@ pub(crate) async fn apply_provider_completion(
         summary,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1364,8 +1369,14 @@ pub(crate) async fn apply_provider_completion_with_step(
     summary: &str,
     step_output: Option<(&crate::provider::StepOutputContract, Uuid, Option<&Value>)>,
     interaction_revision: Option<i64>,
+    handoff_output: Option<(Uuid, Uuid, &Value)>,
 ) -> Result<Session, AppError> {
     let mut args = json!({"status": status, "summary": summary});
+    if let Some((handoff_id, job_id, result)) = handoff_output {
+        args["agent_handoff_id"] = json!(handoff_id);
+        args["handoff_session_loop_job_id"] = json!(job_id);
+        args["handoff_result"] = result.clone();
+    }
     if let Some(revision) = interaction_revision {
         args["interaction_revision"] = json!(revision);
     }
@@ -2531,6 +2542,19 @@ pub(crate) async fn run_session_loop(
     }
     state.ensure_session_runnable(id).await?;
     let session = state.get_session(id).await?;
+    let specialist_handoff = specialist_handoff_for_session(state, id).await?;
+    if specialist_handoff
+        .as_ref()
+        .is_some_and(|(assignment, _)| assignment.status == "waiting_remote_computer")
+    {
+        return set_managed_session_status(
+            state,
+            id,
+            SessionStatus::RequiresAction,
+            "waiting for handoff Remote Computer assignment",
+        )
+        .await;
+    }
     let policy = state.policy_for_session(id).await?;
     let policy_defaults = policy.defaults.clone();
     let active_task_grant = if crate::store_entities::agent_release_enforcement_required() {
@@ -3009,6 +3033,47 @@ pub(crate) async fn run_session_loop(
     }
 
     if let Some(completion) = completion {
+        let mut handoff_output = None;
+        if completion.status == "completed"
+            && let Some((assignment, handoff)) = &specialist_handoff
+        {
+            let current = state.get_agent_handoff_event(handoff.id).await?;
+            if current.status != "accepted" {
+                return Err(AppError::conflict(
+                    "handoff status changed during the specialist turn",
+                ));
+            }
+            let result = completion
+                .output
+                .cloned()
+                .unwrap_or_else(|| json!({"summary": completion.summary}));
+            if let Err(error) =
+                validate_handoff_result_schema(Some(&result), handoff.result_schema.as_ref())
+            {
+                return set_managed_session_status(
+                    state,
+                    id,
+                    SessionStatus::RequiresAction,
+                    &error.message,
+                )
+                .await;
+            }
+            if let Err(error) =
+                validate_handoff_completion_scope(state, handoff, Some(assignment), true).await
+            {
+                if error.status == axum::http::StatusCode::CONFLICT {
+                    return set_managed_session_status(
+                        state,
+                        id,
+                        SessionStatus::RequiresAction,
+                        &error.message,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+            handoff_output = Some((handoff.id, result));
+        }
         return apply_provider_completion_with_step(
             state,
             id,
@@ -3019,6 +3084,9 @@ pub(crate) async fn run_session_loop(
                 .as_ref()
                 .map(|contract| (contract, job.id, completion.output)),
             interaction_revision,
+            handoff_output
+                .as_ref()
+                .map(|(id, result)| (*id, job.id, result)),
         )
         .await;
     }

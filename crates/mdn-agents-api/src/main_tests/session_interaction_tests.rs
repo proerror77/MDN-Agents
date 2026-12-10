@@ -166,6 +166,7 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
         "Older turn",
         None,
         Some(1),
+        None,
     )
     .await
     .unwrap();

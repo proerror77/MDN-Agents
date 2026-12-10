@@ -14,11 +14,12 @@ use crate::{
     TransitionAgentHandoffEvent, active_task_grant_for_session, authorize_collection_request,
     authorize_request, create_agent_handoff_event_for_session, create_handoff_session_thread,
     default_handoff_assignment_message, ensure_primary_session_thread,
-    materialize_workflow_handoff_assignment, normalize_handoff_human_escalation_status,
-    normalize_optional_text, record_agent_handoff_assignment_audit_and_events,
+    materialize_handoff_artifacts, materialize_workflow_handoff_assignment,
+    normalize_handoff_human_escalation_status, normalize_optional_text,
+    record_agent_handoff_assignment_audit_and_events,
     record_agent_handoff_assignment_remote_computer_event, record_agent_handoff_audit_and_event,
     require_active_task_grant_for_session, session_thread_event_payload,
-    task_grant_remaining_budgets, transition_agent_handoff_event,
+    start_assigned_handoff_work, task_grant_remaining_budgets, transition_agent_handoff_event,
     visible_session_ids_for_principal,
 };
 
@@ -100,15 +101,41 @@ async fn get_agent_handoff_event(
     headers: HeaderMap,
 ) -> Result<Json<AgentHandoffEvent>, AppError> {
     let event = state.get_agent_handoff_event(id).await?;
-    authorize_request(
-        &state,
-        &headers,
+    authorize_handoff_read(&state, &headers, &event).await?;
+    Ok(Json(event))
+}
+
+async fn authorize_handoff_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    handoff: &AgentHandoffEvent,
+) -> Result<(), AppError> {
+    let access = authorize_request(
+        state,
+        headers,
         Permission::SessionsRead,
         "session",
-        Some(event.source_session_id),
+        Some(handoff.source_session_id),
     )
-    .await?;
-    Ok(Json(event))
+    .await;
+    if let Err(error) = access {
+        if error.status != axum::http::StatusCode::FORBIDDEN {
+            return Err(error);
+        }
+        let assignment = state
+            .get_agent_handoff_assignment_for_handoff(handoff.id)
+            .await?
+            .ok_or(error)?;
+        authorize_request(
+            state,
+            headers,
+            Permission::SessionsRead,
+            "session",
+            Some(assignment.specialist_session_id),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn list_session_agent_handoff_events(
@@ -188,14 +215,7 @@ async fn get_agent_handoff_assignment_for_handoff(
     headers: HeaderMap,
 ) -> Result<Json<AgentHandoffAssignment>, AppError> {
     let handoff = state.get_agent_handoff_event(id).await?;
-    authorize_request(
-        &state,
-        &headers,
-        Permission::SessionsRead,
-        "session",
-        Some(handoff.source_session_id),
-    )
-    .await?;
+    authorize_handoff_read(&state, &headers, &handoff).await?;
     let assignment = state
         .get_agent_handoff_assignment_for_handoff(id)
         .await?
@@ -313,6 +333,25 @@ async fn assign_agent_handoff_event(
                     "production handoff assignment cannot reuse an existing specialist session",
                 ));
             }
+            authorize_request(
+                &state,
+                &headers,
+                Permission::SessionsRun,
+                "session",
+                Some(session_id),
+            )
+            .await?;
+            if session_id == source_session.id
+                || state
+                    .list_agent_handoff_assignments(Some(session_id))
+                    .await?
+                    .iter()
+                    .any(|assignment| assignment.specialist_session_id == session_id)
+            {
+                return Err(AppError::bad_request(
+                    "specialist session is already bound to a handoff",
+                ));
+            }
             let session = state.get_session(session_id).await?;
             if session.agent_id != handoff.target_agent_id {
                 return Err(AppError::bad_request(
@@ -410,6 +449,7 @@ async fn assign_agent_handoff_event(
         Some(parent_thread.id),
     )
     .await?;
+    let artifact_ids = materialize_handoff_artifacts(&state, &assignment).await?;
     materialize_workflow_handoff_assignment(
         &state,
         &handoff,
@@ -418,6 +458,7 @@ async fn assign_agent_handoff_event(
         &target_agent,
         &specialist_session,
         &child_thread,
+        artifact_ids,
     )
     .await?;
     state
@@ -438,6 +479,7 @@ async fn assign_agent_handoff_event(
             session_thread_event_payload(&child_thread),
         )
         .await?;
+    start_assigned_handoff_work(&state, &assignment).await?;
     Ok(Json(assignment))
 }
 
@@ -477,6 +519,16 @@ async fn attach_agent_handoff_remote_computer_assignment(
             "remote computer job assignment must be assigned",
         ));
     }
+    let handoff = state
+        .get_agent_handoff_event(assignment.agent_handoff_event_id)
+        .await?;
+    if handoff.status != "accepted" {
+        return Err(AppError::conflict("handoff is no longer accepted"));
+    }
+    if assignment.remote_computer_job_assignment_id == Some(remote_assignment.id) {
+        start_assigned_handoff_work(&state, &assignment).await?;
+        return Ok(Json(assignment));
+    }
     let updated = state
         .attach_agent_handoff_assignment_remote_computer_job(
             assignment.id,
@@ -512,6 +564,7 @@ async fn attach_agent_handoff_remote_computer_assignment(
             )
             .await?;
     }
+    start_assigned_handoff_work(&state, &updated).await?;
     Ok(Json(updated))
 }
 
@@ -599,13 +652,9 @@ async fn get_agent_handoff_assignment(
     headers: HeaderMap,
 ) -> Result<Json<AgentHandoffAssignment>, AppError> {
     let assignment = state.get_agent_handoff_assignment(id).await?;
-    authorize_request(
-        &state,
-        &headers,
-        Permission::SessionsRead,
-        "session",
-        Some(assignment.source_session_id),
-    )
-    .await?;
+    let handoff = state
+        .get_agent_handoff_event(assignment.agent_handoff_event_id)
+        .await?;
+    authorize_handoff_read(&state, &headers, &handoff).await?;
     Ok(Json(assignment))
 }

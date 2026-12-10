@@ -1069,6 +1069,7 @@ pub(crate) async fn create_agent_handoff_event_for_session(
         input.approval_required,
     )?;
     validate_handoff_payload_schema(&input.payload, rule.get("payload_schema"))?;
+    let result_schema = rule.get("result_schema").cloned();
     let target_version = state
         .runnable_agent_version(input.target_agent_id, session.environment_id)
         .await?;
@@ -1165,6 +1166,8 @@ pub(crate) async fn create_agent_handoff_event_for_session(
             intent,
             payload: input.payload,
             schema_version,
+            result_schema,
+            completion: None,
             risk_level,
             approval_required: input.approval_required,
             semantic_scopes,
@@ -1182,7 +1185,7 @@ pub(crate) async fn create_agent_handoff_event_for_session(
         record_agent_handoff_audit_and_event(state, &event, "agent_handoff.requested", None)
             .await?;
     let event = state
-        .update_agent_handoff_event_status(event.id, "requested", Some(audit.id))
+        .update_agent_handoff_event_status(event.id, "requested", "requested", Some(audit.id))
         .await?;
     Ok(event)
 }
@@ -1195,6 +1198,7 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
     target_agent: &Agent,
     specialist_session: &Session,
     child_thread: &SessionThread,
+    artifact_ids: Vec<Uuid>,
 ) -> Result<Option<(WorkflowStepRun, TaskGrant)>, AppError> {
     let Some((run, parent_grant)) =
         active_task_grant_for_session(state, handoff.source_session_id).await?
@@ -1320,7 +1324,7 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
             "remote_computer_required": assignment.remote_computer_required
         }),
         output_payload: empty_json_object(),
-        artifact_ids: Vec::new(),
+        artifact_ids,
         approval_ids: Vec::new(),
         tool_call_ids: Vec::new(),
         claimed_by_worker: None,
@@ -1343,6 +1347,450 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
     record_task_grant_issued(state, &child_grant, run.primary_session_id).await?;
     record_workflow_step_run_created(state, &run, &step).await?;
     Ok(Some((step, child_grant)))
+}
+
+/// Only materialize durable, content-bearing artifacts. Local paths and
+/// runtime transport metadata do not confer read access in the receiving session.
+fn transferable_handoff_artifact(artifact: &Artifact) -> Option<Value> {
+    let key = match artifact.artifact_type.as_str() {
+        "file" => "text",
+        "markdown" => "markdown",
+        _ => return None,
+    };
+    let text = artifact.content.get(key)?.as_str()?;
+    let mut content = json!({"source_artifact_id": artifact.id});
+    content[key] = json!(text);
+    Some(content)
+}
+
+pub(crate) async fn materialize_handoff_artifacts(
+    state: &AppState,
+    assignment: &AgentHandoffAssignment,
+) -> Result<Vec<Uuid>, AppError> {
+    let mut ids = Vec::new();
+    let mut artifacts = state.list_artifacts(assignment.source_session_id).await?;
+    artifacts.sort_by_key(|artifact| (artifact.created_at, artifact.id));
+    for artifact in artifacts {
+        let Some(content) = transferable_handoff_artifact(&artifact) else {
+            continue;
+        };
+        let id =
+            deterministic_record_id(assignment.id, "handoff-input", &[&artifact.id.to_string()]);
+        state
+            .insert_handoff_artifact_once(&Artifact {
+                id,
+                session_id: assignment.specialist_session_id,
+                artifact_type: artifact.artifact_type,
+                name: artifact.name,
+                path: None,
+                content,
+                created_at: assignment.created_at,
+            })
+            .await?;
+        ids.push(id);
+    }
+    if !ids.is_empty() {
+        state
+            .append_event_once(
+                deterministic_record_id(assignment.id, "handoff-input-event", &[]),
+                "system",
+                Some(assignment.id),
+                assignment.specialist_session_id,
+                "agent_handoff.artifacts_materialized",
+                json!({"agent_handoff_assignment_id": assignment.id, "artifact_ids": ids}),
+            )
+            .await?;
+    }
+    Ok(ids)
+}
+
+pub(crate) async fn start_assigned_handoff_work(
+    state: &AppState,
+    assignment: &AgentHandoffAssignment,
+) -> Result<(), AppError> {
+    if assignment.status != "assigned" {
+        return Ok(());
+    }
+    let session = state.get_session(assignment.specialist_session_id).await?;
+    if session.status == SessionStatus::Idle {
+        set_managed_session_status(
+            state,
+            session.id,
+            SessionStatus::Running,
+            "agent handoff assignment started",
+        )
+        .await?;
+    }
+    // A directly assigned workflow step is already on its workflow queue.
+    // Remote attachment and standalone handoffs work through the session loop.
+    let step = state
+        .workflow_step_for_handoff(assignment.agent_handoff_event_id)
+        .await?;
+    if step
+        .as_ref()
+        .is_none_or(|step| step.status == "requires_action")
+    {
+        let event = state
+            .append_event_once(
+                deterministic_record_id(assignment.id, "handoff-start", &[]),
+                "system",
+                Some(assignment.id),
+                session.id,
+                "agent_handoff.started",
+                json!({"agent_handoff_assignment_id": assignment.id}),
+            )
+            .await?;
+        if session_accepts_worker_execution(state, session.id).await?
+            && !state
+                .list_session_loop_jobs_for_session(session.id)
+                .await?
+                .iter()
+                .any(|job| {
+                    job.trigger_event_id == Some(event.id)
+                        || job.processed_event_seq.is_some_and(|seq| seq >= event.seq)
+                })
+        {
+            state
+                .enqueue_session_loop_job_from(
+                    session.id,
+                    Some(event.id),
+                    "agent handoff started",
+                    Some(1),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn specialist_handoff_for_session(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<Option<(AgentHandoffAssignment, AgentHandoffEvent)>, AppError> {
+    for assignment in state
+        .list_agent_handoff_assignments(Some(session_id))
+        .await?
+    {
+        if assignment.specialist_session_id != session_id {
+            continue;
+        }
+        let handoff = state
+            .get_agent_handoff_event(assignment.agent_handoff_event_id)
+            .await?;
+        if handoff.status == "accepted" {
+            return Ok(Some((assignment, handoff)));
+        }
+    }
+    Ok(None)
+}
+
+async fn handoff_has_unresolved_actions(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<bool, AppError> {
+    Ok(state
+        .list_approvals()
+        .await?
+        .iter()
+        .any(|approval| approval.session_id == session_id && approval.status == "pending")
+        || state
+            .list_tool_calls(Some(session_id))
+            .await?
+            .iter()
+            .any(|call| {
+                matches!(
+                    call.status.as_str(),
+                    "running" | "waiting_approval" | "outcome_unknown"
+                )
+            }))
+}
+
+pub(crate) async fn validate_handoff_completion_scope(
+    state: &AppState,
+    handoff: &AgentHandoffEvent,
+    assignment: Option<&AgentHandoffAssignment>,
+    from_worker: bool,
+) -> Result<(), AppError> {
+    if let Some(assignment) = assignment {
+        if assignment.status != "assigned" {
+            return Err(AppError::conflict(
+                "handoff is waiting for Remote Computer assignment",
+            ));
+        }
+        if !from_worker
+            && state
+                .list_session_loop_jobs_for_session(assignment.specialist_session_id)
+                .await?
+                .iter()
+                .any(|job| job.status == SessionLoopJobStatus::Running)
+        {
+            return Err(AppError::conflict(
+                "handoff specialist session is owned by a worker",
+            ));
+        }
+        if handoff_has_unresolved_actions(state, assignment.specialist_session_id).await? {
+            return Err(AppError::conflict(
+                "handoff has unresolved specialist actions",
+            ));
+        }
+    }
+    if let Some(step) = state.workflow_step_for_handoff(handoff.id).await? {
+        let run = state.get_workflow_run(step.workflow_run_id).await?;
+        if let Some(reason) = workflow_run_execution_denial(&run.status) {
+            return Err(AppError::conflict(reason));
+        }
+        if workflow_step_status_terminal(&step.status) {
+            return Err(AppError::conflict("handoff workflow step is terminal"));
+        }
+        if !from_worker && step.status == "running" && step.claimed_by_worker.is_some() {
+            return Err(AppError::conflict(
+                "handoff workflow step is owned by a worker",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn finish_specialist_handoff_from_outputs(
+    state: &AppState,
+    job: &SessionLoopJob,
+    worker_id: &str,
+) -> Result<Option<WorkflowStepRun>, AppError> {
+    let Some(call) = successful_provider_completion_for_job(state, job).await? else {
+        return Ok(None);
+    };
+    let Some(handoff_id) = call.args.get("agent_handoff_id") else {
+        return Ok(None);
+    };
+    let handoff = state
+        .get_agent_handoff_event(serde_json::from_value(handoff_id.clone())?)
+        .await?;
+    let assignment = state
+        .get_agent_handoff_assignment_for_handoff(handoff.id)
+        .await?
+        .filter(|assignment| assignment.specialist_session_id == job.session_id)
+        .ok_or_else(|| {
+            AppError::conflict("completion does not belong to the handoff specialist")
+        })?;
+    if matches!(handoff.status.as_str(), "failed" | "rejected") {
+        return Ok(None);
+    }
+    if let Some(step) = state.workflow_step_for_handoff(handoff.id).await? {
+        let run = state.get_workflow_run(step.workflow_run_id).await?;
+        if workflow_run_execution_denial(&run.status).is_some() {
+            return Ok(Some(step));
+        }
+        if step.status == "running" && step.claimed_by_worker.as_deref() != Some(worker_id) {
+            state
+                .adopt_workflow_step_for_loop(step.id, job, worker_id)
+                .await?;
+        }
+    }
+    if handoff.status == "accepted" {
+        validate_handoff_completion_scope(state, &handoff, Some(&assignment), true).await?;
+    }
+    let (_, step) = commit_completed_handoff(
+        state,
+        handoff,
+        Some(&assignment),
+        call.args.get("handoff_result").cloned(),
+        None,
+        None,
+        Some(call.id),
+        Some(worker_id),
+    )
+    .await?;
+    Ok(step)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_completed_handoff(
+    state: &AppState,
+    mut handoff: AgentHandoffEvent,
+    assignment: Option<&AgentHandoffAssignment>,
+    result: Option<Value>,
+    reason: Option<String>,
+    subject_id: Option<String>,
+    source_tool_call_id: Option<Uuid>,
+    worker: Option<&str>,
+) -> Result<(AgentHandoffEvent, Option<WorkflowStepRun>), AppError> {
+    if handoff.status != "completed" {
+        ensure_agent_handoff_transition(&handoff.status, "completed")?;
+        validate_handoff_result_schema(result.as_ref(), handoff.result_schema.as_ref())?;
+        let mut artifacts = Vec::new();
+        if let Some(assignment) = assignment {
+            for artifact in state
+                .list_artifacts(assignment.specialist_session_id)
+                .await?
+            {
+                if artifact.created_at > assignment.created_at
+                    && transferable_handoff_artifact(&artifact).is_some()
+                {
+                    artifacts.push(HandoffArtifact {
+                        specialist_artifact_id: artifact.id,
+                        parent_artifact_id: deterministic_record_id(
+                            assignment.id,
+                            "handoff-output",
+                            &[&artifact.id.to_string()],
+                        ),
+                    });
+                }
+            }
+            artifacts.sort_by_key(|artifact| artifact.specialist_artifact_id);
+        }
+        handoff = state
+            .save_agent_handoff_completion(
+                handoff.id,
+                AgentHandoffCompletion {
+                    result,
+                    reason,
+                    subject_id,
+                    source_tool_call_id,
+                    artifacts,
+                    assignment_id: assignment.map(|assignment| assignment.id),
+                    specialist_session_id: assignment
+                        .map(|assignment| assignment.specialist_session_id),
+                },
+            )
+            .await?;
+    }
+    if handoff.audit_trace_id.is_some() && handoff.status == "completed" {
+        let step = state.workflow_step_for_handoff(handoff.id).await?;
+        return Ok((handoff, step));
+    }
+    let Some(completion) = &handoff.completion else {
+        // Rows completed before result delivery retain their original history.
+        return Ok((handoff, None));
+    };
+    if let Some(session_id) = completion.specialist_session_id {
+        let source_artifacts = state.list_artifacts(session_id).await?;
+        for reference in &completion.artifacts {
+            let artifact = source_artifacts
+                .iter()
+                .find(|artifact| artifact.id == reference.specialist_artifact_id)
+                .ok_or_else(|| AppError::conflict("handoff output artifact is missing"))?;
+            let content = transferable_handoff_artifact(artifact).ok_or_else(|| {
+                AppError::conflict("handoff output artifact is no longer transferable")
+            })?;
+            state
+                .insert_handoff_artifact_once(&Artifact {
+                    id: reference.parent_artifact_id,
+                    session_id: handoff.source_session_id,
+                    artifact_type: artifact.artifact_type.clone(),
+                    name: artifact.name.clone(),
+                    path: None,
+                    content,
+                    created_at: handoff.updated_at,
+                })
+                .await?;
+        }
+    }
+    let audit = record_agent_handoff_audit_and_event(
+        state,
+        &handoff,
+        "agent_handoff.completed",
+        completion.reason.clone(),
+    )
+    .await?;
+    let step = close_completed_handoff_step(state, &handoff, completion, worker).await?;
+    if completion.source_tool_call_id.is_none()
+        && let Some(session_id) = completion.specialist_session_id
+        && session_accepts_worker_execution(state, session_id).await?
+    {
+        set_managed_session_status(
+            state,
+            session_id,
+            SessionStatus::Terminated,
+            "handoff completed by parent",
+        )
+        .await?;
+    }
+    close_handoff_thread(state, &handoff, "terminated", true).await?;
+    Ok((
+        state
+            .link_agent_handoff_completion_audit(handoff.id, audit.id)
+            .await?,
+        step,
+    ))
+}
+
+async fn close_completed_handoff_step(
+    state: &AppState,
+    handoff: &AgentHandoffEvent,
+    completion: &AgentHandoffCompletion,
+    worker: Option<&str>,
+) -> Result<Option<WorkflowStepRun>, AppError> {
+    let Some(step) = state.workflow_step_for_handoff(handoff.id).await? else {
+        return Ok(None);
+    };
+    let run = state.get_workflow_run(step.workflow_run_id).await?;
+    if workflow_run_execution_denial(&run.status).is_some() {
+        return Ok(Some(step));
+    }
+    let updated = if workflow_step_status_terminal(&step.status) {
+        if step.status != "completed"
+            || step.output_payload["agent_handoff_event_id"] != json!(handoff.id)
+        {
+            return Ok(Some(step));
+        }
+        step
+    } else {
+        let mut next = step.clone();
+        next.status = "completed".to_string();
+        next.started_at = next.started_at.or(Some(handoff.updated_at));
+        next.completed_at = Some(handoff.updated_at);
+        next.updated_at = Utc::now();
+        next.lease_expires_at = None;
+        next.output_payload = json!({
+            "agent_handoff_event_id": handoff.id,
+            "agent_handoff_assignment_id": completion.assignment_id,
+            "specialist_session_id": completion.specialist_session_id,
+            "source_tool_call_id": completion.source_tool_call_id,
+            "result": completion.result,
+            "artifacts": completion.artifacts,
+        });
+        for id in completion
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.specialist_artifact_id)
+        {
+            if !next.artifact_ids.contains(&id) {
+                next.artifact_ids.push(id);
+            }
+        }
+        if let Some(id) = completion.source_tool_call_id
+            && !next.tool_call_ids.contains(&id)
+        {
+            next.tool_call_ids.push(id);
+        }
+        if let Some(worker) = worker
+            && step.status == "running"
+            && step.claimed_by_worker.as_deref() != Some(worker)
+        {
+            // The normal recovery path adopts the previous lease before settling.
+            return Err(AppError::conflict(
+                "handoff step claim has not been adopted",
+            ));
+        }
+        match state.patch_typed_workflow_step(&step, next, worker).await {
+            Ok(updated) => {
+                record_workflow_step_run_updated(state, &run, &updated, &step.status).await?;
+                updated
+            }
+            Err(error) if error.status == axum::http::StatusCode::CONFLICT => {
+                let latest = state.get_workflow_step_run(step.id).await?;
+                if latest.status != "completed"
+                    || latest.output_payload["agent_handoff_event_id"] != json!(handoff.id)
+                {
+                    return Err(error);
+                }
+                latest
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    advance_workflow_graph_after_step_update(state, &run, &updated).await?;
+    Ok(Some(updated))
 }
 
 pub(crate) fn child_handoff_memory_scope(parent: &Value) -> Value {
@@ -1589,7 +2037,7 @@ pub(crate) async fn transition_agent_handoff_event(
     } else {
         Permission::SessionsRun
     };
-    authorize_request(
+    let principal = authorized_resource_principal(
         &state,
         &headers,
         permission,
@@ -1606,83 +2054,101 @@ pub(crate) async fn transition_agent_handoff_event(
     if crate::store_entities::agent_release_enforcement_required() && !terminal_transition {
         require_active_task_grant_for_session(&state, current.source_session_id).await?;
     }
+    if next_status == "completed" {
+        let assignment = state
+            .get_agent_handoff_assignment_for_handoff(current.id)
+            .await?;
+        if current.status != "completed" {
+            validate_handoff_completion_scope(&state, &current, assignment.as_ref(), false).await?;
+        }
+        let (updated, _) = commit_completed_handoff(
+            &state,
+            current,
+            assignment.as_ref(),
+            input.result,
+            input.reason,
+            Some(principal.subject_id),
+            None,
+            None,
+        )
+        .await?;
+        return Ok(Json(updated));
+    }
     ensure_agent_handoff_transition(&current.status, next_status)?;
     let event_type = format!("agent_handoff.{next_status}");
     let audit =
         record_agent_handoff_audit_and_event(&state, &current, &event_type, input.reason).await?;
     let updated = state
-        .update_agent_handoff_event_status(current.id, next_status, Some(audit.id))
+        .update_agent_handoff_event_status(current.id, &current.status, next_status, Some(audit.id))
         .await?;
-    if matches!(next_status, "completed" | "failed") {
-        close_workflow_handoff_step(&state, &current, next_status).await?;
-    }
-    if matches!(next_status, "completed" | "failed")
-        && let Some(thread) = state.session_thread_for_handoff(current.id).await?
-    {
-        let status = if next_status == "completed" {
-            "terminated"
-        } else {
-            "failed"
-        };
-        let thread = state
-            .update_session_thread_status(thread.id, status)
-            .await?;
-        state
-            .append_event(
-                "system",
-                Some(thread.id),
-                current.source_session_id,
-                "thread.status_changed",
-                session_thread_event_payload(&thread),
-            )
-            .await?;
-        if let Some(specialist_session_id) = thread.specialist_session_id {
-            state
-                .append_event(
-                    "system",
-                    Some(thread.id),
-                    specialist_session_id,
-                    "thread.status_changed",
-                    session_thread_event_payload(&thread),
-                )
-                .await?;
+    if next_status == "failed" {
+        if let Some(step) = state.workflow_step_for_handoff(current.id).await?
+            && !workflow_step_status_terminal(&step.status)
+        {
+            let run = state.get_workflow_run(step.workflow_run_id).await?;
+            let now = Utc::now();
+            let mut next = step.clone();
+            next.status = "failed".to_string();
+            next.started_at = next.started_at.or(Some(now));
+            next.completed_at = Some(now);
+            next.updated_at = now;
+            let updated = state.update_workflow_step_run(next).await?;
+            record_workflow_step_run_updated(&state, &run, &updated, &step.status).await?;
+            advance_workflow_graph_after_step_update(&state, &run, &updated).await?;
         }
+        close_handoff_thread(&state, &updated, "failed", false).await?;
     }
     Ok(Json(updated))
 }
 
-async fn close_workflow_handoff_step(
+async fn close_handoff_thread(
     state: &AppState,
     handoff: &AgentHandoffEvent,
-    handoff_status: &str,
+    status: &str,
+    idempotent: bool,
 ) -> Result<(), AppError> {
-    for run in state.list_workflow_runs().await? {
-        let Some(step) = state
-            .list_workflow_step_runs(run.id)
-            .await?
-            .into_iter()
-            .find(|step| step.handoff_id == Some(handoff.id))
-        else {
-            continue;
-        };
-        if workflow_step_status_terminal(&step.status) {
-            return Ok(());
-        }
-        let previous_status = step.status.clone();
-        let now = Utc::now();
-        let mut next = step;
-        next.status = if handoff_status == "completed" {
-            "completed".to_string()
-        } else {
-            "failed".to_string()
-        };
-        next.started_at = next.started_at.or(Some(now));
-        next.completed_at = Some(now);
-        next.updated_at = now;
-        let updated = state.update_workflow_step_run(next).await?;
-        record_workflow_step_run_updated(state, &run, &updated, &previous_status).await?;
-        advance_workflow_graph_after_step_update(state, &run, &updated).await?;
+    let Some(mut thread) = state.session_thread_for_handoff(handoff.id).await? else {
         return Ok(());
+    };
+    if thread.status != status {
+        thread = state
+            .update_session_thread_status(thread.id, status)
+            .await?;
+    }
+    for session_id in [
+        Some(handoff.source_session_id),
+        thread.specialist_session_id,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let payload = session_thread_event_payload(&thread);
+        if idempotent {
+            state
+                .append_event_once(
+                    deterministic_record_id(
+                        handoff.id,
+                        "handoff-thread-completed",
+                        &[&session_id.to_string()],
+                    ),
+                    "system",
+                    Some(thread.id),
+                    session_id,
+                    "thread.status_changed",
+                    payload,
+                )
+                .await?;
+        } else {
+            state
+                .append_event(
+                    "system",
+                    Some(thread.id),
+                    session_id,
+                    "thread.status_changed",
+                    payload,
+                )
+                .await?;
+        }
     }
     Ok(())
 }
@@ -1693,7 +2159,7 @@ pub(crate) async fn record_agent_handoff_audit_and_event(
     action: &str,
     reason: Option<String>,
 ) -> Result<AuditLog, AppError> {
-    let details = json!({
+    let mut details = json!({
         "agent_handoff_event_id": handoff.id,
         "source_session_id": handoff.source_session_id,
         "source_agent_id": handoff.source_agent_id,
@@ -1711,6 +2177,59 @@ pub(crate) async fn record_agent_handoff_audit_and_event(
         "status": handoff.status,
         "reason": reason,
     });
+    if action == "agent_handoff.completed"
+        && let Some(completion) = &handoff.completion
+    {
+        details["result"] = json!(completion.result);
+        details["agent_handoff_assignment_id"] = json!(completion.assignment_id);
+        details["specialist_session_id"] = json!(completion.specialist_session_id);
+        details["source_tool_call_id"] = json!(completion.source_tool_call_id);
+        details["source_subject"] = json!(completion.subject_id);
+        details["artifacts"] = json!(completion.artifacts);
+        let actor_id = if completion.source_tool_call_id.is_some() {
+            handoff.target_agent_id
+        } else {
+            handoff.source_agent_id
+        };
+        let actor_type = if completion.source_tool_call_id.is_some() {
+            "agent"
+        } else {
+            "user"
+        };
+        for session_id in [
+            Some(handoff.source_session_id),
+            completion.specialist_session_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            state
+                .append_event_once(
+                    deterministic_record_id(
+                        handoff.id,
+                        "handoff-completed",
+                        &[&session_id.to_string()],
+                    ),
+                    actor_type,
+                    Some(actor_id),
+                    session_id,
+                    action,
+                    details.clone(),
+                )
+                .await?;
+        }
+        let mut audit = new_audit_log(
+            Some(handoff.source_session_id),
+            actor_type,
+            Some(actor_id),
+            action,
+            "agent_handoff_event",
+            Some(handoff.id),
+            details,
+        );
+        audit.id = deterministic_record_id(handoff.id, "handoff-completed-audit", &[]);
+        return state.append_audit_log(audit).await;
+    }
     state
         .append_event(
             "agent",
