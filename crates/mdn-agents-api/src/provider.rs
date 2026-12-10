@@ -15,7 +15,7 @@ use crate::{
     secrets::{SecretProvider, SecretProviderConfig, SecretRef, secret_provider_from_env},
 };
 
-const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MDN Agents's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded semantic, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed context detail, use only the listed semantic tools and include the current context_packet_id in the tool arguments. Read recent_tool_results for durable outputs returned by earlier tool executions in this session (such as runtime-generated IDs, revisions, and Foundry/MCP action results) and pass them accurately to subsequent tool calls before completing the task. When recent_foundry_changes is present, treat those Foundry ontology_changes or machinery_replanned events as authoritative external state updates and re-check current facts from the refreshed rendered_context_packet or semantic/MCP tools before taking action. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains. Use recent_native_connector_outcomes when reporting external results. A dry run prepares a preview; live_disabled sends no request. A provider response alone does not confirm a business write. An unknown outcome requires reconciliation before resubmission.";
+pub(crate) const PROVIDER_HARNESS_RUNTIME_CONTRACT: &str = "You are MDN Agents's managed-agent provider harness. First read rendered_context_packet when it is present: it is the bounded semantic, memory, tool, and policy context for this task. Do not invent domain definitions outside that packet. If the packet is missing needed context detail, use only the listed semantic tools and include the current context_packet_id in the tool arguments. Read recent_tool_results for durable outputs returned by earlier tool executions in this session (such as runtime-generated IDs, revisions, and Foundry/MCP action results) and pass them accurately to subsequent tool calls before completing the task. When recent_foundry_changes is present, treat those Foundry ontology_changes or machinery_replanned events as authoritative external state updates and re-check current facts from the refreshed rendered_context_packet or semantic/MCP tools before taking action. Runtime actions must go through the supplied tools, TaskGrant, and policy path. A final message does not complete the task. For a workflow step, complete_task finishes the current step; the runtime advances the graph and closes a shared session only after the last step. Call complete_task exactly once, with status completed or blocked and a non-empty summary, only when no other tool call remains. Use recent_native_connector_outcomes when reporting external results. A dry run prepares a preview; live_disabled sends no request. A provider response alone does not confirm a business write. An unknown outcome requires reconciliation before resubmission.";
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct NativeConnectorReadback {
@@ -60,6 +60,12 @@ pub(crate) struct HarnessContext {
     pub(crate) recent_execution_completed: Vec<Value>,
     pub(crate) recent_execution_failed: Vec<Value>,
     pub(crate) recent_goal_events: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) truncation_metadata: Option<Value>,
+    #[serde(skip)]
+    pub(crate) max_output_tokens: Option<u32>,
+    #[serde(skip)]
+    pub(crate) max_context_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +103,8 @@ pub(crate) struct OpenAiCompatibleProviderClient {
     api_key: String,
     model: String,
     client: reqwest::Client,
+    max_output_tokens: u32,
+    max_prompt_bytes: usize,
 }
 
 #[async_trait]
@@ -581,7 +589,20 @@ impl OpenAiCompatibleProviderClient {
             api_key,
             model: model.trim().to_string(),
             client,
+            max_output_tokens: crate::policy::DEFAULT_POLICY_MAX_OUTPUT_TOKENS,
+            max_prompt_bytes: crate::policy::DEFAULT_POLICY_MAX_CONTEXT_BYTES,
         })
+    }
+
+    pub(crate) fn with_budget_limits(
+        mut self,
+        max_output_tokens: u32,
+        max_prompt_bytes: usize,
+    ) -> Self {
+        self.max_output_tokens =
+            max_output_tokens.clamp(1, crate::policy::HARD_CEILING_MAX_OUTPUT_TOKENS);
+        self.max_prompt_bytes = max_prompt_bytes.max(1024);
+        self
     }
 
     pub(crate) async fn from_env() -> Result<Option<Self>, AppError> {
@@ -678,6 +699,16 @@ fn provider_api_key_secret_ref(value: &str) -> Result<Option<SecretRef>, AppErro
     Ok(Some(SecretRef::new(path, key)?))
 }
 
+pub(crate) fn render_harness_system_prompt(prompt: &str) -> String {
+    if prompt.trim().is_empty() {
+        PROVIDER_HARNESS_RUNTIME_CONTRACT.to_string()
+    } else {
+        format!(
+            "{prompt}\n\nMandatory MDN Agents runtime contract:\n{PROVIDER_HARNESS_RUNTIME_CONTRACT}"
+        )
+    }
+}
+
 #[async_trait]
 impl ProviderClient for OpenAiCompatibleProviderClient {
     fn name(&self) -> &'static str {
@@ -688,24 +719,35 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
         let tools =
             provider_tool_schemas(&context.provider_tool_names, context.step_output.as_ref());
-        let system_prompt = if context.system_prompt.trim().is_empty() {
-            PROVIDER_HARNESS_RUNTIME_CONTRACT.to_string()
-        } else {
-            format!(
-                "{}\n\nMandatory MDN Agents runtime contract:\n{}",
-                context.system_prompt, PROVIDER_HARNESS_RUNTIME_CONTRACT
-            )
-        };
+        let system_prompt = render_harness_system_prompt(&context.system_prompt);
+        let effective_max_tokens = context
+            .max_output_tokens
+            .map(|limit| limit.min(self.max_output_tokens))
+            .unwrap_or(self.max_output_tokens)
+            .clamp(1, crate::policy::HARD_CEILING_MAX_OUTPUT_TOKENS);
+        let effective_max_prompt_bytes = context
+            .max_context_bytes
+            .map(|limit| limit.min(self.max_prompt_bytes))
+            .unwrap_or(self.max_prompt_bytes)
+            .max(1024);
+        let serialized_context = serde_json::to_string(&context)?;
+        let prompt_bytes = serialized_context.len().saturating_add(system_prompt.len());
+        if prompt_bytes > effective_max_prompt_bytes {
+            return Err(AppError::bad_request(format!(
+                "provider prompt context exceeded byte budget ({prompt_bytes} > {effective_max_prompt_bytes})"
+            )));
+        }
         let messages = vec![
             json!({"role": "system", "content": system_prompt}),
             json!({
                 "role": "user",
-                "content": serde_json::to_string(&context)?,
+                "content": serialized_context,
             }),
         ];
         let mut body = json!({
             "model": self.model,
             "messages": messages,
+            "max_tokens": effective_max_tokens,
             "stream": true,
             "stream_options": {
                 "include_usage": true
@@ -1365,23 +1407,20 @@ pub(crate) fn parse_openai_compatible_provider_response(
     })
 }
 
-fn parse_provider_token_usage(value: Option<&Value>) -> Option<ProviderTokenUsage> {
+pub(crate) fn parse_provider_token_usage(value: Option<&Value>) -> Option<ProviderTokenUsage> {
     let value = value?;
     let prompt_tokens = value
-        .get("prompt_tokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
+        .get("prompt_tokens")?
+        .as_i64()
+        .filter(|count| *count >= 0)?;
     let completion_tokens = value
-        .get("completion_tokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
+        .get("completion_tokens")?
+        .as_i64()
+        .filter(|count| *count >= 0)?;
     let sum = prompt_tokens.saturating_add(completion_tokens);
     let total_tokens = value
         .get("total_tokens")
         .and_then(Value::as_i64)
-        .map(|v| v.max(0))
         .unwrap_or(sum)
         .max(sum);
     Some(ProviderTokenUsage {
@@ -1502,6 +1541,9 @@ mod tests {
             recent_execution_completed: Vec::new(),
             recent_execution_failed: Vec::new(),
             recent_goal_events: Vec::new(),
+            truncation_metadata: None,
+            max_output_tokens: None,
+            max_context_bytes: None,
         }
     }
 

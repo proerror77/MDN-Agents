@@ -566,7 +566,7 @@ pub(crate) use types::workflow_pack::{
     WorkflowPackOnboardingProfileInput, WorkflowPackProfileAsset,
     WorkflowPackProfileAssetSaveRequest, WorkflowPackReleaseRequest, WorkflowPackRollbackRequest,
     WorkflowPackRuntimeObject, WorkflowPackStageRequest, WorkflowPackUpdateRequest,
-    WorkflowPackWorkflowFile,
+    WorkflowPackWorkflowBudget, WorkflowPackWorkflowFile,
 };
 pub(crate) use usage_finance_runtime::*;
 pub(crate) use usage_summary_runtime::*;

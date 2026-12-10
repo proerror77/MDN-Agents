@@ -261,7 +261,7 @@ async fn coalesced_session_interactions_reach_the_model_in_order() {
             let count=items.as_array().unwrap().len();
             Json(json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
                 "id":"finish", "type":"function","function":{"name":"complete_task",
-                "arguments":json!({"status":"completed","summary":format!("Reviewed {count} adjustments")}).to_string()}}]}}]}))
+                "arguments":json!({"status":"completed","summary":format!("Reviewed {count} adjustments")}).to_string()}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}))
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

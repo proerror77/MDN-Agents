@@ -356,9 +356,17 @@ async fn provider_harness_records_one_authoritative_success_response() {
     let (state, session) = harness_test_session().await;
     let provider = HarnessTestProvider { fail: false };
 
-    run_provider_harness(&state, session.id, &provider, "harness-test", None, None)
-        .await
-        .expect("provider response");
+    run_provider_harness(
+        &state,
+        session.id,
+        &provider,
+        "harness-test",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("provider response");
 
     let events = state.list_events(session.id).await.expect("events");
     assert_eq!(
@@ -403,9 +411,17 @@ async fn provider_harness_failure_is_audited_and_cannot_execute_tools() {
     let (state, session) = harness_test_session().await;
     let provider = HarnessTestProvider { fail: true };
 
-    let error = run_provider_harness(&state, session.id, &provider, "harness-test", None, None)
-        .await
-        .expect_err("provider failure");
+    let error = run_provider_harness(
+        &state,
+        session.id,
+        &provider,
+        "harness-test",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("provider failure");
     assert_eq!(error.message, "provider harness test failure");
 
     let events = state.list_events(session.id).await.expect("events");
@@ -1860,7 +1876,9 @@ async fn assert_managed_step_output(output: Option<Value>, branch_status: Option
         });
         async move {
             sender.send(body).unwrap();
-            Json(json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}]}))
+            Json(
+                json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
+            )
         }
     };
     let provider = Router::new().route("/v1/chat/completions", axum::routing::post(respond));
@@ -2967,6 +2985,7 @@ async fn workflow_task_details_reach_both_runtime_paths_and_provider_context() {
         "input-test",
         Some(event.seq),
         Some(event.seq),
+        None,
     )
     .await
     .unwrap();

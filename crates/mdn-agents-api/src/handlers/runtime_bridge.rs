@@ -17,6 +17,7 @@ use crate::{
     runtime_adapter::{EventIngestionPolicy, RuntimeAdapterLogMode},
     semantic_synthesis_runtime::generate_and_persist_context_packet_for_task_grant,
     store_runtime_bridge::is_runtime_bridge_token,
+    task_grant_remaining_budgets,
     workflow_task_grants::task_grant_allows_tool,
 };
 
@@ -449,6 +450,17 @@ async fn execute_bridge_subgrant(
 ) -> Result<Value, AppError> {
     let parent = &auth.task_grant;
     let now = Utc::now();
+    let policy = state.policy_for_session(auth.token.session_id).await?;
+    let defaults = &policy.defaults;
+    let parent_lineage = state.task_grant_lineage(parent.id).await?;
+    let child_depth = parent_lineage.len();
+    if child_depth > defaults.max_delegation_depth {
+        return Err(AppError::forbidden(format!(
+            "task grant delegation depth {child_depth} exceeds maximum allowed depth {}",
+            defaults.max_delegation_depth
+        )));
+    }
+    let remaining = task_grant_remaining_budgets(parent, now, defaults)?;
     let expires_at = match (parent.expires_at, req.expires_at) {
         (Some(parent_exp), Some(req_exp)) => {
             if req_exp > parent_exp {
@@ -482,10 +494,22 @@ async fn execute_bridge_subgrant(
         risk_level: req.risk_level.unwrap_or_else(|| parent.risk_level.clone()),
         status: "active".to_string(),
         expires_at,
-        max_turns: req.max_turns.or(parent.max_turns),
-        max_tool_calls: req.max_tool_calls.or(parent.max_tool_calls),
-        max_runtime_seconds: req.max_runtime_seconds.or(parent.max_runtime_seconds),
-        max_cost_usd_micros: req.max_cost_usd_micros.or(parent.max_cost_usd_micros),
+        max_turns: req
+            .max_turns
+            .or(remaining.max_turns)
+            .or(Some(defaults.max_turns)),
+        max_tool_calls: req
+            .max_tool_calls
+            .or(remaining.max_tool_calls)
+            .or(Some(defaults.max_tool_calls)),
+        max_runtime_seconds: req
+            .max_runtime_seconds
+            .or(remaining.max_runtime_seconds)
+            .or(Some(defaults.max_runtime_seconds)),
+        max_cost_usd_micros: req
+            .max_cost_usd_micros
+            .or(remaining.max_cost_usd_micros)
+            .or(Some(defaults.max_cost_usd_micros)),
         turns_used: 0,
         tool_calls_used: 0,
         cost_usd_micros_used: 0,
@@ -884,6 +908,67 @@ async fn handle_mcp_rpc(
                     );
                 }
             }
+            let args_sha256 =
+                crate::session_loop_runtime::canonical_json_args_sha256(&sanitized_args);
+            let policy = state.policy_for_session(auth.token.session_id).await?;
+            let repeated_error_threshold = policy.defaults.repeated_error_threshold.max(1);
+            let prior_actions = state
+                .list_runtime_delegated_actions_for_workflow_run(auth.token.workflow_run_id)
+                .await?;
+            let (prior_streak, prior_err_sig) = trailing_bridge_failure_streak(
+                &prior_actions,
+                auth.token.session_id,
+                auth.token.attempt_id,
+                action_record.id,
+                underlying_tool,
+                &args_sha256,
+            );
+            if prior_streak >= repeated_error_threshold
+                && let Some(last_err_sig) = prior_err_sig.as_deref()
+            {
+                let circuit_payload = json!({
+                    "status": "circuit_broken",
+                    "tool": underlying_tool,
+                    "circuit_broken": true,
+                    "retryable": false,
+                    "reason": "repeated_identical_tool_error",
+                    "args_sha256": args_sha256,
+                    "error_signature": last_err_sig,
+                    "consecutive_failures": prior_streak,
+                    "threshold": repeated_error_threshold,
+                    "error": format!(
+                        "loop_stall_circuit_broken: repeated identical tool error for {underlying_tool} ({prior_streak} consecutive failures)"
+                    ),
+                    "idempotency_key": idempotency_key,
+                });
+                let _ = state
+                    .settle_runtime_delegated_action(
+                        action_record.id,
+                        "failed",
+                        None,
+                        None,
+                        circuit_payload.clone(),
+                    )
+                    .await;
+                let _ = record_bridge_loop_stall_circuit_broken(
+                    &state,
+                    &auth,
+                    underlying_tool,
+                    &args_sha256,
+                    last_err_sig,
+                    prior_streak,
+                    repeated_error_threshold,
+                )
+                .await;
+                return Ok(Json(rpc_ok(
+                    req.id,
+                    json!({
+                        "content": [{ "type": "text", "text": circuit_payload.to_string() }],
+                        "structuredContent": circuit_payload,
+                        "isError": true
+                    }),
+                )));
+            }
             let execute_input = ExecuteTool {
                 session_id: auth.token.session_id,
                 task_grant_id: Some(auth.token.task_grant_id),
@@ -956,12 +1041,69 @@ async fn handle_mcp_rpc(
                                 "isError": false
                             }),
                         )))
+                    } else if let Some(err_sig) =
+                        crate::session_loop_runtime::extract_tool_result_error_signature(&result)
+                    {
+                        let consecutive_failures =
+                            if prior_err_sig.as_deref() == Some(err_sig.as_str()) {
+                                prior_streak + 1
+                            } else {
+                                1
+                            };
+                        let circuit_broken = consecutive_failures >= repeated_error_threshold;
+                        let mut response = json!({
+                            "status": if circuit_broken { "circuit_broken" } else { "failed" },
+                            "tool": underlying_tool,
+                            "tool_call_id": executed_tool_call_id,
+                            "result": result,
+                            "args_sha256": args_sha256,
+                            "error_signature": err_sig,
+                            "consecutive_failures": consecutive_failures,
+                            "threshold": repeated_error_threshold,
+                            "circuit_broken": circuit_broken,
+                            "retryable": !circuit_broken,
+                            "idempotency_key": idempotency_key,
+                        });
+                        if circuit_broken {
+                            response["reason"] = json!("repeated_identical_tool_error");
+                            response["error"] = json!(format!(
+                                "loop_stall_circuit_broken: repeated identical tool error for {underlying_tool} ({consecutive_failures} consecutive failures)"
+                            ));
+                            let _ = record_bridge_loop_stall_circuit_broken(
+                                &state,
+                                &auth,
+                                underlying_tool,
+                                &args_sha256,
+                                &err_sig,
+                                consecutive_failures,
+                                repeated_error_threshold,
+                            )
+                            .await;
+                        }
+                        state
+                            .settle_runtime_delegated_action(
+                                action_record.id,
+                                "failed",
+                                Some(executed_tool_call_id),
+                                None,
+                                response.clone(),
+                            )
+                            .await?;
+                        Ok(Json(rpc_ok(
+                            req.id,
+                            json!({
+                                "content": [{ "type": "text", "text": response.to_string() }],
+                                "structuredContent": response,
+                                "isError": true
+                            }),
+                        )))
                     } else {
                         let response = json!({
                             "status": "completed",
                             "tool": underlying_tool,
                             "tool_call_id": executed_tool_call_id,
                             "result": result,
+                            "args_sha256": args_sha256,
                             "idempotency_key": idempotency_key,
                         });
                         state
@@ -984,17 +1126,46 @@ async fn handle_mcp_rpc(
                     }
                 }
                 Err(error) => {
-                    let action_status = if error.status == axum::http::StatusCode::FORBIDDEN {
-                        "denied"
+                    let err_sig =
+                        crate::session_loop_runtime::normalize_tool_error_signature(&error.message);
+                    let consecutive_failures = if prior_err_sig.as_deref() == Some(err_sig.as_str())
+                    {
+                        prior_streak + 1
                     } else {
-                        "failed"
+                        1
                     };
-                    let err_payload = json!({
-                        "status": action_status,
+                    let circuit_broken = consecutive_failures >= repeated_error_threshold;
+                    let action_status =
+                        if error.status == axum::http::StatusCode::FORBIDDEN && !circuit_broken {
+                            "denied"
+                        } else {
+                            "failed"
+                        };
+                    let mut err_payload = json!({
+                        "status": if circuit_broken { "circuit_broken" } else { action_status },
                         "tool": underlying_tool,
                         "error": error.message.clone(),
+                        "args_sha256": args_sha256,
+                        "error_signature": err_sig,
+                        "consecutive_failures": consecutive_failures,
+                        "threshold": repeated_error_threshold,
+                        "circuit_broken": circuit_broken,
+                        "retryable": !circuit_broken,
                         "idempotency_key": idempotency_key,
                     });
+                    if circuit_broken {
+                        err_payload["reason"] = json!("repeated_identical_tool_error");
+                        let _ = record_bridge_loop_stall_circuit_broken(
+                            &state,
+                            &auth,
+                            underlying_tool,
+                            &args_sha256,
+                            &err_sig,
+                            consecutive_failures,
+                            repeated_error_threshold,
+                        )
+                        .await;
+                    }
                     let _ = state
                         .settle_runtime_delegated_action(
                             action_record.id,
@@ -1225,4 +1396,107 @@ async fn handle_bridge_events(
         "external_run_ref": latest_external_ref,
         "runtime_event_cursor": latest_cursor,
     })))
+}
+
+fn trailing_bridge_failure_streak(
+    actions_desc: &[RuntimeDelegatedAction],
+    session_id: Uuid,
+    attempt_id: Uuid,
+    current_action_id: Uuid,
+    tool_name: &str,
+    args_sha256: &str,
+) -> (usize, Option<String>) {
+    let mut settled = actions_desc.iter().filter(|action| {
+        action.id != current_action_id
+            && action.session_id == session_id
+            && action.attempt_id == attempt_id
+            && action.action_kind == "tool"
+            && action.status != "pending"
+    });
+    let Some(first) = settled.next() else {
+        return (0, None);
+    };
+    if first.tool_name != tool_name
+        || first
+            .response_payload
+            .get("args_sha256")
+            .and_then(Value::as_str)
+            != Some(args_sha256)
+    {
+        return (0, None);
+    }
+    let Some(first_err_sig) = first
+        .response_payload
+        .get("error_signature")
+        .and_then(Value::as_str)
+        .filter(|sig| !sig.is_empty())
+    else {
+        return (0, None);
+    };
+    let mut count = 1usize;
+    for action in settled {
+        let same_tool = action.tool_name == tool_name;
+        let same_args = action
+            .response_payload
+            .get("args_sha256")
+            .and_then(Value::as_str)
+            == Some(args_sha256);
+        let same_err = action
+            .response_payload
+            .get("error_signature")
+            .and_then(Value::as_str)
+            == Some(first_err_sig);
+        if same_tool && same_args && same_err {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    (count, Some(first_err_sig.to_string()))
+}
+
+async fn record_bridge_loop_stall_circuit_broken(
+    state: &AppState,
+    auth: &AuthenticatedRuntimeBridgeContext,
+    tool_name: &str,
+    args_sha256: &str,
+    error_signature: &str,
+    consecutive_failures: usize,
+    threshold: usize,
+) -> Result<(), AppError> {
+    let payload = json!({
+        "circuit_broken": true,
+        "retryable": false,
+        "reason": "repeated_identical_tool_error",
+        "source": "runtime_bridge_mcp",
+        "workflow_run_id": auth.token.workflow_run_id,
+        "workflow_step_run_id": auth.token.workflow_step_run_id,
+        "attempt_id": auth.token.attempt_id,
+        "tool": tool_name,
+        "args_sha256": args_sha256,
+        "error_signature": error_signature,
+        "consecutive_failures": consecutive_failures,
+        "threshold": threshold,
+    });
+    state
+        .append_event(
+            "runtime_bridge",
+            Some(auth.token.id),
+            auth.token.session_id,
+            "loop_stall_circuit_broken",
+            payload.clone(),
+        )
+        .await?;
+    state
+        .append_audit_log(new_audit_log(
+            Some(auth.token.session_id),
+            "runtime_bridge",
+            Some(auth.token.id),
+            "loop_stall_circuit_broken",
+            "workflow_step_run",
+            Some(auth.token.workflow_step_run_id),
+            payload,
+        ))
+        .await?;
+    Ok(())
 }

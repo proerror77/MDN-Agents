@@ -171,6 +171,7 @@ pub(crate) async fn worker_list_session_loop_jobs(
         visible_session_ids,
         environment_filter,
     };
+    let _ = state.expire_exhausted_session_loop_jobs().await?;
     state
         .list_active_session_loop_jobs_scoped(
             &scope,
@@ -277,6 +278,9 @@ async fn run_execution_job_as_worker(
                 .await?
         };
         return finalize_execution_cancellation(state, &claimed).await;
+    }
+    if job.status == ExecutionJobStatus::Executing {
+        return recover_expired_execution_with_durable_outcome(state, &job, worker_id).await;
     }
     let finished = run_execution_job_with_lease_renewal(state, id, worker_id).await?;
     if finished.status == ExecutionJobStatus::CancelRequested {

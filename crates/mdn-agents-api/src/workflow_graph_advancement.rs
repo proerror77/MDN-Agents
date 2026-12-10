@@ -65,7 +65,7 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
     step: &WorkflowStepRun,
 ) -> Result<(), AppError> {
     if step.status == "failed" || step.status == "canceled" {
-        advance_workflow_graph_after_step_failure(state, run, step).await?;
+        advance_workflow_graph_after_step_failure(state, run, step, false).await?;
         return Ok(());
     }
     if !workflow_step_status_successful(&step.status) {
@@ -91,17 +91,20 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
         if ready_steps.is_empty() {
             break;
         }
-        let fan_out_max_parallel = workflow_graph_fan_out_max_parallel(&definition.step_graph)?;
+        let policy = state.policy_for_session(session.id).await?;
+        let configured_fan_out = workflow_graph_fan_out_max_parallel_with_cap(
+            &definition.step_graph,
+            policy.defaults.max_fan_out_parallel,
+        )?;
+        let max_parallel = configured_fan_out.unwrap_or(policy.defaults.max_fan_out_parallel);
         let mut active_parallel_count = workflow_graph_active_parallel_count(&existing_steps);
         let mut materialized_any = false;
         for ready_step in ready_steps {
             let graph_step = ready_step.graph_step;
             let fan_in_payload = workflow_graph_fan_in_payload(&ready_step.fan_in);
             let fan_out_payload =
-                workflow_graph_fan_out_payload(fan_out_max_parallel, active_parallel_count);
-            if let Some(max_parallel) = fan_out_max_parallel
-                && active_parallel_count >= max_parallel
-            {
+                workflow_graph_fan_out_payload(Some(max_parallel), active_parallel_count);
+            if active_parallel_count >= max_parallel {
                 record_workflow_transition(
                     state,
                     run,
@@ -215,7 +218,7 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
             active_parallel_count += 1;
             materialized_any = true;
             let transition_type = if ready_step.fan_in.mode == "all" {
-                if fan_out_max_parallel.is_some() {
+                if configured_fan_out.is_some() {
                     "fan_out"
                 } else {
                     "dependency"
@@ -232,10 +235,10 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
                 "materialized",
                 json!({
                     "source": if ready_step.fan_in.mode == "all" {
-                        if fan_out_max_parallel.is_some() { "step_graph_fan_out" } else { "step_graph_dependency" }
+                        if configured_fan_out.is_some() { "step_graph_fan_out" } else { "step_graph_dependency" }
                     } else { "step_graph_fan_in" },
                     "dependencies": workflow_graph_step_dependencies(graph_step)?,
-                    "fan_out": workflow_graph_fan_out_payload(fan_out_max_parallel, active_parallel_count - 1),
+                    "fan_out": workflow_graph_fan_out_payload(Some(max_parallel), active_parallel_count - 1),
                     "mode": ready_step.fan_in.mode,
                     "min_success": ready_step.fan_in.min_success,
                     "successful_dependencies": ready_step.fan_in.successful_dependencies,
@@ -257,15 +260,30 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
     Ok(())
 }
 
+/// A structured failure report still requires separate replay-safety evidence.
+pub(crate) fn workflow_step_failure_is_transient(output: &Value) -> bool {
+    if output.get("retryable").and_then(Value::as_bool) == Some(false)
+        || output.get("circuit_broken").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    matches!(
+        output.get("http_status").and_then(Value::as_u64),
+        Some(408 | 500..=599)
+    )
+}
+
 pub(crate) async fn advance_workflow_graph_after_step_failure(
     state: &AppState,
     run: &WorkflowRun,
     step: &WorkflowStepRun,
+    execution_never_started: bool,
 ) -> Result<(), AppError> {
     let definition = state
         .get_workflow_definition(run.workflow_definition_id)
         .await?;
     let session = state.get_session(run.primary_session_id).await?;
+    let policy = state.policy_for_session(session.id).await?;
     let root_task_grant_id = run
         .root_task_grant_id
         .ok_or_else(|| AppError::forbidden("workflow run requires root task grant"))?;
@@ -279,8 +297,40 @@ pub(crate) async fn advance_workflow_graph_after_step_failure(
 
     if step.status == "failed" {
         let attempts = workflow_graph_step_attempt_count(&existing_steps, &step.step_key);
-        let retry_policy = workflow_graph_step_retry_policy(graph_step)?;
-        if attempts < retry_policy.max_attempts {
+        let retry_policy = workflow_graph_step_retry_policy_with_cap(
+            graph_step,
+            policy.defaults.max_retry_attempts,
+        )?;
+        let transient = workflow_step_failure_is_transient(&step.output_payload);
+        let retryable = transient && execution_never_started;
+        let reason = if transient {
+            "execution_safety_unconfirmed"
+        } else {
+            "unclassified_or_terminal_failure"
+        };
+        if !retryable && retry_policy.max_attempts > 1 {
+            record_workflow_transition(
+                state,
+                run,
+                Some(step),
+                None,
+                "retry_skipped",
+                "failed",
+                json!({
+                    "source": "step_graph_retry_classifier",
+                    "attempt": attempts,
+                    "max_attempts": retry_policy.max_attempts,
+                    "retryable": false,
+                    "classification_reason": reason,
+                }),
+                json!({
+                    "workflow_status": "failed",
+                    "retryable": false,
+                    "classification_reason": reason,
+                }),
+            )
+            .await?;
+        } else if retryable && attempts < retry_policy.max_attempts {
             let next_attempt = attempts + 1;
             let scheduled_at = (retry_policy.delay_seconds > 0)
                 .then(|| Utc::now() + chrono::Duration::seconds(retry_policy.delay_seconds));

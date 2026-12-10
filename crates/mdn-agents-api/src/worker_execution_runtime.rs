@@ -583,6 +583,7 @@ mod tests {
             completed_at: None,
             worker_id: Some("worker-a".to_string()),
             lease_expires_at: None,
+            available_at: None,
             claim_generation: 1,
             finalization_details: json!({}),
             attempt_count: 1,

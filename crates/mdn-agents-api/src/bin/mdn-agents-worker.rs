@@ -24,28 +24,43 @@ struct QueueJob {
     status: String,
     lease_expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    available_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    attempt_count: Option<i32>,
+    #[serde(default)]
+    max_attempts: Option<i32>,
+    #[serde(default)]
     finalization_details: serde_json::Value,
 }
 
 impl QueueJob {
-    fn claimable(&self) -> bool {
-        self.status == "queued"
+    fn claimable(&self, settle_exhausted_execution: bool) -> bool {
+        let now = Utc::now();
+        let has_remaining_attempts = self
+            .attempt_count
+            .zip(self.max_attempts)
+            .is_none_or(|(attempts, max)| attempts < max);
+        (self.status == "queued"
+            && has_remaining_attempts
+            && self.available_at.is_none_or(|at| at <= now))
             || (self.status == "completed"
                 && self.finalization_details["stage"] == "completion_pending")
             || (self.status == "failed" && self.finalization_details["stage"] == "failure_pending")
+            // Expired running executions still need settlement at the attempt cap.
+            || (self.status == "running"
+                && (has_remaining_attempts || settle_exhausted_execution)
+                && self.lease_expires_at.is_none_or(|deadline| deadline <= now))
             || (matches!(
                 self.status.as_str(),
-                "running" | "executing" | "finalizing" | "cancel_requested"
-            ) && self
-                .lease_expires_at
-                .is_none_or(|deadline| deadline <= Utc::now()))
+                "executing" | "finalizing" | "cancel_requested"
+            ) && self.lease_expires_at.is_none_or(|deadline| deadline <= now))
     }
 
-    fn executing(&self) -> bool {
+    fn executing(&self, settle_exhausted_execution: bool) -> bool {
         matches!(
             self.status.as_str(),
             "running" | "executing" | "finalizing" | "cancel_requested"
-        ) && !self.claimable()
+        ) && !self.claimable(settle_exhausted_execution)
     }
 }
 
@@ -122,13 +137,13 @@ impl WorkerBackend for Worker {
         // live lease remains authoritative even after this process loses it.
         let occupied: HashSet<_> = loops
             .iter()
-            .chain(&executions)
-            .filter(|job| job.executing())
+            .filter(|job| job.executing(false))
+            .chain(executions.iter().filter(|job| job.executing(true)))
             .map(|job| job.session_id.clone())
             .collect();
         let loop_work = loops
             .into_iter()
-            .filter(QueueJob::claimable)
+            .filter(|job| job.claimable(false))
             .map(|job| Work {
                 id: job.id,
                 session_id: Some(job.session_id),
@@ -136,7 +151,7 @@ impl WorkerBackend for Worker {
             });
         let execution_work = executions
             .into_iter()
-            .filter(QueueJob::claimable)
+            .filter(|job| job.claimable(true))
             .map(|job| Work {
                 id: job.id,
                 session_id: Some(job.session_id),
@@ -437,26 +452,37 @@ mod tests {
         ] {
             let job: QueueJob = serde_json::from_value(json!({"id":"job", "session_id":"session", "status":status, "finalization_details":{"stage":stage}})).unwrap();
             assert!(
-                job.claimable(),
+                job.claimable(true),
                 "recovery state {status} must be discovered"
             );
             assert!(
-                !job.executing(),
+                !job.executing(true),
                 "recoverable {status} must not occupy its session"
             );
         }
+        let exhausted: QueueJob = serde_json::from_value(json!({
+            "id":"job", "session_id":"session", "status":"running",
+            "attempt_count":3, "max_attempts":3
+        }))
+        .unwrap();
+        assert!(
+            exhausted.claimable(true),
+            "schedule terminal settlement after lease expiry"
+        );
+        assert!(!exhausted.executing(true));
+        assert!(!exhausted.claimable(false));
         for status in ["running", "executing", "finalizing", "cancel_requested"] {
             let job: QueueJob = serde_json::from_value(json!({"id":"job", "session_id":"session", "status":status, "lease_expires_at": Utc::now() + chrono::Duration::minutes(1)})).unwrap();
-            assert!(!job.claimable());
-            assert!(job.executing());
+            assert!(!job.claimable(true));
+            assert!(job.executing(true));
         }
         for status in ["completed", "failed", "canceled"] {
             let job: QueueJob = serde_json::from_value(
                 json!({"id":"job", "session_id":"session", "status":status}),
             )
             .unwrap();
-            assert!(!job.claimable());
-            assert!(!job.executing());
+            assert!(!job.claimable(true));
+            assert!(!job.executing(true));
         }
     }
 

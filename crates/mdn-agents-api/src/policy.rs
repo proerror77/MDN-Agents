@@ -10,8 +10,30 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::{AgentVersion, AppError};
 
+pub(crate) const DEFAULT_POLICY_VERSION: u32 = 1;
+pub(crate) const DEFAULT_POLICY_MAX_TURNS: i32 = 20;
+pub(crate) const DEFAULT_POLICY_MAX_TOOL_CALLS: i32 = 30;
+pub(crate) const DEFAULT_POLICY_MAX_RUNTIME_SECONDS: i32 = 600;
+pub(crate) const DEFAULT_POLICY_MAX_ROWS_RETURNED: i64 = 500;
+pub(crate) const DEFAULT_POLICY_MAX_SHELL_RUNTIME_SECONDS: i32 = 120;
+pub(crate) const DEFAULT_POLICY_MAX_CODEX_RUNTIME_SECONDS: i32 = 300;
+pub(crate) const DEFAULT_POLICY_MAX_OUTPUT_TOKENS: u32 = 4096;
+pub(crate) const HARD_CEILING_MAX_OUTPUT_TOKENS: u32 = 16_384;
+pub(crate) const DEFAULT_POLICY_MAX_CONTEXT_BYTES: usize = 256 * 1024;
+pub(crate) const DEFAULT_POLICY_MAX_COST_USD_MICROS: i64 = 5_000_000;
+pub(crate) const DEFAULT_POLICY_MAX_TOTAL_TOKENS: i64 = 200_000;
+pub(crate) const DEFAULT_POLICY_REPEATED_ERROR_THRESHOLD: usize = 3;
+pub(crate) const DEFAULT_POLICY_MAX_RETRY_ATTEMPTS: usize = 5;
+pub(crate) const DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL: usize = 16;
+pub(crate) const DEFAULT_POLICY_MAX_DELEGATION_DEPTH: usize = 3;
+pub(crate) const DEFAULT_SQL_TIMEOUT_SECONDS: i32 = 10;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct PolicyConfig {
+    #[serde(default = "default_policy_version")]
+    pub(crate) version: u32,
+    #[serde(default)]
+    pub(crate) defaults: PolicyDefaults,
     #[serde(default)]
     blocked_tools: Vec<String>,
     #[serde(default)]
@@ -20,20 +42,94 @@ pub(crate) struct PolicyConfig {
     allowed_tools: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub(crate) sql_policy: SqlPolicy,
+    #[serde(default)]
+    pub(crate) sandbox_policy: SandboxPolicy,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PolicyDefaults {
+    pub(crate) max_turns: i32,
+    pub(crate) max_tool_calls: i32,
+    pub(crate) max_runtime_seconds: i32,
+    pub(crate) max_rows_returned: i64,
+    pub(crate) max_shell_runtime_seconds: i32,
+    pub(crate) max_codex_runtime_seconds: i32,
+    pub(crate) max_output_tokens: u32,
+    pub(crate) max_context_bytes: usize,
+    pub(crate) max_cost_usd_micros: i64,
+    pub(crate) max_total_tokens: i64,
+    pub(crate) repeated_error_threshold: usize,
+    pub(crate) max_retry_attempts: usize,
+    pub(crate) max_fan_out_parallel: usize,
+    pub(crate) max_delegation_depth: usize,
+}
+
+impl Default for PolicyDefaults {
+    fn default() -> Self {
+        Self {
+            max_turns: DEFAULT_POLICY_MAX_TURNS,
+            max_tool_calls: DEFAULT_POLICY_MAX_TOOL_CALLS,
+            max_runtime_seconds: DEFAULT_POLICY_MAX_RUNTIME_SECONDS,
+            max_rows_returned: DEFAULT_POLICY_MAX_ROWS_RETURNED,
+            max_shell_runtime_seconds: DEFAULT_POLICY_MAX_SHELL_RUNTIME_SECONDS,
+            max_codex_runtime_seconds: DEFAULT_POLICY_MAX_CODEX_RUNTIME_SECONDS,
+            max_output_tokens: DEFAULT_POLICY_MAX_OUTPUT_TOKENS,
+            max_context_bytes: DEFAULT_POLICY_MAX_CONTEXT_BYTES,
+            max_cost_usd_micros: DEFAULT_POLICY_MAX_COST_USD_MICROS,
+            max_total_tokens: DEFAULT_POLICY_MAX_TOTAL_TOKENS,
+            repeated_error_threshold: DEFAULT_POLICY_REPEATED_ERROR_THRESHOLD,
+            max_retry_attempts: DEFAULT_POLICY_MAX_RETRY_ATTEMPTS,
+            max_fan_out_parallel: DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL,
+            max_delegation_depth: DEFAULT_POLICY_MAX_DELEGATION_DEPTH,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ApprovalRequiredRule {
     tool: String,
     risk: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SqlPolicy {
+    #[serde(default = "default_sql_mode")]
+    pub(crate) default_mode: String,
     #[serde(default = "default_sql_max_rows")]
     pub(crate) max_rows: i64,
+    #[serde(default = "default_sql_timeout_seconds")]
+    pub(crate) timeout_seconds: i32,
+    #[serde(default)]
+    pub(crate) allowed_schemas: Vec<String>,
     #[serde(default)]
     pub(crate) blocked_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SandboxPolicy {
+    #[serde(default = "default_sandbox_mode")]
+    pub(crate) default_mode: String,
+    #[serde(default = "default_sandbox_network")]
+    pub(crate) network: String,
+    #[serde(default)]
+    pub(crate) allow_host_mounts: bool,
+    #[serde(default)]
+    pub(crate) allow_secret_mounts: bool,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            default_mode: default_sandbox_mode(),
+            network: default_sandbox_network(),
+            allow_host_mounts: false,
+            allow_secret_mounts: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +148,8 @@ pub(crate) struct PolicyTighteningSummary {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
+            version: default_policy_version(),
+            defaults: PolicyDefaults::default(),
             blocked_tools: vec![
                 "secret.read".to_string(),
                 "production_db.write".to_string(),
@@ -100,7 +198,10 @@ impl Default for PolicyConfig {
                 ],
             )]),
             sql_policy: SqlPolicy {
+                default_mode: default_sql_mode(),
                 max_rows: default_sql_max_rows(),
+                timeout_seconds: default_sql_timeout_seconds(),
+                allowed_schemas: vec!["generic_demo".to_string()],
                 blocked_keywords: vec![
                     "INSERT".to_string(),
                     "UPDATE".to_string(),
@@ -116,6 +217,7 @@ impl Default for PolicyConfig {
                     "DO".to_string(),
                 ],
             },
+            sandbox_policy: SandboxPolicy::default(),
         }
     }
 }
@@ -123,7 +225,10 @@ impl Default for PolicyConfig {
 impl Default for SqlPolicy {
     fn default() -> Self {
         Self {
+            default_mode: default_sql_mode(),
             max_rows: default_sql_max_rows(),
+            timeout_seconds: default_sql_timeout_seconds(),
+            allowed_schemas: vec!["generic_demo".to_string()],
             blocked_keywords: PolicyConfig::default().sql_policy.blocked_keywords,
         }
     }
@@ -281,13 +386,82 @@ impl PolicyConfig {
 
         (next, summary)
     }
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let d = &self.defaults;
+        if d.max_turns <= 0 {
+            return Err("policy defaults.max_turns must be positive".to_string());
+        }
+        if d.max_tool_calls <= 0 {
+            return Err("policy defaults.max_tool_calls must be positive".to_string());
+        }
+        if d.max_runtime_seconds <= 0 {
+            return Err("policy defaults.max_runtime_seconds must be positive".to_string());
+        }
+        if d.max_rows_returned <= 0 {
+            return Err("policy defaults.max_rows_returned must be positive".to_string());
+        }
+        if d.max_shell_runtime_seconds <= 0 {
+            return Err("policy defaults.max_shell_runtime_seconds must be positive".to_string());
+        }
+        if d.max_codex_runtime_seconds <= 0 {
+            return Err("policy defaults.max_codex_runtime_seconds must be positive".to_string());
+        }
+        if d.max_output_tokens == 0 || d.max_output_tokens > HARD_CEILING_MAX_OUTPUT_TOKENS {
+            return Err(format!(
+                "policy defaults.max_output_tokens must be between 1 and {HARD_CEILING_MAX_OUTPUT_TOKENS}"
+            ));
+        }
+        if d.max_context_bytes < 1024 {
+            return Err("policy defaults.max_context_bytes must be at least 1024".to_string());
+        }
+        if d.max_cost_usd_micros <= 0 {
+            return Err("policy defaults.max_cost_usd_micros must be positive".to_string());
+        }
+        if d.max_total_tokens <= 0 {
+            return Err("policy defaults.max_total_tokens must be positive".to_string());
+        }
+        if d.repeated_error_threshold == 0 {
+            return Err("policy defaults.repeated_error_threshold must be positive".to_string());
+        }
+        if d.max_retry_attempts == 0 || d.max_retry_attempts > DEFAULT_POLICY_MAX_RETRY_ATTEMPTS {
+            return Err(format!(
+                "policy defaults.max_retry_attempts must be between 1 and {DEFAULT_POLICY_MAX_RETRY_ATTEMPTS}"
+            ));
+        }
+        if d.max_fan_out_parallel == 0
+            || d.max_fan_out_parallel > DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL
+        {
+            return Err(format!(
+                "policy defaults.max_fan_out_parallel must be between 1 and {DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL}"
+            ));
+        }
+        if d.max_delegation_depth == 0
+            || d.max_delegation_depth > DEFAULT_POLICY_MAX_DELEGATION_DEPTH
+        {
+            return Err(format!(
+                "policy defaults.max_delegation_depth must be between 1 and {DEFAULT_POLICY_MAX_DELEGATION_DEPTH}"
+            ));
+        }
+        if self.sql_policy.max_rows <= 0 {
+            return Err("policy sql_policy.max_rows must be positive".to_string());
+        }
+        if self.sql_policy.timeout_seconds <= 0 {
+            return Err("policy sql_policy.timeout_seconds must be positive".to_string());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) async fn load_policy_config(path: &str) -> Result<PolicyConfig> {
     let content = tokio::fs::read_to_string(path)
         .await
         .with_context(|| format!("failed to read policy config {path}"))?;
-    serde_yaml::from_str(&content).with_context(|| format!("failed to parse policy config {path}"))
+    let parsed: PolicyConfig = serde_yaml::from_str(&content)
+        .with_context(|| format!("failed to parse policy config {path}"))?;
+    parsed
+        .validate()
+        .map_err(|reason| anyhow::anyhow!("invalid policy config {path}: {reason}"))?;
+    Ok(parsed)
 }
 
 pub(crate) fn ensure_read_only_sql_with_policy(
@@ -471,6 +645,26 @@ fn approval_required_risk(value: Option<&Value>, name: &str) -> Option<String> {
     })
 }
 
+fn default_policy_version() -> u32 {
+    DEFAULT_POLICY_VERSION
+}
+
+fn default_sql_mode() -> String {
+    "read_only".to_string()
+}
+
 fn default_sql_max_rows() -> i64 {
     500
+}
+
+fn default_sql_timeout_seconds() -> i32 {
+    DEFAULT_SQL_TIMEOUT_SECONDS
+}
+
+fn default_sandbox_mode() -> String {
+    "workspace_write".to_string()
+}
+
+fn default_sandbox_network() -> String {
+    "disabled".to_string()
 }

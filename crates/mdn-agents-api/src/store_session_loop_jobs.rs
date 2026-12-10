@@ -826,9 +826,10 @@ impl AppState {
                     .session_loop_jobs
                     .values()
                     .filter(|job| {
-                        job.status == SessionLoopJobStatus::Queued
-                            || (job.status == SessionLoopJobStatus::Running
-                                && job.lease_expires_at.is_none_or(|exp| exp <= now))
+                        job.attempt_count < job.max_attempts
+                            && (job.status == SessionLoopJobStatus::Queued
+                                || (job.status == SessionLoopJobStatus::Running
+                                    && job.lease_expires_at.is_none_or(|exp| exp <= now)))
                     })
                     .cloned()
                     .collect();
@@ -851,6 +852,7 @@ impl AppState {
                              FROM session_loop_jobs
                              WHERE tenant_id = $1
                                AND status = 'running'
+                               AND attempt_count < max_attempts
                                AND (lease_expires_at IS NULL OR lease_expires_at <= $2)
                              ORDER BY enqueued_at ASC
                              LIMIT $3
@@ -864,6 +866,7 @@ impl AppState {
                              FROM session_loop_jobs
                              WHERE tenant_id = $1
                                AND status = 'queued'
+                               AND attempt_count < max_attempts
                              ORDER BY enqueued_at ASC
                              LIMIT $3
                          )
@@ -874,6 +877,65 @@ impl AppState {
                 .bind(self.current_tenant_id())
                 .bind(now)
                 .bind(capped_limit as i64)
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(session_loop_job_from_row).collect()
+            }
+        }
+    }
+
+    /// Transitions any expired `running` session loop jobs whose `attempt_count >= max_attempts`
+    /// cleanly to terminal `failed` status so they neither remain stuck in `running` nor resurrect.
+    pub(crate) async fn expire_exhausted_session_loop_jobs(
+        &self,
+    ) -> Result<Vec<SessionLoopJob>, AppError> {
+        let now = Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let mut expired = Vec::new();
+                for job in store.session_loop_jobs.values_mut() {
+                    let lease_expired = job
+                        .lease_expires_at
+                        .is_none_or(|expires_at| expires_at <= now);
+                    if job.status == SessionLoopJobStatus::Running
+                        && lease_expired
+                        && job.attempt_count >= job.max_attempts
+                    {
+                        job.status = SessionLoopJobStatus::Failed;
+                        job.completed_at = job.completed_at.or(Some(now));
+                        job.lease_expires_at = None;
+                        if job
+                            .last_error
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            job.last_error =
+                                Some("session_loop_job_max_attempts_exceeded".to_string());
+                        }
+                        expired.push(job.clone());
+                    }
+                }
+                Ok(expired)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "UPDATE session_loop_jobs
+                     SET status = 'failed',
+                         completed_at = COALESCE(completed_at, now()),
+                         lease_expires_at = NULL,
+                         last_error = COALESCE(NULLIF(last_error, ''), 'session_loop_job_max_attempts_exceeded')
+                     WHERE tenant_id = $1
+                       AND status = 'running'
+                       AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                       AND attempt_count >= max_attempts
+                     RETURNING id, session_id, environment_id, status, trigger_event_id,
+                               pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                               enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                               attempt_count, max_attempts, last_error",
+                )
+                .bind(self.current_tenant_id())
                 .fetch_all(pool)
                 .await?;
                 rows.into_iter().map(session_loop_job_from_row).collect()
@@ -1106,9 +1168,36 @@ impl AppState {
                             "session has a live workflow step owner",
                         ));
                     }
+                    let exhausted_expired_lease = job.status == SessionLoopJobStatus::Running
+                        && lease_expired
+                        && job.attempt_count >= job.max_attempts;
+                    if exhausted_expired_lease {
+                        if let Some(expired_job) = store.session_loop_jobs.get_mut(&id) {
+                            expired_job.status = SessionLoopJobStatus::Failed;
+                            expired_job.completed_at =
+                                expired_job.completed_at.or(Some(Utc::now()));
+                            expired_job.lease_expires_at = None;
+                            if expired_job
+                                .last_error
+                                .as_deref()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                            {
+                                expired_job.last_error =
+                                    Some("session_loop_job_max_attempts_exceeded".to_string());
+                            }
+                        }
+                        return Err(AppError::not_found(
+                            "session_loop_job_max_attempts_exceeded",
+                        ));
+                    }
                     let claimable = match job.status {
-                        SessionLoopJobStatus::Queued => !other_running_job,
-                        SessionLoopJobStatus::Running => lease_expired,
+                        SessionLoopJobStatus::Queued => {
+                            !other_running_job && job.attempt_count < job.max_attempts
+                        }
+                        SessionLoopJobStatus::Running => {
+                            lease_expired && job.attempt_count < job.max_attempts
+                        }
                         SessionLoopJobStatus::Completed | SessionLoopJobStatus::Failed => false,
                     };
                     if !claimable {
@@ -1164,6 +1253,7 @@ impl AppState {
                              attempt_count = attempt_count + 1
                          WHERE tenant_id = $2
                            AND id = $3
+                           AND attempt_count < max_attempts
                            AND (
                                (
                                    status = 'queued'
@@ -1176,7 +1266,11 @@ impl AppState {
                                          AND running_job.status = 'running'
                                    )
                                )
-                               OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
+                               OR (
+                                   status = 'running'
+                                   AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                                   AND attempt_count < max_attempts
+                               )
                            )
                          RETURNING id, session_id, environment_id, status, trigger_event_id,
                                    pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
@@ -1188,6 +1282,31 @@ impl AppState {
                     .bind(id)
                     .fetch_optional(&mut *tx)
                     .await?;
+                        if row.is_none() {
+                            let exhausted = sqlx::query(
+                                "UPDATE session_loop_jobs
+                                 SET status = 'failed',
+                                     completed_at = COALESCE(completed_at, now()),
+                                     lease_expires_at = NULL,
+                                     last_error = COALESCE(NULLIF(last_error, ''), 'session_loop_job_max_attempts_exceeded')
+                                 WHERE tenant_id = $1
+                                   AND id = $2
+                                   AND status = 'running'
+                                   AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                                   AND attempt_count >= max_attempts",
+                            )
+                            .bind(self.current_tenant_id())
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                            tx.commit().await?;
+                            if exhausted.rows_affected() > 0 {
+                                return Err(AppError::not_found(
+                                    "session_loop_job_max_attempts_exceeded",
+                                ));
+                            }
+                            return Err(AppError::not_found("session loop job not found"));
+                        }
                         tx.commit().await?;
                         row
                     },

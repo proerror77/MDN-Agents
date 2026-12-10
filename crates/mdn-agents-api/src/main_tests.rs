@@ -113,6 +113,8 @@ mod scheduler_due_run_tests;
 mod streamable_http_mcp_tests;
 #[path = "main_tests/tenant_worker_controller_tests.rs"]
 mod tenant_worker_controller_tests;
+#[path = "main_tests/wave1_budgets_and_brakes_tests.rs"]
+mod wave1_budgets_and_brakes_tests;
 #[path = "main_tests/worker_readiness_tests.rs"]
 mod worker_readiness_tests;
 #[path = "main_tests/workflow_pack_lifecycle_postgres_tests.rs"]
@@ -2341,6 +2343,8 @@ fn truncates_execution_output_on_utf8_boundary() {
 
 #[tokio::test]
 async fn execution_queue_tracks_job_lifecycle() {
+    let _backoff_lock = env_lock().lock().expect("env lock");
+    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     let queue = ExecutionQueue::default();
     let environment_id = Uuid::new_v4();
     let request = ExecutionJobRequest {
@@ -13851,7 +13855,7 @@ async fn workflow_step_failure_retries_then_compensates_and_skips_dependents() {
             &format!("/api/workflow-step-runs/{enrich_step_id}"),
             json!({
                 "status": "failed",
-                "output_payload": {"error": "transient upstream failure"}
+                "output_payload": {"http_status": 503, "error": "service unavailable before step start"}
             }),
             &[("x-mdn-agents-roles", "operator")],
         ),
@@ -14157,7 +14161,7 @@ async fn workflow_retry_delay_schedules_attempt_until_due() {
             &format!("/api/workflow-step-runs/{enrich_step_id}"),
             json!({
                 "status": "failed",
-                "output_payload": {"error": "transient upstream failure"}
+                "output_payload": {"http_status": 503, "error": "service unavailable before step start"}
             }),
             &[("x-mdn-agents-roles", "operator")],
         ),
@@ -14395,7 +14399,7 @@ async fn scheduled_workflow_retry_cannot_be_claimed_before_scheduler_activation(
             &format!("/api/workflow-step-runs/{normalize_step_id}"),
             json!({
                 "status": "failed",
-                "output_payload": {"error": "temporary source outage"}
+                "output_payload": {"http_status": 503, "error": "service unavailable before step start"}
             }),
             &[("x-mdn-agents-roles", "operator")],
         ),
@@ -27918,6 +27922,8 @@ async fn managed_agent_runtime_profile_lifecycle_is_audited_and_fail_closed() {
     .expect("agent CLI execution job queued")
     .id;
 
+    let _backoff_lock = env_lock().lock().expect("env lock");
+    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     for attempt in 1..=3 {
         let (status, body) = request_value(
             app.clone(),
@@ -28150,6 +28156,7 @@ async fn agent_cli_exec_requires_session_bound_runtime_profile() {
     .expect("agent CLI execution job queued")
     .id;
 
+    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     for attempt in 1..=3 {
         let (status, body) = request_value(
             app.clone(),
@@ -28551,6 +28558,7 @@ async fn environment_runtime_profile_blocks_requested_profile_override() {
     .expect("agent CLI execution job queued")
     .id;
 
+    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     for attempt in 1..=3 {
         let (status, body) = request_value(
             app.clone(),
@@ -34742,6 +34750,7 @@ async fn legacy_message_and_run_routes_enqueue_session_loop_jobs() {
 #[tokio::test]
 async fn approved_shell_exec_requires_explicit_host_execution_gate() {
     let _env_guard = env_lock().lock().expect("env lock");
+    let _no_backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
     let _host_shell_exec = EnvVarGuard::remove("MDN_AGENTS_ALLOW_HOST_SHELL_EXEC");
     let app = test_app_with_worker(Arc::new(QueueBackedExecutionWorker)).await;
     let agents: Vec<Agent> = request_json(

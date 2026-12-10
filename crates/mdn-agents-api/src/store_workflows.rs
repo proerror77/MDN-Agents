@@ -92,9 +92,18 @@ enum TaskGrantReservation {
     ToolCall,
 }
 
+#[allow(dead_code)]
 pub(crate) fn task_grant_runtime_denial(
     grant: &TaskGrant,
     now: DateTime<Utc>,
+) -> Option<(&'static str, bool)> {
+    task_grant_runtime_denial_with_defaults(grant, now, &crate::policy::PolicyDefaults::default())
+}
+
+pub(crate) fn task_grant_runtime_denial_with_defaults(
+    grant: &TaskGrant,
+    now: DateTime<Utc>,
+    defaults: &crate::policy::PolicyDefaults,
 ) -> Option<(&'static str, bool)> {
     if grant.status != "active" {
         return Some(("task grant is not active", false));
@@ -102,52 +111,132 @@ pub(crate) fn task_grant_runtime_denial(
     if grant.expires_at.is_some_and(|expires_at| expires_at <= now) {
         return Some(("task grant is expired", true));
     }
-    if grant.max_runtime_seconds.is_some_and(|seconds| {
-        now.signed_duration_since(grant.created_at).num_seconds() >= i64::from(seconds)
-    }) {
+    let effective_runtime_seconds = grant
+        .max_runtime_seconds
+        .map_or(defaults.max_runtime_seconds, |seconds| {
+            seconds.min(defaults.max_runtime_seconds)
+        });
+    if now.signed_duration_since(grant.created_at).num_seconds()
+        >= i64::from(effective_runtime_seconds)
+    {
         return Some(("task grant runtime budget expired", true));
     }
-    if grant
+    let effective_cost_limit = grant
         .max_cost_usd_micros
-        .is_some_and(|limit| grant.cost_usd_micros_used >= limit)
-    {
+        .map_or(defaults.max_cost_usd_micros, |limit| {
+            limit.min(defaults.max_cost_usd_micros)
+        });
+    if grant.cost_usd_micros_used >= effective_cost_limit {
         return Some(("task grant cost budget exhausted", false));
     }
     None
 }
 
-fn task_grant_reservation_denial(
+fn task_grant_reservation_denial_with_defaults(
     grant: &TaskGrant,
     reservation: TaskGrantReservation,
     now: DateTime<Utc>,
+    defaults: &crate::policy::PolicyDefaults,
 ) -> Option<(&'static str, bool)> {
-    if let Some(denial) = task_grant_runtime_denial(grant, now) {
+    if let Some(denial) = task_grant_runtime_denial_with_defaults(grant, now, defaults) {
         return Some(denial);
     }
     match reservation {
-        TaskGrantReservation::Turn
-            if grant
+        TaskGrantReservation::Turn => {
+            let effective_turns = grant
                 .max_turns
-                .is_some_and(|limit| grant.turns_used >= limit) =>
-        {
-            Some(("task grant turn budget exhausted", false))
+                .map_or(defaults.max_turns, |limit| limit.min(defaults.max_turns));
+            if grant.turns_used >= effective_turns {
+                Some(("task grant turn budget exhausted", false))
+            } else {
+                None
+            }
         }
-        TaskGrantReservation::ToolCall
-            if grant
+        TaskGrantReservation::ToolCall => {
+            let effective_tool_calls = grant
                 .max_tool_calls
-                .is_some_and(|limit| grant.tool_calls_used >= limit) =>
-        {
-            Some(("task grant tool call budget exhausted", false))
+                .map_or(defaults.max_tool_calls, |limit| {
+                    limit.min(defaults.max_tool_calls)
+                });
+            if grant.tool_calls_used >= effective_tool_calls {
+                Some(("task grant tool call budget exhausted", false))
+            } else {
+                None
+            }
         }
-        _ => None,
     }
 }
 
-pub(crate) fn task_grant_tool_call_reservation_denial(
+pub(crate) fn task_grant_tool_call_reservation_denial_with_defaults(
     grant: &TaskGrant,
     now: DateTime<Utc>,
+    defaults: &crate::policy::PolicyDefaults,
 ) -> Option<(&'static str, bool)> {
-    task_grant_reservation_denial(grant, TaskGrantReservation::ToolCall, now)
+    task_grant_reservation_denial_with_defaults(
+        grant,
+        TaskGrantReservation::ToolCall,
+        now,
+        defaults,
+    )
+}
+
+fn ensure_memory_delegation_depth_within_limit(
+    store: &crate::store_backend::MemoryStore,
+    parent: &TaskGrant,
+    max_depth: usize,
+) -> Result<(), AppError> {
+    let mut depth = 1usize;
+    let mut seen = HashSet::from([parent.id]);
+    let mut ancestor_id = parent.parent_grant_id;
+    while let Some(id) = ancestor_id {
+        if !seen.insert(id) {
+            return Err(AppError::bad_request("task grant parent cycle detected"));
+        }
+        depth += 1;
+        let ancestor = store
+            .task_grants
+            .get(&id)
+            .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
+        ancestor_id = ancestor.parent_grant_id;
+    }
+    if depth > max_depth {
+        return Err(AppError::forbidden(format!(
+            "task grant delegation depth {depth} exceeds maximum allowed depth {max_depth}"
+        )));
+    }
+    Ok(())
+}
+
+async fn ensure_postgres_delegation_depth_within_limit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant_id: Uuid,
+    parent: &TaskGrant,
+    max_depth: usize,
+) -> Result<(), AppError> {
+    let mut depth = 1usize;
+    let mut seen = HashSet::from([parent.id]);
+    let mut ancestor_id = parent.parent_grant_id;
+    while let Some(id) = ancestor_id {
+        if !seen.insert(id) {
+            return Err(AppError::bad_request("task grant parent cycle detected"));
+        }
+        depth += 1;
+        let next_parent: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT parent_grant_id FROM task_grants WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        ancestor_id =
+            next_parent.ok_or_else(|| AppError::not_found("task grant parent not found"))?;
+    }
+    if depth > max_depth {
+        return Err(AppError::forbidden(format!(
+            "task grant delegation depth {depth} exceeds maximum allowed depth {max_depth}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn memory_delegated_step_for_session(
@@ -1513,6 +1602,10 @@ impl AppState {
         }
         step.task_grant_id = Some(grant.id);
         let now = Utc::now();
+        let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
+            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
+            None => self.active_policy().await?.defaults,
+        };
 
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -1536,7 +1629,9 @@ impl AppState {
                         .get(&parent_grant_id)
                         .cloned()
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
-                    if let Some((message, expire)) = task_grant_runtime_denial(&parent, now) {
+                    if let Some((message, expire)) =
+                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
+                    {
                         if expire
                             && let Some(stored) = store.task_grants.get_mut(&parent_grant_id)
                             && stored.status == "active"
@@ -1546,7 +1641,16 @@ impl AppState {
                         }
                         return Err(AppError::forbidden(message));
                     }
-                    crate::ensure_child_task_grant_within_parent(&parent, &grant)?;
+                    ensure_memory_delegation_depth_within_limit(
+                        &store,
+                        &parent,
+                        policy_defaults.max_delegation_depth,
+                    )?;
+                    crate::ensure_child_task_grant_within_parent_with_defaults(
+                        &parent,
+                        &grant,
+                        &policy_defaults,
+                    )?;
                 }
                 store.task_grants.insert(grant.id, grant.clone());
                 store.workflow_step_runs.insert(step.id, step.clone());
@@ -1582,7 +1686,9 @@ impl AppState {
                         .await?
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
                     let parent = task_grant_from_row(row)?;
-                    if let Some((message, expire)) = task_grant_runtime_denial(&parent, now) {
+                    if let Some((message, expire)) =
+                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
+                    {
                         if expire {
                             sqlx::query(
                                 "UPDATE task_grants
@@ -1598,7 +1704,18 @@ impl AppState {
                         tx.commit().await?;
                         return Err(AppError::forbidden(message));
                     }
-                    crate::ensure_child_task_grant_within_parent(&parent, &grant)?;
+                    ensure_postgres_delegation_depth_within_limit(
+                        &mut tx,
+                        self.current_tenant_id(),
+                        &parent,
+                        policy_defaults.max_delegation_depth,
+                    )
+                    .await?;
+                    crate::ensure_child_task_grant_within_parent_with_defaults(
+                        &parent,
+                        &grant,
+                        &policy_defaults,
+                    )?;
                 }
 
                 sqlx::query(
@@ -2463,6 +2580,10 @@ impl AppState {
             ));
         }
         let now = Utc::now();
+        let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
+            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
+            None => self.active_policy().await?.defaults,
+        };
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -2501,7 +2622,9 @@ impl AppState {
                         .get(&parent_grant_id)
                         .cloned()
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
-                    if let Some((message, expire)) = task_grant_runtime_denial(&parent, now) {
+                    if let Some((message, expire)) =
+                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
+                    {
                         if expire
                             && let Some(stored) = store.task_grants.get_mut(&parent_grant_id)
                             && stored.status == "active"
@@ -2511,7 +2634,16 @@ impl AppState {
                         }
                         return Err(AppError::forbidden(message));
                     }
-                    crate::ensure_child_task_grant_within_parent(&parent, &grant)?;
+                    ensure_memory_delegation_depth_within_limit(
+                        &store,
+                        &parent,
+                        policy_defaults.max_delegation_depth,
+                    )?;
+                    crate::ensure_child_task_grant_within_parent_with_defaults(
+                        &parent,
+                        &grant,
+                        &policy_defaults,
+                    )?;
                 }
                 store.task_grants.insert(grant.id, grant.clone());
                 Ok(grant)
@@ -2575,7 +2707,9 @@ impl AppState {
                         .await?
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
                     let parent = task_grant_from_row(row)?;
-                    if let Some((message, expire)) = task_grant_runtime_denial(&parent, now) {
+                    if let Some((message, expire)) =
+                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
+                    {
                         if expire {
                             sqlx::query(
                                 "UPDATE task_grants
@@ -2591,7 +2725,18 @@ impl AppState {
                         tx.commit().await?;
                         return Err(AppError::forbidden(message));
                     }
-                    crate::ensure_child_task_grant_within_parent(&parent, &grant)?;
+                    ensure_postgres_delegation_depth_within_limit(
+                        &mut tx,
+                        self.current_tenant_id(),
+                        &parent,
+                        policy_defaults.max_delegation_depth,
+                    )
+                    .await?;
+                    crate::ensure_child_task_grant_within_parent_with_defaults(
+                        &parent,
+                        &grant,
+                        &policy_defaults,
+                    )?;
                 }
                 let insert_sql = format!(
                     "INSERT INTO task_grants
@@ -2693,6 +2838,12 @@ impl AppState {
         reservation: TaskGrantReservation,
     ) -> Result<TaskGrant, AppError> {
         let now = Utc::now();
+        // Resolve the rollout cohort before acquiring the lineage write locks.
+        let grant = self.get_task_grant(grant_id).await?;
+        let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
+            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
+            None => self.active_policy().await?.defaults,
+        };
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -2712,9 +2863,12 @@ impl AppState {
                     lineage.push(grant);
                 }
                 for grant in &lineage {
-                    if let Some((message, expire)) =
-                        task_grant_reservation_denial(grant, reservation, now)
-                    {
+                    if let Some((message, expire)) = task_grant_reservation_denial_with_defaults(
+                        grant,
+                        reservation,
+                        now,
+                        &policy_defaults,
+                    ) {
                         if expire
                             && let Some(stored) = store.task_grants.get_mut(&grant.id)
                             && stored.status == "active"
@@ -2778,9 +2932,12 @@ impl AppState {
                     lineage.push(grant);
                 }
                 for grant in &lineage {
-                    if let Some((message, expire)) =
-                        task_grant_reservation_denial(grant, reservation, now)
-                    {
+                    if let Some((message, expire)) = task_grant_reservation_denial_with_defaults(
+                        grant,
+                        reservation,
+                        now,
+                        &policy_defaults,
+                    ) {
                         if expire {
                             sqlx::query(
                                 "UPDATE task_grants
