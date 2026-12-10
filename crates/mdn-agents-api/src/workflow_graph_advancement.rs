@@ -92,21 +92,19 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
             break;
         }
         let policy = state.policy_for_session(session.id).await?;
-        let fan_out_max_parallel = workflow_graph_fan_out_max_parallel_with_cap(
+        let configured_fan_out = workflow_graph_fan_out_max_parallel_with_cap(
             &definition.step_graph,
             policy.defaults.max_fan_out_parallel,
-        )?
-        .or(Some(policy.defaults.max_fan_out_parallel));
+        )?;
+        let max_parallel = configured_fan_out.unwrap_or(policy.defaults.max_fan_out_parallel);
         let mut active_parallel_count = workflow_graph_active_parallel_count(&existing_steps);
         let mut materialized_any = false;
         for ready_step in ready_steps {
             let graph_step = ready_step.graph_step;
             let fan_in_payload = workflow_graph_fan_in_payload(&ready_step.fan_in);
             let fan_out_payload =
-                workflow_graph_fan_out_payload(fan_out_max_parallel, active_parallel_count);
-            if let Some(max_parallel) = fan_out_max_parallel
-                && active_parallel_count >= max_parallel
-            {
+                workflow_graph_fan_out_payload(Some(max_parallel), active_parallel_count);
+            if active_parallel_count >= max_parallel {
                 record_workflow_transition(
                     state,
                     run,
@@ -220,7 +218,7 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
             active_parallel_count += 1;
             materialized_any = true;
             let transition_type = if ready_step.fan_in.mode == "all" {
-                if fan_out_max_parallel.is_some() {
+                if configured_fan_out.is_some() {
                     "fan_out"
                 } else {
                     "dependency"
@@ -237,10 +235,10 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
                 "materialized",
                 json!({
                     "source": if ready_step.fan_in.mode == "all" {
-                        if fan_out_max_parallel.is_some() { "step_graph_fan_out" } else { "step_graph_dependency" }
+                        if configured_fan_out.is_some() { "step_graph_fan_out" } else { "step_graph_dependency" }
                     } else { "step_graph_fan_in" },
                     "dependencies": workflow_graph_step_dependencies(graph_step)?,
-                    "fan_out": workflow_graph_fan_out_payload(fan_out_max_parallel, active_parallel_count - 1),
+                    "fan_out": workflow_graph_fan_out_payload(Some(max_parallel), active_parallel_count - 1),
                     "mode": ready_step.fan_in.mode,
                     "min_success": ready_step.fan_in.min_success,
                     "successful_dependencies": ready_step.fan_in.successful_dependencies,
