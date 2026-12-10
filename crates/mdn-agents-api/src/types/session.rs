@@ -13,6 +13,10 @@ pub(crate) struct Session {
     pub(crate) environment_id: Option<Uuid>,
     pub(crate) title: String,
     pub(crate) status: SessionStatus,
+    #[serde(default)]
+    pub(crate) origin: SessionOriginKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -21,6 +25,54 @@ pub(crate) struct Session {
     pub(crate) target_ontology: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionOriginKind {
+    Api,
+    Workflow,
+    Handoff,
+    #[default]
+    Unknown,
+}
+
+impl SessionOriginKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Workflow => "workflow",
+            Self::Handoff => "handoff",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw {
+            "api" => Ok(Self::Api),
+            "workflow" => Ok(Self::Workflow),
+            "handoff" => Ok(Self::Handoff),
+            "unknown" => Ok(Self::Unknown),
+            _ => Err(AppError::bad_request(
+                "origin must be one of: api, workflow, handoff, unknown",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionOrigin {
+    pub(crate) kind: SessionOriginKind,
+    pub(crate) reference: Option<String>,
+}
+
+impl SessionOrigin {
+    pub(crate) fn api() -> Self {
+        Self {
+            kind: SessionOriginKind::Api,
+            reference: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +141,10 @@ pub(crate) struct CreateSessionRequest {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct SessionListFilter {
+    pub(crate) agent_version_id: Option<Uuid>,
+    pub(crate) origin: Option<String>,
+    pub(crate) origin_ref: Option<String>,
+    pub(crate) limit: Option<i64>,
     #[serde(default)]
     pub(crate) agent_id: Option<Uuid>,
     #[serde(default)]

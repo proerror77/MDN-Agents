@@ -1,3 +1,5 @@
+mod agent_manager;
+pub(crate) use agent_manager::AgentManagerView;
 pub(crate) mod agents;
 pub(crate) mod deploy;
 pub(crate) mod overview;

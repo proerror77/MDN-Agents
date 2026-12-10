@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{agent_from_row, agent_version_from_row, session_from_row};
+use crate::types::session::{SessionOrigin, SessionOriginKind};
 use crate::{
     Agent, AgentRuntimeProfile, AgentVersion, AppError, AppState, CreateAgent, CreateAgentVersion,
     CreateSession, Environment, Principal, Role, Session, SessionListFilter, SessionStatus,
@@ -18,8 +19,8 @@ pub(super) async fn insert_session_row<'e>(
     session: &Session,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(session.id)
     .bind(tenant_id)
@@ -31,6 +32,8 @@ pub(super) async fn insert_session_row<'e>(
     .bind(&session.mode)
     .bind(session.mcp_server_id)
     .bind(&session.target_ontology)
+    .bind(session.origin.as_str())
+    .bind(&session.origin_ref)
     .bind(session.created_at)
     .bind(session.updated_at)
     .execute(executor)
@@ -1002,10 +1005,10 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1
-                     ORDER BY created_at DESC",
+                     ORDER BY created_at DESC, id DESC",
                 )
                 .bind(self.current_tenant_id())
                 .fetch_all(pool)
@@ -1070,15 +1073,20 @@ impl AppState {
             filter.ontology.as_deref(),
         )?;
 
-        let sessions = self.list_sessions_visible_to(principal).await?;
-        if filter.agent_id.is_none()
-            && filter.mcp_server_id.is_none()
-            && ontology_filter.is_none()
-            && mode_filter.is_none()
-            && status_filter.is_none()
-        {
-            return Ok(sessions);
-        }
+        let origin = filter
+            .origin
+            .as_deref()
+            .map(SessionOriginKind::parse)
+            .transpose()?;
+        let limit = match filter.limit {
+            Some(limit @ 1..=500) => limit as usize,
+            Some(_) => return Err(AppError::bad_request("limit must be between 1 and 500")),
+            None => usize::MAX,
+        };
+
+        let mut sessions = self.list_sessions_visible_to(principal).await?;
+        sessions
+            .sort_unstable_by_key(|session| std::cmp::Reverse((session.created_at, session.id)));
 
         let mut server_ontology_cache: HashMap<Uuid, Option<String>> = HashMap::new();
         let wanted_server_pinned_ontology = if let Some(server_id) = filter.mcp_server_id {
@@ -1098,6 +1106,20 @@ impl AppState {
         let mut filtered = Vec::with_capacity(sessions.len());
 
         for session in sessions {
+            if filtered.len() == limit {
+                break;
+            }
+            if filter
+                .agent_version_id
+                .is_some_and(|version| session.agent_version_id != Some(version))
+                || origin.is_some_and(|origin| session.origin != origin)
+                || filter
+                    .origin_ref
+                    .as_deref()
+                    .is_some_and(|reference| session.origin_ref.as_deref() != Some(reference))
+            {
+                continue;
+            }
             if filter
                 .agent_id
                 .is_some_and(|agent_id| session.agent_id != agent_id)
@@ -1253,7 +1275,7 @@ impl AppState {
     }
 
     pub(crate) async fn create_session(&self, input: CreateSession) -> Result<Session, AppError> {
-        self.create_session_with_scope(input, None, None, None)
+        self.create_session_with_scope(input, None, None, None, SessionOrigin::default())
             .await
     }
 
@@ -1263,7 +1285,7 @@ impl AppState {
         input: CreateSession,
         mode: Option<String>,
     ) -> Result<Session, AppError> {
-        self.create_session_with_scope(input, mode, None, None)
+        self.create_session_with_scope(input, mode, None, None, SessionOrigin::default())
             .await
     }
 
@@ -1273,6 +1295,7 @@ impl AppState {
         mode: Option<String>,
         mcp_server_id: Option<Uuid>,
         target_ontology: Option<String>,
+        origin: SessionOrigin,
     ) -> Result<Session, AppError> {
         let validated_mode = crate::validate_optional_fde_mode(mode.as_deref())?.map(|m| m.id);
         let validated_ontology = target_ontology
@@ -1322,6 +1345,7 @@ impl AppState {
             validated_mode,
             mcp_server_id,
             effective_ontology,
+            origin,
         )
         .await
     }
@@ -1334,8 +1358,15 @@ impl AppState {
         let agent_version = self
             .runnable_pinned_agent_version(input.agent_id, agent_version_id, input.environment_id)
             .await?;
-        self.persist_session(input, agent_version, None, None, None)
-            .await
+        self.persist_session(
+            input,
+            agent_version,
+            None,
+            None,
+            None,
+            SessionOrigin::default(),
+        )
+        .await
     }
 
     pub(crate) async fn update_session_mode(
@@ -1361,7 +1392,7 @@ impl AppState {
                     "UPDATE sessions
                      SET fde_mode = $1, updated_at = $2
                      WHERE tenant_id = $3 AND id = $4
-                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at",
+                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at",
                 )
                 .bind(&profile.id)
                 .bind(updated_at)
@@ -1419,6 +1450,7 @@ impl AppState {
         mode: Option<String>,
         mcp_server_id: Option<Uuid>,
         target_ontology: Option<String>,
+        origin: SessionOrigin,
     ) -> Result<Session, AppError> {
         let now = Utc::now();
         let session = Session {
@@ -1428,6 +1460,8 @@ impl AppState {
             environment_id: input.environment_id,
             title: input.title,
             status: SessionStatus::Idle,
+            origin: origin.kind,
+            origin_ref: origin.reference,
             mode: mode.clone(),
             mcp_server_id,
             target_ontology,
@@ -1630,7 +1664,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("session not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1 AND id = $2",
                 )

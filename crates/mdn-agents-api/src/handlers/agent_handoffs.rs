@@ -571,6 +571,8 @@ async fn assign_agent_handoff_event_locked(
                     format!("Handoff {} for {}", handoff.intent, target_agent.name)
                 }),
                 status: crate::SessionStatus::Idle,
+                origin: crate::types::session::SessionOriginKind::Unknown,
+                origin_ref: None,
                 mode: None,
                 mcp_server_id: None,
                 target_ontology: None,
