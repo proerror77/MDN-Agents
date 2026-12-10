@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{agent_handoff_assignment_from_row, agent_handoff_event_from_row};
 use crate::{
-    AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState,
+    AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState, Session,
 };
 
 impl AppState {
@@ -446,6 +446,7 @@ impl AppState {
     pub(crate) async fn create_agent_handoff_assignment(
         &self,
         assignment: AgentHandoffAssignment,
+        new_specialist_session: Option<&Session>,
     ) -> Result<AgentHandoffAssignment, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -457,12 +458,16 @@ impl AppState {
                         "agent handoff already has an assignment",
                     ));
                 }
+                if let Some(session) = new_specialist_session {
+                    store.sessions.insert(session.id, session.clone());
+                }
                 store
                     .agent_handoff_assignments
                     .insert(assignment.id, assignment.clone());
                 Ok(assignment)
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
                 let duplicate = sqlx::query(
                     "SELECT id
                      FROM agent_handoff_assignments
@@ -470,12 +475,20 @@ impl AppState {
                 )
                 .bind(self.current_tenant_id())
                 .bind(assignment.agent_handoff_event_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
                 if duplicate.is_some() {
                     return Err(AppError::bad_request(
                         "agent handoff already has an assignment",
                     ));
+                }
+                if let Some(session) = new_specialist_session {
+                    crate::store_entities::insert_session_row(
+                        &mut *tx,
+                        self.current_tenant_id(),
+                        session,
+                    )
+                    .await?;
                 }
                 let row = sqlx::query(
                     "INSERT INTO agent_handoff_assignments
@@ -503,9 +516,11 @@ impl AppState {
                 .bind(assignment.updated_at)
                 .bind(&assignment.request_digest)
                 .bind(&assignment.initial_message)
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await?;
-                agent_handoff_assignment_from_row(row)
+                let assignment = agent_handoff_assignment_from_row(row)?;
+                tx.commit().await?;
+                Ok(assignment)
             }
         }
     }

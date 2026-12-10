@@ -1670,6 +1670,32 @@ pub(crate) async fn finish_specialist_handoff_from_outputs(
     if let Some(step) = state.workflow_step_for_handoff(handoff.id).await? {
         let run = state.get_workflow_run(step.workflow_run_id).await?;
         if workflow_run_execution_denial(&run.status).is_some() {
+            // The graph can finish before cleanup and the final audit link.
+            // Re-enter only the tail for the original, already projected result.
+            if run.status == "completed"
+                && handoff.status == "accepted"
+                && step.status == "completed"
+                && step.task_grant_id == call.task_grant_id
+                && step.session_id == Some(job.session_id)
+                && let Some(saved) = handoff.completion.as_ref()
+                && saved.assignment_id == Some(assignment.id)
+                && saved.specialist_session_id == Some(job.session_id)
+                && saved.source_tool_call_id == Some(call.id)
+                && saved.result.as_ref() == call.args.get("handoff_result")
+                && step.output_payload["agent_handoff_event_id"] == json!(handoff.id)
+                && step.output_payload["agent_handoff_assignment_id"] == json!(assignment.id)
+                && step.output_payload["source_tool_call_id"] == json!(call.id)
+                && step.output_payload["result"] == json!(saved.result)
+            {
+                finish_completed_workflow_session(state, &run).await?;
+                finalize_completed_handoff_projections(
+                    state,
+                    &handoff,
+                    saved,
+                    handoff_completion_audit_id(handoff.id),
+                )
+                .await?;
+            }
             return Ok(Some(step));
         }
         if step.status == "running" && step.claimed_by_worker.as_deref() != Some(worker_id) {
@@ -1785,6 +1811,21 @@ async fn commit_completed_handoff(
     )
     .await?;
     let step = close_completed_handoff_step(state, &handoff, completion, worker).await?;
+    let handoff =
+        finalize_completed_handoff_projections(state, &handoff, completion, audit.id).await?;
+    Ok((handoff, step))
+}
+
+fn handoff_completion_audit_id(handoff_id: Uuid) -> Uuid {
+    deterministic_record_id(handoff_id, "handoff-completed-audit", &[])
+}
+
+async fn finalize_completed_handoff_projections(
+    state: &AppState,
+    handoff: &AgentHandoffEvent,
+    completion: &AgentHandoffCompletion,
+    audit_id: Uuid,
+) -> Result<AgentHandoffEvent, AppError> {
     if let Some(session_id) = completion.specialist_session_id {
         if completion.source_tool_call_id.is_some() {
             cleanup_remote_computer_session_runtimes(
@@ -1805,13 +1846,10 @@ async fn commit_completed_handoff(
             .await?;
         }
     }
-    close_handoff_thread(state, &handoff, "terminated", true).await?;
-    Ok((
-        state
-            .link_agent_handoff_completion_audit(handoff.id, audit.id)
-            .await?,
-        step,
-    ))
+    close_handoff_thread(state, handoff, "terminated", true).await?;
+    state
+        .link_agent_handoff_completion_audit(handoff.id, audit_id)
+        .await
 }
 
 async fn close_completed_handoff_step(
@@ -2332,7 +2370,7 @@ pub(crate) async fn record_agent_handoff_audit_and_event(
             Some(handoff.id),
             details,
         );
-        audit.id = deterministic_record_id(handoff.id, "handoff-completed-audit", &[]);
+        audit.id = handoff_completion_audit_id(handoff.id);
         return state.append_audit_log(audit).await;
     }
     state
