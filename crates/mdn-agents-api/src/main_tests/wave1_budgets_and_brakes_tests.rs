@@ -18,7 +18,7 @@ async fn stage1_policy_yaml_deserializes_with_zero_dropped_fields_and_populated_
     );
     let policy = load_policy_config(&policy_path)
         .await
-        .expect("stage1 policy must deserialize with deny_unknown_fields");
+        .expect("stage1 policy must deserialize");
     assert_eq!(policy.version, 1);
     assert_eq!(policy.defaults.max_turns, 20);
     assert_eq!(policy.defaults.max_tool_calls, 30);
@@ -67,12 +67,15 @@ async fn stage1_policy_yaml_deserializes_with_zero_dropped_fields_and_populated_
     assert!(!policy.sandbox_policy.allow_host_mounts);
     assert!(!policy.sandbox_policy.allow_secret_mounts);
 
-    // Unknown top-level or nested keys must fail closed instead of being silently dropped.
-    let unknown_top = serde_yaml::from_str::<PolicyConfig>("version: 1\nunknown_key: true\n");
-    assert!(
-        unknown_top.is_err(),
-        "unknown top-level key must fail closed"
-    );
+    // Legacy policy revisions can carry metadata at the top level.
+    let legacy: PolicyConfig = serde_json::from_value(json!({
+        "approval_tools": ["shell.exec"],
+        "defaults": {"max_turns": 9}
+    }))
+    .expect("legacy policy revision metadata remains readable");
+    assert_eq!(legacy.defaults.max_turns, 9);
+
+    // Unknown budget fields must fail closed rather than silently dropping a limit.
     let unknown_default =
         serde_yaml::from_str::<PolicyConfig>("defaults:\n  silently_ignored: 42\n");
     assert!(

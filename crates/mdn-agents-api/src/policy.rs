@@ -29,7 +29,6 @@ pub(crate) const DEFAULT_POLICY_MAX_DELEGATION_DEPTH: usize = 3;
 pub(crate) const DEFAULT_SQL_TIMEOUT_SECONDS: i32 = 10;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct PolicyConfig {
     #[serde(default = "default_policy_version")]
     pub(crate) version: u32,
