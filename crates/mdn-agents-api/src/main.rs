@@ -649,7 +649,6 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
     let tenant_runtime_mode = tenant_runtime_mode_from_env()?;
     let store = match std::env::var("DATABASE_URL") {
         Ok(database_url) if !database_url.trim().is_empty() => {
-            let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
             let default_tenant_id = tenant_id;
             let pool = PgPoolOptions::new()
                 .max_connections(
@@ -659,9 +658,12 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
                         .unwrap_or(20),
                 )
                 .after_connect(move |conn, _meta| {
-                    let tenant_setting = tenant_setting.clone();
                     Box::pin(async move {
+                        let tenant_id = current_request_tenant_id(default_tenant_id);
+                        let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
                         conn.execute(tenant_setting.as_str()).await?;
+                        conn.execute("SET mandoforge.platform_admin = 'false'")
+                            .await?;
                         Ok(())
                     })
                 })
@@ -670,6 +672,8 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
                         let tenant_id = current_request_tenant_id(default_tenant_id);
                         let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
                         conn.execute(tenant_setting.as_str()).await?;
+                        conn.execute("SET mandoforge.platform_admin = 'false'")
+                            .await?;
                         Ok(true)
                     })
                 })

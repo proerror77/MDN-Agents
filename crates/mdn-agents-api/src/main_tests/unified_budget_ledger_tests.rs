@@ -242,6 +242,7 @@ async fn cleanup_pg_tenant(admin_pool: &PgPool, tenant_id: Uuid) -> Result<()> {
     // Delete dependent test rows in FK-safe order (budget_* tables cascade from tenants).
     for sql in [
         "DELETE FROM audit_logs WHERE tenant_id = $1",
+        "DELETE FROM memberships WHERE tenant_id = $1",
         "DELETE FROM session_loop_jobs WHERE tenant_id = $1",
         "DELETE FROM session_threads WHERE tenant_id = $1",
         "DELETE FROM approvals WHERE tenant_id = $1",
@@ -1184,8 +1185,26 @@ async fn postgres_budget_ledger_amendment_unsent_and_failed_unbilled_release() -
         anyhow::ensure!(bad_unsent["error"]["code"] == "RECONCILE_CONFLICT");
         anyhow::ensure!(bad_unsent["error"]["reason"] == "invalid_reconcile_transition");
 
-        // Explicit failed_unbilled releases 100% hold cleanly
-        let (st, _, rec2) = send_json_request(
+        // Bare failed_unbilled (no error_code, no proof) and error_code-only (no provider_request_id/proof)
+        // MUST be rejected with 422 UNVERIFIED_UNBILLED_RELEASE!
+        let (st, _, bare_err) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id2}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "failed_unbilled",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::UNPROCESSABLE_ENTITY,
+            "bare failed_unbilled must fail closed with 422, got {st}: {bare_err}"
+        );
+        anyhow::ensure!(bare_err["error"]["code"] == "UNVERIFIED_UNBILLED_RELEASE");
+
+        let (st, _, no_proof_err) = send_json_request(
             &app,
             Method::POST,
             &format!("/v1/budgets/reservations/{id2}/reconcile"),
@@ -1197,7 +1216,31 @@ async fn postgres_budget_ledger_amendment_unsent_and_failed_unbilled_release() -
             })),
         )
         .await;
-        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(
+            st == StatusCode::UNPROCESSABLE_ENTITY,
+            "failed_unbilled without provider_request_id or proof must fail closed with 422, got {st}: {no_proof_err}"
+        );
+        anyhow::ensure!(no_proof_err["error"]["code"] == "UNVERIFIED_UNBILLED_RELEASE");
+
+        // Explicit failed_unbilled WITH structured pre-execution error_code AND proof/provider_request_id releases 100% hold cleanly
+        let (st, _, rec2) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id2}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "failed_unbilled",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 },
+                "provider_request_id": "req-400-invalid",
+                "error_code": "provider_400_invalid_request",
+                "proof": {
+                    "kind": "provider_pre_execution_rejection",
+                    "http_status": 400
+                }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "expected 200, got {st}: {rec2}");
         anyhow::ensure!(rec2["status"] == "settled");
         anyhow::ensure!(rec2["outcome"] == "failed_unbilled");
         anyhow::ensure!(rec2["released"]["tokens"] == 1000);
@@ -2216,6 +2259,10 @@ async fn postgres_budget_ledger_tenant_isolation_rls_and_auth_fail_closed() -> R
         "MDN_AGENTS_DEV_ADMIN_TOKEN",
         "budget-dev-admin-strict-test-0123456789",
     );
+    let _platform_admin = EnvVarGuard::set(
+        "MDN_AGENTS_PLATFORM_ADMIN_TOKEN",
+        "budget-platform-admin-strict-test-0123456789",
+    );
 
     let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
     let admin_pool = PgPoolOptions::new()
@@ -2290,6 +2337,7 @@ async fn postgres_budget_ledger_tenant_isolation_rls_and_auth_fail_closed() -> R
     let tenant_a_str = tenant_a.to_string();
     let tenant_b_str = tenant_b.to_string();
     let admin_auth = "Bearer budget-dev-admin-strict-test-0123456789";
+    let platform_admin_auth = "Bearer budget-platform-admin-strict-test-0123456789";
     let svc_auth = "Bearer budget-svc-token-strict-test-0123456789";
 
     let outcome: Result<()> = async {
@@ -2587,14 +2635,32 @@ async fn postgres_budget_ledger_tenant_isolation_rls_and_auth_fail_closed() -> R
             "tenant B summary must not leak tenant A buckets: {summary_b}"
         );
 
-        // 8. Global kill switch blocks BOTH Tenant A and Tenant B under NOBYPASSRLS
-        let (st, _, _) = send_json_request(
+        // 8. Tenant-scoped dev admin CANNOT toggle global kill switch in TenantRouted mode -> 403 PLATFORM_ADMIN_REQUIRED;
+        //    explicit Platform Admin token toggles global kill switch and blocks BOTH Tenant A and Tenant B under NOBYPASSRLS!
+        let (st, _, deny_global) = send_json_request(
             &app,
             Method::PUT,
             "/v1/budgets/kill-switches",
             &[
                 ("x-mdn-agents-tenant-id", &tenant_a_str),
                 ("authorization", admin_auth),
+            ],
+            Some(json!({ "scope_level": "global", "enabled": true, "reason": "non_platform_attempt" })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::FORBIDDEN,
+            "non-platform admin must not write global kill switch in TenantRouted mode: {st} {deny_global}"
+        );
+        anyhow::ensure!(deny_global["error"]["code"] == "PLATFORM_ADMIN_REQUIRED");
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_a_str),
+                ("authorization", platform_admin_auth),
             ],
             Some(json!({ "scope_level": "global", "enabled": true, "reason": "platform_freeze" })),
         )
@@ -2802,7 +2868,8 @@ async fn postgres_budget_ledger_external_runtime_usage_accounting_and_shared_buc
         .await
         .map_err(|e| anyhow::anyhow!(e.message))?;
 
-        // Verify runtime.usage events carry ledger_entry_id
+        // Verify runtime.usage events are deduplicated (exactly 2 events matching the 2 ledger entries)
+        // and carry ledger_entry_id with exact 450 + 300 = 750 total tokens!
         let events = state
             .list_events(session.id)
             .await
@@ -2811,7 +2878,19 @@ async fn postgres_budget_ledger_external_runtime_usage_accounting_and_shared_buc
             .iter()
             .filter(|e| e.event_type == "runtime.usage")
             .collect();
-        anyhow::ensure!(!usage_events.is_empty());
+        anyhow::ensure!(
+            usage_events.len() == 2,
+            "expected exactly 2 deduplicated runtime.usage events (zero duplicate replay append), got {}: {usage_events:?}",
+            usage_events.len()
+        );
+        let event_token_sum: i64 = usage_events
+            .iter()
+            .map(|ev| ev.payload["usage"]["total_tokens"].as_i64().unwrap_or(0))
+            .sum();
+        anyhow::ensure!(
+            event_token_sum == 750,
+            "expected deduplicated runtime.usage event token sum == 750, got {event_token_sum}"
+        );
         for ev in &usage_events {
             anyhow::ensure!(
                 ev.payload["ledger_entry_id"].as_str().is_some(),
@@ -3308,6 +3387,1266 @@ async fn postgres_budget_ledger_companion_state_machine_and_truthful_replay_inva
     pool.close().await;
     cleanup_pg_tenant(&admin_pool, tenant_id).await?;
     reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_trusted_settlement_auth_evidence_and_provider_request_id_conflict()
+-> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _no_dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust_tenant = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let _trust_subject = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "1");
+    let _ingress = EnvVarGuard::set(
+        "MDN_AGENTS_TRUSTED_INGRESS_TOKEN",
+        "trusted-ingress-audit-r1-0123456789",
+    );
+    let _svc_token = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "budget-svc-audit-r1-0123456789",
+    );
+    let _settle_token = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SETTLEMENT_TOKEN",
+        "budget-settle-audit-r1-0123456789",
+    );
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let role_name = format!("mdn_bud_settle_{}", &suffix[..12]);
+    let tenant_a = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_a, "Audit R1 Settlement Tenant").await?;
+    for (uid, role) in [
+        ("operator", "operator"),
+        ("admin", "admin"),
+        ("viewer", "viewer"),
+    ] {
+        sqlx::query("INSERT INTO memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)")
+            .bind(tenant_a)
+            .bind(uid)
+            .bind(role)
+            .execute(&admin_pool)
+            .await?;
+    }
+
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role_name} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+         GRANT USAGE ON SCHEMA public TO {role_name};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+
+    let role_clone = role_name.clone();
+    let rls_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |conn, _| {
+            let set_role = format!("SET ROLE {role_clone}");
+            Box::pin(async move {
+                conn.execute(set_role.as_str()).await?;
+                let tid = current_request_tenant_id(tenant_a);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |conn, _| {
+            Box::pin(async move {
+                let tid = current_request_tenant_id(tenant_a);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url)
+        .await?;
+
+    let state = pg_test_state(rls_pool.clone(), tenant_a, TenantRuntimeMode::TenantRouted);
+    let app = build_router(state);
+
+    let tenant_a_str = tenant_a.to_string();
+    let svc_headers = [
+        ("x-mdn-agents-tenant-id", tenant_a_str.as_str()),
+        ("authorization", "Bearer budget-svc-audit-r1-0123456789"),
+    ];
+    let settler_headers = [
+        ("x-mdn-agents-tenant-id", tenant_a_str.as_str()),
+        ("authorization", "Bearer budget-settle-audit-r1-0123456789"),
+    ];
+    let op_headers = [
+        ("x-mdn-agents-tenant-id", tenant_a_str.as_str()),
+        (
+            "authorization",
+            "Bearer trusted-ingress-audit-r1-0123456789",
+        ),
+        ("x-mdn-agents-subject", "operator"),
+    ];
+
+    let outcome: Result<()> = async {
+        // 1. Service reserves & dispatches K (100/312) and marks outcome_unknown -> held_unknown
+        let (st, _, res_k) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &svc_headers,
+            Some(sample_reserve_payload(
+                "audit-r1-k",
+                Some(tenant_a),
+                "mdn-foundry",
+                Some("a"),
+                Some("s"),
+                Some("r"),
+                "synthetic",
+                "fake",
+                40,
+                60,
+                312,
+                Some(120),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED, "res_k failed: {res_k}");
+        let id_k = res_k["reservation_id"].as_str().context("id_k")?;
+
+        // Ordinary operator CANNOT dispatch a service-created reservation -> 403 DISPATCH_FORBIDDEN
+        let (st, _, op_disp) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/dispatch"),
+            &op_headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::FORBIDDEN,
+            "operator must not dispatch service reservation: {st} {op_disp}"
+        );
+        anyhow::ensure!(op_disp["error"]["code"] == "DISPATCH_FORBIDDEN");
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/dispatch"),
+            &svc_headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "outcome_unknown",
+                "provider_request_id": "record-88"
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        // Once provider_request_id="record-88" is bound during held_unknown, supplying a DIFFERENT
+        // provider_request_id on outcome_unknown OR on transition to settled MUST fail with 409 RECONCILE_CONFLICT!
+        let (st, _, swap_unk) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "outcome_unknown",
+                "provider_request_id": "forged-pid"
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CONFLICT,
+            "swapping provider_request_id on held_unknown must return 409: {st} {swap_unk}"
+        );
+        anyhow::ensure!(swap_unk["error"]["code"] == "RECONCILE_CONFLICT");
+        anyhow::ensure!(swap_unk["error"]["reason"] == "provider_request_id_mismatch");
+
+        let (st, _, swap_settle) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 17, "output_tokens": 23, "actual_cost_microusd": 88 },
+                "provider_request_id": "forged-pid"
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CONFLICT,
+            "swapping provider_request_id on held_unknown->settled must return 409: {st} {swap_settle}"
+        );
+        anyhow::ensure!(swap_settle["error"]["code"] == "RECONCILE_CONFLICT");
+        anyhow::ensure!(swap_settle["error"]["reason"] == "provider_request_id_mismatch");
+
+        // Ordinary operator attempting succeeded 0/0/0 MUST get 403 SETTLEMENT_FORBIDDEN (hold untouched!)
+        let (st, _, op_zero) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &op_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::FORBIDDEN,
+            "operator must not preempt service settlement: {st} {op_zero}"
+        );
+        anyhow::ensure!(op_zero["error"]["code"] == "SETTLEMENT_FORBIDDEN");
+
+        // Even service bearer attempting UNVERIFIED succeeded 0/0/0 MUST get 422 UNVERIFIED_ZERO_USAGE_SETTLEMENT!
+        let (st, _, svc_zero) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::UNPROCESSABLE_ENTITY,
+            "unverified service zero settlement must fail with 422: {st} {svc_zero}"
+        );
+        anyhow::ensure!(svc_zero["error"]["code"] == "UNVERIFIED_ZERO_USAGE_SETTLEMENT");
+
+        // Hold MUST still be 100/312 intact so real service settlement succeeds cleanly!
+        let (_, _, sum_before) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &svc_headers, None).await;
+        anyhow::ensure!(sum_before["totals"]["reserved_held"]["tokens"] == 100);
+        anyhow::ensure!(sum_before["totals"]["reserved_held"]["cost_microusd"] == 312);
+
+        // Settle real usage omitting provider_request_id -> preserves first-bound "record-88" atomically via COALESCE!
+        let (st, _, real_settled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 17, "output_tokens": 23, "actual_cost_microusd": 88 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "real settlement must succeed: {real_settled}");
+        anyhow::ensure!(real_settled["settled"]["total_tokens"] == 40);
+        anyhow::ensure!(real_settled["settled"]["actual_cost_microusd"] == 88);
+        let entry_k = real_settled["ledger_entry_id"]
+            .as_str()
+            .context("entry_k")?
+            .to_string();
+
+        // Ledger entry MUST preserve the first-bound provider_request_id ("record-88")!
+        let (_, _, ledger_k) =
+            send_json_request(&app, Method::GET, "/v1/budgets/ledger", &svc_headers, None).await;
+        anyhow::ensure!(
+            ledger_k["entries"][0]["provider_request_id"] == "record-88",
+            "expected preserved provider_request_id 'record-88': {ledger_k}"
+        );
+
+        // Ordinary operator CAN idempotently replay already-settled immutable fact (200 replayed=true)
+        let (st, _, op_replay) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &op_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 17, "output_tokens": 23, "actual_cost_microusd": 88 },
+                "provider_request_id": "record-88"
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "operator replay of settled fact failed: {op_replay}");
+        anyhow::ensure!(op_replay["replayed"] == true);
+        anyhow::ensure!(op_replay["ledger_entry_id"] == entry_k);
+
+        // Swapped provider_request_id on settled replay MUST return 409 RECONCILE_CONFLICT!
+        let (st, _, pid_conflict) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 17, "output_tokens": 23, "actual_cost_microusd": 88 },
+                "provider_request_id": "different"
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CONFLICT,
+            "swapped provider_request_id must return 409: {st} {pid_conflict}"
+        );
+        anyhow::ensure!(pid_conflict["error"]["code"] == "RECONCILE_CONFLICT");
+
+        // 2. Reservation J expires after dispatch -> operator blocked (403); bare failed_unbilled blocked (422);
+        //    ambiguous error_code ("timeout") blocked (422); verified pre-execution error_code + proof via settler token -> 200 OK!
+        let (st, _, res_j) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &svc_headers,
+            Some(sample_reserve_payload(
+                "audit-r1-j",
+                Some(tenant_a),
+                "mdn-foundry",
+                Some("a"),
+                Some("s"),
+                Some("r"),
+                "synthetic",
+                "fake",
+                40,
+                60,
+                312,
+                Some(10),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        let id_j = res_j["reservation_id"].as_str().context("id_j")?;
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_j}/dispatch"),
+            &svc_headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        sqlx::query(
+            "UPDATE budget_reservations SET expires_at = NOW() - INTERVAL '15 seconds' WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(id_j)?)
+        .execute(&admin_pool)
+        .await?;
+
+        let (st, _, op_unbilled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_j}/reconcile"),
+            &op_headers,
+            Some(json!({ "outcome": "failed_unbilled" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::FORBIDDEN);
+        anyhow::ensure!(op_unbilled["error"]["code"] == "SETTLEMENT_FORBIDDEN");
+
+        let (st, _, bare_svc_unbilled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_j}/reconcile"),
+            &svc_headers,
+            Some(json!({ "outcome": "failed_unbilled" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::UNPROCESSABLE_ENTITY);
+        anyhow::ensure!(bare_svc_unbilled["error"]["code"] == "UNVERIFIED_UNBILLED_RELEASE");
+
+        let (st, _, ambiguous_unbilled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_j}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "failed_unbilled",
+                "error_code": "timeout",
+                "provider_request_id": "req-timeout"
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::UNPROCESSABLE_ENTITY);
+        anyhow::ensure!(ambiguous_unbilled["error"]["code"] == "UNVERIFIED_UNBILLED_RELEASE");
+
+        // Dedicated settlement token with verified pre-execution evidence releases cleanly!
+        let (st, _, ok_unbilled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_j}/reconcile"),
+            &settler_headers,
+            Some(json!({
+                "outcome": "failed_unbilled",
+                "error_code": "provider_400_invalid_request",
+                "provider_request_id": "req-400-verified",
+                "proof": {
+                    "kind": "provider_pre_execution_rejection",
+                    "http_status": 400
+                }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "verified failed_unbilled failed: {ok_unbilled}");
+        anyhow::ensure!(ok_unbilled["released"]["tokens"] == 100);
+        anyhow::ensure!(ok_unbilled["released"]["cost_microusd"] == 312);
+
+        // 3. Verified zero-usage succeeded with provider_request_id + attested_zero_usage succeeds cleanly!
+        let (st, _, res_m) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &svc_headers,
+            Some(sample_reserve_payload(
+                "audit-r1-m-zero-attested",
+                Some(tenant_a),
+                "mdn-foundry",
+                Some("a"),
+                Some("s"),
+                Some("r"),
+                "synthetic",
+                "fake",
+                40,
+                60,
+                312,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        let id_m = res_m["reservation_id"].as_str().context("id_m")?;
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_m}/dispatch"),
+            &svc_headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        let (st, _, ok_zero) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_m}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 },
+                "provider_request_id": "req-zero-attested-1",
+                "proof": {
+                    "kind": "provider_receipt",
+                    "attested_zero_usage": true
+                }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "attested zero usage failed: {ok_zero}");
+        anyhow::ensure!(ok_zero["status"] == "settled");
+
+        Ok(())
+    }
+    .await;
+
+    rls_pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_a).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    sqlx::raw_sql(&format!(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role_name};
+         REVOKE USAGE ON SCHEMA public FROM {role_name};
+         DROP ROLE IF EXISTS {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_all_seven_kill_switches_block_pre_dispatch_and_serialize()
+-> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _no_dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust_tenant = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let _trust_subject = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "1");
+    let _ingress = EnvVarGuard::set(
+        "MDN_AGENTS_TRUSTED_INGRESS_TOKEN",
+        "trusted-ingress-ks-dispatch-0123456789",
+    );
+    let _svc_token = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "budget-svc-ks-dispatch-0123456789",
+    );
+    let _plat_token = EnvVarGuard::set(
+        "MDN_AGENTS_PLATFORM_ADMIN_TOKEN",
+        "platform-admin-ks-dispatch-0123456789",
+    );
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "KS Pre-Dispatch Tenant").await?;
+    sqlx::query("INSERT INTO memberships (tenant_id, user_id, role) VALUES ($1, 'admin', 'admin')")
+        .bind(tenant_id)
+        .execute(&admin_pool)
+        .await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 12).await?;
+    let state = pg_test_state(pool.clone(), tenant_id, TenantRuntimeMode::TenantRouted);
+    let app = build_router(state);
+
+    let tid_str = tenant_id.to_string();
+    let svc_h = [
+        ("x-mdn-agents-tenant-id", tid_str.as_str()),
+        ("authorization", "Bearer budget-svc-ks-dispatch-0123456789"),
+    ];
+    let tenant_admin_h = [
+        ("x-mdn-agents-tenant-id", tid_str.as_str()),
+        (
+            "authorization",
+            "Bearer trusted-ingress-ks-dispatch-0123456789",
+        ),
+        ("x-mdn-agents-subject", "admin"),
+    ];
+    let plat_admin_h = [
+        ("x-mdn-agents-tenant-id", tid_str.as_str()),
+        (
+            "authorization",
+            "Bearer platform-admin-ks-dispatch-0123456789",
+        ),
+    ];
+
+    let outcome: Result<()> = async {
+        let cases = vec![
+            ("global", true, json!({ "scope_level": "global", "enabled": true, "reason": "ks_global" })),
+            ("tenant", false, json!({ "scope_level": "tenant", "enabled": true, "reason": "ks_tenant" })),
+            ("agent", false, json!({ "scope_level": "agent", "scope_key": "a", "enabled": true, "reason": "ks_agent" })),
+            ("session", false, json!({ "scope_level": "session", "scope_key": "s", "enabled": true, "reason": "ks_session" })),
+            ("run", false, json!({ "scope_level": "run", "scope_key": "r", "enabled": true, "reason": "ks_run" })),
+            ("provider", false, json!({ "scope_level": "provider", "provider": "synthetic", "enabled": true, "reason": "ks_provider" })),
+            ("model", false, json!({ "scope_level": "model", "model": "fake", "enabled": true, "reason": "ks_model" })),
+        ];
+
+        for (level, is_global, enable_body) in cases {
+            // 1. Reserve BEFORE kill switch is enabled
+            let payload = sample_reserve_payload(
+                &format!("pre-dispatch-ks-{level}"),
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("a"),
+                Some("s"),
+                Some("r"),
+                "synthetic",
+                "fake",
+                40,
+                60,
+                312,
+                Some(120),
+            );
+            let (st, _, res) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &svc_h,
+                Some(payload.clone()),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::CREATED, "reserve for {level} failed: {res}");
+            let res_id = res["reservation_id"].as_str().context("res_id")?.to_string();
+
+            // 2. Activate kill switch AFTER reserve and BEFORE first /dispatch
+            let ks_headers = if is_global { &plat_admin_h[..] } else { &tenant_admin_h[..] };
+            let (st, _, ks_resp) = send_json_request(
+                &app,
+                Method::PUT,
+                "/v1/budgets/kill-switches",
+                ks_headers,
+                Some(enable_body.clone()),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::OK, "enable {level} ks failed: {ks_resp}");
+
+            // 3. First /dispatch MUST be blocked with 403 KILL_SWITCH_ACTIVE and keep status == "reserved"!
+            let (st, _, disp_denied) = send_json_request(
+                &app,
+                Method::POST,
+                &format!("/v1/budgets/reservations/{res_id}/dispatch"),
+                &svc_h,
+                Some(json!({})),
+            )
+            .await;
+            anyhow::ensure!(
+                st == StatusCode::FORBIDDEN,
+                "first /dispatch must be blocked by {level} kill switch, got {st}: {disp_denied}"
+            );
+            anyhow::ensure!(disp_denied["error"]["code"] == "KILL_SWITCH_ACTIVE");
+            anyhow::ensure!(disp_denied["error"]["scope_level"] == level);
+            anyhow::ensure!(disp_denied["error"]["retryable"] == false);
+
+            // Replay reserve confirms reservation stayed "reserved" (never transitioned to dispatched!)
+            let (st, _, rep) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &svc_h,
+                Some(payload),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::OK);
+            anyhow::ensure!(rep["status"] == "reserved", "must remain reserved: {rep}");
+
+            // 4. Disable kill switch -> /dispatch now succeeds cleanly, then release via unsent on a fresh or settle!
+            let mut disable_body = enable_body.clone();
+            disable_body["enabled"] = json!(false);
+            let (st, _, _) = send_json_request(
+                &app,
+                Method::PUT,
+                "/v1/budgets/kill-switches",
+                ks_headers,
+                Some(disable_body),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::OK);
+
+            let (st, _, disp_ok) = send_json_request(
+                &app,
+                Method::POST,
+                &format!("/v1/budgets/reservations/{res_id}/dispatch"),
+                &svc_h,
+                Some(json!({})),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::OK, "dispatch after disable failed: {disp_ok}");
+            anyhow::ensure!(disp_ok["status"] == "dispatched");
+            anyhow::ensure!(disp_ok["replayed"] == false);
+        }
+
+        // 5. Concurrent /dispatch + kill-switch toggle serialization (zero deadlocks, only 200 or 403)
+        let mut tasks = Vec::new();
+        for i in 0..8usize {
+            let (st, _, res) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &svc_h,
+                Some(sample_reserve_payload(
+                    &format!("ks-race-{i}"),
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    Some("a"),
+                    Some("s"),
+                    Some("r"),
+                    "synthetic",
+                    "fake",
+                    10,
+                    10,
+                    50,
+                    Some(120),
+                )),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::CREATED);
+            let rid = res["reservation_id"].as_str().context("rid")?.to_string();
+            let app_c = app.clone();
+            let tid_c = tid_str.clone();
+            tasks.push(tokio::spawn(async move {
+                let h = [
+                    ("x-mdn-agents-tenant-id", tid_c.as_str()),
+                    ("authorization", "Bearer budget-svc-ks-dispatch-0123456789"),
+                ];
+                send_json_request(
+                    &app_c,
+                    Method::POST,
+                    &format!("/v1/budgets/reservations/{rid}/dispatch"),
+                    &h,
+                    Some(json!({})),
+                )
+                .await
+            }));
+        }
+        let app_ks = app.clone();
+        let tid_ks = tid_str.clone();
+        let ks_task = tokio::spawn(async move {
+            let h = [
+                ("x-mdn-agents-tenant-id", tid_ks.as_str()),
+                ("authorization", "Bearer trusted-ingress-ks-dispatch-0123456789"),
+                ("x-mdn-agents-subject", "admin"),
+            ];
+            let (st1, _, _) = send_json_request(
+                &app_ks,
+                Method::PUT,
+                "/v1/budgets/kill-switches",
+                &h,
+                Some(json!({ "scope_level": "tenant", "enabled": true, "reason": "race_on" })),
+            )
+            .await;
+            let (st2, _, _) = send_json_request(
+                &app_ks,
+                Method::PUT,
+                "/v1/budgets/kill-switches",
+                &h,
+                Some(json!({ "scope_level": "tenant", "enabled": false, "reason": "race_off" })),
+            )
+            .await;
+            (st1, st2)
+        });
+        for t in tasks {
+            let (st, _, body) = t.await?;
+            anyhow::ensure!(
+                st == StatusCode::OK || st == StatusCode::FORBIDDEN,
+                "concurrent dispatch/ks must only return 200 or 403 (zero 500/deadlock), got {st}: {body}"
+            );
+        }
+        let (st1, st2) = ks_task.await?;
+        anyhow::ensure!(st1 == StatusCode::OK && st2 == StatusCode::OK);
+
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_platform_vs_tenant_admin_separation_and_rls() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _no_dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust_tenant = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let _trust_subject = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "1");
+    let _ingress = EnvVarGuard::set(
+        "MDN_AGENTS_TRUSTED_INGRESS_TOKEN",
+        "trusted-ingress-plat-sep-0123456789",
+    );
+    let _svc_token = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "budget-svc-plat-sep-0123456789",
+    );
+    let _plat_token = EnvVarGuard::set(
+        "MDN_AGENTS_PLATFORM_ADMIN_TOKEN",
+        "platform-admin-plat-sep-0123456789",
+    );
+    let _plat_subjects = EnvVarGuard::set("MDN_AGENTS_PLATFORM_ADMIN_SUBJECTS", "plat-root");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let role_name = format!("mdn_bud_psep_{}", &suffix[..12]);
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_a, "Platform Sep Tenant A").await?;
+    create_pg_tenant(&admin_pool, tenant_b, "Platform Sep Tenant B").await?;
+    // Bonly is Admin ONLY in Tenant B; plat-root is in MDN_AGENTS_PLATFORM_ADMIN_SUBJECTS + Admin in Tenant B.
+    sqlx::query("INSERT INTO memberships (tenant_id, user_id, role) VALUES ($1, 'Bonly', 'admin'), ($1, 'plat-root', 'admin')")
+        .bind(tenant_b)
+        .execute(&admin_pool)
+        .await?;
+
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role_name} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+         GRANT USAGE ON SCHEMA public TO {role_name};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+
+    let role_clone = role_name.clone();
+    let rls_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |conn, _| {
+            let set_role = format!("SET ROLE {role_clone}");
+            Box::pin(async move {
+                conn.execute(set_role.as_str()).await?;
+                let tid = current_request_tenant_id(tenant_a);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |conn, _| {
+            Box::pin(async move {
+                let tid = current_request_tenant_id(tenant_a);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url)
+        .await?;
+
+    let state = pg_test_state(rls_pool.clone(), tenant_a, TenantRuntimeMode::TenantRouted);
+    let app = build_router(state);
+
+    let ta = tenant_a.to_string();
+    let tb = tenant_b.to_string();
+    let bonly_a = [
+        ("x-mdn-agents-tenant-id", ta.as_str()),
+        (
+            "authorization",
+            "Bearer trusted-ingress-plat-sep-0123456789",
+        ),
+        ("x-mdn-agents-subject", "Bonly"),
+    ];
+    let bonly_b = [
+        ("x-mdn-agents-tenant-id", tb.as_str()),
+        (
+            "authorization",
+            "Bearer trusted-ingress-plat-sep-0123456789",
+        ),
+        ("x-mdn-agents-subject", "Bonly"),
+    ];
+    let plat_subj_b = [
+        ("x-mdn-agents-tenant-id", tb.as_str()),
+        (
+            "authorization",
+            "Bearer trusted-ingress-plat-sep-0123456789",
+        ),
+        ("x-mdn-agents-subject", "plat-root"),
+    ];
+    let svc_a = [
+        ("x-mdn-agents-tenant-id", ta.as_str()),
+        ("authorization", "Bearer budget-svc-plat-sep-0123456789"),
+    ];
+
+    let outcome: Result<()> = async {
+        // 1. Bonly attempting global kill switch under Tenant A -> 403 (no roles in A)
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &bonly_a,
+            Some(json!({ "scope_level": "global", "enabled": true, "reason": "Bonly" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::FORBIDDEN);
+
+        // 2. Bonly attempting global kill switch & global policy under Tenant B -> 403 PLATFORM_ADMIN_REQUIRED!
+        let (st, _, ks_deny) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &bonly_b,
+            Some(json!({ "scope_level": "global", "enabled": true, "reason": "Bonly" })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::FORBIDDEN,
+            "tenant-only admin Bonly must receive 403 on global kill switch, got {st}: {ks_deny}"
+        );
+        anyhow::ensure!(ks_deny["error"]["code"] == "PLATFORM_ADMIN_REQUIRED");
+
+        let (st, _, pol_deny) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &bonly_b,
+            Some(json!({ "scope_level": "global", "max_tokens": 1, "enabled": true })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::FORBIDDEN,
+            "tenant-only admin Bonly must receive 403 on global policy, got {st}: {pol_deny}"
+        );
+        anyhow::ensure!(pol_deny["error"]["code"] == "PLATFORM_ADMIN_REQUIRED");
+
+        // 3. Bonly CAN still write Tenant B's own tenant-scoped kill switch (200 OK),
+        //    and Tenant A's reserve + dispatch remain 100% unaffected!
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &bonly_b,
+            Some(json!({ "scope_level": "tenant", "enabled": true, "reason": "tenant_b_only" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, res_a) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &svc_a,
+            Some(sample_reserve_payload(
+                "tenant-a-unaffected",
+                Some(tenant_a),
+                "mdn-foundry",
+                Some("a"),
+                Some("s"),
+                Some("r"),
+                "synthetic",
+                "fake",
+                40,
+                60,
+                312,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED, "Tenant A reserve must succeed: {res_a}");
+        let res_a_id = res_a["reservation_id"].as_str().context("res_a_id")?;
+        let (st, _, disp_a) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_a_id}/dispatch"),
+            &svc_a,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "Tenant A dispatch must succeed: {disp_a}");
+
+        // 4. Direct PG FORCE RLS verification: NOBYPASSRLS role without mandoforge.platform_admin='true'
+        //    CANNOT INSERT global rows into budget_kill_switches or budget_policies!
+        let mut rls_tx = rls_pool.begin().await?;
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, TRUE), set_config('mandoforge.platform_admin', 'false', TRUE)")
+            .bind(&tb)
+            .execute(&mut *rls_tx)
+            .await?;
+        let rls_ks_err = sqlx::query(
+            "INSERT INTO budget_kill_switches (switch_key, tenant_id, scope_rank, scope_level, scope_key, enabled, reason, updated_by)
+             VALUES ('global|global|global|p=*|m=*', NULL, 0, 'global', 'global', TRUE, 'rls_bypass', 'Bonly')",
+        )
+        .execute(&mut *rls_tx)
+        .await
+        .expect_err("PG FORCE RLS must reject global kill switch INSERT without platform_admin GUC");
+        anyhow::ensure!(
+            rls_ks_err.to_string().to_ascii_lowercase().contains("row-level security"),
+            "expected RLS violation, got: {rls_ks_err}"
+        );
+        rls_tx.rollback().await?;
+
+        let mut rls_tx2 = rls_pool.begin().await?;
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, TRUE), set_config('mandoforge.platform_admin', 'false', TRUE)")
+            .bind(&tb)
+            .execute(&mut *rls_tx2)
+            .await?;
+        let rls_pol_err = sqlx::query(
+            "INSERT INTO budget_policies (bucket_key, tenant_id, scope_rank, scope_level, scope_key, max_tokens, enabled, updated_by)
+             VALUES ('global', NULL, 0, 'global', 'global', 1, TRUE, 'Bonly')",
+        )
+        .execute(&mut *rls_tx2)
+        .await
+        .expect_err("PG FORCE RLS must reject global policy INSERT without platform_admin GUC");
+        anyhow::ensure!(
+            rls_pol_err.to_string().to_ascii_lowercase().contains("row-level security"),
+            "expected RLS violation, got: {rls_pol_err}"
+        );
+        rls_tx2.rollback().await?;
+
+        // 5. Explicit allowlisted Platform Admin subject (`plat-root`) CAN write global kill switch (200 OK)!
+        let (st, _, ok_plat) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &plat_subj_b,
+            Some(json!({ "scope_level": "global", "enabled": true, "reason": "authorized_global_stop" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "allowlisted platform admin must succeed: {ok_plat}");
+
+        let (st, _, blocked_a) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &svc_a,
+            Some(sample_reserve_payload(
+                "tenant-a-blocked-by-plat",
+                Some(tenant_a),
+                "mdn-foundry",
+                None,
+                None,
+                None,
+                "synthetic",
+                "fake",
+                10,
+                10,
+                10,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::FORBIDDEN);
+        anyhow::ensure!(blocked_a["error"]["code"] == "KILL_SWITCH_ACTIVE");
+
+        Ok(())
+    }
+    .await;
+
+    rls_pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_a).await?;
+    cleanup_pg_tenant(&admin_pool, tenant_b).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    sqlx::raw_sql(&format!(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role_name};
+         REVOKE USAGE ON SCHEMA public FROM {role_name};
+         DROP ROLE IF EXISTS {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_cold_pool_16_concurrency_non_default_tenant_zero_rls_errors()
+-> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _no_dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust_tenant = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let _trust_subject = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "1");
+    let _ingress = EnvVarGuard::set(
+        "MDN_AGENTS_TRUSTED_INGRESS_TOKEN",
+        "trusted-ingress-cold-pool-0123456789",
+    );
+    let _svc_token = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "budget-svc-cold-pool-0123456789",
+    );
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let role_name = format!("mdn_bud_cold_{}", &suffix[..12]);
+    let default_tenant = Uuid::parse_str(DEFAULT_TENANT_ID)?;
+    let non_default_tenant = Uuid::new_v4();
+    anyhow::ensure!(non_default_tenant != default_tenant);
+    create_pg_tenant(
+        &admin_pool,
+        non_default_tenant,
+        "Cold Pool Non-Default Tenant",
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO memberships (tenant_id, user_id, role) VALUES ($1, 'cold-admin', 'admin')",
+    )
+    .bind(non_default_tenant)
+    .execute(&admin_pool)
+    .await?;
+
+    // Seed tenant policy (300 tokens / 936 microusd) via admin_pool before starting the brand-new COLD pool!
+    let tenant_key = non_default_tenant.to_string();
+    let bucket_key = format!("tenant:{tenant_key}");
+    sqlx::query(
+        "INSERT INTO budget_policies (bucket_key, tenant_id, scope_rank, scope_level, scope_key, max_tokens, max_cost_microusd, enabled, updated_by)
+         VALUES ($1, $2, 1, 'tenant', $3, 300, 936, TRUE, 'setup')
+         ON CONFLICT (bucket_key) DO UPDATE SET max_tokens = 300, max_cost_microusd = 936, enabled = TRUE",
+    )
+    .bind(&bucket_key)
+    .bind(non_default_tenant)
+    .bind(&tenant_key)
+    .execute(&admin_pool)
+    .await?;
+
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role_name} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+         GRANT USAGE ON SCHEMA public TO {role_name};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+
+    // Construct a 100% COLD PgPool (min_connections = 0, connect_lazy) with the EXACT main.rs hook pattern
+    // bound to `default_tenant`, while ALL 16 concurrent callers target `non_default_tenant`!
+    let role_clone = role_name.clone();
+    let cold_pool = PgPoolOptions::new()
+        .min_connections(0)
+        .max_connections(20)
+        .after_connect(move |conn, _| {
+            let set_role = format!("SET ROLE {role_clone}");
+            Box::pin(async move {
+                conn.execute(set_role.as_str()).await?;
+                let tid = current_request_tenant_id(default_tenant);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |conn, _| {
+            Box::pin(async move {
+                let tid = current_request_tenant_id(default_tenant);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect_lazy(&database_url)?;
+
+    // Note: AppState configured_tenant_id is `default_tenant`, NOT `non_default_tenant`!
+    let state = pg_test_state(
+        cold_pool.clone(),
+        default_tenant,
+        TenantRuntimeMode::TenantRouted,
+    );
+    let app = build_router(state);
+
+    let outcome: Result<()> = async {
+        // Phase 1: 16 simultaneous cold-start reserve requests via service bearer on non-default tenant
+        let mut tasks = Vec::new();
+        for i in 0..16usize {
+            let app_c = app.clone();
+            let tid_c = tenant_key.clone();
+            tasks.push(tokio::spawn(async move {
+                send_json_request(
+                    &app_c,
+                    Method::POST,
+                    "/v1/budgets/reservations",
+                    &[
+                        ("x-mdn-agents-tenant-id", tid_c.as_str()),
+                        ("authorization", "Bearer budget-svc-cold-pool-0123456789"),
+                    ],
+                    Some(sample_reserve_payload(
+                        &format!("cold-racer-{i}"),
+                        Some(non_default_tenant),
+                        "mdn-foundry",
+                        Some("a"),
+                        Some("s"),
+                        Some("r"),
+                        "synthetic",
+                        "fake",
+                        40,
+                        60,
+                        312,
+                        Some(120),
+                    )),
+                )
+                .await
+            }));
+        }
+
+        let mut created = 0usize;
+        let mut exceeded = 0usize;
+        for t in tasks {
+            let (st, _, body) = t.await?;
+            if st == StatusCode::CREATED {
+                created += 1;
+            } else if st == StatusCode::TOO_MANY_REQUESTS
+                && body["error"]["code"] == "BUDGET_EXCEEDED"
+            {
+                exceeded += 1;
+            } else {
+                anyhow::bail!("unexpected cold-pool response {st}: {body}");
+            }
+        }
+        anyhow::ensure!(
+            created == 3 && exceeded == 13,
+            "expected strictly 3x201 and 13x429 on 300/936 cap, got created={created} exceeded={exceeded}"
+        );
+
+        // Phase 2: Also verify cold-start membership lookup (trusted ingress user on non-default tenant)
+        // on a SECOND 100% cold pool -> 0 HTTP 500s / 0 RLS errors!
+        let role_clone2 = role_name.clone();
+        let cold_pool2 = PgPoolOptions::new()
+            .min_connections(0)
+            .max_connections(16)
+            .after_connect(move |conn, _| {
+                let set_role = format!("SET ROLE {role_clone2}");
+                Box::pin(async move {
+                    conn.execute(set_role.as_str()).await?;
+                    let tid = current_request_tenant_id(default_tenant);
+                    conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                        .await?;
+                    conn.execute("SET mandoforge.platform_admin = 'false'")
+                        .await?;
+                    Ok(())
+                })
+            })
+            .before_acquire(move |conn, _| {
+                Box::pin(async move {
+                    let tid = current_request_tenant_id(default_tenant);
+                    conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                        .await?;
+                    conn.execute("SET mandoforge.platform_admin = 'false'")
+                        .await?;
+                    Ok(true)
+                })
+            })
+            .connect_lazy(&database_url)?;
+        let app2 = build_router(pg_test_state(
+            cold_pool2.clone(),
+            default_tenant,
+            TenantRuntimeMode::TenantRouted,
+        ));
+        let mut summary_tasks = Vec::new();
+        for _ in 0..8usize {
+            let app_c = app2.clone();
+            let tid_c = tenant_key.clone();
+            summary_tasks.push(tokio::spawn(async move {
+                send_json_request(
+                    &app_c,
+                    Method::GET,
+                    "/v1/budgets/summary",
+                    &[
+                        ("x-mdn-agents-tenant-id", tid_c.as_str()),
+                        ("authorization", "Bearer trusted-ingress-cold-pool-0123456789"),
+                        ("x-mdn-agents-subject", "cold-admin"),
+                    ],
+                    None,
+                )
+                .await
+            }));
+        }
+        for t in summary_tasks {
+            let (st, _, body) = t.await?;
+            anyhow::ensure!(st == StatusCode::OK, "cold-pool membership summary failed: {st} {body}");
+            anyhow::ensure!(body["totals"]["reserved_held"]["tokens"] == 300);
+            anyhow::ensure!(body["totals"]["reserved_held"]["cost_microusd"] == 936);
+        }
+        cold_pool2.close().await;
+
+        Ok(())
+    }
+    .await;
+
+    cold_pool.close().await;
+    cleanup_pg_tenant(&admin_pool, non_default_tenant).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    sqlx::raw_sql(&format!(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role_name};
+         REVOKE USAGE ON SCHEMA public FROM {role_name};
+         DROP ROLE IF EXISTS {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
     admin_pool.close().await;
     outcome
 }

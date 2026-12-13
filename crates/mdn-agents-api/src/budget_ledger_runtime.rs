@@ -8,19 +8,17 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState,
+    AppError, AppState, Principal, Role, TenantRuntimeMode,
     types::budget_ledger::{
-        BudgetActualUsage, BudgetEstimate, BudgetLedgerError, BudgetReconcileOutcome,
-        BudgetReservationContext, BudgetReservationScope, DirectExternalUsageInput,
-        DispatchBudgetReservationRequest, ReconcileBudgetRequest, ReserveBudgetRequest,
+        BudgetActualUsage, BudgetCaller, BudgetEstimate, BudgetLedgerError, BudgetReconcileOutcome,
+        BudgetReservationContext, BudgetReservationScope, BudgetSettlementProof,
+        DirectExternalUsageInput, DispatchBudgetReservationRequest, ReconcileBudgetRequest,
+        ReserveBudgetRequest,
     },
 };
 
-/// Constant-time verification of the optional cross-service budget bearer token
-/// (`MDN_AGENTS_BUDGET_SERVICE_TOKEN`, used by `MDN-Foundry` `ModelEgress` or other
-/// trusted platform services). Never grants admin policy/kill-switch write authority.
-pub(crate) fn budget_service_token_authenticated(headers: &HeaderMap) -> bool {
-    let Some(expected) = std::env::var("MDN_AGENTS_BUDGET_SERVICE_TOKEN")
+fn constant_time_bearer_env_matches(headers: &HeaderMap, env_var: &str) -> bool {
+    let Some(expected) = std::env::var(env_var)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -48,12 +46,98 @@ pub(crate) fn budget_service_token_authenticated(headers: &HeaderMap) -> bool {
     bool::from(presented_hash.as_slice().ct_eq(expected_hash.as_slice()))
 }
 
+/// Constant-time verification of the optional cross-service budget bearer token
+/// (`MDN_AGENTS_BUDGET_SERVICE_TOKEN`, used by `MDN-Foundry` `ModelEgress` or other
+/// trusted platform services). Never grants admin policy/kill-switch write authority.
+pub(crate) fn budget_service_token_authenticated(headers: &HeaderMap) -> bool {
+    constant_time_bearer_env_matches(headers, "MDN_AGENTS_BUDGET_SERVICE_TOKEN")
+}
+
+/// Optional dedicated trusted settlement bearer token (`MDN_AGENTS_BUDGET_SETTLEMENT_TOKEN`)
+/// for out-of-band reconciliation workers. Never grants policy/kill-switch write authority.
+pub(crate) fn budget_settlement_token_authenticated(headers: &HeaderMap) -> bool {
+    constant_time_bearer_env_matches(headers, "MDN_AGENTS_BUDGET_SETTLEMENT_TOKEN")
+}
+
+/// Dedicated platform/global admin bearer token (`MDN_AGENTS_PLATFORM_ADMIN_TOKEN`),
+/// strictly separate from tenant-scoped Admin memberships.
+pub(crate) fn platform_admin_token_authenticated(headers: &HeaderMap) -> bool {
+    constant_time_bearer_env_matches(headers, "MDN_AGENTS_PLATFORM_ADMIN_TOKEN")
+}
+
+pub(crate) fn platform_admin_subjects() -> Vec<String> {
+    std::env::var("MDN_AGENTS_PLATFORM_ADMIN_SUBJECTS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn platform_admin_explicitly_configured() -> bool {
+    let token_configured = std::env::var("MDN_AGENTS_PLATFORM_ADMIN_TOKEN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    token_configured || !platform_admin_subjects().is_empty()
+}
+
+/// Evaluates whether an authenticated principal holds explicit Platform/Global Admin
+/// authority (required for `scope_level = "global"` budget policy and kill-switch writes).
+/// Tenant-scoped `Role::Admin` memberships NEVER satisfy platform admin in `TenantRouted`
+/// mode or whenever explicit platform-admin credentials/allowlists are configured.
+pub(crate) fn is_platform_admin_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &Principal,
+) -> bool {
+    if platform_admin_token_authenticated(headers) {
+        return true;
+    }
+    if principal.roles.contains(&Role::Admin)
+        && platform_admin_subjects()
+            .iter()
+            .any(|allowed| allowed == &principal.subject_id)
+    {
+        return true;
+    }
+    if state.tenant_runtime_mode == TenantRuntimeMode::SingleRuntimeTenant
+        && !platform_admin_explicitly_configured()
+        && (crate::dev_admin_token_authenticated(headers)
+            || (crate::insecure_dev_auth_enabled() && principal.roles.contains(&Role::Admin)))
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn budget_service_subject() -> String {
     std::env::var("MDN_AGENTS_BUDGET_SERVICE_SUBJECT")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "mdn-budget-service".to_string())
+}
+
+pub(crate) fn budget_settlement_subject() -> String {
+    std::env::var("MDN_AGENTS_BUDGET_SETTLEMENT_SUBJECT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "mdn-budget-settler".to_string())
+}
+
+pub(crate) fn platform_admin_subject(headers: &HeaderMap) -> String {
+    headers
+        .get("x-mdn-agents-subject")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "platform-admin".to_string())
 }
 
 /// Resolves `(agent_id, run_id, model_hint)` for a session when accounting internal or
@@ -163,7 +247,7 @@ fn parse_external_usage_amounts(usage: &Value) -> (i64, i64, i64, i64) {
 
 /// Persists `runtime.usage` emitted by external delegated runtimes (`codex_cli`,
 /// `claude_code`, `pi`, `codex_app_server`) into the authoritative five-level budget
-/// ledger idempotently, returning the immutable `ledger_entry_id`.
+/// ledger idempotently, returning `(ledger_entry_id, inserted_new)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_external_runtime_usage_in_ledger(
     state: &AppState,
@@ -174,7 +258,7 @@ pub(crate) async fn record_external_runtime_usage_in_ledger(
     actor_id: Option<Uuid>,
     source_event_index: usize,
     usage: &Value,
-) -> Result<Uuid, AppError> {
+) -> Result<(Uuid, bool), AppError> {
     let tenant_id = state.current_tenant_id();
     let (scope, workflow_id, session_model) = resolve_session_budget_scope(state, session_id).await;
     let (input_tokens, output_tokens, total_tokens, actual_cost_microusd) =
@@ -239,6 +323,7 @@ pub(crate) async fn record_external_runtime_usage_in_ledger(
 #[derive(Debug, Clone)]
 pub(crate) struct InternalBudgetReservation {
     pub(crate) tenant_id: Uuid,
+    pub(crate) subject_id: String,
     pub(crate) reservation_id: Uuid,
     pub(crate) dispatched: bool,
 }
@@ -265,6 +350,10 @@ impl InternalBudgetReservation {
     ) -> Pin<Box<dyn Future<Output = Result<Self, BudgetLedgerError>> + Send + 'a>> {
         Box::pin(async move {
             let tenant_id = state.current_tenant_id();
+            let subject_id = actor_id
+                .clone()
+                .unwrap_or_else(|| "mdn-agents-internal".to_string());
+            let caller = BudgetCaller::internal(tenant_id, subject_id.clone());
             let request = ReserveBudgetRequest {
                 idempotency_key,
                 tenant_id: Some(tenant_id),
@@ -286,9 +375,10 @@ impl InternalBudgetReservation {
                 },
                 lease_ttl_seconds: Some(300),
             };
-            let (response, _created) = state.reserve_budget(tenant_id, &request).await?;
+            let (response, _created) = state.reserve_budget(&caller, &request).await?;
             Ok(Self {
                 tenant_id,
+                subject_id,
                 reservation_id: response.reservation_id,
                 dispatched: false,
             })
@@ -296,15 +386,18 @@ impl InternalBudgetReservation {
     }
 
     /// Marks the pre-send dispatch fence before transmitting the provider request.
+    /// Re-checks all 7 kill switches atomically inside the ledger store; if denied,
+    /// `self.dispatched` remains `false` and the caller MUST abort before invoking the provider.
     #[inline(never)]
     pub(crate) fn mark_dispatched<'a>(
         &'a mut self,
         state: &'a AppState,
     ) -> Pin<Box<dyn Future<Output = Result<(), BudgetLedgerError>> + Send + 'a>> {
         Box::pin(async move {
+            let caller = BudgetCaller::internal(self.tenant_id, self.subject_id.clone());
             state
                 .dispatch_budget_reservation(
-                    self.tenant_id,
+                    &caller,
                     self.reservation_id,
                     Some(&DispatchBudgetReservationRequest {
                         provider_request_id: None,
@@ -326,19 +419,42 @@ impl InternalBudgetReservation {
         provider_request_id: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Uuid>, BudgetLedgerError>> + Send + 'a>> {
         Box::pin(async move {
+            let caller = BudgetCaller::internal(self.tenant_id, self.subject_id.clone());
+            let in_tok = input_tokens.max(0);
+            let out_tok = output_tokens.max(0);
+            let cost = actual_cost_microusd.max(0);
+            let is_zero_usage = in_tok == 0 && out_tok == 0 && cost == 0;
+            let effective_provider_request_id = if is_zero_usage {
+                provider_request_id
+                    .or_else(|| Some(format!("internal-receipt:{}", self.reservation_id)))
+            } else {
+                provider_request_id
+            };
+            let proof = if is_zero_usage {
+                Some(BudgetSettlementProof {
+                    kind: Some("internal_runtime_receipt".to_string()),
+                    http_status: Some(200),
+                    attested_zero_usage: true,
+                    receipt_ref: Some(self.reservation_id.to_string()),
+                    reason: Some("verified_zero_usage_internal_completion".to_string()),
+                })
+            } else {
+                None
+            };
             let resp = state
                 .reconcile_budget_reservation(
-                    self.tenant_id,
+                    &caller,
                     self.reservation_id,
                     &ReconcileBudgetRequest {
                         outcome: BudgetReconcileOutcome::Succeeded.as_str().to_string(),
                         actual: BudgetActualUsage {
-                            input_tokens: input_tokens.max(0),
-                            output_tokens: output_tokens.max(0),
-                            actual_cost_microusd: actual_cost_microusd.max(0),
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                            actual_cost_microusd: cost,
                         },
-                        provider_request_id,
+                        provider_request_id: effective_provider_request_id,
                         error_code: None,
+                        proof,
                     },
                 )
                 .await?;
@@ -350,7 +466,7 @@ impl InternalBudgetReservation {
     /// - If never dispatched (`!self.dispatched`), releases as `unsent`.
     /// - If dispatched and `explicitly_unbilled == true` (confirmed pre-execution rejection
     ///   such as local byte-budget validation or provider HTTP 400/401/403/422), releases as
-    ///   `failed_unbilled`.
+    ///   `failed_unbilled` with structured pre-execution non-billing proof.
     /// - Otherwise (transport error, stream abort, timeout, HTTP 5xx), transitions to
     ///   `held_unknown` via `outcome_unknown` with 100% hold retained and `retryable = false`!
     #[inline(never)]
@@ -361,6 +477,7 @@ impl InternalBudgetReservation {
         error_code: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<(), BudgetLedgerError>> + Send + 'a>> {
         Box::pin(async move {
+            let caller = BudgetCaller::internal(self.tenant_id, self.subject_id.clone());
             let outcome = if !self.dispatched {
                 BudgetReconcileOutcome::Unsent
             } else if explicitly_unbilled {
@@ -368,15 +485,45 @@ impl InternalBudgetReservation {
             } else {
                 BudgetReconcileOutcome::OutcomeUnknown
             };
+            let (structured_error_code, proof) = if outcome
+                == BudgetReconcileOutcome::FailedUnbilled
+            {
+                let parsed_status = error_code
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .filter(|code| matches!(code, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422));
+                let code_str = match parsed_status {
+                    Some(status) => format!("provider_{status}_pre_execution"),
+                    None => error_code
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "local_pre_send_validation".to_string()),
+                };
+                let proof = BudgetSettlementProof {
+                    kind: Some(if parsed_status.is_some() {
+                        "provider_pre_execution_rejection".to_string()
+                    } else {
+                        "local_pre_send_validation".to_string()
+                    }),
+                    http_status: parsed_status,
+                    attested_zero_usage: false,
+                    receipt_ref: Some(format!("internal-unbilled:{}", self.reservation_id)),
+                    reason: Some(code_str.clone()),
+                };
+                (Some(code_str), Some(proof))
+            } else {
+                (error_code, None)
+            };
             let _ = state
                 .reconcile_budget_reservation(
-                    self.tenant_id,
+                    &caller,
                     self.reservation_id,
                     &ReconcileBudgetRequest {
                         outcome: outcome.as_str().to_string(),
                         actual: BudgetActualUsage::default(),
                         provider_request_id: None,
-                        error_code,
+                        error_code: structured_error_code,
+                        proof,
                     },
                 )
                 .await?;

@@ -236,6 +236,9 @@ fn unified_budget_ledger_migration_enforces_five_levels_conservative_hold_immuta
     ));
     assert!(migration.contains("trg_budget_ledger_entries_immutable"));
     assert!(migration.contains("budget_ledger_entries rows are immutable"));
+    assert!(migration.contains("created_by_subject"));
+    assert!(migration.contains("created_by_principal_kind"));
+    assert!(migration.contains("mandoforge_is_platform_admin"));
 }
 
 #[test]

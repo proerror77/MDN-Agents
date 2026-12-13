@@ -233,6 +233,59 @@ pub(crate) struct DispatchBudgetReservationResponse {
     pub(crate) reserved: BudgetReservedAmounts,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BudgetPrincipalKind {
+    Service,
+    Internal,
+    User,
+}
+
+impl BudgetPrincipalKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Internal => "internal",
+            Self::User => "user",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BudgetCaller {
+    pub(crate) tenant_id: Uuid,
+    pub(crate) subject_id: String,
+    pub(crate) kind: BudgetPrincipalKind,
+    pub(crate) can_trusted_settle: bool,
+    pub(crate) is_platform_admin: bool,
+}
+
+impl BudgetCaller {
+    pub(crate) fn internal(tenant_id: Uuid, subject_id: impl Into<String>) -> Self {
+        Self {
+            tenant_id,
+            subject_id: subject_id.into(),
+            kind: BudgetPrincipalKind::Internal,
+            can_trusted_settle: true,
+            is_platform_admin: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct BudgetSettlementProof {
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) http_status: Option<u16>,
+    #[serde(default)]
+    pub(crate) attested_zero_usage: bool,
+    #[serde(default)]
+    pub(crate) receipt_ref: Option<String>,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct BudgetActualUsage {
     #[serde(default)]
@@ -252,6 +305,8 @@ pub(crate) struct ReconcileBudgetRequest {
     pub(crate) provider_request_id: Option<String>,
     #[serde(default)]
     pub(crate) error_code: Option<String>,
+    #[serde(default, alias = "unbilled_proof", alias = "receipt_proof")]
+    pub(crate) proof: Option<BudgetSettlementProof>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -381,6 +436,8 @@ pub(crate) struct BudgetReservationRecord {
     pub(crate) tenant_id: Uuid,
     pub(crate) idempotency_key: String,
     pub(crate) request_fingerprint: String,
+    pub(crate) created_by_subject: String,
+    pub(crate) created_by_principal_kind: String,
     pub(crate) agent_id: Option<String>,
     pub(crate) session_id: Option<String>,
     pub(crate) run_id: Option<String>,
@@ -412,6 +469,7 @@ pub(crate) struct BudgetReservationRecord {
     pub(crate) released_cost_microusd: Option<i64>,
     pub(crate) provider_request_id: Option<String>,
     pub(crate) error_code: Option<String>,
+    pub(crate) settlement_proof: Option<Value>,
     pub(crate) ledger_entry_id: Option<Uuid>,
     pub(crate) effective_limits: Value,
     pub(crate) created_at: DateTime<Utc>,
@@ -648,6 +706,22 @@ impl BudgetLedgerError {
     ) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            code,
+            reason,
+            scope_level: None,
+            retryable: false,
+            retry_after_seconds: None,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn unprocessable(
+        code: &'static str,
+        reason: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
             code,
             reason,
             scope_level: None,

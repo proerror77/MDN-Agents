@@ -6265,7 +6265,7 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
         metadata.usage_events.clone()
     };
     for usage in &usage_events {
-        let ledger_entry_id =
+        let (ledger_entry_id, inserted_new) =
             crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
                 state,
                 session_id,
@@ -6277,6 +6277,9 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
                 &usage.value,
             )
             .await?;
+        if !inserted_new {
+            continue;
+        }
         state
             .append_event(
                 "runtime_adapter",

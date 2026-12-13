@@ -96,6 +96,8 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     idempotency_key TEXT NOT NULL CHECK (btrim(idempotency_key) <> ''),
     request_fingerprint TEXT NOT NULL CHECK (request_fingerprint ~ '^[0-9a-f]{64}$'),
+    created_by_subject TEXT NOT NULL DEFAULT 'system' CHECK (btrim(created_by_subject) <> ''),
+    created_by_principal_kind TEXT NOT NULL DEFAULT 'service' CHECK (created_by_principal_kind IN ('service', 'internal', 'user')),
     agent_id TEXT NULL CHECK (agent_id IS NULL OR btrim(agent_id) <> ''),
     session_id TEXT NULL CHECK (session_id IS NULL OR btrim(session_id) <> ''),
     run_id TEXT NULL CHECK (run_id IS NULL OR btrim(run_id) <> ''),
@@ -130,6 +132,7 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     released_cost_microusd BIGINT NULL CHECK (released_cost_microusd IS NULL OR released_cost_microusd >= 0),
     provider_request_id TEXT NULL,
     error_code TEXT NULL,
+    settlement_proof JSONB NULL,
     ledger_entry_id UUID NULL,
     effective_limits JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -198,12 +201,46 @@ CREATE TRIGGER trg_budget_ledger_entries_immutable
 -- tracked tenant tables: 'budget_policies', 'budget_buckets', 'budget_kill_switches',
 -- 'budget_reservations', 'budget_ledger_entries'
 
+CREATE OR REPLACE FUNCTION mandoforge_is_platform_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT COALESCE(NULLIF(current_setting('mandoforge.platform_admin', TRUE), ''), 'false') = 'true'
+$$;
+
 ALTER TABLE budget_policies ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budget_policies FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_budget_policies ON budget_policies;
-CREATE POLICY tenant_isolation_budget_policies ON budget_policies
-    USING ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id())
-    WITH CHECK ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id());
+DROP POLICY IF EXISTS tenant_isolation_budget_policies_select ON budget_policies;
+DROP POLICY IF EXISTS tenant_isolation_budget_policies_insert ON budget_policies;
+DROP POLICY IF EXISTS tenant_isolation_budget_policies_update ON budget_policies;
+DROP POLICY IF EXISTS tenant_isolation_budget_policies_delete ON budget_policies;
+CREATE POLICY tenant_isolation_budget_policies_select ON budget_policies
+    FOR SELECT
+    USING ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id());
+CREATE POLICY tenant_isolation_budget_policies_insert ON budget_policies
+    FOR INSERT
+    WITH CHECK (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    );
+CREATE POLICY tenant_isolation_budget_policies_update ON budget_policies
+    FOR UPDATE
+    USING (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    )
+    WITH CHECK (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    );
+CREATE POLICY tenant_isolation_budget_policies_delete ON budget_policies
+    FOR DELETE
+    USING (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    );
 
 ALTER TABLE budget_buckets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budget_buckets FORCE ROW LEVEL SECURITY;
@@ -215,9 +252,35 @@ CREATE POLICY tenant_isolation_budget_buckets ON budget_buckets
 ALTER TABLE budget_kill_switches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budget_kill_switches FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_budget_kill_switches ON budget_kill_switches;
-CREATE POLICY tenant_isolation_budget_kill_switches ON budget_kill_switches
-    USING ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id())
-    WITH CHECK ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id());
+DROP POLICY IF EXISTS tenant_isolation_budget_kill_switches_select ON budget_kill_switches;
+DROP POLICY IF EXISTS tenant_isolation_budget_kill_switches_insert ON budget_kill_switches;
+DROP POLICY IF EXISTS tenant_isolation_budget_kill_switches_update ON budget_kill_switches;
+DROP POLICY IF EXISTS tenant_isolation_budget_kill_switches_delete ON budget_kill_switches;
+CREATE POLICY tenant_isolation_budget_kill_switches_select ON budget_kill_switches
+    FOR SELECT
+    USING ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id());
+CREATE POLICY tenant_isolation_budget_kill_switches_insert ON budget_kill_switches
+    FOR INSERT
+    WITH CHECK (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    );
+CREATE POLICY tenant_isolation_budget_kill_switches_update ON budget_kill_switches
+    FOR UPDATE
+    USING (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    )
+    WITH CHECK (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    );
+CREATE POLICY tenant_isolation_budget_kill_switches_delete ON budget_kill_switches
+    FOR DELETE
+    USING (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    );
 
 ALTER TABLE budget_reservations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budget_reservations FORCE ROW LEVEL SECURITY;

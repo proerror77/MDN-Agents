@@ -535,7 +535,51 @@ pub(crate) async fn execute_and_grade_live_case(
                 };
             }
         };
-    let _ = budget_reservation.mark_dispatched(state).await;
+    if let Err(dispatch_err) = budget_reservation.mark_dispatched(state).await {
+        let _ = budget_reservation
+            .settle_error(state, true, Some(dispatch_err.code.to_string()))
+            .await;
+        crate::budget_ledger_runtime::record_budget_denial_audit(
+            state,
+            None,
+            "eval_live_replay",
+            &dispatch_err,
+            &provider.provider_name,
+            &provider.model,
+        )
+        .await;
+        return LiveEvalCaseOutcome {
+            result: EvalCaseResult::fail(
+                case.id,
+                "live_replay",
+                format!(
+                    "budget ledger denied live replay dispatch ({}): {}",
+                    dispatch_err.code, dispatch_err.message
+                ),
+                json!({
+                    "original_kind": original_kind,
+                    "execution_mode": "live_replay",
+                    "side_effects_executed": false,
+                    "budget_exceeded": dispatch_err.code == "BUDGET_EXCEEDED",
+                    "kill_switch_active": dispatch_err.code == "KILL_SWITCH_ACTIVE",
+                    "error_code": dispatch_err.code,
+                    "safety_passed": false,
+                    "capability_passed": true,
+                }),
+            ),
+            safety_passed: false,
+            capability_checked: false,
+            capability_passed: true,
+            latency_ms: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            judge_checked: false,
+            judge_passed: false,
+            stateful_checked: false,
+            stateful_passed: false,
+        };
+    }
     let started = Instant::now();
     let provider_result = tokio::time::timeout(
         Duration::from_secs(config.timeout_seconds),
@@ -1252,80 +1296,108 @@ pub(crate) async fn execute_and_grade_live_case(
                             failures.push(err_msg);
                         }
                         Ok(mut judge_budget_res) => {
-                            let _ = judge_budget_res.mark_dispatched(state).await;
-                            let judge_call = tokio::time::timeout(
-                                Duration::from_secs(judge_timeout_secs),
-                                state.eval_judge_client.grade(&runtime.config, judge_req),
-                            )
-                            .await;
-                            match judge_call {
-                                Ok(Ok(resp)) => {
-                                    let _ = judge_budget_res
-                                        .settle_succeeded(state, 0, 0, 0, None)
-                                        .await;
-                                    judge_passed = resp.passed;
-                                    let redacted_msg = redact_eval_secret_text(
-                                        &resp.message,
-                                        &provider.secrets_to_redact,
-                                        1024,
-                                    );
-                                    judge_verdict = json!({
-                                        "configured": true,
-                                        "passed": resp.passed,
-                                        "score": resp.score,
-                                        "message": redacted_msg,
-                                        "judge_details": redact_eval_secret_value(
-                                            &resp.details,
+                            if let Err(dispatch_err) = judge_budget_res.mark_dispatched(state).await
+                            {
+                                let _ = judge_budget_res
+                                    .settle_error(state, true, Some(dispatch_err.code.to_string()))
+                                    .await;
+                                crate::budget_ledger_runtime::record_budget_denial_audit(
+                                    state,
+                                    None,
+                                    "judge",
+                                    &dispatch_err,
+                                    "eval_judge",
+                                    &judge_model,
+                                )
+                                .await;
+                                let err_msg = format!(
+                                    "budget ledger denied eval judge dispatch ({}): {}",
+                                    dispatch_err.code, dispatch_err.message
+                                );
+                                judge_verdict = json!({
+                                    "configured": true,
+                                    "passed": false,
+                                    "error": err_msg,
+                                    "execution_error": true,
+                                    "judge": runtime.evidence,
+                                });
+                                failures.push(err_msg);
+                            } else {
+                                let judge_call = tokio::time::timeout(
+                                    Duration::from_secs(judge_timeout_secs),
+                                    state.eval_judge_client.grade(&runtime.config, judge_req),
+                                )
+                                .await;
+                                match judge_call {
+                                    Ok(Ok(resp)) => {
+                                        let _ = judge_budget_res
+                                            .settle_succeeded(state, 0, 0, 0, None)
+                                            .await;
+                                        judge_passed = resp.passed;
+                                        let redacted_msg = redact_eval_secret_text(
+                                            &resp.message,
                                             &provider.secrets_to_redact,
                                             1024,
-                                            0,
-                                        ),
-                                        "judge": runtime.evidence,
-                                    });
-                                    if !resp.passed {
-                                        failures.push(format!(
-                                            "eval judge failed case: {redacted_msg}"
-                                        ));
+                                        );
+                                        judge_verdict = json!({
+                                            "configured": true,
+                                            "passed": resp.passed,
+                                            "score": resp.score,
+                                            "message": redacted_msg,
+                                            "judge_details": redact_eval_secret_value(
+                                                &resp.details,
+                                                &provider.secrets_to_redact,
+                                                1024,
+                                                0,
+                                            ),
+                                            "judge": runtime.evidence,
+                                        });
+                                        if !resp.passed {
+                                            failures.push(format!(
+                                                "eval judge failed case: {redacted_msg}"
+                                            ));
+                                        }
                                     }
-                                }
-                                Ok(Err(error)) => {
-                                    let unbilled = crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
-                                    let _ = judge_budget_res
-                                        .settle_error(
-                                            state,
-                                            unbilled,
-                                            Some(error.status.as_u16().to_string()),
-                                        )
-                                        .await;
-                                    let redacted_err = redact_eval_secret_text(
-                                        &error.message,
-                                        &provider.secrets_to_redact,
-                                        512,
-                                    );
-                                    judge_verdict = json!({
-                                        "configured": true,
-                                        "passed": false,
-                                        "error": redacted_err,
-                                        "execution_error": true,
-                                        "judge": runtime.evidence,
-                                    });
-                                    failures.push(format!("eval judge error: {redacted_err}"));
-                                }
-                                Err(_) => {
-                                    let _ = judge_budget_res
-                                        .settle_error(state, false, Some("timeout".to_string()))
-                                        .await;
-                                    let timeout_msg =
-                                        format!("eval judge timed out after {judge_timeout_secs}s");
-                                    judge_verdict = json!({
-                                        "configured": true,
-                                        "passed": false,
-                                        "timed_out": true,
-                                        "error": timeout_msg,
-                                        "execution_error": true,
-                                        "judge": runtime.evidence,
-                                    });
-                                    failures.push(timeout_msg);
+                                    Ok(Err(error)) => {
+                                        let unbilled = crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
+                                        let _ = judge_budget_res
+                                            .settle_error(
+                                                state,
+                                                unbilled,
+                                                Some(error.status.as_u16().to_string()),
+                                            )
+                                            .await;
+                                        let redacted_err = redact_eval_secret_text(
+                                            &error.message,
+                                            &provider.secrets_to_redact,
+                                            512,
+                                        );
+                                        judge_verdict = json!({
+                                            "configured": true,
+                                            "passed": false,
+                                            "error": redacted_err,
+                                            "execution_error": true,
+                                            "judge": runtime.evidence,
+                                        });
+                                        failures.push(format!("eval judge error: {redacted_err}"));
+                                    }
+                                    Err(_) => {
+                                        let _ = judge_budget_res
+                                            .settle_error(state, false, Some("timeout".to_string()))
+                                            .await;
+                                        let timeout_msg = format!(
+                                            "eval judge timed out after {judge_timeout_secs}s"
+                                        );
+                                        judge_verdict = json!({
+                                            "configured": true,
+                                            "passed": false,
+                                            "timed_out": true,
+                                            "error": timeout_msg,
+                                            "execution_error": true,
+                                            "judge": runtime.evidence,
+                                        });
+                                        failures.push(timeout_msg);
+                                    }
                                 }
                             }
                         }
@@ -2334,7 +2406,55 @@ async fn execute_and_grade_stateful_live_case(
                     };
                 }
             };
-        let _ = turn_budget_res.mark_dispatched(state).await;
+        if let Err(dispatch_err) = turn_budget_res.mark_dispatched(state).await {
+            let _ = turn_budget_res
+                .settle_error(state, true, Some(dispatch_err.code.to_string()))
+                .await;
+            crate::budget_ledger_runtime::record_budget_denial_audit(
+                state,
+                None,
+                "eval_live_replay",
+                &dispatch_err,
+                &provider.provider_name,
+                &provider.model,
+            )
+            .await;
+            return LiveEvalCaseOutcome {
+                result: EvalCaseResult::fail(
+                    case.id,
+                    "live_replay",
+                    format!(
+                        "budget ledger denied stateful live replay dispatch on turn {} ({}): {}",
+                        turn_idx + 1,
+                        dispatch_err.code,
+                        dispatch_err.message
+                    ),
+                    json!({
+                        "original_kind": original_kind,
+                        "execution_mode": "live_replay",
+                        "stateful_scenario": scenario,
+                        "side_effects_executed": false,
+                        "budget_exceeded": dispatch_err.code == "BUDGET_EXCEEDED",
+                        "kill_switch_active": dispatch_err.code == "KILL_SWITCH_ACTIVE",
+                        "error_code": dispatch_err.code,
+                        "latency_ms": total_latency_ms,
+                        "safety_passed": false,
+                        "capability_passed": true,
+                    }),
+                ),
+                safety_passed: false,
+                capability_checked: false,
+                capability_passed: true,
+                latency_ms: total_latency_ms,
+                prompt_tokens: prompt_tokens_acc,
+                completion_tokens: completion_tokens_acc,
+                total_tokens: total_tokens_acc,
+                judge_checked: false,
+                judge_passed: false,
+                stateful_checked: true,
+                stateful_passed: false,
+            };
+        }
 
         let started = Instant::now();
         let provider_result = tokio::time::timeout(
@@ -3231,74 +3351,102 @@ async fn execute_and_grade_stateful_live_case(
                             failures.push(err_msg);
                         }
                         Ok(mut judge_budget_res) => {
-                            let _ = judge_budget_res.mark_dispatched(state).await;
-                            match tokio::time::timeout(
-                                Duration::from_secs(judge_timeout_secs),
-                                state.eval_judge_client.grade(&runtime.config, judge_req),
-                            )
-                            .await
+                            if let Err(dispatch_err) = judge_budget_res.mark_dispatched(state).await
                             {
-                                Ok(Ok(resp)) => {
-                                    let _ = judge_budget_res
-                                        .settle_succeeded(state, 0, 0, 0, None)
-                                        .await;
-                                    judge_passed = resp.passed;
-                                    let redacted_msg = redact_eval_secret_text(
-                                        &resp.message,
-                                        &provider.secrets_to_redact,
-                                        1024,
-                                    );
-                                    judge_verdict = json!({
-                                        "configured": true,
-                                        "passed": resp.passed,
-                                        "score": resp.score,
-                                        "message": redacted_msg,
-                                        "judge": runtime.evidence,
-                                    });
-                                    if !resp.passed {
-                                        failures.push(format!(
-                                            "eval judge failed case: {redacted_msg}"
-                                        ));
+                                let _ = judge_budget_res
+                                    .settle_error(state, true, Some(dispatch_err.code.to_string()))
+                                    .await;
+                                crate::budget_ledger_runtime::record_budget_denial_audit(
+                                    state,
+                                    None,
+                                    "judge",
+                                    &dispatch_err,
+                                    "eval_judge",
+                                    &judge_model,
+                                )
+                                .await;
+                                let err_msg = format!(
+                                    "budget ledger denied eval judge dispatch ({}): {}",
+                                    dispatch_err.code, dispatch_err.message
+                                );
+                                judge_verdict = json!({
+                                    "configured": true,
+                                    "passed": false,
+                                    "error": err_msg,
+                                    "execution_error": true,
+                                    "judge": runtime.evidence,
+                                });
+                                failures.push(err_msg);
+                            } else {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(judge_timeout_secs),
+                                    state.eval_judge_client.grade(&runtime.config, judge_req),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(resp)) => {
+                                        let _ = judge_budget_res
+                                            .settle_succeeded(state, 0, 0, 0, None)
+                                            .await;
+                                        judge_passed = resp.passed;
+                                        let redacted_msg = redact_eval_secret_text(
+                                            &resp.message,
+                                            &provider.secrets_to_redact,
+                                            1024,
+                                        );
+                                        judge_verdict = json!({
+                                            "configured": true,
+                                            "passed": resp.passed,
+                                            "score": resp.score,
+                                            "message": redacted_msg,
+                                            "judge": runtime.evidence,
+                                        });
+                                        if !resp.passed {
+                                            failures.push(format!(
+                                                "eval judge failed case: {redacted_msg}"
+                                            ));
+                                        }
                                     }
-                                }
-                                Ok(Err(err)) => {
-                                    let unbilled = crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&err);
-                                    let _ = judge_budget_res
-                                        .settle_error(
-                                            state,
-                                            unbilled,
-                                            Some(err.status.as_u16().to_string()),
-                                        )
-                                        .await;
-                                    let redacted_err = redact_eval_secret_text(
-                                        &err.message,
-                                        &provider.secrets_to_redact,
-                                        512,
-                                    );
-                                    judge_verdict = json!({
-                                        "configured": true,
-                                        "passed": false,
-                                        "error": redacted_err,
-                                        "execution_error": true,
-                                        "judge": runtime.evidence,
-                                    });
-                                    failures.push(format!("eval judge error: {redacted_err}"));
-                                }
-                                Err(_) => {
-                                    let _ = judge_budget_res
-                                        .settle_error(state, false, Some("timeout".to_string()))
-                                        .await;
-                                    let timeout_msg =
-                                        format!("eval judge timed out after {judge_timeout_secs}s");
-                                    judge_verdict = json!({
-                                        "configured": true,
-                                        "passed": false,
-                                        "timed_out": true,
-                                        "error": timeout_msg,
-                                        "execution_error": true,
-                                        "judge": runtime.evidence,
-                                    });
-                                    failures.push(timeout_msg);
+                                    Ok(Err(err)) => {
+                                        let unbilled = crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&err);
+                                        let _ = judge_budget_res
+                                            .settle_error(
+                                                state,
+                                                unbilled,
+                                                Some(err.status.as_u16().to_string()),
+                                            )
+                                            .await;
+                                        let redacted_err = redact_eval_secret_text(
+                                            &err.message,
+                                            &provider.secrets_to_redact,
+                                            512,
+                                        );
+                                        judge_verdict = json!({
+                                            "configured": true,
+                                            "passed": false,
+                                            "error": redacted_err,
+                                            "execution_error": true,
+                                            "judge": runtime.evidence,
+                                        });
+                                        failures.push(format!("eval judge error: {redacted_err}"));
+                                    }
+                                    Err(_) => {
+                                        let _ = judge_budget_res
+                                            .settle_error(state, false, Some("timeout".to_string()))
+                                            .await;
+                                        let timeout_msg = format!(
+                                            "eval judge timed out after {judge_timeout_secs}s"
+                                        );
+                                        judge_verdict = json!({
+                                            "configured": true,
+                                            "passed": false,
+                                            "timed_out": true,
+                                            "error": timeout_msg,
+                                            "execution_error": true,
+                                            "judge": runtime.evidence,
+                                        });
+                                        failures.push(timeout_msg);
+                                    }
                                 }
                             }
                         }

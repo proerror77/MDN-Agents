@@ -11,12 +11,12 @@ use crate::{
     store_backend::StoreBackend,
     types::budget_ledger::{
         BUDGET_RATE_WINDOW_SECONDS, BudgetActualUsage, BudgetBucketLimitSummary,
-        BudgetBucketRecord, BudgetBucketSummary, BudgetKillSwitchListQuery, BudgetKillSwitchRecord,
-        BudgetLedgerEntryRecord, BudgetLedgerError, BudgetLedgerListQuery, BudgetLedgerResponse,
-        BudgetPolicyListQuery, BudgetPolicyRecord, BudgetReconcileOutcome,
+        BudgetBucketRecord, BudgetBucketSummary, BudgetCaller, BudgetKillSwitchListQuery,
+        BudgetKillSwitchRecord, BudgetLedgerEntryRecord, BudgetLedgerError, BudgetLedgerListQuery,
+        BudgetLedgerResponse, BudgetPolicyListQuery, BudgetPolicyRecord, BudgetReconcileOutcome,
         BudgetReservationContext, BudgetReservationRecord, BudgetReservationScope,
         BudgetReservationView, BudgetReservedAmounts, BudgetScopeLevel, BudgetSettledAmounts,
-        BudgetSummaryQuery, BudgetSummaryResponse, BudgetSummaryTotals,
+        BudgetSettlementProof, BudgetSummaryQuery, BudgetSummaryResponse, BudgetSummaryTotals,
         DEFAULT_BUDGET_LEASE_TTL_SECONDS, DirectExternalUsageInput,
         DispatchBudgetReservationRequest, DispatchBudgetReservationResponse, KillSwitchScopeLevel,
         MAX_BUDGET_LEASE_TTL_SECONDS, MIN_BUDGET_LEASE_TTL_SECONDS, ReconcileBudgetRequest,
@@ -24,6 +24,66 @@ use crate::{
         UpsertBudgetKillSwitchRequest, UpsertBudgetPolicyRequest,
     },
 };
+
+/// Advisory lock namespace (`"MDNK"`) used to serialize kill-switch updates against
+/// concurrent `/reserve` and `/dispatch` transactions in a strict deadlock-free DAG:
+/// Level 0: `(NS, 0)` global kill switches
+/// Level 1: `(NS, tenant_hash >= 1)` tenant kill switches
+/// Level 2: `budget_buckets` (`global -> tenant -> agent -> session -> run`)
+/// Level 3: `budget_reservations`
+/// Level 4: `budget_ledger_entries`
+const BUDGET_KS_ADVISORY_LOCK_NS: i32 = 0x4D44_4E4B;
+
+fn tenant_ks_advisory_key(tenant_id: Uuid) -> i32 {
+    let digest = Sha256::digest(tenant_id.as_bytes());
+    let raw = i32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7fff_ffff;
+    raw.max(1)
+}
+
+async fn bind_tx_tenant_context_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    platform_admin: bool,
+) -> Result<(), BudgetLedgerError> {
+    sqlx::query(
+        "SELECT set_config('mandoforge.tenant_id', $1, TRUE),
+                set_config('mandoforge.platform_admin', $2, TRUE)",
+    )
+    .bind(tenant_id.to_string())
+    .bind(if platform_admin { "true" } else { "false" })
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn acquire_kill_switch_read_locks_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+) -> Result<(), BudgetLedgerError> {
+    let tenant_key = tenant_ks_advisory_key(tenant_id);
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared($1, 0),
+                pg_advisory_xact_lock_shared($1, $2)",
+    )
+    .bind(BUDGET_KS_ADVISORY_LOCK_NS)
+    .bind(tenant_key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn acquire_kill_switch_write_lock_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Option<Uuid>,
+) -> Result<(), BudgetLedgerError> {
+    let key = tenant_id.map(tenant_ks_advisory_key).unwrap_or(0);
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(BUDGET_KS_ADVISORY_LOCK_NS)
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
 
 #[derive(Default)]
 pub(crate) struct MemoryBudgetLedger {
@@ -284,6 +344,226 @@ struct ValidatedReconcileInput {
     total_tokens: i64,
     provider_request_id: Option<String>,
     error_code: Option<String>,
+    proof: Option<BudgetSettlementProof>,
+}
+
+fn is_explicit_unbilled_error_code(raw: &str) -> bool {
+    let code = raw.trim().to_ascii_lowercase();
+    if code.is_empty() {
+        return false;
+    }
+    if [
+        "timeout",
+        "timed_out",
+        "stream_abort",
+        "stream_reset",
+        "connection_reset",
+        "eof",
+        "network",
+        "transport",
+        "unknown",
+        "500",
+        "502",
+        "503",
+        "504",
+        "429",
+    ]
+    .iter()
+    .any(|bad| code.contains(bad))
+    {
+        return false;
+    }
+    let pre_exec_prefixes = [
+        "provider_400",
+        "provider_401",
+        "provider_403",
+        "provider_404",
+        "provider_405",
+        "provider_413",
+        "provider_415",
+        "provider_422",
+        "provider_http_400",
+        "provider_http_401",
+        "provider_http_403",
+        "provider_http_404",
+        "provider_http_405",
+        "provider_http_413",
+        "provider_http_415",
+        "provider_http_422",
+        "http_400",
+        "http_401",
+        "http_403",
+        "http_404",
+        "http_405",
+        "http_413",
+        "http_415",
+        "http_422",
+        "provider_rejected_400",
+        "provider_rejected_401",
+        "provider_rejected_403",
+        "provider_rejected_404",
+        "provider_rejected_422",
+        "pre_execution_",
+        "unbilled_",
+        "local_pre_send_",
+        "local_validation_",
+        "preflight_",
+    ];
+    if pre_exec_prefixes
+        .iter()
+        .any(|prefix| code.starts_with(prefix))
+    {
+        return true;
+    }
+    matches!(
+        code.as_str(),
+        "invalid_request_error"
+            | "invalid_request"
+            | "authentication_error"
+            | "permission_denied"
+            | "model_not_found"
+            | "context_length_exceeded"
+            | "prompt_byte_budget_exceeded"
+            | "provider_pre_execution_rejection"
+            | "pre_execution_rejected"
+    )
+}
+
+fn proof_has_valid_unbilled_evidence(proof: Option<&BudgetSettlementProof>) -> bool {
+    let Some(p) = proof else {
+        return false;
+    };
+    if let Some(status) = p.http_status
+        && matches!(status, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422)
+    {
+        return true;
+    }
+    if let Some(kind) = p.kind.as_deref().map(str::trim)
+        && matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "provider_pre_execution_rejection"
+                | "local_pre_send_validation"
+                | "unbilled_rejection"
+                | "pre_execution_rejection"
+        )
+        && (p
+            .receipt_ref
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || p.reason.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    {
+        return true;
+    }
+    false
+}
+
+fn validate_dispatch_caller_authority(
+    caller: &BudgetCaller,
+    record: &BudgetReservationRecord,
+) -> Result<(), BudgetLedgerError> {
+    if caller.can_trusted_settle {
+        return Ok(());
+    }
+    if record.created_by_principal_kind != "user" || record.created_by_subject != caller.subject_id
+    {
+        return Err(BudgetLedgerError::forbidden(
+            "DISPATCH_FORBIDDEN",
+            "caller_mismatch",
+            "caller is not authorized to dispatch this budget reservation",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_reconcile_authority_and_evidence(
+    caller: &BudgetCaller,
+    record: &BudgetReservationRecord,
+    outcome: BudgetReconcileOutcome,
+    actual: &BudgetActualUsage,
+    actual_total_tokens: i64,
+    effective_provider_request_id: Option<&str>,
+    effective_error_code: Option<&str>,
+    proof: Option<&BudgetSettlementProof>,
+) -> Result<(), BudgetLedgerError> {
+    if !caller.can_trusted_settle
+        && (record.created_by_principal_kind != "user"
+            || record.created_by_subject != caller.subject_id
+            || record.status != "reserved"
+            || record.dispatched_at.is_some())
+    {
+        return Err(BudgetLedgerError::forbidden(
+            "SETTLEMENT_FORBIDDEN",
+            "trusted_settlement_required",
+            "first-time post-dispatch or service reservation settlement requires dedicated trusted settlement authority",
+        ));
+    }
+
+    let post_dispatch = record.status != "reserved" || record.dispatched_at.is_some();
+    if outcome == BudgetReconcileOutcome::FailedUnbilled && post_dispatch {
+        let code_ok = effective_error_code.is_some_and(is_explicit_unbilled_error_code);
+        let proof_ok =
+            effective_provider_request_id.is_some() || proof_has_valid_unbilled_evidence(proof);
+        if !code_ok || !proof_ok {
+            return Err(BudgetLedgerError::unprocessable(
+                "UNVERIFIED_UNBILLED_RELEASE",
+                "missing_unbilled_evidence",
+                "post-dispatch failed_unbilled requires an explicit pre-execution non-billing error_code AND non-empty provider_request_id or structured non-billing proof",
+            ));
+        }
+    }
+
+    if outcome == BudgetReconcileOutcome::Succeeded
+        && actual_total_tokens == 0
+        && actual.actual_cost_microusd == 0
+    {
+        let zero_attested = caller.can_trusted_settle
+            && effective_provider_request_id.is_some()
+            && proof.is_some_and(|p| p.attested_zero_usage);
+        if !zero_attested {
+            return Err(BudgetLedgerError::unprocessable(
+                "UNVERIFIED_ZERO_USAGE_SETTLEMENT",
+                "unverified_zero_usage_settlement",
+                "zero-usage succeeded settlement requires trusted settlement authority, non-empty provider_request_id, and explicit attested_zero_usage receipt proof",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn settled_replay_matches(
+    record: &BudgetReservationRecord,
+    outcome: BudgetReconcileOutcome,
+    actual: &BudgetActualUsage,
+    provider_request_id: Option<&str>,
+) -> bool {
+    let provider_id_conflict = match (record.provider_request_id.as_deref(), provider_request_id) {
+        (Some(existing_pid), Some(req_pid)) => existing_pid != req_pid,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    record.settled_outcome.as_deref() == Some(outcome.as_str())
+        && record.actual_input_tokens == Some(actual.input_tokens)
+        && record.actual_output_tokens == Some(actual.output_tokens)
+        && record.actual_cost_microusd == Some(actual.actual_cost_microusd)
+        && !provider_id_conflict
+}
+
+fn ensure_provider_request_id_immutable(
+    existing: Option<&str>,
+    incoming: Option<&str>,
+) -> Result<(), BudgetLedgerError> {
+    if let (Some(existing_pid), Some(incoming_pid)) = (existing, incoming)
+        && existing_pid != incoming_pid
+    {
+        return Err(BudgetLedgerError::conflict(
+            "RECONCILE_CONFLICT",
+            "provider_request_id_mismatch",
+            "provider_request_id is immutable once bound on the reservation and cannot be replaced with a different value",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_reconcile_request(
@@ -353,6 +633,7 @@ fn validate_reconcile_request(
         total_tokens,
         provider_request_id,
         error_code,
+        proof: req.proof.clone(),
     })
 }
 
@@ -969,6 +1250,8 @@ fn reservation_row_to_record(row: &sqlx::postgres::PgRow) -> BudgetReservationRe
         tenant_id: row.get("tenant_id"),
         idempotency_key: row.get("idempotency_key"),
         request_fingerprint: row.get("request_fingerprint"),
+        created_by_subject: row.get("created_by_subject"),
+        created_by_principal_kind: row.get("created_by_principal_kind"),
         agent_id: row.get("agent_id"),
         session_id: row.get("session_id"),
         run_id: row.get("run_id"),
@@ -1000,6 +1283,7 @@ fn reservation_row_to_record(row: &sqlx::postgres::PgRow) -> BudgetReservationRe
         released_cost_microusd: row.get("released_cost_microusd"),
         provider_request_id: row.get("provider_request_id"),
         error_code: row.get("error_code"),
+        settlement_proof: row.get("settlement_proof"),
         ledger_entry_id: row.get("ledger_entry_id"),
         effective_limits: row.get("effective_limits"),
         created_at: row.get("created_at"),
@@ -1260,14 +1544,16 @@ impl AppState {
     /// and `created_new == false` (`replayed == true`) maps to HTTP `200 OK`.
     pub(crate) async fn reserve_budget(
         &self,
-        auth_tenant_id: Uuid,
+        caller: &BudgetCaller,
         req: &ReserveBudgetRequest,
     ) -> Result<(ReserveBudgetResponse, bool), BudgetLedgerError> {
-        let input = validate_reserve_request(auth_tenant_id, req)?;
+        let input = validate_reserve_request(caller.tenant_id, req)?;
         let specs = ordered_bucket_specs(input.tenant_id, &input.scope);
 
         match &self.store {
-            StoreBackend::Postgres(pool) => self.reserve_budget_pg(pool, &input, &specs).await,
+            StoreBackend::Postgres(pool) => {
+                self.reserve_budget_pg(pool, caller, &input, &specs).await
+            }
             StoreBackend::Memory(store) => {
                 let mut guard = store.write().await;
                 let now = Utc::now();
@@ -1332,6 +1618,8 @@ impl AppState {
                     tenant_id: input.tenant_id,
                     idempotency_key: input.idempotency_key.clone(),
                     request_fingerprint: input.request_fingerprint.clone(),
+                    created_by_subject: caller.subject_id.clone(),
+                    created_by_principal_kind: caller.kind.as_str().to_string(),
                     agent_id: input.scope.agent_id.clone(),
                     session_id: input.scope.session_id.clone(),
                     run_id: input.scope.run_id.clone(),
@@ -1363,6 +1651,7 @@ impl AppState {
                     released_cost_microusd: None,
                     provider_request_id: None,
                     error_code: None,
+                    settlement_proof: None,
                     ledger_entry_id: None,
                     effective_limits: effective_limits.clone(),
                     created_at: now,
@@ -1397,10 +1686,13 @@ impl AppState {
     async fn reserve_budget_pg(
         &self,
         pool: &PgPool,
+        caller: &BudgetCaller,
         input: &ValidatedReserveInput,
         specs: &[BucketSpec],
     ) -> Result<(ReserveBudgetResponse, bool), BudgetLedgerError> {
         let mut tx = pool.begin().await?;
+        bind_tx_tenant_context_pg(&mut tx, input.tenant_id, false).await?;
+        acquire_kill_switch_read_locks_pg(&mut tx, input.tenant_id).await?;
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
             .fetch_one(&mut *tx)
             .await?;
@@ -1501,6 +1793,7 @@ impl AppState {
         sqlx::query(
             "INSERT INTO budget_reservations (
                 id, tenant_id, idempotency_key, request_fingerprint,
+                created_by_subject, created_by_principal_kind,
                 agent_id, session_id, run_id,
                 source_service, ontology_id, workflow_id, step_id, actor_id,
                 provider, model, route,
@@ -1509,18 +1802,21 @@ impl AppState {
                 status, retryable, expires_at, effective_limits, created_at, updated_at
              ) VALUES (
                 $1, $2, $3, $4,
-                $5, $6, $7,
-                $8, $9, $10, $11, $12,
-                $13, $14, $15,
-                $16, $17,
-                $18, $19, $20,
-                'reserved', FALSE, $21, $22, $23, $23
+                $5, $6,
+                $7, $8, $9,
+                $10, $11, $12, $13, $14,
+                $15, $16, $17,
+                $18, $19,
+                $20, $21, $22,
+                'reserved', FALSE, $23, $24, $25, $25
              )",
         )
         .bind(reservation_id)
         .bind(input.tenant_id)
         .bind(&input.idempotency_key)
         .bind(&input.request_fingerprint)
+        .bind(&caller.subject_id)
+        .bind(caller.kind.as_str())
         .bind(&input.scope.agent_id)
         .bind(&input.scope.session_id)
         .bind(&input.scope.run_id)
@@ -1586,13 +1882,16 @@ impl AppState {
     }
 
     /// Pre-send dispatch fence (`POST /v1/budgets/reservations/{reservation_id}/dispatch`).
-    /// Idempotently marks `status = 'dispatched'` and `dispatched_at = now()`.
+    /// Serializes against concurrent kill-switch updates, re-checks ALL 7 kill switches
+    /// (`global`, `tenant`, `agent`, `session`, `run`, `provider`, `model`) before first
+    /// dispatch, and idempotently marks `status = 'dispatched'` and `dispatched_at = now()`.
     pub(crate) async fn dispatch_budget_reservation(
         &self,
-        auth_tenant_id: Uuid,
+        caller: &BudgetCaller,
         reservation_id: Uuid,
         req: Option<&DispatchBudgetReservationRequest>,
     ) -> Result<DispatchBudgetReservationResponse, BudgetLedgerError> {
+        let auth_tenant_id = caller.tenant_id;
         let provider_request_id = match req {
             Some(r) => normalize_optional_str(&r.provider_request_id, "provider_request_id")?,
             None => None,
@@ -1601,6 +1900,8 @@ impl AppState {
         match &self.store {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
+                acquire_kill_switch_read_locks_pg(&mut tx, auth_tenant_id).await?;
                 let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -1617,6 +1918,7 @@ impl AppState {
                     return Err(BudgetLedgerError::not_found("budget reservation not found"));
                 };
                 let record = reservation_row_to_record(&row);
+                validate_dispatch_caller_authority(caller, &record)?;
                 match record.status.as_str() {
                     "dispatched" => {
                         if record.expires_at <= now {
@@ -1639,6 +1941,10 @@ impl AppState {
                                 "dispatched budget reservation expired and is held conservatively as expired_held_unknown",
                             ));
                         }
+                        ensure_provider_request_id_immutable(
+                            record.provider_request_id.as_deref(),
+                            provider_request_id.as_deref(),
+                        )?;
                         let dispatched_at = record.dispatched_at.unwrap_or(record.updated_at);
                         tx.commit().await?;
                         Ok(DispatchBudgetReservationResponse {
@@ -1674,11 +1980,47 @@ impl AppState {
                                 "budget reservation expired before dispatch and is held conservatively as expired_held_unknown",
                             ));
                         }
+
+                        // Re-evaluate ALL 7 kill switches atomically before granting first dispatch!
+                        let switch_rows = sqlx::query(
+                            "SELECT switch_key, tenant_id, scope_rank, scope_level, scope_key,
+                                    provider_filter, model_filter, enabled, reason, updated_by,
+                                    created_at, updated_at
+                             FROM budget_kill_switches
+                             WHERE enabled = TRUE
+                               AND ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = $1)",
+                        )
+                        .bind(auth_tenant_id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                        let switches: Vec<BudgetKillSwitchRecord> =
+                            switch_rows.iter().map(kill_switch_row_to_record).collect();
+                        let scope = BudgetReservationScope {
+                            agent_id: record.agent_id.clone(),
+                            session_id: record.session_id.clone(),
+                            run_id: record.run_id.clone(),
+                        };
+                        if let Some((scope_level, sw)) = find_active_kill_switch(
+                            &switches,
+                            auth_tenant_id,
+                            &scope,
+                            &record.provider,
+                            &record.model,
+                        ) {
+                            return Err(BudgetLedgerError::kill_switch_active(
+                                scope_level,
+                                format!(
+                                    "kill switch active at scope {} ({})",
+                                    scope_level, sw.reason
+                                ),
+                            ));
+                        }
+
                         sqlx::query(
                             "UPDATE budget_reservations
                              SET status = 'dispatched',
                                  dispatched_at = $2,
-                                 provider_request_id = COALESCE($3, provider_request_id),
+                                 provider_request_id = COALESCE(provider_request_id, $3),
                                  updated_at = $2
                              WHERE id = $1",
                         )
@@ -1713,12 +2055,23 @@ impl AppState {
             StoreBackend::Memory(store) => {
                 let mut guard = store.write().await;
                 let now = Utc::now();
+                let switches: Vec<BudgetKillSwitchRecord> = guard
+                    .budget_ledger
+                    .kill_switches
+                    .values()
+                    .filter(|sw| {
+                        sw.enabled
+                            && (sw.tenant_id.is_none() || sw.tenant_id == Some(auth_tenant_id))
+                    })
+                    .cloned()
+                    .collect();
                 let Some(record) = guard.budget_ledger.reservations.get_mut(&reservation_id) else {
                     return Err(BudgetLedgerError::not_found("budget reservation not found"));
                 };
                 if record.tenant_id != auth_tenant_id {
                     return Err(BudgetLedgerError::not_found("budget reservation not found"));
                 }
+                validate_dispatch_caller_authority(caller, record)?;
                 match record.status.as_str() {
                     "dispatched" => {
                         if record.expires_at <= now {
@@ -1732,6 +2085,10 @@ impl AppState {
                                 "dispatched budget reservation expired and is held conservatively as expired_held_unknown",
                             ));
                         }
+                        ensure_provider_request_id_immutable(
+                            record.provider_request_id.as_deref(),
+                            provider_request_id.as_deref(),
+                        )?;
                         Ok(DispatchBudgetReservationResponse {
                             reservation_id: record.id,
                             status: "dispatched".to_string(),
@@ -1756,9 +2113,29 @@ impl AppState {
                                 "budget reservation expired before dispatch and is held conservatively as expired_held_unknown",
                             ));
                         }
+                        let scope = BudgetReservationScope {
+                            agent_id: record.agent_id.clone(),
+                            session_id: record.session_id.clone(),
+                            run_id: record.run_id.clone(),
+                        };
+                        if let Some((scope_level, sw)) = find_active_kill_switch(
+                            &switches,
+                            auth_tenant_id,
+                            &scope,
+                            &record.provider,
+                            &record.model,
+                        ) {
+                            return Err(BudgetLedgerError::kill_switch_active(
+                                scope_level,
+                                format!(
+                                    "kill switch active at scope {} ({})",
+                                    scope_level, sw.reason
+                                ),
+                            ));
+                        }
                         record.status = "dispatched".to_string();
                         record.dispatched_at = Some(now);
-                        if provider_request_id.is_some() {
+                        if record.provider_request_id.is_none() && provider_request_id.is_some() {
                             record.provider_request_id = provider_request_id;
                         }
                         record.updated_at = now;
@@ -1789,29 +2166,32 @@ impl AppState {
     /// `settled` (writing ONE immutable `ledger_entry_id` and atomically replacing the hold with exact actuals).
     pub(crate) async fn reconcile_budget_reservation(
         &self,
-        auth_tenant_id: Uuid,
+        caller: &BudgetCaller,
         reservation_id: Uuid,
         req: &ReconcileBudgetRequest,
     ) -> Result<ReconcileBudgetResponse, BudgetLedgerError> {
+        let auth_tenant_id = caller.tenant_id;
         let ValidatedReconcileInput {
             outcome,
             actual,
             total_tokens: actual_total_tokens,
             provider_request_id,
             error_code,
+            proof,
         } = validate_reconcile_request(req)?;
 
         match &self.store {
             StoreBackend::Postgres(pool) => {
                 self.reconcile_budget_reservation_pg(
                     pool,
-                    auth_tenant_id,
+                    caller,
                     reservation_id,
                     outcome,
                     &actual,
                     actual_total_tokens,
                     provider_request_id,
                     error_code,
+                    proof.as_ref(),
                 )
                 .await
             }
@@ -1829,20 +2209,40 @@ impl AppState {
                     .ok_or_else(|| BudgetLedgerError::not_found("budget reservation not found"))?;
 
                 if existing.status == "settled" {
-                    let same_payload = existing.settled_outcome.as_deref()
-                        == Some(outcome.as_str())
-                        && existing.actual_input_tokens == Some(actual.input_tokens)
-                        && existing.actual_output_tokens == Some(actual.output_tokens)
-                        && existing.actual_cost_microusd == Some(actual.actual_cost_microusd);
-                    if same_payload {
+                    if settled_replay_matches(
+                        &existing,
+                        outcome,
+                        &actual,
+                        provider_request_id.as_deref(),
+                    ) {
                         return Ok(reconcile_response_from_settled(&existing, true));
                     }
                     return Err(BudgetLedgerError::conflict(
                         "RECONCILE_CONFLICT",
                         "reconcile_payload_mismatch",
-                        "reservation already settled with a different outcome or actual amounts",
+                        "reservation already settled with a different outcome, actual amounts, or provider_request_id",
                     ));
                 }
+
+                let effective_provider_request_id = existing
+                    .provider_request_id
+                    .as_deref()
+                    .or(provider_request_id.as_deref());
+                let effective_error_code = error_code.as_deref().or(existing.error_code.as_deref());
+                validate_reconcile_authority_and_evidence(
+                    caller,
+                    &existing,
+                    outcome,
+                    &actual,
+                    actual_total_tokens,
+                    effective_provider_request_id,
+                    effective_error_code,
+                    proof.as_ref(),
+                )?;
+                ensure_provider_request_id_immutable(
+                    existing.provider_request_id.as_deref(),
+                    provider_request_id.as_deref(),
+                )?;
 
                 if outcome == BudgetReconcileOutcome::OutcomeUnknown {
                     let replayed = existing.status == "held_unknown";
@@ -1853,7 +2253,7 @@ impl AppState {
                     rec.status = "held_unknown".to_string();
                     rec.settled_outcome = Some("outcome_unknown".to_string());
                     rec.retryable = false;
-                    if provider_request_id.is_some() {
+                    if rec.provider_request_id.is_none() && provider_request_id.is_some() {
                         rec.provider_request_id = provider_request_id;
                     }
                     if error_code.is_some() {
@@ -1913,6 +2313,11 @@ impl AppState {
                 }
 
                 let ledger_entry_id = Uuid::new_v4();
+                let proof_json = proof
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|err| BudgetLedgerError::internal(err.to_string()))?;
                 let entry = BudgetLedgerEntryRecord {
                     ledger_entry_id,
                     reservation_id: Some(existing.id),
@@ -1944,9 +2349,10 @@ impl AppState {
                         tokens: released_tokens,
                         cost_microusd: released_cost,
                     },
-                    provider_request_id: provider_request_id
+                    provider_request_id: existing
+                        .provider_request_id
                         .clone()
-                        .or(existing.provider_request_id.clone()),
+                        .or_else(|| provider_request_id.clone()),
                     error_code: error_code.clone().or(existing.error_code.clone()),
                     created_at: now,
                 };
@@ -1970,11 +2376,14 @@ impl AppState {
                 rec.actual_cost_microusd = Some(actual.actual_cost_microusd);
                 rec.released_tokens = Some(released_tokens);
                 rec.released_cost_microusd = Some(released_cost);
-                if provider_request_id.is_some() {
+                if rec.provider_request_id.is_none() && provider_request_id.is_some() {
                     rec.provider_request_id = provider_request_id;
                 }
                 if error_code.is_some() {
                     rec.error_code = error_code;
+                }
+                if proof_json.is_some() {
+                    rec.settlement_proof = proof_json;
                 }
                 rec.ledger_entry_id = Some(ledger_entry_id);
                 rec.updated_at = now;
@@ -1987,15 +2396,18 @@ impl AppState {
     async fn reconcile_budget_reservation_pg(
         &self,
         pool: &PgPool,
-        auth_tenant_id: Uuid,
+        caller: &BudgetCaller,
         reservation_id: Uuid,
         outcome: BudgetReconcileOutcome,
         actual: &BudgetActualUsage,
         actual_total_tokens: i64,
         provider_request_id: Option<String>,
         error_code: Option<String>,
+        proof: Option<&BudgetSettlementProof>,
     ) -> Result<ReconcileBudgetResponse, BudgetLedgerError> {
+        let auth_tenant_id = caller.tenant_id;
         let mut tx = pool.begin().await?;
+        bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
             .fetch_one(&mut *tx)
             .await?;
@@ -2061,18 +2473,41 @@ impl AppState {
 
         if record.status == "settled" {
             tx.commit().await?;
-            let same_payload = record.settled_outcome.as_deref() == Some(outcome.as_str())
-                && record.actual_input_tokens == Some(actual.input_tokens)
-                && record.actual_output_tokens == Some(actual.output_tokens)
-                && record.actual_cost_microusd == Some(actual.actual_cost_microusd);
-            if same_payload {
+            if settled_replay_matches(&record, outcome, actual, provider_request_id.as_deref()) {
                 return Ok(reconcile_response_from_settled(&record, true));
             }
             return Err(BudgetLedgerError::conflict(
                 "RECONCILE_CONFLICT",
                 "reconcile_payload_mismatch",
-                "reservation already settled with a different outcome or actual amounts",
+                "reservation already settled with a different outcome, actual amounts, or provider_request_id",
             ));
+        }
+
+        let effective_provider_request_id = record
+            .provider_request_id
+            .as_deref()
+            .or(provider_request_id.as_deref());
+        let effective_error_code = error_code.as_deref().or(record.error_code.as_deref());
+        if let Err(err) = validate_reconcile_authority_and_evidence(
+            caller,
+            &record,
+            outcome,
+            actual,
+            actual_total_tokens,
+            effective_provider_request_id,
+            effective_error_code,
+            proof,
+        ) {
+            // Commit any conservative expired_held_unknown transition before returning error.
+            tx.commit().await?;
+            return Err(err);
+        }
+        if let Err(err) = ensure_provider_request_id_immutable(
+            record.provider_request_id.as_deref(),
+            provider_request_id.as_deref(),
+        ) {
+            tx.commit().await?;
+            return Err(err);
         }
 
         if outcome == BudgetReconcileOutcome::OutcomeUnknown {
@@ -2082,7 +2517,7 @@ impl AppState {
                  SET status = 'held_unknown',
                      settled_outcome = 'outcome_unknown',
                      retryable = FALSE,
-                     provider_request_id = COALESCE($2, provider_request_id),
+                     provider_request_id = COALESCE(provider_request_id, $2),
                      error_code = COALESCE($3, error_code),
                      updated_at = $4
                  WHERE id = $1",
@@ -2163,10 +2598,15 @@ impl AppState {
         }
 
         let ledger_entry_id = Uuid::new_v4();
-        let final_provider_request_id = provider_request_id
+        let final_provider_request_id = record
+            .provider_request_id
             .clone()
-            .or_else(|| record.provider_request_id.clone());
+            .or_else(|| provider_request_id.clone());
         let final_error_code = error_code.clone().or_else(|| record.error_code.clone());
+        let proof_json = proof
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|err| BudgetLedgerError::internal(err.to_string()))?;
 
         sqlx::query(
             "INSERT INTO budget_ledger_entries (
@@ -2231,9 +2671,10 @@ impl AppState {
                  actual_cost_microusd = $7,
                  released_tokens = $8,
                  released_cost_microusd = $9,
-                 provider_request_id = $10,
+                 provider_request_id = COALESCE(provider_request_id, $10),
                  error_code = $11,
-                 ledger_entry_id = $12,
+                 settlement_proof = COALESCE($12, settlement_proof),
+                 ledger_entry_id = $13,
                  updated_at = $2
              WHERE id = $1",
         )
@@ -2248,6 +2689,7 @@ impl AppState {
         .bind(released_cost)
         .bind(&final_provider_request_id)
         .bind(&final_error_code)
+        .bind(&proof_json)
         .bind(ledger_entry_id)
         .execute(&mut *tx)
         .await?;
@@ -2277,14 +2719,27 @@ impl AppState {
 
     pub(crate) async fn upsert_budget_policy(
         &self,
-        auth_tenant_id: Uuid,
-        updated_by: &str,
+        caller: &BudgetCaller,
         req: &UpsertBudgetPolicyRequest,
     ) -> Result<BudgetPolicyRecord, BudgetLedgerError> {
-        let spec = build_policy_spec(auth_tenant_id, req)?;
+        let spec = build_policy_spec(caller.tenant_id, req)?;
+        if spec.level == BudgetScopeLevel::Global && !caller.is_platform_admin {
+            return Err(BudgetLedgerError::forbidden(
+                "PLATFORM_ADMIN_REQUIRED",
+                "platform_admin_required",
+                "global budget policies require explicit platform admin authority",
+            ));
+        }
+        let updated_by = caller.subject_id.as_str();
         match &self.store {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(
+                    &mut tx,
+                    caller.tenant_id,
+                    spec.level == BudgetScopeLevel::Global && caller.is_platform_admin,
+                )
+                .await?;
                 let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -2399,6 +2854,8 @@ impl AppState {
 
         match &self.store {
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
                 let rows = sqlx::query(
                     "SELECT bucket_key, tenant_id, scope_rank, scope_level, scope_key,
                             max_tokens, max_cost_microusd, max_rpm, max_tpm,
@@ -2412,8 +2869,9 @@ impl AppState {
                 .bind(auth_tenant_id)
                 .bind(scope_level_filter)
                 .bind(scope_key_filter)
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await?;
+                tx.commit().await?;
                 Ok(rows.iter().map(policy_row_to_record).collect())
             }
             StoreBackend::Memory(store) => {
@@ -2442,14 +2900,28 @@ impl AppState {
 
     pub(crate) async fn upsert_budget_kill_switch(
         &self,
-        auth_tenant_id: Uuid,
-        updated_by: &str,
+        caller: &BudgetCaller,
         req: &UpsertBudgetKillSwitchRequest,
     ) -> Result<BudgetKillSwitchRecord, BudgetLedgerError> {
-        let validated = validate_kill_switch_request(auth_tenant_id, req)?;
+        let validated = validate_kill_switch_request(caller.tenant_id, req)?;
+        if validated.scope_level == "global" && !caller.is_platform_admin {
+            return Err(BudgetLedgerError::forbidden(
+                "PLATFORM_ADMIN_REQUIRED",
+                "platform_admin_required",
+                "global budget kill switches require explicit platform admin authority",
+            ));
+        }
+        let updated_by = caller.subject_id.as_str();
         match &self.store {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(
+                    &mut tx,
+                    caller.tenant_id,
+                    validated.scope_level == "global" && caller.is_platform_admin,
+                )
+                .await?;
+                acquire_kill_switch_write_lock_pg(&mut tx, validated.tenant_id).await?;
                 let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -2541,6 +3013,8 @@ impl AppState {
 
         match &self.store {
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
                 let rows = sqlx::query(
                     "SELECT switch_key, tenant_id, scope_rank, scope_level, scope_key,
                             provider_filter, model_filter, enabled, reason, updated_by,
@@ -2554,8 +3028,9 @@ impl AppState {
                 .bind(auth_tenant_id)
                 .bind(scope_level_filter)
                 .bind(query.enabled)
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await?;
+                tx.commit().await?;
                 Ok(rows.iter().map(kill_switch_row_to_record).collect())
             }
             StoreBackend::Memory(store) => {
@@ -2627,6 +3102,7 @@ impl AppState {
         match &self.store {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
                 let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -2772,6 +3248,7 @@ impl AppState {
             match &self.store {
                 StoreBackend::Postgres(pool) => {
                     let mut tx = pool.begin().await?;
+                    bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
                     let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
                         .fetch_one(&mut *tx)
                         .await?;
@@ -3061,6 +3538,7 @@ impl AppState {
         let (now, buckets, policies, switches) = match &self.store {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(&mut tx, tenant_id, false).await?;
                 let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -3257,11 +3735,11 @@ impl AppState {
     /// Atomically persists external delegated runtime usage (`runtime.usage` from
     /// `codex_cli`, `claude_code`, `pi`, `codex_app_server`) into the unified five-level
     /// budget buckets and immutable `budget_ledger_entries` table (idempotent by
-    /// `(tenant_id, idempotency_key)`).
+    /// `(tenant_id, idempotency_key)`), returning `(ledger_entry_id, inserted_new)`.
     pub(crate) async fn record_direct_external_runtime_usage(
         &self,
         input: &DirectExternalUsageInput,
-    ) -> Result<Uuid, BudgetLedgerError> {
+    ) -> Result<(Uuid, bool), BudgetLedgerError> {
         let specs = ordered_bucket_specs(input.tenant_id, &input.scope);
         let input_tokens = input.input_tokens.max(0);
         let output_tokens = input.output_tokens.max(0);
@@ -3273,6 +3751,7 @@ impl AppState {
         match &self.store {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(&mut tx, input.tenant_id, false).await?;
                 let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -3288,7 +3767,7 @@ impl AppState {
                 .await?
                 {
                     tx.commit().await?;
-                    return Ok(existing_id);
+                    return Ok((existing_id, false));
                 }
 
                 for spec in &specs {
@@ -3360,7 +3839,7 @@ impl AppState {
                 .await?;
 
                 tx.commit().await?;
-                Ok(ledger_entry_id)
+                Ok((ledger_entry_id, true))
             }
             StoreBackend::Memory(store) => {
                 let mut guard = store.write().await;
@@ -3371,7 +3850,7 @@ impl AppState {
                     .get(&(input.tenant_id, input.idempotency_key.clone()))
                     .copied()
                 {
-                    return Ok(existing_id);
+                    return Ok((existing_id, false));
                 }
                 let snapshots = ensure_memory_buckets(ledger, &specs, now);
                 for spec in &specs {
@@ -3413,7 +3892,7 @@ impl AppState {
                     ledger_entry_id,
                 );
                 ledger.ledger_entries.insert(ledger_entry_id, entry);
-                Ok(ledger_entry_id)
+                Ok((ledger_entry_id, true))
             }
         }
     }
