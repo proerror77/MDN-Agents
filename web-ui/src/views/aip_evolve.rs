@@ -344,6 +344,70 @@ pub(crate) fn build_evolve_fleet_run_body(draft: &FleetRunDraft) -> Result<Value
     Ok(Value::Object(body))
 }
 
+pub(crate) fn resolve_fleet_node_role<'a>(
+    node_id: Option<&str>,
+    explicit_role: &'a str,
+    fallback: &'a str,
+    nodes: &'a [EvolveFleetNodeInfo],
+) -> &'a str {
+    if let Some(nid) = node_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(node) = nodes.iter().find(|n| n.id == nid)
+        && !node.role.trim().is_empty()
+    {
+        return node.role.as_str();
+    }
+    if !explicit_role.trim().is_empty() {
+        return explicit_role;
+    }
+    if !fallback.trim().is_empty() {
+        return fallback;
+    }
+    "fleet"
+}
+
+pub(crate) fn build_fde_apply_receipt_body(
+    prop: &FdeChangeProposalReceiptInfo,
+    notes: &str,
+) -> Result<Value, String> {
+    let expected_digest = prop
+        .artifact_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if prop.artifact.is_some() && expected_digest.is_none() {
+        return Err(
+            "Proposal artifact_digest is missing; cannot record apply receipt without expected_artifact_digest."
+                .to_string(),
+        );
+    }
+    let wf_id = prop.artifact.as_ref().and_then(|a| a.workflow_id.clone());
+    let base_rev = prop.artifact.as_ref().and_then(|a| a.base_revision.clone());
+    let cand_rev = prop
+        .artifact
+        .as_ref()
+        .and_then(|a| a.candidate_revision.clone());
+    let mut body = Map::new();
+    body.insert("outcome".to_string(), json!("applied"));
+    if let Some(digest) = expected_digest {
+        body.insert("expected_artifact_digest".to_string(), json!(digest));
+    }
+    if let Some(wf) = wf_id {
+        body.insert("workflow_id".to_string(), json!(wf));
+    }
+    if let Some(base) = base_rev {
+        body.insert("base_revision".to_string(), base);
+    }
+    if let Some(cand) = cand_rev {
+        body.insert("candidate_revision".to_string(), cand.clone());
+        body.insert("published_revision".to_string(), cand);
+    }
+    let trimmed_notes = notes.trim();
+    if !trimmed_notes.is_empty() {
+        body.insert("result".to_string(), json!({ "notes": trimmed_notes }));
+    }
+    Ok(Value::Object(body))
+}
+
 pub(crate) fn build_evolve_resume_body(
     instructions: &str,
     rebase_base_revision: &str,
@@ -743,7 +807,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                     short_id(&detail.run.id),
                                     detail.run.status,
                                     detail.run.current_iteration,
-                                    detail.run.max_iterations
+                                    detail.run.effective_max_iterations()
                                 );
                                 fleet_notice.set(msg.clone());
                                 on_status.emit(msg);
@@ -798,7 +862,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                             short_id(&detail.run.id),
                             detail.run.status,
                             detail.run.current_iteration,
-                            detail.run.max_iterations
+                            detail.run.effective_max_iterations()
                         );
                         fleet_notice.set(msg.clone());
                         on_status.emit(msg);
@@ -884,7 +948,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                             short_id(&detail.run.id),
                             detail.run.status,
                             detail.run.current_iteration,
-                            detail.run.max_iterations
+                            detail.run.effective_max_iterations()
                         );
                         fleet_notice.set(msg.clone());
                         on_status.emit(msg);
@@ -925,24 +989,13 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                         return;
                     }
                 },
-                "apply-receipt" => {
-                    let wf_id = prop.artifact.as_ref().and_then(|a| a.workflow_id.clone());
-                    let base_rev = prop.artifact.as_ref().and_then(|a| a.base_revision.clone());
-                    let cand_rev = prop
-                        .artifact
-                        .as_ref()
-                        .and_then(|a| a.candidate_revision.clone());
-                    (
-                        FDE_PROPOSAL_APPLY_RECEIPT_ROUTE.replace("{id}", &pid),
-                        json!({
-                            "outcome": "applied",
-                            "workflow_id": wf_id,
-                            "base_revision": base_rev,
-                            "candidate_revision": cand_rev,
-                            "notes": review_comment.trim(),
-                        }),
-                    )
-                }
+                "apply-receipt" => match build_fde_apply_receipt_body(prop, &review_comment) {
+                    Ok(body) => (FDE_PROPOSAL_APPLY_RECEIPT_ROUTE.replace("{id}", &pid), body),
+                    Err(error) => {
+                        fleet_notice.set(error);
+                        return;
+                    }
+                },
                 _ => return,
             };
             fleet_busy.set(true);
@@ -1600,8 +1653,8 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                                         <StatusLogo status={run.status.clone()} />
                                                         <strong>{ label_or(&run.title, wf) }</strong>
                                                     </div>
-                                                    <small>{ format!("{wf} · {goal_k} · it {}/{}", run.current_iteration, run.max_iterations) }</small>
-                                                    <small class="mono-meta">{ format!("{} · ${:.3}/${:.2}", run.status, run.total_spend_usd, run.max_spend_usd) }</small>
+                                                    <small>{ format!("{wf} · {goal_k} · it {}/{}", run.current_iteration, run.effective_max_iterations()) }</small>
+                                                    <small class="mono-meta">{ format!("{} · ${:.3}/${:.2}", run.status, run.total_spend_usd, run.effective_max_spend_usd()) }</small>
                                                 </button>
                                             </li>
                                         }
@@ -1629,8 +1682,30 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                         </div>
                                     </div>
                                     <KeyMetrics values={vec![
-                                        (lang.text("Iteration", "迭代轮次").to_string(), format!("{}/{}", detail.run.current_iteration, detail.run.max_iterations)),
-                                        (lang.text("Spend USD", "已花费").to_string(), format!("${:.3} / ${:.2}", detail.run.total_spend_usd, detail.run.max_spend_usd)),
+                                        (
+                                            lang.text("Iteration", "迭代轮次").to_string(),
+                                            format!(
+                                                "{}/{}",
+                                                detail.run.current_iteration,
+                                                fleet_graph
+                                                    .as_ref()
+                                                    .map(|g| g.max_iterations)
+                                                    .filter(|v| *v > 0)
+                                                    .unwrap_or_else(|| detail.run.effective_max_iterations())
+                                            ),
+                                        ),
+                                        (
+                                            lang.text("Spend USD", "已花费").to_string(),
+                                            format!(
+                                                "${:.3} / ${:.2}",
+                                                detail.run.total_spend_usd,
+                                                fleet_graph
+                                                    .as_ref()
+                                                    .map(|g| g.max_spend_usd)
+                                                    .filter(|v| *v > 0.0)
+                                                    .unwrap_or_else(|| detail.run.effective_max_spend_usd())
+                                            ),
+                                        ),
                                         (lang.text("Insights", "洞察数").to_string(), insights.len().to_string()),
                                         (lang.text("Artifacts", "产物数").to_string(), artifacts.len().to_string()),
                                     ]} />
@@ -1675,11 +1750,21 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             <p class="empty">{ lang.text("No insights recorded yet.", "尚未产生洞察记录。") }</p>
                                         } else {
                                             <ul class="agent-manager-events">
-                                                { for insights.iter().filter(|i| selected_role_filter.is_empty() || i.node_role == *selected_role_filter).map(|ins| html! {
-                                                    <li key={format!("{}-{}", ins.id, ins.title)}>
-                                                        <strong>{ format!("[{}] {}", ins.node_role, ins.title) }</strong>
-                                                        <p class="mono-meta">{ &ins.detail }</p>
-                                                    </li>
+                                                { for insights.iter().filter(|i| {
+                                                    let resolved = resolve_fleet_node_role(i.node_id.as_deref(), &i.node_role, &i.kind, graph_nodes);
+                                                    selected_role_filter.is_empty() || resolved == *selected_role_filter
+                                                }).map(|ins| {
+                                                    let resolved = resolve_fleet_node_role(ins.node_id.as_deref(), &ins.node_role, &ins.kind, graph_nodes);
+                                                    html! {
+                                                        <li key={format!("{}-{}", ins.id, ins.title)}>
+                                                            <strong>{ format!("[{resolved}] {}", ins.title) }</strong>
+                                                            if !ins.severity.is_empty() {
+                                                                { " " }
+                                                                <span class={classes!("stack-pill", status_tone(&ins.severity))}>{ &ins.severity }</span>
+                                                            }
+                                                            <p class="mono-meta">{ &ins.detail }</p>
+                                                        </li>
+                                                    }
                                                 }) }
                                             </ul>
                                         }
@@ -1690,17 +1775,23 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             <p class="empty">{ lang.text("No artifacts emitted yet.", "尚未产出产物。") }</p>
                                         } else {
                                             <ul class="agent-manager-events">
-                                                { for artifacts.iter().filter(|a| selected_role_filter.is_empty() || a.node_role == *selected_role_filter).map(|art| html! {
-                                                    <li key={format!("{}-{}", art.id, art.title)}>
-                                                        <details>
-                                                            <summary>
-                                                                <span class="stack-pill info">{ &art.node_role }</span>
-                                                                <strong>{ &art.title }</strong>
-                                                                <span class="mono-meta">{ &art.kind }</span>
-                                                            </summary>
-                                                            <JsonPreview value={art.payload.clone()} />
-                                                        </details>
-                                                    </li>
+                                                { for artifacts.iter().filter(|a| {
+                                                    let resolved = resolve_fleet_node_role(a.node_id.as_deref(), &a.node_role, &a.kind, graph_nodes);
+                                                    selected_role_filter.is_empty() || resolved == *selected_role_filter
+                                                }).map(|art| {
+                                                    let resolved = resolve_fleet_node_role(art.node_id.as_deref(), &art.node_role, &art.kind, graph_nodes);
+                                                    html! {
+                                                        <li key={format!("{}-{}", art.id, art.title)}>
+                                                            <details>
+                                                                <summary>
+                                                                    <span class="stack-pill info">{ resolved }</span>
+                                                                    <strong>{ &art.title }</strong>
+                                                                    <span class="mono-meta">{ &art.kind }</span>
+                                                                </summary>
+                                                                <JsonPreview value={art.payload.clone()} />
+                                                            </details>
+                                                        </li>
+                                                    }
                                                 }) }
                                             </ul>
                                         }
@@ -2340,5 +2431,105 @@ mod tests {
         let obs = build_observe_live_body("25", "0.92", "1.0", "350", "0.005", "canary").unwrap();
         assert_eq!(obs["sample_count"], 25);
         assert_eq!(obs["notes"], "canary");
+    }
+
+    #[test]
+    fn evolve_fleet_wire_dtos_and_apply_receipt_match_backend_structs() {
+        let graph: EvolveFleetAgentGraphInfo = serde_json::from_value(json!({
+            "run_id": "run-1",
+            "session_id": "sess-1",
+            "status": "proposal_ready",
+            "current_iteration": 2,
+            "max_iterations": 5,
+            "total_spend_usd": 0.42,
+            "max_spend_usd": 5.0,
+            "nodes": [
+                {"id": "node-orch", "role": "orchestrator", "title": "Orchestrator", "status": "completed", "iteration": 2},
+                {"id": "node-eval", "role": "evaluation", "title": "Evaluation", "status": "completed", "iteration": 2}
+            ],
+            "edges": [
+                {"from_node_id": "node-orch", "to_node_id": "node-eval", "kind": "handoff", "intent": "run trials"}
+            ],
+            "insights": [
+                {"id": "ins-1", "node_id": "node-eval", "category": "evaluation", "severity": "info", "title": "Flash passed", "detail": "10/10 cases passed", "iteration": 2}
+            ],
+            "artifacts": [
+                {"id": "art-1", "node_id": "node-eval", "artifact_kind": "trial_receipt", "title": "Receipt #1", "payload": {"ok": true}, "iteration": 2}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(graph.edges[0].from, "node-orch");
+        assert_eq!(graph.edges[0].to, "node-eval");
+        assert_eq!(graph.edges[0].kind, "handoff");
+        assert_eq!(graph.edges[0].label, "run trials");
+        assert_eq!(graph.insights[0].kind, "evaluation");
+        assert_eq!(graph.insights[0].severity, "info");
+        assert_eq!(
+            resolve_fleet_node_role(
+                graph.insights[0].node_id.as_deref(),
+                &graph.insights[0].node_role,
+                &graph.insights[0].kind,
+                &graph.nodes
+            ),
+            "evaluation"
+        );
+        assert_eq!(graph.artifacts[0].kind, "trial_receipt");
+        assert_eq!(
+            resolve_fleet_node_role(
+                graph.artifacts[0].node_id.as_deref(),
+                &graph.artifacts[0].node_role,
+                &graph.artifacts[0].kind,
+                &graph.nodes
+            ),
+            "evaluation"
+        );
+
+        let run: EvolveFleetRunInfo = serde_json::from_value(json!({
+            "id": "run-1",
+            "title": "Flash migration",
+            "fde_proposal_id": "prop-99",
+            "status": "proposal_ready",
+            "current_iteration": 3,
+            "total_spend_usd": 1.15,
+            "limits": {
+                "max_iterations": 5,
+                "max_cases": 10,
+                "max_spend_usd": 7.5
+            },
+            "evidence_summary": {"delta_cost": -0.45}
+        }))
+        .unwrap();
+        assert_eq!(run.proposal_id.as_deref(), Some("prop-99"));
+        assert_eq!(run.effective_max_iterations(), 5);
+        assert!((run.effective_max_spend_usd() - 7.5).abs() < 1e-9);
+        assert_eq!(run.summary["delta_cost"], json!(-0.45));
+
+        let mut prop = FdeChangeProposalReceiptInfo {
+            id: "prop-99".into(),
+            artifact: Some(crate::api::FdeProposalArtifactInfo {
+                kind: "workflow_revision".into(),
+                workflow_id: Some("OutreachFollowUpProposalWorkflow".into()),
+                base_revision: Some(json!("4")),
+                candidate_revision: Some(json!("5")),
+                ..Default::default()
+            }),
+            artifact_digest: None,
+            ..Default::default()
+        };
+        assert!(build_fde_apply_receipt_body(&prop, "published").is_err());
+
+        prop.artifact_digest = Some("sha256:abcdef0123456789".into());
+        let receipt = build_fde_apply_receipt_body(&prop, "published via gateway").unwrap();
+        assert_eq!(receipt["outcome"], "applied");
+        assert_eq!(
+            receipt["expected_artifact_digest"],
+            "sha256:abcdef0123456789"
+        );
+        assert_eq!(receipt["workflow_id"], "OutreachFollowUpProposalWorkflow");
+        assert_eq!(receipt["base_revision"], "4");
+        assert_eq!(receipt["candidate_revision"], "5");
+        assert_eq!(receipt["published_revision"], "5");
+        assert_eq!(receipt["result"]["notes"], "published via gateway");
+        assert!(receipt.get("notes").is_none());
     }
 }

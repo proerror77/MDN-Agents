@@ -1044,7 +1044,7 @@ pub struct EvolveFleetRunInfo {
     pub title: String,
     #[serde(default)]
     pub session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "fde_proposal_id")]
     pub proposal_id: Option<String>,
     #[serde(default)]
     pub status: String,
@@ -1066,7 +1066,7 @@ pub struct EvolveFleetRunInfo {
     pub total_spend_usd: f64,
     #[serde(default)]
     pub max_spend_usd: f64,
-    #[serde(default)]
+    #[serde(default, alias = "evidence_summary")]
     pub summary: Value,
     #[serde(default)]
     pub created_by: String,
@@ -1074,6 +1074,25 @@ pub struct EvolveFleetRunInfo {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+impl EvolveFleetRunInfo {
+    pub fn effective_max_iterations(&self) -> i32 {
+        self.limits
+            .get("max_iterations")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32)
+            .filter(|v| *v > 0)
+            .unwrap_or(self.max_iterations)
+    }
+
+    pub fn effective_max_spend_usd(&self) -> f64 {
+        self.limits
+            .get("max_spend_usd")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(self.max_spend_usd)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1103,9 +1122,13 @@ pub struct EvolveFleetInsightInfo {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
-    pub node_role: String,
+    pub node_id: Option<String>,
     #[serde(default)]
+    pub node_role: String,
+    #[serde(default, alias = "category")]
     pub kind: String,
+    #[serde(default)]
+    pub severity: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -1121,8 +1144,10 @@ pub struct EvolveFleetArtifactInfo {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
-    pub node_role: String,
+    pub node_id: Option<String>,
     #[serde(default)]
+    pub node_role: String,
+    #[serde(default, alias = "artifact_kind")]
     pub kind: String,
     #[serde(default)]
     pub title: String,
@@ -1152,11 +1177,13 @@ pub struct EvolveFleetRunDetailInfo {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct EvolveFleetGraphEdgeInfo {
-    #[serde(default)]
+    #[serde(default, alias = "from_node_id")]
     pub from: String,
-    #[serde(default)]
+    #[serde(default, alias = "to_node_id")]
     pub to: String,
     #[serde(default)]
+    pub kind: String,
+    #[serde(default, alias = "intent")]
     pub label: String,
 }
 
