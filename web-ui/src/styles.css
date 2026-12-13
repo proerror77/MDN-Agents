@@ -3279,3 +3279,678 @@ h2 {
 .task-step-result { display: flex; flex-wrap: wrap; gap: 12px; padding: 10px 0; }
 .task-step-result p { width: 100%; margin: 0; }
 .task-result-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ============================================================================
+ * Agent Stack Web UI: Agent Builder, Agent Manager, AIP Evals, AIP Evolve
+ * ============================================================================ */
+
+.agent-builder-shell .page-purpose,
+.agent-manager-shell .page-purpose,
+.aip-evals-shell .page-purpose,
+.aip-evolve-shell .page-purpose {
+  padding: 14px 18px;
+  gap: 6px;
+}
+
+.agent-builder-shell .page-purpose h2,
+.agent-manager-shell .page-purpose h2,
+.aip-evals-shell .page-purpose h2,
+.aip-evolve-shell .page-purpose h2 {
+  font-size: 18px;
+  line-height: 1.25;
+}
+
+.agent-builder-shell .key-metrics,
+.agent-manager-shell .key-metrics,
+.aip-evals-shell .key-metrics,
+.aip-evolve-shell .key-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.agent-builder-shell .key-value,
+.agent-manager-shell .key-value,
+.aip-evals-shell .key-value,
+.aip-evolve-shell .key-value {
+  padding: 7px 10px;
+}
+
+.builder-right-pane .stack-segmented {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 10px;
+}
+
+.builder-right-pane .stack-segmented button {
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.stack-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.stack-panel-head h2,
+.stack-panel-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.stack-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.stack-toolbar-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 12px 14px;
+}
+
+.stack-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stack-segmented button.selected,
+.stack-mini-btn.selected,
+.builder-agent-item.selected {
+  border-color: var(--black);
+  background: var(--black);
+  color: #ffffff;
+}
+
+.stack-inline-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 220px;
+}
+
+.stack-inline-select span {
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.stack-subcard {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+
+.stack-subcard h3,
+.stack-subcard h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 850;
+  color: var(--ink);
+}
+
+.stack-vertical-gap {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.stack-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+  align-items: start;
+}
+
+.stack-form-grid label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.stack-form-grid label > span,
+.field-caption {
+  color: var(--muted-strong);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.stack-span-full {
+  grid-column: 1 / -1;
+}
+
+.stack-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.stack-inline-composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.stack-inline-builder {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(110px, 0.7fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.stack-checkbox-inline {
+  display: inline-flex !important;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.stack-checkbox-inline input[type="checkbox"] {
+  width: auto;
+  min-height: auto;
+  margin: 0;
+}
+
+.stack-chip-select {
+  display: grid;
+  gap: 6px;
+}
+
+.stack-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stack-mini-btn {
+  min-height: 28px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 760;
+}
+
+.stack-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--ink);
+  padding: 2px 9px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 760;
+  white-space: nowrap;
+}
+
+.stack-pill.good {
+  border-color: #b7dcd0;
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.stack-pill.info {
+  border-color: #c3daf5;
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+.stack-pill.warn {
+  border-color: #efd4a8;
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.stack-pill.bad {
+  border-color: #efb4b8;
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.stack-inline-note {
+  color: var(--muted-strong);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.stack-alert {
+  border: 1px solid #efb4b8;
+  border-radius: 7px;
+  background: var(--red-soft);
+  color: var(--red);
+  padding: 8px 11px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.stack-collapsible {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 8px 11px;
+}
+
+.stack-collapsible > summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.stack-failure-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--red);
+  font-size: 12px;
+}
+
+.mono-editor {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mono-meta {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.mono-tag {
+  display: inline-block;
+  border-radius: 5px;
+  background: #edf2ef;
+  color: var(--graphite);
+  padding: 1px 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.mini-code {
+  margin: 0;
+  max-height: 110px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #f9faf9;
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Tables */
+.stack-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.stack-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.stack-table th,
+.stack-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.stack-table th {
+  background: var(--panel-soft);
+  color: var(--muted-strong);
+  font-size: 11px;
+  font-weight: 850;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.stack-table tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Agent Builder 3-pane studio */
+.builder-three-pane {
+  display: grid;
+  grid-template-columns: minmax(220px, 260px) minmax(0, 1.35fr) minmax(300px, 0.95fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.builder-agent-list,
+.builder-version-list {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.builder-agent-item,
+.builder-version-list button {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+}
+
+.builder-versions-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+}
+
+/* Interactive Agent Manager */
+.agent-manager-filters,
+.agent-manager-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.agent-manager-filters label,
+.agent-manager-sequence {
+  display: grid;
+  gap: 4px;
+  min-width: 150px;
+  font-size: 12px;
+  font-weight: 760;
+  color: var(--muted-strong);
+}
+
+.agent-manager-workspace {
+  display: grid;
+  grid-template-columns: minmax(240px, 310px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.agent-manager-sessions,
+.agent-manager-events,
+.trace-step-list {
+  display: grid;
+  gap: 7px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.agent-manager-session-card {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  overflow-wrap: anywhere;
+}
+
+.session-card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.agent-manager button[aria-pressed="true"],
+.agent-graph-node[aria-pressed="true"] {
+  outline: 2px solid var(--green);
+  outline-offset: -2px;
+}
+
+.agent-manager-detail-stack {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.session-detail-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.session-header-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.replay-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+}
+
+.operator-alert-strip,
+.operator-cancel-strip {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  display: grid;
+  gap: 8px;
+}
+
+/* AIP Evals Trends & Trace Drawer */
+.trace-viewer-drawer {
+  border: 2px solid var(--blue);
+  background: #fbfdff;
+}
+
+.history-trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  height: 150px;
+  overflow-x: auto;
+  padding: 12px 6px 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+
+.trend-bar-col {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  justify-items: center;
+  gap: 4px;
+  min-width: 48px;
+  height: 100%;
+}
+
+.trend-bar-val {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.trend-bar-track {
+  display: flex;
+  align-items: flex-end;
+  width: 24px;
+  height: 100%;
+  border-radius: 5px;
+  background: #e4ebe7;
+  overflow: hidden;
+}
+
+.trend-bar-fill {
+  display: block;
+  width: 100%;
+  border-radius: 5px 5px 0 0;
+  background: var(--green);
+}
+
+.trend-bar-fill.bad {
+  background: var(--red);
+}
+
+.trend-bar-fill.warn {
+  background: var(--amber);
+}
+
+.trend-bar-fill.info {
+  background: var(--blue);
+}
+
+/* AIP Evolve Fleet & Agent Graph */
+.evolve-split-layout {
+  display: grid;
+  grid-template-columns: minmax(250px, 310px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.agent-graph-stage {
+  position: relative;
+  min-height: 410px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 50% 18%, rgba(17, 120, 95, 0.08), transparent 44%),
+    linear-gradient(180deg, #fafcfa, #f3f6f4);
+  margin: 12px 0;
+  overflow: hidden;
+}
+
+.agent-graph-edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.agent-graph-node {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 170px;
+  max-width: 21%;
+  min-height: 70px;
+  display: grid;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: #ffffff;
+  color: var(--ink);
+  text-align: left;
+  box-shadow: 0 6px 16px rgba(23, 32, 29, 0.08);
+}
+
+.agent-graph-node.orchestrator {
+  width: 220px;
+  max-width: 30%;
+  border-color: var(--green);
+  background: #f2faf7;
+}
+
+.agent-graph-node.good {
+  border-color: var(--green);
+}
+
+.agent-graph-node.info {
+  border-color: var(--blue);
+}
+
+.agent-graph-node.warn {
+  border-color: var(--amber);
+}
+
+.agent-graph-node.bad {
+  border-color: var(--red);
+}
+
+.agent-graph-node small {
+  color: var(--muted-strong);
+  font-size: 11px;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 1240px) {
+  .builder-three-pane {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 960px) {
+  .agent-manager-workspace,
+  .evolve-split-layout,
+  .stack-form-grid,
+  .stack-inline-builder {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agent-graph-stage {
+    position: static;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px;
+    min-height: 0;
+  }
+
+  .agent-graph-edges {
+    display: none;
+  }
+
+  .agent-graph-node,
+  .agent-graph-node.orchestrator {
+    position: static;
+    transform: none;
+    width: 100%;
+    max-width: none;
+  }
+}

@@ -1,4 +1,8 @@
+pub(crate) mod agent_builder;
+pub(crate) mod agent_manager;
 pub(crate) mod agents;
+pub(crate) mod aip_evals;
+pub(crate) mod aip_evolve;
 pub(crate) mod deploy;
 pub(crate) mod overview;
 pub(crate) mod packs;
@@ -8,7 +12,11 @@ pub(crate) mod settings;
 pub(crate) mod wizard;
 pub(crate) mod workflows;
 
+pub(crate) use agent_builder::AgentBuilderView;
+pub(crate) use agent_manager::AgentManagerView;
 pub(crate) use agents::AgentsView;
+pub(crate) use aip_evals::AipEvalsView;
+pub(crate) use aip_evolve::AipEvolveView;
 pub(crate) use deploy::DeployView;
 pub(crate) use overview::OverviewView;
 pub(crate) use packs::PacksView;

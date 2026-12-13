@@ -1,3 +1,4 @@
+mod agent_manager_model;
 mod api;
 mod components;
 mod desktop_bridge;
@@ -12,8 +13,8 @@ use notifications::*;
 use serde_json::{Value, json};
 use state::*;
 use views::{
-    AgentsView, DeployView, OverviewView, PacksView, SemanticView, SettingsView, WizardView,
-    WorkflowsView,
+    AgentBuilderView, AgentManagerView, AgentsView, AipEvalsView, AipEvolveView, DeployView,
+    OverviewView, PacksView, SemanticView, SettingsView, WizardView, WorkflowsView,
 };
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -135,7 +136,7 @@ fn polling_schedule_for_view(current_view: View, document_visible: bool) -> Cons
     let gate = |active: bool| document_visible && active;
     let is_live_run_view = matches!(
         current_view,
-        View::Overview | View::Agents | View::Board | View::Workflows
+        View::Overview | View::Agents | View::AgentManager | View::Board | View::Workflows
     );
     let rail_interval_ms = if is_live_run_view {
         POLL_LIVE_FAST_MS
@@ -144,16 +145,34 @@ fn polling_schedule_for_view(current_view: View, document_visible: bool) -> Cons
     };
     let on_agent_setup_or_runs = matches!(
         current_view,
-        View::Wizard | View::Agents | View::Board | View::Workflows
+        View::Wizard
+            | View::AgentBuilder
+            | View::AgentManager
+            | View::AipEvals
+            | View::AipEvolve
+            | View::Agents
+            | View::Board
+            | View::Workflows
     );
-    let on_agent_activity = matches!(current_view, View::Overview | View::Agents);
-    let on_runs_detail = matches!(current_view, View::Board | View::Workflows);
+    let on_agent_activity = matches!(
+        current_view,
+        View::Overview | View::Agents | View::AgentManager
+    );
+    let on_runs_detail = matches!(
+        current_view,
+        View::Board | View::Workflows | View::AipEvals | View::AipEvolve
+    );
     let on_orchestration = matches!(current_view, View::Agents | View::Board | View::Workflows);
-    let on_capabilities = matches!(current_view, View::Overview | View::Wizard | View::Packs);
+    let on_capabilities = matches!(
+        current_view,
+        View::Overview | View::Wizard | View::AgentBuilder | View::Packs
+    );
     let on_capability_detail = matches!(current_view, View::Packs);
     let on_readiness_surface = matches!(current_view, View::Overview | View::Wizard | View::Deploy);
-    let on_semantic_summary =
-        matches!(current_view, View::Overview | View::Wizard | View::Semantic);
+    let on_semantic_summary = matches!(
+        current_view,
+        View::Overview | View::Wizard | View::AgentBuilder | View::Semantic
+    );
     let on_semantic_detail = matches!(current_view, View::Semantic);
     let on_system_ops = matches!(current_view, View::Deploy);
 
@@ -844,6 +863,50 @@ fn App() -> Html {
                                 }}
                             />
                         },
+                        View::AgentBuilder => html! {
+                            <AgentBuilderView
+                                data={data.clone()}
+                                lang={*ui_lang}
+                                on_approve_approval={approve_approval.clone()}
+                                on_reject_approval={reject_approval.clone()}
+                                on_status={{
+                                    let mutation_status = mutation_status.clone();
+                                    Callback::from(move |message: String| mutation_status.set(message))
+                                }}
+                            />
+                        },
+                        View::AgentManager => html! {
+                            <AgentManagerView
+                                data={data.clone()}
+                                lang={*ui_lang}
+                                on_approve_approval={approve_approval.clone()}
+                                on_reject_approval={reject_approval.clone()}
+                                on_status={{
+                                    let mutation_status = mutation_status.clone();
+                                    Callback::from(move |message: String| mutation_status.set(message))
+                                }}
+                            />
+                        },
+                        View::AipEvals => html! {
+                            <AipEvalsView
+                                data={data.clone()}
+                                lang={*ui_lang}
+                                on_status={{
+                                    let mutation_status = mutation_status.clone();
+                                    Callback::from(move |message: String| mutation_status.set(message))
+                                }}
+                            />
+                        },
+                        View::AipEvolve => html! {
+                            <AipEvolveView
+                                data={data.clone()}
+                                lang={*ui_lang}
+                                on_status={{
+                                    let mutation_status = mutation_status.clone();
+                                    Callback::from(move |message: String| mutation_status.set(message))
+                                }}
+                            />
+                        },
                         View::Agents => html! {
                             <AgentsView
                                 data={data.clone()}
@@ -907,6 +970,10 @@ fn App() -> Html {
 fn view_nav_glyph(view: View) -> &'static str {
     match view {
         View::Overview => "⌂",
+        View::AgentBuilder => "✦",
+        View::AgentManager => "◷",
+        View::AipEvals => "◈",
+        View::AipEvolve => "⟁",
         View::Agents => "◎",
         View::Workflows => "↔",
         View::Semantic => "◌",
@@ -919,6 +986,10 @@ fn view_nav_glyph(view: View) -> &'static str {
 fn view_nav_hint(view: View, lang: UiLang) -> &'static str {
     match view {
         View::Overview => lang.text("health and attention", "健康与注意项"),
+        View::AgentBuilder => lang.text("author, sandbox, evals", "构建、沙箱、评测"),
+        View::AgentManager => lang.text("sessions, replay, ops", "会话、回放、控制"),
+        View::AipEvals => lang.text("suites, compare, traces", "套件、对比、追踪"),
+        View::AipEvolve => lang.text("fleet graph & ML jobs", "演进集群与任务"),
         View::Agents => lang.text("fleet and approvals", "队列与审批"),
         View::Workflows => lang.text("runs, plans, board", "运行、计划、任务板"),
         View::Semantic => lang.text("context and memory", "上下文与记忆"),
