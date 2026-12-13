@@ -601,6 +601,10 @@ pub(crate) struct BudgetLedgerListQuery {
     #[serde(default)]
     pub(crate) limit: Option<i64>,
     #[serde(default)]
+    pub(crate) offset: Option<i64>,
+    #[serde(default)]
+    pub(crate) reservation_id: Option<Uuid>,
+    #[serde(default)]
     pub(crate) source_service: Option<String>,
     #[serde(default)]
     pub(crate) agent_id: Option<String>,
