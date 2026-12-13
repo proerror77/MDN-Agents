@@ -24406,6 +24406,8 @@ impl EvalJudgeClient for RecordingEvalJudgeClient {
             score: Some(0.92),
             message: "judge accepted answer".to_string(),
             details: json!({"criterion": "answer_quality"}),
+            usage: None,
+            provider_request_id: None,
         })
     }
 }

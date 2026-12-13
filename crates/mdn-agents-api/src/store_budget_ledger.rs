@@ -532,38 +532,55 @@ fn validate_reconcile_authority_and_evidence(
     Ok(())
 }
 
+fn validate_provider_request_id_transition(
+    bound: bool,
+    existing: Option<&str>,
+    incoming: Option<&str>,
+) -> Result<bool, BudgetLedgerError> {
+    match (bound, existing, incoming) {
+        // Unbound: a non-null incoming provider_request_id atomically binds it.
+        (false, None, Some(_)) => Ok(true),
+        // Unbound + omitted: remains unbound until first receipt or final settlement.
+        (false, None, None) => Ok(false),
+        // Already bound to a concrete value: exact match or omission is idempotent; swap conflicts.
+        (_, Some(existing_pid), Some(incoming_pid)) => {
+            if existing_pid != incoming_pid {
+                return Err(BudgetLedgerError::conflict(
+                    "RECONCILE_CONFLICT",
+                    "provider_request_id_mismatch",
+                    "provider_request_id is immutable once bound on the reservation and cannot be replaced with a different value",
+                ));
+            }
+            Ok(false)
+        }
+        (_, Some(_), None) => Ok(false),
+        // Bound-absent (sealed with NULL on final settlement): injecting a non-null value conflicts.
+        (true, None, Some(_)) => Err(BudgetLedgerError::conflict(
+            "RECONCILE_CONFLICT",
+            "provider_request_id_mismatch",
+            "provider_request_id was sealed absent on final settlement and cannot be bound afterward",
+        )),
+        (true, None, None) => Ok(false),
+    }
+}
+
 fn settled_replay_matches(
     record: &BudgetReservationRecord,
     outcome: BudgetReconcileOutcome,
     actual: &BudgetActualUsage,
     provider_request_id: Option<&str>,
 ) -> bool {
-    let provider_id_conflict = match (record.provider_request_id.as_deref(), provider_request_id) {
-        (Some(existing_pid), Some(req_pid)) => existing_pid != req_pid,
-        (None, Some(_)) => true,
-        _ => false,
-    };
+    let provider_id_conflict = validate_provider_request_id_transition(
+        record.provider_request_id_bound || record.status == "settled",
+        record.provider_request_id.as_deref(),
+        provider_request_id,
+    )
+    .is_err();
     record.settled_outcome.as_deref() == Some(outcome.as_str())
         && record.actual_input_tokens == Some(actual.input_tokens)
         && record.actual_output_tokens == Some(actual.output_tokens)
         && record.actual_cost_microusd == Some(actual.actual_cost_microusd)
         && !provider_id_conflict
-}
-
-fn ensure_provider_request_id_immutable(
-    existing: Option<&str>,
-    incoming: Option<&str>,
-) -> Result<(), BudgetLedgerError> {
-    if let (Some(existing_pid), Some(incoming_pid)) = (existing, incoming)
-        && existing_pid != incoming_pid
-    {
-        return Err(BudgetLedgerError::conflict(
-            "RECONCILE_CONFLICT",
-            "provider_request_id_mismatch",
-            "provider_request_id is immutable once bound on the reservation and cannot be replaced with a different value",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_reconcile_request(
@@ -1282,6 +1299,7 @@ fn reservation_row_to_record(row: &sqlx::postgres::PgRow) -> BudgetReservationRe
         released_tokens: row.get("released_tokens"),
         released_cost_microusd: row.get("released_cost_microusd"),
         provider_request_id: row.get("provider_request_id"),
+        provider_request_id_bound: row.get("provider_request_id_bound"),
         error_code: row.get("error_code"),
         settlement_proof: row.get("settlement_proof"),
         ledger_entry_id: row.get("ledger_entry_id"),
@@ -1650,6 +1668,7 @@ impl AppState {
                     released_tokens: None,
                     released_cost_microusd: None,
                     provider_request_id: None,
+                    provider_request_id_bound: false,
                     error_code: None,
                     settlement_proof: None,
                     ledger_entry_id: None,
@@ -1693,14 +1712,14 @@ impl AppState {
         let mut tx = pool.begin().await?;
         bind_tx_tenant_context_pg(&mut tx, input.tenant_id, false).await?;
         acquire_kill_switch_read_locks_pg(&mut tx, input.tenant_id).await?;
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-            .fetch_one(&mut *tx)
-            .await?;
 
         // Acquire bucket locks strictly in global -> tenant -> agent -> session -> run order
         // before checking idempotency so two simultaneous first-time callers with the same
         // idempotency_key serialize cleanly with zero unique-violation races or deadlocks.
         let buckets = lock_buckets_in_order_pg(&mut tx, specs).await?;
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
         reap_expired_reservations_conservative_pg(&mut tx, input.tenant_id, now).await?;
 
         if let Some(existing_row) = sqlx::query(
@@ -1902,9 +1921,6 @@ impl AppState {
                 let mut tx = pool.begin().await?;
                 bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
                 acquire_kill_switch_read_locks_pg(&mut tx, auth_tenant_id).await?;
-                let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-                    .fetch_one(&mut *tx)
-                    .await?;
                 let Some(row) = sqlx::query(
                     "SELECT * FROM budget_reservations
                      WHERE id = $1 AND tenant_id = $2
@@ -1917,21 +1933,27 @@ impl AppState {
                 else {
                     return Err(BudgetLedgerError::not_found("budget reservation not found"));
                 };
+                // Evaluate real PG wall clock AFTER acquiring advisory + FOR UPDATE row locks
+                // so lock waits past lease expiry can never grant dispatch using stale NOW().
+                let wall_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                    .fetch_one(&mut *tx)
+                    .await?;
                 let record = reservation_row_to_record(&row);
                 validate_dispatch_caller_authority(caller, &record)?;
                 match record.status.as_str() {
                     "dispatched" => {
-                        if record.expires_at <= now {
+                        if record.expires_at <= wall_now {
                             sqlx::query(
-                                "UPDATE budget_reservations
+                                "WITH wall AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+                                 UPDATE budget_reservations
                                  SET status = 'expired_held_unknown',
-                                     expired_at = COALESCE(expired_at, $2),
+                                     expired_at = COALESCE(expired_at, wall.ts),
                                      retryable = FALSE,
-                                     updated_at = $2
-                                 WHERE id = $1",
+                                     updated_at = wall.ts
+                                 FROM wall
+                                 WHERE budget_reservations.id = $1",
                             )
                             .bind(record.id)
-                            .bind(now)
                             .execute(&mut *tx)
                             .await?;
                             tx.commit().await?;
@@ -1941,11 +1963,55 @@ impl AppState {
                                 "dispatched budget reservation expired and is held conservatively as expired_held_unknown",
                             ));
                         }
-                        ensure_provider_request_id_immutable(
+                        let should_bind_pid = validate_provider_request_id_transition(
+                            record.provider_request_id_bound,
                             record.provider_request_id.as_deref(),
                             provider_request_id.as_deref(),
                         )?;
-                        let dispatched_at = record.dispatched_at.unwrap_or(record.updated_at);
+                        let dispatched_at = if should_bind_pid {
+                            let updated: Option<DateTime<Utc>> = sqlx::query_scalar(
+                                "WITH wall AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+                                 UPDATE budget_reservations
+                                 SET provider_request_id = $2,
+                                     provider_request_id_bound = TRUE,
+                                     updated_at = wall.ts
+                                 FROM wall
+                                 WHERE budget_reservations.id = $1
+                                   AND budget_reservations.status = 'dispatched'
+                                   AND budget_reservations.expires_at > wall.ts
+                                   AND budget_reservations.provider_request_id_bound = FALSE
+                                 RETURNING COALESCE(budget_reservations.dispatched_at, budget_reservations.updated_at)",
+                            )
+                            .bind(record.id)
+                            .bind(&provider_request_id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                            let Some(ts) = updated else {
+                                sqlx::query(
+                                    "WITH wall AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+                                     UPDATE budget_reservations
+                                     SET status = 'expired_held_unknown',
+                                         expired_at = COALESCE(expired_at, wall.ts),
+                                         retryable = FALSE,
+                                         updated_at = wall.ts
+                                     FROM wall
+                                     WHERE budget_reservations.id = $1
+                                       AND budget_reservations.status = 'dispatched'",
+                                )
+                                .bind(record.id)
+                                .execute(&mut *tx)
+                                .await?;
+                                tx.commit().await?;
+                                return Err(BudgetLedgerError::conflict(
+                                    "RESERVATION_EXPIRED",
+                                    "reservation_expired",
+                                    "dispatched budget reservation expired and is held conservatively as expired_held_unknown",
+                                ));
+                            };
+                            ts
+                        } else {
+                            record.dispatched_at.unwrap_or(record.updated_at)
+                        };
                         tx.commit().await?;
                         Ok(DispatchBudgetReservationResponse {
                             reservation_id: record.id,
@@ -1960,17 +2026,18 @@ impl AppState {
                         })
                     }
                     "reserved" => {
-                        if record.expires_at <= now {
+                        if record.expires_at <= wall_now {
                             sqlx::query(
-                                "UPDATE budget_reservations
+                                "WITH wall AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+                                 UPDATE budget_reservations
                                  SET status = 'expired_held_unknown',
-                                     expired_at = COALESCE(expired_at, $2),
+                                     expired_at = COALESCE(expired_at, wall.ts),
                                      retryable = FALSE,
-                                     updated_at = $2
-                                 WHERE id = $1",
+                                     updated_at = wall.ts
+                                 FROM wall
+                                 WHERE budget_reservations.id = $1",
                             )
                             .bind(record.id)
-                            .bind(now)
                             .execute(&mut *tx)
                             .await?;
                             tx.commit().await?;
@@ -1980,6 +2047,11 @@ impl AppState {
                                 "budget reservation expired before dispatch and is held conservatively as expired_held_unknown",
                             ));
                         }
+                        let _ = validate_provider_request_id_transition(
+                            record.provider_request_id_bound,
+                            record.provider_request_id.as_deref(),
+                            provider_request_id.as_deref(),
+                        )?;
 
                         // Re-evaluate ALL 7 kill switches atomically before granting first dispatch!
                         let switch_rows = sqlx::query(
@@ -2016,25 +2088,61 @@ impl AppState {
                             ));
                         }
 
-                        sqlx::query(
-                            "UPDATE budget_reservations
+                        // Guard the SQL status transition itself against live clock_timestamp()
+                        // so dispatch can never commit past real database wall-clock expiry.
+                        let dispatched_at_opt: Option<DateTime<Utc>> = sqlx::query_scalar(
+                            "WITH wall AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+                             UPDATE budget_reservations
                              SET status = 'dispatched',
-                                 dispatched_at = $2,
-                                 provider_request_id = COALESCE(provider_request_id, $3),
-                                 updated_at = $2
-                             WHERE id = $1",
+                                 dispatched_at = wall.ts,
+                                 provider_request_id = CASE
+                                     WHEN provider_request_id_bound THEN provider_request_id
+                                     WHEN $2::text IS NOT NULL THEN $2::text
+                                     ELSE provider_request_id
+                                 END,
+                                 provider_request_id_bound = CASE
+                                     WHEN $2::text IS NOT NULL THEN TRUE
+                                     ELSE provider_request_id_bound
+                                 END,
+                                 updated_at = wall.ts
+                             FROM wall
+                             WHERE budget_reservations.id = $1
+                               AND budget_reservations.status = 'reserved'
+                               AND budget_reservations.expires_at > wall.ts
+                             RETURNING budget_reservations.dispatched_at",
                         )
                         .bind(record.id)
-                        .bind(now)
                         .bind(&provider_request_id)
-                        .execute(&mut *tx)
+                        .fetch_optional(&mut *tx)
                         .await?;
+                        let Some(dispatched_at) = dispatched_at_opt else {
+                            sqlx::query(
+                                "WITH wall AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+                                 UPDATE budget_reservations
+                                 SET status = 'expired_held_unknown',
+                                     expired_at = COALESCE(expired_at, wall.ts),
+                                     retryable = FALSE,
+                                     updated_at = wall.ts
+                                 FROM wall
+                                 WHERE budget_reservations.id = $1
+                                   AND budget_reservations.status = 'reserved'",
+                            )
+                            .bind(record.id)
+                            .execute(&mut *tx)
+                            .await?;
+                            tx.commit().await?;
+                            return Err(BudgetLedgerError::conflict(
+                                "RESERVATION_EXPIRED",
+                                "reservation_expired",
+                                "budget reservation expired before dispatch and is held conservatively as expired_held_unknown",
+                            ));
+                        };
                         tx.commit().await?;
                         Ok(DispatchBudgetReservationResponse {
                             reservation_id: record.id,
                             status: "dispatched".to_string(),
                             replayed: false,
-                            dispatched_at: now,
+                            dispatched_at,
                             expires_at: record.expires_at,
                             reserved: BudgetReservedAmounts {
                                 tokens: record.reserved_tokens,
@@ -2085,10 +2193,16 @@ impl AppState {
                                 "dispatched budget reservation expired and is held conservatively as expired_held_unknown",
                             ));
                         }
-                        ensure_provider_request_id_immutable(
+                        let should_bind_pid = validate_provider_request_id_transition(
+                            record.provider_request_id_bound,
                             record.provider_request_id.as_deref(),
                             provider_request_id.as_deref(),
                         )?;
+                        if should_bind_pid {
+                            record.provider_request_id = provider_request_id;
+                            record.provider_request_id_bound = true;
+                            record.updated_at = now;
+                        }
                         Ok(DispatchBudgetReservationResponse {
                             reservation_id: record.id,
                             status: "dispatched".to_string(),
@@ -2113,6 +2227,11 @@ impl AppState {
                                 "budget reservation expired before dispatch and is held conservatively as expired_held_unknown",
                             ));
                         }
+                        let should_bind_pid = validate_provider_request_id_transition(
+                            record.provider_request_id_bound,
+                            record.provider_request_id.as_deref(),
+                            provider_request_id.as_deref(),
+                        )?;
                         let scope = BudgetReservationScope {
                             agent_id: record.agent_id.clone(),
                             session_id: record.session_id.clone(),
@@ -2135,8 +2254,9 @@ impl AppState {
                         }
                         record.status = "dispatched".to_string();
                         record.dispatched_at = Some(now);
-                        if record.provider_request_id.is_none() && provider_request_id.is_some() {
+                        if should_bind_pid {
                             record.provider_request_id = provider_request_id;
+                            record.provider_request_id_bound = true;
                         }
                         record.updated_at = now;
                         Ok(DispatchBudgetReservationResponse {
@@ -2239,7 +2359,8 @@ impl AppState {
                     effective_error_code,
                     proof.as_ref(),
                 )?;
-                ensure_provider_request_id_immutable(
+                let should_bind_pid = validate_provider_request_id_transition(
+                    existing.provider_request_id_bound,
                     existing.provider_request_id.as_deref(),
                     provider_request_id.as_deref(),
                 )?;
@@ -2253,8 +2374,9 @@ impl AppState {
                     rec.status = "held_unknown".to_string();
                     rec.settled_outcome = Some("outcome_unknown".to_string());
                     rec.retryable = false;
-                    if rec.provider_request_id.is_none() && provider_request_id.is_some() {
+                    if should_bind_pid {
                         rec.provider_request_id = provider_request_id;
+                        rec.provider_request_id_bound = true;
                     }
                     if error_code.is_some() {
                         rec.error_code = error_code;
@@ -2376,9 +2498,10 @@ impl AppState {
                 rec.actual_cost_microusd = Some(actual.actual_cost_microusd);
                 rec.released_tokens = Some(released_tokens);
                 rec.released_cost_microusd = Some(released_cost);
-                if rec.provider_request_id.is_none() && provider_request_id.is_some() {
+                if !rec.provider_request_id_bound && provider_request_id.is_some() {
                     rec.provider_request_id = provider_request_id;
                 }
+                rec.provider_request_id_bound = true;
                 if error_code.is_some() {
                     rec.error_code = error_code;
                 }
@@ -2408,9 +2531,6 @@ impl AppState {
         let auth_tenant_id = caller.tenant_id;
         let mut tx = pool.begin().await?;
         bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-            .fetch_one(&mut *tx)
-            .await?;
 
         // Step 1: Read immutable scope keys without locking budget_reservations so we strictly
         // obey the global -> tenant -> agent -> session -> run -> budget_reservations lock DAG.
@@ -2449,6 +2569,10 @@ impl AppState {
         else {
             return Err(BudgetLedgerError::not_found("budget reservation not found"));
         };
+        // Evaluate real PG wall clock AFTER acquiring bucket + reservation locks.
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
         let mut record = reservation_row_to_record(&row);
 
         // Step 4: Conservatively mark expired if past lease TTL without release.
@@ -2502,13 +2626,17 @@ impl AppState {
             tx.commit().await?;
             return Err(err);
         }
-        if let Err(err) = ensure_provider_request_id_immutable(
+        let _should_bind_pid = match validate_provider_request_id_transition(
+            record.provider_request_id_bound,
             record.provider_request_id.as_deref(),
             provider_request_id.as_deref(),
         ) {
-            tx.commit().await?;
-            return Err(err);
-        }
+            Ok(bind) => bind,
+            Err(err) => {
+                tx.commit().await?;
+                return Err(err);
+            }
+        };
 
         if outcome == BudgetReconcileOutcome::OutcomeUnknown {
             let replayed = record.status == "held_unknown";
@@ -2517,7 +2645,15 @@ impl AppState {
                  SET status = 'held_unknown',
                      settled_outcome = 'outcome_unknown',
                      retryable = FALSE,
-                     provider_request_id = COALESCE(provider_request_id, $2),
+                     provider_request_id = CASE
+                         WHEN provider_request_id_bound THEN provider_request_id
+                         WHEN $2::text IS NOT NULL THEN $2::text
+                         ELSE provider_request_id
+                     END,
+                     provider_request_id_bound = CASE
+                         WHEN $2::text IS NOT NULL THEN TRUE
+                         ELSE provider_request_id_bound
+                     END,
                      error_code = COALESCE($3, error_code),
                      updated_at = $4
                  WHERE id = $1",
@@ -2671,7 +2807,11 @@ impl AppState {
                  actual_cost_microusd = $7,
                  released_tokens = $8,
                  released_cost_microusd = $9,
-                 provider_request_id = COALESCE(provider_request_id, $10),
+                 provider_request_id = CASE
+                     WHEN provider_request_id_bound THEN provider_request_id
+                     ELSE $10
+                 END,
+                 provider_request_id_bound = TRUE,
                  error_code = $11,
                  settlement_proof = COALESCE($12, settlement_proof),
                  ledger_entry_id = $13,

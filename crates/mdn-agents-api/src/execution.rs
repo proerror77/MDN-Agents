@@ -4893,7 +4893,7 @@ async fn record_codex_app_server_runtime_item(
         .map(|_| ())
 }
 
-async fn record_codex_app_server_runtime_turn_completed(
+pub(crate) async fn record_codex_app_server_runtime_turn_completed(
     state: &AppState,
     session_id: Uuid,
     run_id: Uuid,
@@ -4926,7 +4926,7 @@ async fn record_codex_app_server_runtime_turn_completed(
             .await?;
     }
     if let Some(usage) = usage.as_ref() {
-        let ledger_entry_id =
+        let (ledger_entry_id, inserted_new) =
             crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
                 state,
                 session_id,
@@ -4938,25 +4938,27 @@ async fn record_codex_app_server_runtime_turn_completed(
                 usage,
             )
             .await?;
-        state
-            .append_event(
-                "runtime_adapter",
-                Some(run_id),
-                session_id,
-                "runtime.usage",
-                json!({
-                    "profile": "codex-app-server",
-                    "runtime_type": "codex_app_server",
-                    "source": "codex_app_server",
-                    "source_operation": "turn.completed",
-                    "run_id": run_id,
-                    "thread_id": thread_id,
-                    "turn_id": turn.turn_id,
-                    "usage": usage,
-                    "ledger_entry_id": ledger_entry_id,
-                }),
-            )
-            .await?;
+        if inserted_new {
+            state
+                .append_event(
+                    "runtime_adapter",
+                    Some(run_id),
+                    session_id,
+                    "runtime.usage",
+                    json!({
+                        "profile": "codex-app-server",
+                        "runtime_type": "codex_app_server",
+                        "source": "codex_app_server",
+                        "source_operation": "turn.completed",
+                        "run_id": run_id,
+                        "thread_id": thread_id,
+                        "turn_id": turn.turn_id,
+                        "usage": usage,
+                        "ledger_entry_id": ledger_entry_id,
+                    }),
+                )
+                .await?;
+        }
     }
 
     let final_message = codex_app_server_final_message(&turn.result)
