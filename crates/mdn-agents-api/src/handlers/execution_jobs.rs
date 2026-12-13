@@ -531,6 +531,7 @@ async fn list_session_loop_jobs(
     let worker_pool_environment_ids =
         worker_pool_environment_ids(&state, worker_pool.as_deref()).await?;
     let visible_session_ids = visible_session_ids_for_principal(&state, &principal).await?;
+    let _ = state.expire_exhausted_session_loop_jobs().await?;
     Ok(Json(
         state
             .list_session_loop_jobs()

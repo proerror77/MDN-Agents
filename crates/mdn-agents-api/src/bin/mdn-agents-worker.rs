@@ -57,10 +57,12 @@ impl QueueJob {
     }
 
     fn executing(&self, settle_exhausted_execution: bool) -> bool {
+        let now = Utc::now();
         matches!(
             self.status.as_str(),
             "running" | "executing" | "finalizing" | "cancel_requested"
-        ) && !self.claimable(settle_exhausted_execution)
+        ) && self.lease_expires_at.is_some_and(|deadline| deadline > now)
+            && !self.claimable(settle_exhausted_execution)
     }
 }
 
@@ -471,6 +473,21 @@ mod tests {
         );
         assert!(!exhausted.executing(true));
         assert!(!exhausted.claimable(false));
+        assert!(
+            !exhausted.executing(false),
+            "expired exhausted session loop job must not occupy its session"
+        );
+        let expired_exhausted: QueueJob = serde_json::from_value(json!({
+            "id":"job", "session_id":"session", "status":"running",
+            "attempt_count":3, "max_attempts":3,
+            "lease_expires_at": Utc::now() - chrono::Duration::seconds(60)
+        }))
+        .unwrap();
+        assert!(!expired_exhausted.claimable(false));
+        assert!(
+            !expired_exhausted.executing(false),
+            "running session loop job with expired lease must not occupy its session"
+        );
         for status in ["running", "executing", "finalizing", "cancel_requested"] {
             let job: QueueJob = serde_json::from_value(json!({"id":"job", "session_id":"session", "status":status, "lease_expires_at": Utc::now() + chrono::Duration::minutes(1)})).unwrap();
             assert!(!job.claimable(true));
@@ -924,6 +941,49 @@ mod tests {
             ])) }))
             .route("/api/task-board", get(|| async { Json(json!({"items": []})) }))).await;
         assert!(test_worker(base_url).discover().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn worker_does_not_deadlock_on_expired_exhausted_session_loop_job() {
+        let expired = (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+        let base_url = serve_once(
+            Router::new()
+                .route(
+                    "/api/session-loop-jobs",
+                    get(move || {
+                        let expired = expired.clone();
+                        async move {
+                            Json(json!([
+                                {
+                                    "id": "exhausted-job",
+                                    "session_id": "shared",
+                                    "status": "running",
+                                    "attempt_count": 3,
+                                    "max_attempts": 3,
+                                    "lease_expires_at": expired
+                                },
+                                {
+                                    "id": "queued-job",
+                                    "session_id": "shared",
+                                    "status": "queued",
+                                    "attempt_count": 0,
+                                    "max_attempts": 3
+                                }
+                            ]))
+                        }
+                    }),
+                )
+                .route("/api/execution-jobs", get(|| async { Json(json!([])) }))
+                .route(
+                    "/api/task-board",
+                    get(|| async { Json(json!({"items": []})) }),
+                ),
+        )
+        .await;
+        let discovered = test_worker(base_url).discover().await.unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "queued-job");
+        assert!(matches!(discovered[0].kind, WorkKind::SessionLoop));
     }
 
     #[tokio::test]

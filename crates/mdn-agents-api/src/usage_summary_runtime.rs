@@ -11,33 +11,20 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
     let provider_request_prices: HashMap<_, _> = providers
         .iter()
         .filter_map(|provider| {
-            provider
-                .config
-                .get("pricing")
-                .and_then(|pricing| pricing.get("per_request_cents"))
-                .and_then(Value::as_f64)
-                .map(|price| (provider.name.clone(), price))
+            let price = provider_per_request_cost_cents(provider);
+            (price > 0.0).then(|| (provider.name.clone(), price))
         })
         .collect();
     let provider_prompt_token_prices: HashMap<_, _> = providers
         .iter()
         .filter_map(|provider| {
-            provider
-                .config
-                .get("pricing")
-                .and_then(|pricing| pricing.get("per_1k_prompt_tokens_cents"))
-                .and_then(Value::as_f64)
-                .map(|price| (provider.name.clone(), price))
+            provider_prompt_token_price_cents(provider).map(|price| (provider.name.clone(), price))
         })
         .collect();
     let provider_completion_token_prices: HashMap<_, _> = providers
         .iter()
         .filter_map(|provider| {
-            provider
-                .config
-                .get("pricing")
-                .and_then(|pricing| pricing.get("per_1k_completion_tokens_cents"))
-                .and_then(Value::as_f64)
+            provider_completion_token_price_cents(provider)
                 .map(|price| (provider.name.clone(), price))
         })
         .collect();

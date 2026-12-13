@@ -269,7 +269,7 @@ async fn task_grant_and_standalone_session_inherit_and_enforce_policy_defaults()
         .await
         .expect("first turn succeeds");
     let _ = state
-        .complete_session_loop_job(job1.id, "session-loop-worker")
+        .complete_session_loop_job(job1.id, "session-loop-worker", job1.attempt_count)
         .await;
     // Re-open or ensure idle to attempt a second turn.
     let _ = state
@@ -508,6 +508,15 @@ async fn utf8_truncation_and_harness_context_byte_cap_fuzz_cjk_and_4byte_emoji()
         );
         let roundtrip = serde_json::to_string(&bounded_json).expect("valid json");
         assert!(std::str::from_utf8(roundtrip.as_bytes()).is_ok());
+        if max_bytes >= 1 {
+            assert!(
+                roundtrip.len() <= max_bytes,
+                "bound_harness_json_value exceeded max_bytes={max_bytes}: len={} val={roundtrip}",
+                roundtrip.len()
+            );
+        } else {
+            assert_eq!(bounded_json, Value::Null);
+        }
     }
 
     // End-to-end build_harness_context with huge multi-byte payloads across ALL previously unbounded fields.
@@ -1846,4 +1855,1565 @@ async fn harness_context_reserves_the_full_rendered_prompt_wrapper() {
         .unwrap();
     assert!(wire_bytes(&bounded) <= cap);
     assert!(bounded.truncation_metadata.is_some());
+}
+
+#[tokio::test]
+async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallback_pricing() {
+    let _lock = env_lock().lock().expect("env lock");
+    let _runtime_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY", "synthetic-key");
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let response_body = json!({
+        "choices": [{
+            "message": {
+                "content": "unpriced provider turn",
+                "tool_calls": []
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 10_000,
+            "completion_tokens": 5_000,
+            "total_tokens": 15_000
+        }
+    });
+    let (addr, server) =
+        spawn_mock_openai_server(captured.clone(), calls.clone(), response_body).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    // Register stored openai_compatible provider WITHOUT config.pricing.
+    state
+        .create_provider(CreateProviderRecord {
+            provider_type: "openai_compatible".to_string(),
+            name: "openai-compatible".to_string(),
+            base_url: Some(format!("http://{addr}")),
+            default_model: Some("gpt-5.5".to_string()),
+            config: json!({
+                "api_key_env": "MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY"
+            }),
+        })
+        .await
+        .expect("create unpriced stored provider");
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_cost_usd_micros = 1;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let app = build_router(state.clone());
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("seeded agent");
+
+    // 1. Standalone session (PROBE_1A_STANDALONE):
+    // Conservative fallback charges 10*0.1 + 5*0.3 = 2.5 cents = 25_000 micros > 1.
+    let standalone = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "p0-1 standalone unpriced".to_string(),
+            message: Some("run standalone".to_string()),
+        })
+        .await
+        .expect("standalone session");
+    let job1 = enqueue_session_loop(&state, standalone.id, None, "turn 1")
+        .await
+        .expect("job 1");
+    let err1 = run_session_loop(&state, &job1)
+        .await
+        .expect_err("standalone unpriced provider must enforce conservative cost cap");
+    assert_eq!(err1.status, StatusCode::FORBIDDEN);
+    assert!(err1.message.contains("session cost budget exceeded"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Turn 2 must fail closed pre-flight via prior_session_cost_usd_micros without calling upstream.
+    let job2 = enqueue_session_loop(&state, standalone.id, None, "turn 2")
+        .await
+        .expect("job 2");
+    let err2 = run_session_loop(&state, &job2)
+        .await
+        .expect_err("standalone turn 2 must be blocked pre-flight by prior conservative cost");
+    assert_eq!(err2.status, StatusCode::FORBIDDEN);
+    assert!(
+        err2.message
+            .contains("session cost budget exceeded policy default")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Default-budget workflow (PROBE_1A_WORKFLOW):
+    let wf_default: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "P0-1 default budget workflow",
+                "entrypoint": "p0-1-default-budget",
+                "default_agent_id": agent.id,
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": wf_default["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let grant_id = run.root_task_grant_id.expect("root grant");
+    assert_eq!(
+        state
+            .get_task_grant(grant_id)
+            .await
+            .unwrap()
+            .max_cost_usd_micros,
+        Some(1)
+    );
+    let wf_job1 = enqueue_session_loop(&state, run.primary_session_id, None, "wf turn 1")
+        .await
+        .expect("wf job 1");
+    let wf_err1 = run_session_loop(&state, &wf_job1)
+        .await
+        .expect_err("default-budget workflow must charge conservative fallback and exceed cap");
+    assert_eq!(wf_err1.status, StatusCode::FORBIDDEN);
+    assert!(
+        wf_err1
+            .message
+            .contains("task grant cost budget exceeded by provider response")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let grant_after = state.get_task_grant(grant_id).await.unwrap();
+    assert_eq!(
+        grant_after.cost_usd_micros_used, 25_000,
+        "conservative fallback pricing must debit 25_000 micros for 10k prompt + 5k completion"
+    );
+
+    let wf_job2 = enqueue_session_loop(&state, run.primary_session_id, None, "wf turn 2")
+        .await
+        .expect("wf job 2");
+    let wf_err2 = run_session_loop(&state, &wf_job2)
+        .await
+        .expect_err("workflow turn 2 must be blocked pre-flight by exhausted grant cost");
+    assert_eq!(wf_err2.status, StatusCode::FORBIDDEN);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 3. Explicit-budget workflow still fails closed pre-flight when provider has no explicit pricing.
+    let wf_explicit: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "P0-1 explicit budget workflow",
+                "entrypoint": "p0-1-explicit-budget",
+                "default_agent_id": agent.id,
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "max_cost_usd_micros": 100_000
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run_explicit: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": wf_explicit["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let exp_job = enqueue_session_loop(
+        &state,
+        run_explicit.primary_session_id,
+        None,
+        "explicit budget turn",
+    )
+    .await
+    .expect("explicit job");
+    let exp_err = run_session_loop(&state, &exp_job)
+        .await
+        .expect_err("explicit cost budget requires explicit stored provider pricing");
+    assert_eq!(exp_err.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        exp_err.message,
+        "task grant cost budget requires a stored provider with pricing"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn p1_1_http_session_loop_jobs_list_expires_exhausted_lease_and_unblocks_session() {
+    let _lock = env_lock().lock().expect("env lock");
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "p1-1 http worker deadlock regression".to_string(),
+            message: Some("run second job".to_string()),
+        })
+        .await
+        .expect("session");
+
+    let job1 = state
+        .enqueue_session_loop_job(session.id, None, "exhausted job")
+        .await
+        .expect("enqueue job1");
+    let running1 = state
+        .start_session_loop_job(job1.id, "worker-dead")
+        .await
+        .expect("start job1");
+    assert_eq!(running1.attempt_count, 1);
+    let job2 = state
+        .enqueue_session_loop_job(session.id, None, "queued sibling job")
+        .await
+        .expect("enqueue job2");
+    assert_ne!(job1.id, job2.id);
+
+    // Exhaust job1 at 3/3 attempts with an expired lease.
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store expected");
+        };
+        let mut guard = inner.write().await;
+        let stored = guard.session_loop_jobs.get_mut(&job1.id).unwrap();
+        stored.attempt_count = stored.max_attempts;
+        stored.lease_expires_at = Some(Utc::now() - chrono::Duration::seconds(60));
+    }
+
+    // Polling GET /api/session-loop-jobs as worker must expire job1 to failed so HTTP worker never deadlocks.
+    let listed: Vec<SessionLoopJob> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri("/api/session-loop-jobs")
+            .header("x-mdn-agents-roles", "worker")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let listed_job1 = listed
+        .iter()
+        .find(|job| job.id == job1.id)
+        .expect("job1 present in list");
+    assert_eq!(listed_job1.status, SessionLoopJobStatus::Failed);
+    assert_eq!(
+        listed_job1.last_error.as_deref(),
+        Some("session_loop_job_max_attempts_exceeded")
+    );
+    assert!(listed_job1.lease_expires_at.is_none());
+
+    // Job 2 must now be claimable and runnable via HTTP POST /api/session-loop-jobs/{id}/run.
+    let run_resp: SessionLoopJob = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!("/api/session-loop-jobs/{}/run", job2.id),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin,operator,worker"),
+                ("x-mdn-agents-worker-id", "http-worker-2"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(run_resp.id, job2.id);
+    assert_eq!(run_resp.status, SessionLoopJobStatus::Completed);
+
+    // Also verify direct start_session_loop_job(job_b) without prior list expires an exhausted sibling.
+    let session2 = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "p1-1 direct sibling expiry".to_string(),
+            message: Some("direct".to_string()),
+        })
+        .await
+        .expect("session2");
+    let job_a = state
+        .enqueue_session_loop_job(session2.id, None, "job a")
+        .await
+        .expect("job_a");
+    let _ = state
+        .start_session_loop_job(job_a.id, "worker-a")
+        .await
+        .expect("start job_a");
+    let job_b = state
+        .enqueue_session_loop_job(session2.id, None, "job b")
+        .await
+        .expect("job_b");
+    assert_ne!(job_a.id, job_b.id);
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store expected");
+        };
+        let mut guard = inner.write().await;
+        let stored = guard.session_loop_jobs.get_mut(&job_a.id).unwrap();
+        stored.attempt_count = stored.max_attempts;
+        stored.lease_expires_at = Some(Utc::now() - chrono::Duration::seconds(60));
+    }
+    let started_b = state
+        .start_session_loop_job(job_b.id, "worker-b")
+        .await
+        .expect("direct start of job_b must settle expired exhausted sibling job_a");
+    assert_eq!(started_b.status, SessionLoopJobStatus::Running);
+    assert_eq!(
+        state.get_session_loop_job(job_a.id).await.unwrap().status,
+        SessionLoopJobStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn p1_2_negative_provider_pricing_rejected_and_token_exceeded_debits_grant_cost() {
+    let _lock = env_lock().lock().expect("env lock");
+    let _runtime_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_P1_2_KEY", "synthetic-key");
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    // 1. Negative pricing components must be rejected at provider create/update API boundary.
+    for bad_pricing in [
+        json!({"per_request_cents": -0.5}),
+        json!({"per_request_cents": 10.0, "per_1k_prompt_tokens_cents": -1.0}),
+        json!({"per_1k_completion_tokens_cents": -0.01}),
+        json!({"models": {"gpt-5.5": {"per_1k_prompt_tokens_cents": -0.5}}}),
+        json!("not-an-object"),
+    ] {
+        let (status, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/providers",
+                json!({
+                    "provider_type": "openai_compatible",
+                    "name": "bad-pricing-provider",
+                    "base_url": "http://127.0.0.1:9999",
+                    "config": {
+                        "api_key_env": "MDN_AGENTS_TEST_P1_2_KEY",
+                        "pricing": bad_pricing
+                    }
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "invalid pricing {bad_pricing} must be rejected: {body}"
+        );
+    }
+
+    let valid: ProviderRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/providers",
+            json!({
+                "provider_type": "openai_compatible",
+                "name": "valid-pricing-provider",
+                "base_url": "http://127.0.0.1:9999",
+                "config": {
+                    "api_key_env": "MDN_AGENTS_TEST_P1_2_KEY",
+                    "pricing": {"per_request_cents": 1.0}
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let (patch_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!("/api/providers/{}", valid.id),
+            json!({
+                "provider_type": "openai_compatible",
+                "name": "valid-pricing-provider",
+                "base_url": "http://127.0.0.1:9999",
+                "config": {
+                    "api_key_env": "MDN_AGENTS_TEST_P1_2_KEY",
+                    "pricing": {
+                        "per_request_cents": 10.0,
+                        "per_1k_prompt_tokens_cents": -1.0
+                    }
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(patch_status, StatusCode::BAD_REQUEST);
+
+    // Direct parser/calculator boundary checks: negative component, NaN, Inf, and i64::MAX as f64 (P2-2).
+    let usage = crate::provider::ProviderTokenUsage {
+        prompt_tokens: 9_000,
+        completion_tokens: 1_000,
+        total_tokens: 10_000,
+    };
+    assert_eq!(
+        crate::session_loop_runtime::provider_cost_usd_micros(
+            crate::session_loop_runtime::ProviderPricing {
+                per_request_cents: 10.0,
+                per_1k_prompt_tokens_cents: Some(-1.0),
+                per_1k_completion_tokens_cents: None,
+            },
+            Some(&usage),
+        )
+        .expect_err("negative token rate cannot offset positive request charge")
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        crate::session_loop_runtime::provider_cost_usd_micros(
+            crate::session_loop_runtime::ProviderPricing {
+                per_request_cents: f64::NAN,
+                per_1k_prompt_tokens_cents: None,
+                per_1k_completion_tokens_cents: None,
+            },
+            None,
+        )
+        .expect_err("NaN pricing rejected")
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        crate::session_loop_runtime::provider_cost_usd_micros(
+            crate::session_loop_runtime::ProviderPricing {
+                per_request_cents: (i64::MAX as f64) / 10_000.0,
+                per_1k_prompt_tokens_cents: None,
+                per_1k_completion_tokens_cents: None,
+            },
+            None,
+        )
+        .expect_err("i64::MAX as f64 boundary must be rejected cleanly")
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. Token-limit exceed must still debit grant cost (PROBE_1B_TOKEN_EXCEEDED_LEAK).
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_mock_openai_server(
+        captured,
+        calls.clone(),
+        json!({
+            "choices": [{
+                "message": {
+                    "content": "expensive response over token limit",
+                    "tool_calls": []
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 80,
+                "completion_tokens": 50,
+                "total_tokens": 130
+            }
+        }),
+    )
+    .await;
+    state
+        .create_provider(CreateProviderRecord {
+            provider_type: "openai_compatible".to_string(),
+            name: "openai-compatible".to_string(),
+            base_url: Some(format!("http://{addr}")),
+            default_model: Some("gpt-5.5".to_string()),
+            config: json!({
+                "api_key_env": "MDN_AGENTS_TEST_P1_2_KEY",
+                "pricing": {
+                    "per_request_cents": 50.0
+                }
+            }),
+        })
+        .await
+        .expect("create metered provider");
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_total_tokens = 100;
+    policy.defaults.max_cost_usd_micros = 10_000_000;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "P1-2 token exceed cost debit",
+                "entrypoint": "p1-2-token-exceed",
+                "default_agent_id": agent.id,
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let grant_id = run.root_task_grant_id.expect("root grant");
+    let job = enqueue_session_loop(&state, run.primary_session_id, None, "token exceed turn")
+        .await
+        .expect("enqueue");
+    let err = run_session_loop(&state, &job)
+        .await
+        .expect_err("response exceeding max_total_tokens must fail");
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        err.message,
+        "session token budget exceeded by provider response"
+    );
+    let events = state.list_events(run.primary_session_id).await.unwrap();
+    assert!(events.iter().any(|e| e.event_type == "llm.response"));
+    let updated_grant = state.get_task_grant(grant_id).await.unwrap();
+    assert_eq!(
+        updated_grant.cost_usd_micros_used, 500_000,
+        "upstream spend ($0.50 = 500_000 micros) must be debited even when token limit rejects turn"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn p1_3_harness_context_hard_cap_includes_rendered_system_prompt_and_tiny_json_bounds() {
+    let _lock = env_lock().lock().expect("env lock");
+    let _runtime_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_P1_3_KEY", "synthetic-key");
+
+    // 1. Tiny max_bytes boundary for bound_harness_json_value (PROBE_3C_BOUND_JSON).
+    let sample = json!({"payload": "abcdefghijklmnopqrstuvwxyz".repeat(4)});
+    for max_bytes in [0usize, 1, 2, 10, 18, 30, 50, 64] {
+        let (bounded, truncated) =
+            crate::session_loop_runtime::bound_harness_json_value(&sample, max_bytes);
+        assert!(
+            truncated,
+            "expected truncated=true for max_bytes={max_bytes}"
+        );
+        let serialized = serde_json::to_string(&bounded).expect("valid json");
+        if max_bytes == 0 {
+            assert_eq!(bounded, Value::Null);
+        } else {
+            assert!(
+                serialized.len() <= max_bytes,
+                "max_bytes={max_bytes} exceeded: actual_len={} val={serialized}",
+                serialized.len()
+            );
+        }
+    }
+
+    // 2. build_harness_context at max_context_bytes=2048 must reject before llm.request (PROBE_3A_2048_CAP).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_mock_openai_server(
+        Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        calls.clone(),
+        json!({
+            "choices": [{"message": {"content": "should never be called", "tool_calls": []}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        }),
+    )
+    .await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    state
+        .create_provider(CreateProviderRecord {
+            provider_type: "openai_compatible".to_string(),
+            name: "openai-compatible".to_string(),
+            base_url: Some(format!("http://{addr}")),
+            default_model: Some("gpt-5.5".to_string()),
+            config: json!({
+                "api_key_env": "MDN_AGENTS_TEST_P1_3_KEY",
+                "pricing": {"per_request_cents": 1.0}
+            }),
+        })
+        .await
+        .expect("provider");
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_context_bytes = 2048;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "p1-3 tight 2048 context cap".to_string(),
+            message: Some("hello".to_string()),
+        })
+        .await
+        .expect("session");
+
+    let build_err = build_harness_context(&state, session.id, None, None)
+        .await
+        .expect_err("wire bytes including rendered system prompt exceed 2048 and must fail");
+    assert_eq!(build_err.status, StatusCode::BAD_REQUEST);
+    assert!(
+        build_err
+            .message
+            .contains("required harness context exceeds the configured byte budget")
+    );
+
+    let job = enqueue_session_loop(&state, session.id, None, "oversized prompt check")
+        .await
+        .expect("enqueue");
+    let loop_err = run_session_loop(&state, &job)
+        .await
+        .expect_err("run_session_loop must fail before persisting llm.request");
+    assert_eq!(loop_err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let events = state.list_events(session.id).await.unwrap();
+    assert!(
+        !events.iter().any(|e| e.event_type == "llm.request"),
+        "oversized harness context must fail BEFORE persisting llm.request"
+    );
+
+    // 3. P2-5: enforce_harness_context_byte_budget drops truncation_metadata / trims <=64B scalar fields
+    // when budget is slightly below empty-prompt + metadata size.
+    let mut relaxed = PolicyConfig::default();
+    relaxed.defaults.max_context_bytes = 64 * 1024;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), relaxed, 100)
+        .await;
+    let mut ctx = build_harness_context(&state, session.id, None, None)
+        .await
+        .expect("relaxed context");
+    ctx.system_prompt = "s".repeat(50);
+    ctx.last_user_message = Some("u".repeat(50));
+    let mut minimal_ctx = ctx.clone();
+    minimal_ctx.system_prompt.clear();
+    minimal_ctx.last_user_message = None;
+    let bare_len = serde_json::to_string(&minimal_ctx).unwrap().len();
+    let tight_budget = bare_len + 10; // Fits bare context, NOT {"truncated": true} + 50B fields.
+    crate::session_loop_runtime::enforce_harness_context_byte_budget(
+        &mut ctx,
+        tight_budget,
+        std::collections::BTreeSet::from(["last_user_message".to_string()]),
+        std::collections::BTreeMap::new(),
+    );
+    let final_len = serde_json::to_string(&ctx).unwrap().len();
+    assert!(
+        final_len <= tight_budget,
+        "enforce_harness_context_byte_budget left serialized len {final_len} > tight_budget {tight_budget}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn p1_4_policy_tightening_clamps_inflight_workflow_retry_and_fanout_without_wedging() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+
+    // 1. Create workflow definition under default policy (max_retry_attempts=5, max_fan_out_parallel=16).
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "P1-4 policy tightening workflow",
+                "entrypoint": "p1-4-tighten",
+                "default_agent_id": agent.id,
+                "release_state": "released",
+                "step_graph": {
+                    "fan_out": { "max_parallel": 8 },
+                    "steps": [
+                        { "key": "s1", "retry": { "max_attempts": 4 } },
+                        { "key": "p1", "depends_on": ["s1"] },
+                        { "key": "p2", "depends_on": ["s1"] },
+                        { "key": "p3", "depends_on": ["s1"] },
+                        { "key": "p4", "depends_on": ["s1"] },
+                        { "key": "p5", "depends_on": ["s1"] },
+                        { "key": "p6", "depends_on": ["s1"] }
+                    ]
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Start two in-flight runs BEFORE tightening policy.
+    let run_retry: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let run_fanout: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+
+    // 2. Tighten active policy: max_retry_attempts=2, max_fan_out_parallel=4.
+    let mut tightened = PolicyConfig::default();
+    tightened.defaults.max_retry_attempts = 2;
+    tightened.defaults.max_fan_out_parallel = 4;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), tightened, 100)
+        .await;
+
+    // Authoring a NEW definition exceeding the tightened policy must STILL be rejected with 400.
+    let (new_def_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Exceeds tightened caps",
+                "entrypoint": "p1-4-new-rejected",
+                "default_agent_id": agent.id,
+                "release_state": "released",
+                "step_graph": {
+                    "fan_out": { "max_parallel": 8 },
+                    "steps": [{ "key": "s1", "retry": { "max_attempts": 4 } }]
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(new_def_status, StatusCode::BAD_REQUEST);
+
+    // 3. PROBE_4A_RETRY_TIGHTEN: in-flight run clamps retry.max_attempts from 4 -> 2 cleanly.
+    let s1_attempt1 = state
+        .list_workflow_step_runs(run_retry.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let (status1, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!("/api/workflow-step-runs/{}", s1_attempt1.id),
+            json!({
+                "status": "failed",
+                "output_payload": { "http_status": 503 }
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status1,
+        StatusCode::OK,
+        "retry tightening must clamp instead of returning 400"
+    );
+    let steps_after_1 = state.list_workflow_step_runs(run_retry.id).await.unwrap();
+    assert_eq!(steps_after_1.len(), 2, "attempt 2 retry must materialize");
+    let s1_attempt2 = steps_after_1
+        .iter()
+        .find(|step| step.id != s1_attempt1.id)
+        .expect("retry step");
+    let (status2, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!("/api/workflow-step-runs/{}", s1_attempt2.id),
+            json!({
+                "status": "failed",
+                "output_payload": { "http_status": 503 }
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    let steps_after_2 = state.list_workflow_step_runs(run_retry.id).await.unwrap();
+    let s1_attempts = steps_after_2
+        .iter()
+        .filter(|step| step.step_key == "s1")
+        .count();
+    assert_eq!(s1_attempts, 2, "retries must stop at tightened ceiling 2");
+    assert_eq!(
+        state.get_workflow_run(run_retry.id).await.unwrap().status,
+        "failed",
+        "workflow run must transition cleanly to failed instead of wedging in queued"
+    );
+
+    // 4. PROBE_4B_FANOUT_TIGHTEN: in-flight run clamps fan_out.max_parallel from 8 -> 4 cleanly.
+    let fanout_s1 = state
+        .list_workflow_step_runs(run_fanout.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let (complete_s1_status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!("/api/workflow-step-runs/{}", fanout_s1.id),
+            json!({ "status": "completed", "output_payload": {} }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        complete_s1_status,
+        StatusCode::OK,
+        "fan-out tightening must clamp instead of returning 400"
+    );
+    let wave1_steps = state.list_workflow_step_runs(run_fanout.id).await.unwrap();
+    assert_eq!(
+        wave1_steps.len(),
+        5, // s1 + 4 materialized fan-out steps (p1..p4), with p5..p6 deferred under tightened cap 4.
+        "tightened fan_out cap 4 must materialize exactly 4 parallel downstream steps"
+    );
+    // Complete wave 1 -> p5 and p6 materialize and run finishes cleanly.
+    for step in wave1_steps.into_iter().filter(|s| s.id != fanout_s1.id) {
+        let (st, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "PATCH",
+                &format!("/api/workflow-step-runs/{}", step.id),
+                json!({ "status": "completed", "output_payload": {} }),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let wave2_steps: Vec<_> = state
+        .list_workflow_step_runs(run_fanout.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.status != "completed")
+        .collect();
+    assert_eq!(wave2_steps.len(), 2, "deferred p5 and p6 must materialize");
+    for step in wave2_steps {
+        let (st, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "PATCH",
+                &format!("/api/workflow-step-runs/{}", step.id),
+                json!({ "status": "completed", "output_payload": {} }),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert_eq!(
+        state.get_workflow_run(run_fanout.id).await.unwrap().status,
+        "completed"
+    );
+
+    // Starting a new run of the already-released definition also works under clamped cap.
+    let run_after_tighten: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(run_after_tighten.status, "queued");
+}
+
+#[tokio::test]
+async fn p1_5_session_loop_job_lease_fencing_blocks_expired_renew_and_stale_attempt_overwrite() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "p1-5 lease fencing".to_string(),
+            message: Some("fence".to_string()),
+        })
+        .await
+        .expect("session");
+
+    // 1. PROBE_6A_EXPIRED_RENEW: expired 3/3 job cannot be renewed, completed, or failed.
+    let job_a = state
+        .enqueue_session_loop_job(session.id, None, "expired 3/3")
+        .await
+        .expect("enqueue job_a");
+    let _ = state
+        .start_session_loop_job(job_a.id, "worker-a")
+        .await
+        .expect("start job_a");
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store expected");
+        };
+        let mut guard = inner.write().await;
+        let stored = guard.session_loop_jobs.get_mut(&job_a.id).unwrap();
+        stored.attempt_count = 3;
+        stored.max_attempts = 3;
+        stored.lease_expires_at = Some(Utc::now() - chrono::Duration::seconds(60));
+    }
+    assert_eq!(
+        state
+            .renew_session_loop_job_lease(job_a.id, "worker-a", 3, 300)
+            .await
+            .expect_err("expired 3/3 lease must not be renewable")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .complete_session_loop_job(job_a.id, "worker-a", 3)
+            .await
+            .expect_err("expired lease must not be completable")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .fail_session_loop_job(job_a.id, "worker-a", 3, "stale")
+            .await
+            .expect_err("expired lease must not be failable")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let expired = state.expire_exhausted_session_loop_jobs().await.unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].status, SessionLoopJobStatus::Failed);
+
+    // 2. PROBE_6B_STALE_SAME_WORKER_COMPLETE: same worker_id stale attempt 1 cannot touch attempt 2.
+    let job_b = state
+        .enqueue_session_loop_job(session.id, None, "stale same-worker attempt")
+        .await
+        .expect("enqueue job_b");
+    let attempt1 = state
+        .start_session_loop_job(job_b.id, "worker-same")
+        .await
+        .expect("start attempt 1");
+    assert_eq!(attempt1.attempt_count, 1);
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("memory store expected");
+        };
+        inner
+            .write()
+            .await
+            .session_loop_jobs
+            .get_mut(&job_b.id)
+            .unwrap()
+            .lease_expires_at = Some(Utc::now() - chrono::Duration::seconds(60));
+    }
+    let attempt2 = state
+        .start_session_loop_job(job_b.id, "worker-same")
+        .await
+        .expect("same worker reclaims as attempt 2");
+    assert_eq!(attempt2.attempt_count, 2);
+
+    assert_eq!(
+        state
+            .renew_session_loop_job_lease(job_b.id, "worker-same", 1, 300)
+            .await
+            .expect_err("stale attempt 1 must not renew attempt 2")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .complete_session_loop_job(job_b.id, "worker-same", 1)
+            .await
+            .expect_err("stale attempt 1 must not complete attempt 2")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .fail_session_loop_job(job_b.id, "worker-same", 1, "stale err")
+            .await
+            .expect_err("stale attempt 1 must not fail attempt 2")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let live = state.get_session_loop_job(job_b.id).await.unwrap();
+    assert_eq!(live.status, SessionLoopJobStatus::Running);
+    assert_eq!(live.attempt_count, 2);
+
+    let completed = state
+        .complete_session_loop_job(job_b.id, "worker-same", 2)
+        .await
+        .expect("current attempt 2 completes cleanly");
+    assert_eq!(completed.status, SessionLoopJobStatus::Completed);
+}
+
+#[tokio::test]
+async fn p2_1_cross_session_rollout_lineage_evaluates_each_grant_against_own_cohort() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+
+    let mut active = PolicyConfig::default();
+    active.defaults.max_turns = 2;
+    let mut staged = active.clone();
+    staged.defaults.max_turns = 5;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), active, 100)
+        .await;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), staged, 50)
+        .await;
+
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "P2-1 cross-session rollout",
+                "entrypoint": "p2-1-cross-session-rollout",
+                "default_agent_id": agent.id,
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Find a workflow run whose primary_session_id lands in the staged cohort (max_turns=5).
+    let mut staged_run = None;
+    for _ in 0..64 {
+        let run: WorkflowRun = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/workflow-runs",
+                json!({"workflow_definition_id": def["id"]}),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        if state
+            .policy_for_session(run.primary_session_id)
+            .await
+            .unwrap()
+            .defaults
+            .max_turns
+            == 5
+        {
+            staged_run = Some(run);
+            break;
+        }
+    }
+    let run = staged_run.expect("found run in staged cohort");
+    let root_grant_id = run.root_task_grant_id.expect("root grant");
+    // Use 2 turns on root grant (leaving 3/5 remaining in staged cohort).
+    state.reserve_task_grant_turn(root_grant_id).await.unwrap();
+    state.reserve_task_grant_turn(root_grant_id).await.unwrap();
+
+    // Find a child session in the active cohort (max_turns=2).
+    let mut active_child_session = None;
+    for _ in 0..64 {
+        let sess = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: "active cohort child".to_string(),
+                message: None,
+            })
+            .await
+            .unwrap();
+        if state
+            .policy_for_session(sess.id)
+            .await
+            .unwrap()
+            .defaults
+            .max_turns
+            == 2
+        {
+            active_child_session = Some(sess);
+            break;
+        }
+    }
+    let child_session = active_child_session.expect("found child session in active cohort");
+    let root_grant = state.get_task_grant(root_grant_id).await.unwrap();
+    let now = Utc::now();
+    let child_grant = TaskGrant {
+        id: Uuid::new_v4(),
+        workflow_run_id: run.id,
+        workflow_step_run_id: None,
+        session_id: Some(child_session.id),
+        parent_grant_id: Some(root_grant.id),
+        source_event_id: None,
+        source_handoff_id: None,
+        issuer_subject: "system".to_string(),
+        grantee_agent_id: Some(agent.id),
+        grantee_session_id: Some(child_session.id),
+        agent_class: None,
+        objective: "child step".to_string(),
+        risk_level: "low".to_string(),
+        status: "active".to_string(),
+        expires_at: root_grant.expires_at,
+        max_turns: Some(2),
+        max_tool_calls: root_grant.max_tool_calls,
+        max_runtime_seconds: root_grant.max_runtime_seconds,
+        max_cost_usd_micros: root_grant.max_cost_usd_micros,
+        turns_used: 0,
+        tool_calls_used: 0,
+        cost_usd_micros_used: 0,
+        semantic_scopes: json!({}),
+        memory_scope: json!({}),
+        tool_scope: json!({}),
+        connector_scope: json!({}),
+        approval_policy: json!({}),
+        external_effects: json!({}),
+        context_packet_id: None,
+        policy_revision_id: None,
+        immutable_args_hash: None,
+        audit_trace_id: root_grant.audit_trace_id,
+        created_at: now,
+        updated_at: now,
+    };
+    let created_child = state
+        .create_task_grant(child_grant)
+        .await
+        .expect("child grant creation must evaluate parent against parent cohort");
+    let reserved = state
+        .reserve_task_grant_turn(created_child.id)
+        .await
+        .expect("child reservation must evaluate root grant under staged cohort (2/5 -> 3/5)");
+    assert_eq!(reserved.turns_used, 1);
+    assert_eq!(
+        state
+            .get_task_grant(root_grant_id)
+            .await
+            .unwrap()
+            .turns_used,
+        3
+    );
+}
+
+#[tokio::test]
+async fn p2_3_p2_4_p2_6_tool_call_atomic_budget_tiebreaker_step_optimistic_lock_and_backoff_jitter()
+{
+    // P2-6: jitter stays within [90%, 100%] of exponential delay, >= 1ms, <= max_ms.
+    let base_delay =
+        execution_queue::execution_job_retry_backoff_duration_with_bounds(2, 2_000, 300_000);
+    assert_eq!(base_delay, chrono::Duration::milliseconds(4_000));
+    let mut observed = std::collections::BTreeSet::new();
+    for entropy in [0u128, 1, 17, 199, 400, 999_999] {
+        let jittered = execution_queue::execution_job_retry_backoff_duration_with_jitter(
+            2, 2_000, 300_000, entropy,
+        );
+        let ms = jittered.num_milliseconds();
+        assert!(
+            (3_600..=4_000).contains(&ms),
+            "jittered backoff {ms}ms must stay in [3600, 4000]"
+        );
+        observed.insert(ms);
+    }
+    assert!(observed.len() > 1, "jitter must spread retry delays");
+    assert_eq!(
+        execution_queue::execution_job_retry_backoff_duration_with_jitter(1, 0, 300_000, 42),
+        chrono::Duration::zero()
+    );
+
+    // P2-3: atomic standalone max_tool_calls check inside commit_tool_invocation_start
+    // + deterministic list_tool_calls secondary tie-breaker when created_at matches.
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_tool_calls = 2;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "p2-3 atomic tool calls".to_string(),
+            message: None,
+        })
+        .await
+        .expect("session");
+    let version = state.agent_version_for_session(session.id).await.unwrap();
+    let same_ts = Utc::now();
+    let id_low = Uuid::from_u128(1);
+    let id_high = Uuid::from_u128(2);
+    for id in [id_low, id_high] {
+        state
+            .commit_tool_invocation_start(
+                ToolCall {
+                    id,
+                    session_id: session.id,
+                    event_id: Some(Uuid::new_v4()),
+                    tool_name: "file.read".to_string(),
+                    args: json!({"path": "README.md"}),
+                    task_grant_id: None,
+                    normalized_args_hash: None,
+                    target_binding: json!({}),
+                    status: "running".to_string(),
+                    risk_level: "low".to_string(),
+                    policy_decision: json!({"decision": "allowed"}),
+                    result: None,
+                    error: None,
+                    started_at: Some(same_ts),
+                    completed_at: None,
+                    created_at: same_ts,
+                },
+                version.id,
+                version.version,
+            )
+            .await
+            .expect("commit within standalone cap");
+    }
+    let overflow_err = state
+        .commit_tool_invocation_start(
+            ToolCall {
+                id: Uuid::from_u128(3),
+                session_id: session.id,
+                event_id: Some(Uuid::new_v4()),
+                tool_name: "file.read".to_string(),
+                args: json!({"path": "README.md"}),
+                task_grant_id: None,
+                normalized_args_hash: None,
+                target_binding: json!({}),
+                status: "running".to_string(),
+                risk_level: "low".to_string(),
+                policy_decision: json!({"decision": "allowed"}),
+                result: None,
+                error: None,
+                started_at: Some(same_ts),
+                completed_at: None,
+                created_at: same_ts,
+            },
+            version.id,
+            version.version,
+        )
+        .await
+        .expect_err("3rd standalone tool call must fail atomically inside store lock");
+    assert_eq!(overflow_err.status, StatusCode::FORBIDDEN);
+
+    let listed = state.list_tool_calls(Some(session.id)).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, id_high);
+    assert_eq!(listed[1].id, id_low);
+
+    // P2-4: save_workflow_step_run optimistic lock catches concurrent evidence attachment even
+    // when updated_at is identical.
+    let app = build_router(state.clone());
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "P2-4 evidence optimistic lock",
+                "entrypoint": "p2-4-evidence-lock",
+                "default_agent_id": agent.id,
+                "release_state": "released",
+                "step_graph": { "steps": [{ "key": "s1" }] }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let snapshot = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    // Simulate concurrent evidence attachment at the exact same updated_at timestamp.
+    let mut with_evidence = snapshot.clone();
+    with_evidence.tool_call_ids.push(Uuid::new_v4());
+    state.update_workflow_step_run(with_evidence).await.unwrap();
+
+    let mut stale_patch = snapshot.clone();
+    stale_patch.status = "failed".to_string();
+    let conflict = state
+        .patch_typed_workflow_step(&snapshot, stale_patch, None)
+        .await
+        .expect_err("snapshot lock must reject stale update when tool_call_ids changed");
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+#[ignore]
+async fn postgres_p1_1_p1_5_p2_4_session_loop_fencing_http_expiry_and_step_evidence_lock() {
+    let _lock = env_lock().lock().expect("env lock");
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&database_url)
+        .await
+        .expect("connect test postgres");
+    run_migrations(&pool).await.expect("run migrations");
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    seed_demo_tenant(&pool, state.tenant_id)
+        .await
+        .expect("seed tenant");
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "pg p1-1 p1-5 fencing".to_string(),
+            message: Some("pg test".to_string()),
+        })
+        .await
+        .expect("session");
+
+    // 1. Postgres PROBE_6A_EXPIRED_RENEW: expired 3/3 job cannot be renewed, completed, or failed.
+    let job1 = state
+        .enqueue_session_loop_job(session.id, None, "pg expired 3/3")
+        .await
+        .expect("enqueue job1");
+    let _ = state
+        .start_session_loop_job(job1.id, "pg-worker-a")
+        .await
+        .expect("start job1");
+    let job2 = state
+        .enqueue_session_loop_job(session.id, None, "pg queued sibling")
+        .await
+        .expect("enqueue job2");
+    assert_ne!(job1.id, job2.id);
+    sqlx::query(
+        "UPDATE session_loop_jobs
+         SET attempt_count = max_attempts, lease_expires_at = now() - interval '60 seconds'
+         WHERE id = $1",
+    )
+    .bind(job1.id)
+    .execute(&pool)
+    .await
+    .expect("expire job1");
+
+    assert_eq!(
+        state
+            .renew_session_loop_job_lease(job1.id, "pg-worker-a", 3, 300)
+            .await
+            .expect_err("Postgres expired 3/3 lease must not renew")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .complete_session_loop_job(job1.id, "pg-worker-a", 3)
+            .await
+            .expect_err("Postgres expired lease must not complete")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .fail_session_loop_job(job1.id, "pg-worker-a", 3, "stale")
+            .await
+            .expect_err("Postgres expired lease must not fail")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // 2. Postgres PROBE_2_HTTP_WORKER_DEADLOCK: GET /api/session-loop-jobs expires job1 and unblocks job2.
+    let listed: Vec<SessionLoopJob> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri("/api/session-loop-jobs")
+            .header("x-mdn-agents-roles", "worker")
+            .body(Body::empty())
+            .expect("valid request"),
+    )
+    .await;
+    let listed_job1 = listed.iter().find(|j| j.id == job1.id).expect("job1");
+    assert_eq!(listed_job1.status, SessionLoopJobStatus::Failed);
+    let claimed_job2 = state
+        .start_session_loop_job(job2.id, "pg-worker-same")
+        .await
+        .expect("job2 must be claimable after exhausted job1 expires");
+    assert_eq!(claimed_job2.attempt_count, 1);
+
+    // 3. Postgres PROBE_6B_STALE_SAME_WORKER_COMPLETE: same worker_id stale attempt 1 fenced against attempt 2.
+    sqlx::query(
+        "UPDATE session_loop_jobs SET lease_expires_at = now() - interval '60 seconds' WHERE id = $1",
+    )
+    .bind(job2.id)
+    .execute(&pool)
+    .await
+    .expect("expire job2 attempt 1");
+    let attempt2 = state
+        .start_session_loop_job(job2.id, "pg-worker-same")
+        .await
+        .expect("same worker reclaims attempt 2");
+    assert_eq!(attempt2.attempt_count, 2);
+
+    assert_eq!(
+        state
+            .renew_session_loop_job_lease(job2.id, "pg-worker-same", 1, 300)
+            .await
+            .expect_err("Postgres stale attempt 1 must not renew attempt 2")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .complete_session_loop_job(job2.id, "pg-worker-same", 1)
+            .await
+            .expect_err("Postgres stale attempt 1 must not complete attempt 2")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state
+            .fail_session_loop_job(job2.id, "pg-worker-same", 1, "stale")
+            .await
+            .expect_err("Postgres stale attempt 1 must not fail attempt 2")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        state.get_session_loop_job(job2.id).await.unwrap().status,
+        SessionLoopJobStatus::Running
+    );
+    let completed = state
+        .complete_session_loop_job(job2.id, "pg-worker-same", 2)
+        .await
+        .expect("Postgres live attempt 2 completes");
+    assert_eq!(completed.status, SessionLoopJobStatus::Completed);
+
+    // 4. Postgres P2-4: save_workflow_step_run optimistic lock detects changed evidence fields.
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "PG P2-4 evidence lock",
+                "entrypoint": "pg-p2-4-evidence-lock",
+                "default_agent_id": agent.id,
+                "release_state": "released",
+                "step_graph": { "steps": [{ "key": "s1" }] }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let snapshot = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let mut with_evidence = snapshot.clone();
+    with_evidence.artifact_ids.push(Uuid::new_v4());
+    state.update_workflow_step_run(with_evidence).await.unwrap();
+    let mut stale_patch = snapshot.clone();
+    stale_patch.status = "failed".to_string();
+    let conflict = state
+        .patch_typed_workflow_step(&snapshot, stale_patch, None)
+        .await
+        .expect_err("Postgres snapshot lock must reject stale update when artifact_ids changed");
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
 }

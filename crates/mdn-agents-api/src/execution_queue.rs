@@ -871,9 +871,37 @@ pub(crate) fn execution_job_retry_backoff_duration_with_bounds(
     chrono::Duration::milliseconds(delay_ms.min(i64::MAX as u64) as i64)
 }
 
+pub(crate) fn execution_job_retry_backoff_duration_with_jitter(
+    attempt_count: i32,
+    base_ms: u64,
+    max_ms: u64,
+    entropy: u128,
+) -> chrono::Duration {
+    let base = execution_job_retry_backoff_duration_with_bounds(attempt_count, base_ms, max_ms);
+    let delay_ms = base.num_milliseconds().max(0) as u64;
+    if delay_ms == 0 {
+        return chrono::Duration::zero();
+    }
+    // Bounded 10% downward jitter ([90%, 100%] of exponential delay, clamped to >= 1ms and <= max_ms)
+    // prevents synchronized retry storms without exceeding max_ms.
+    let jitter_span = delay_ms / 10;
+    let jitter_ms = if jitter_span > 0 {
+        (entropy % (jitter_span as u128 + 1)) as u64
+    } else {
+        0
+    };
+    let jittered_ms = delay_ms.saturating_sub(jitter_ms).max(1).min(max_ms);
+    chrono::Duration::milliseconds(jittered_ms.min(i64::MAX as u64) as i64)
+}
+
 pub(crate) fn execution_job_retry_backoff_duration(attempt_count: i32) -> chrono::Duration {
     let (base_ms, max_ms) = execution_job_retry_backoff_bounds_ms();
-    execution_job_retry_backoff_duration_with_bounds(attempt_count, base_ms, max_ms)
+    execution_job_retry_backoff_duration_with_jitter(
+        attempt_count,
+        base_ms,
+        max_ms,
+        Uuid::new_v4().as_u128(),
+    )
 }
 
 fn default_execution_job_max_attempts() -> i32 {
@@ -1770,9 +1798,12 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                  available_at = CASE
                      WHEN last_error IS NOT NULL AND $5 AND attempt_count < max_attempts AND $6::bigint > 0 AND $7::bigint > 0
                          THEN now() + (
-                             LEAST(
-                                 $7::double precision,
-                                 ($6::double precision) * power(2.0, LEAST(GREATEST(attempt_count - 1, 0), 30))
+                             GREATEST(
+                                 1.0,
+                                 LEAST(
+                                     $7::double precision,
+                                     ($6::double precision) * power(2.0, LEAST(GREATEST(attempt_count - 1, 0), 30))
+                                 ) * (0.9 + random() * 0.1)
                              ) * interval '1 millisecond'
                          )
                      ELSE NULL
@@ -2009,9 +2040,12 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                  available_at = CASE
                      WHEN attempt_count < max_attempts AND $4::bigint > 0 AND $5::bigint > 0
                          THEN now() + (
-                             LEAST(
-                                 $5::double precision,
-                                 ($4::double precision) * power(2.0, LEAST(GREATEST(attempt_count - 1, 0), 30))
+                             GREATEST(
+                                 1.0,
+                                 LEAST(
+                                     $5::double precision,
+                                     ($4::double precision) * power(2.0, LEAST(GREATEST(attempt_count - 1, 0), 30))
+                                 ) * (0.9 + random() * 0.1)
                              ) * interval '1 millisecond'
                          )
                      ELSE NULL

@@ -92,7 +92,7 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
             break;
         }
         let policy = state.policy_for_session(session.id).await?;
-        let configured_fan_out = workflow_graph_fan_out_max_parallel_with_cap(
+        let configured_fan_out = workflow_graph_fan_out_max_parallel_clamped_to_cap(
             &definition.step_graph,
             policy.defaults.max_fan_out_parallel,
         )?;
@@ -297,7 +297,7 @@ pub(crate) async fn advance_workflow_graph_after_step_failure(
 
     if step.status == "failed" {
         let attempts = workflow_graph_step_attempt_count(&existing_steps, &step.step_key);
-        let retry_policy = workflow_graph_step_retry_policy_with_cap(
+        let retry_policy = workflow_graph_step_retry_policy_clamped_to_cap(
             graph_step,
             policy.defaults.max_retry_attempts,
         )?;

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
@@ -1602,9 +1602,13 @@ impl AppState {
         }
         step.task_grant_id = Some(grant.id);
         let now = Utc::now();
-        let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
-            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
-            None => self.active_policy().await?.defaults,
+        let policy_defaults = self.policy_defaults_for_task_grant(&grant).await?;
+        let parent_policy_defaults = match grant.parent_grant_id {
+            Some(parent_grant_id) => match self.get_task_grant(parent_grant_id).await {
+                Ok(parent) => self.policy_defaults_for_task_grant(&parent).await?,
+                Err(_) => policy_defaults.clone(),
+            },
+            None => policy_defaults.clone(),
         };
 
         match &self.store {
@@ -1629,9 +1633,11 @@ impl AppState {
                         .get(&parent_grant_id)
                         .cloned()
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
-                    if let Some((message, expire)) =
-                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
-                    {
+                    if let Some((message, expire)) = task_grant_runtime_denial_with_defaults(
+                        &parent,
+                        now,
+                        &parent_policy_defaults,
+                    ) {
                         if expire
                             && let Some(stored) = store.task_grants.get_mut(&parent_grant_id)
                             && stored.status == "active"
@@ -1644,12 +1650,12 @@ impl AppState {
                     ensure_memory_delegation_depth_within_limit(
                         &store,
                         &parent,
-                        policy_defaults.max_delegation_depth,
+                        parent_policy_defaults.max_delegation_depth,
                     )?;
                     crate::ensure_child_task_grant_within_parent_with_defaults(
                         &parent,
                         &grant,
-                        &policy_defaults,
+                        &parent_policy_defaults,
                     )?;
                 }
                 store.task_grants.insert(grant.id, grant.clone());
@@ -1686,9 +1692,11 @@ impl AppState {
                         .await?
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
                     let parent = task_grant_from_row(row)?;
-                    if let Some((message, expire)) =
-                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
-                    {
+                    if let Some((message, expire)) = task_grant_runtime_denial_with_defaults(
+                        &parent,
+                        now,
+                        &parent_policy_defaults,
+                    ) {
                         if expire {
                             sqlx::query(
                                 "UPDATE task_grants
@@ -1708,13 +1716,13 @@ impl AppState {
                         &mut tx,
                         self.current_tenant_id(),
                         &parent,
-                        policy_defaults.max_delegation_depth,
+                        parent_policy_defaults.max_delegation_depth,
                     )
                     .await?;
                     crate::ensure_child_task_grant_within_parent_with_defaults(
                         &parent,
                         &grant,
-                        &policy_defaults,
+                        &parent_policy_defaults,
                     )?;
                 }
 
@@ -1911,6 +1919,10 @@ impl AppState {
                         || old.claim_owner_version != current.claim_owner_version
                         || old.lease_expires_at != current.lease_expires_at
                         || old.output_payload != current.output_payload
+                        || old.artifact_ids != current.artifact_ids
+                        || old.approval_ids != current.approval_ids
+                        || old.tool_call_ids != current.tool_call_ids
+                        || old.started_at != current.started_at
                 }) {
                     return Err(missing_or_changed());
                 }
@@ -1920,7 +1932,8 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let condition = if expected.is_some() {
                     "AND status = $20 AND updated_at = $21 AND claimed_by_worker IS NOT DISTINCT FROM $22
-                     AND claim_owner_version = $23 AND lease_expires_at IS NOT DISTINCT FROM $24 AND output_payload = $25"
+                     AND claim_owner_version = $23 AND lease_expires_at IS NOT DISTINCT FROM $24 AND output_payload = $25
+                     AND artifact_ids = $26 AND approval_ids = $27 AND tool_call_ids = $28 AND started_at IS NOT DISTINCT FROM $29"
                 } else {
                     ""
                 };
@@ -1957,7 +1970,11 @@ impl AppState {
                         .bind(&old.claimed_by_worker)
                         .bind(old.claim_owner_version)
                         .bind(old.lease_expires_at)
-                        .bind(&old.output_payload);
+                        .bind(&old.output_payload)
+                        .bind(serde_json::to_value(&old.artifact_ids)?)
+                        .bind(serde_json::to_value(&old.approval_ids)?)
+                        .bind(serde_json::to_value(&old.tool_call_ids)?)
+                        .bind(old.started_at);
                 }
                 let row = query
                     .fetch_optional(pool)
@@ -2580,9 +2597,13 @@ impl AppState {
             ));
         }
         let now = Utc::now();
-        let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
-            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
-            None => self.active_policy().await?.defaults,
+        let policy_defaults = self.policy_defaults_for_task_grant(&grant).await?;
+        let parent_policy_defaults = match grant.parent_grant_id {
+            Some(parent_grant_id) => match self.get_task_grant(parent_grant_id).await {
+                Ok(parent) => self.policy_defaults_for_task_grant(&parent).await?,
+                Err(_) => policy_defaults.clone(),
+            },
+            None => policy_defaults.clone(),
         };
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -2622,9 +2643,11 @@ impl AppState {
                         .get(&parent_grant_id)
                         .cloned()
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
-                    if let Some((message, expire)) =
-                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
-                    {
+                    if let Some((message, expire)) = task_grant_runtime_denial_with_defaults(
+                        &parent,
+                        now,
+                        &parent_policy_defaults,
+                    ) {
                         if expire
                             && let Some(stored) = store.task_grants.get_mut(&parent_grant_id)
                             && stored.status == "active"
@@ -2637,12 +2660,12 @@ impl AppState {
                     ensure_memory_delegation_depth_within_limit(
                         &store,
                         &parent,
-                        policy_defaults.max_delegation_depth,
+                        parent_policy_defaults.max_delegation_depth,
                     )?;
                     crate::ensure_child_task_grant_within_parent_with_defaults(
                         &parent,
                         &grant,
-                        &policy_defaults,
+                        &parent_policy_defaults,
                     )?;
                 }
                 store.task_grants.insert(grant.id, grant.clone());
@@ -2707,9 +2730,11 @@ impl AppState {
                         .await?
                         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
                     let parent = task_grant_from_row(row)?;
-                    if let Some((message, expire)) =
-                        task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
-                    {
+                    if let Some((message, expire)) = task_grant_runtime_denial_with_defaults(
+                        &parent,
+                        now,
+                        &parent_policy_defaults,
+                    ) {
                         if expire {
                             sqlx::query(
                                 "UPDATE task_grants
@@ -2729,13 +2754,13 @@ impl AppState {
                         &mut tx,
                         self.current_tenant_id(),
                         &parent,
-                        policy_defaults.max_delegation_depth,
+                        parent_policy_defaults.max_delegation_depth,
                     )
                     .await?;
                     crate::ensure_child_task_grant_within_parent_with_defaults(
                         &parent,
                         &grant,
-                        &policy_defaults,
+                        &parent_policy_defaults,
                     )?;
                 }
                 let insert_sql = format!(
@@ -2832,18 +2857,39 @@ impl AppState {
         Ok(lineage)
     }
 
+    pub(crate) async fn policy_defaults_for_task_grant(
+        &self,
+        grant: &TaskGrant,
+    ) -> Result<crate::policy::PolicyDefaults, AppError> {
+        match grant.session_id.or(grant.grantee_session_id) {
+            Some(session_id) => Ok(self.policy_for_session(session_id).await?.defaults),
+            None => Ok(self.active_policy().await?.defaults),
+        }
+    }
+
+    pub(crate) async fn policy_defaults_for_task_grant_lineage(
+        &self,
+        grant_id: Uuid,
+    ) -> Result<HashMap<Uuid, crate::policy::PolicyDefaults>, AppError> {
+        let mut defaults_by_grant = HashMap::new();
+        for grant in self.task_grant_lineage(grant_id).await? {
+            let defaults = self.policy_defaults_for_task_grant(&grant).await?;
+            defaults_by_grant.insert(grant.id, defaults);
+        }
+        Ok(defaults_by_grant)
+    }
+
     async fn reserve_task_grant_usage(
         &self,
         grant_id: Uuid,
         reservation: TaskGrantReservation,
     ) -> Result<TaskGrant, AppError> {
         let now = Utc::now();
-        // Resolve the rollout cohort before acquiring the lineage write locks.
-        let grant = self.get_task_grant(grant_id).await?;
-        let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
-            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
-            None => self.active_policy().await?.defaults,
-        };
+        // Resolve each lineage grant's own rollout cohort before acquiring write locks.
+        let lineage_defaults = self
+            .policy_defaults_for_task_grant_lineage(grant_id)
+            .await?;
+        let fallback_defaults = self.active_policy().await?.defaults;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -2863,11 +2909,14 @@ impl AppState {
                     lineage.push(grant);
                 }
                 for grant in &lineage {
+                    let grant_defaults = lineage_defaults
+                        .get(&grant.id)
+                        .unwrap_or(&fallback_defaults);
                     if let Some((message, expire)) = task_grant_reservation_denial_with_defaults(
                         grant,
                         reservation,
                         now,
-                        &policy_defaults,
+                        grant_defaults,
                     ) {
                         if expire
                             && let Some(stored) = store.task_grants.get_mut(&grant.id)
@@ -2932,11 +2981,14 @@ impl AppState {
                     lineage.push(grant);
                 }
                 for grant in &lineage {
+                    let grant_defaults = lineage_defaults
+                        .get(&grant.id)
+                        .unwrap_or(&fallback_defaults);
                     if let Some((message, expire)) = task_grant_reservation_denial_with_defaults(
                         grant,
                         reservation,
                         now,
-                        &policy_defaults,
+                        grant_defaults,
                     ) {
                         if expire {
                             sqlx::query(

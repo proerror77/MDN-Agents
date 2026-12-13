@@ -823,7 +823,7 @@ pub(crate) async fn materialize_workflow_graph_start_steps(
 ) -> Result<WorkflowRun, AppError> {
     let policy = state.policy_for_session(session.id).await?;
     let start_steps = workflow_graph_start_steps(&definition.step_graph)?;
-    let limit = workflow_graph_fan_out_max_parallel_with_cap(
+    let limit = workflow_graph_fan_out_max_parallel_clamped_to_cap(
         &definition.step_graph,
         policy.defaults.max_fan_out_parallel,
     )?
@@ -1764,6 +1764,19 @@ pub(crate) fn workflow_graph_step_retry_policy(
     )
 }
 
+pub(crate) fn workflow_graph_step_retry_policy_clamped_to_cap(
+    step: &Value,
+    max_retry_cap: usize,
+) -> Result<WorkflowGraphRetryPolicy, AppError> {
+    let effective_cap = max_retry_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_RETRY_ATTEMPTS);
+    let mut policy = workflow_graph_step_retry_policy_with_cap(
+        step,
+        crate::policy::DEFAULT_POLICY_MAX_RETRY_ATTEMPTS,
+    )?;
+    policy.max_attempts = policy.max_attempts.min(effective_cap);
+    Ok(policy)
+}
+
 pub(crate) fn workflow_graph_step_retry_policy_with_cap(
     step: &Value,
     max_retry_cap: usize,
@@ -2261,6 +2274,19 @@ pub(crate) fn workflow_graph_fan_out_max_parallel(
         step_graph,
         crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL,
     )
+}
+
+pub(crate) fn workflow_graph_fan_out_max_parallel_clamped_to_cap(
+    step_graph: &Value,
+    max_parallel_cap: usize,
+) -> Result<Option<usize>, AppError> {
+    let effective_cap =
+        max_parallel_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL);
+    let configured = workflow_graph_fan_out_max_parallel_with_cap(
+        step_graph,
+        crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL,
+    )?;
+    Ok(configured.map(|value| value.min(effective_cap)))
 }
 
 pub(crate) fn workflow_graph_fan_out_max_parallel_with_cap(

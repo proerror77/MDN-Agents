@@ -147,6 +147,19 @@ pub(crate) fn bound_harness_json_value(content: &Value, max_bytes: usize) -> (Va
     }))
     .map(|value| value.len())
     .unwrap_or(64);
+    if max_bytes < empty_wrapper_bytes {
+        let minimal_marker = json!({"truncated": true});
+        if serde_json::to_string(&minimal_marker).is_ok_and(|value| value.len() <= max_bytes) {
+            return (minimal_marker, true);
+        }
+        if max_bytes >= 2 {
+            return (json!(""), true);
+        }
+        if max_bytes == 1 {
+            return (json!(0), true);
+        }
+        return (Value::Null, true);
+    }
     let available_escaped_bytes = max_bytes.saturating_sub(empty_wrapper_bytes);
     let mut end = 0usize;
     let mut escaped_bytes = 0usize;
@@ -361,6 +374,7 @@ pub(crate) fn enforce_harness_context_byte_budget(
         });
         context.truncation_metadata = Some(metadata);
         // Ensure adding truncation_metadata itself never pushes serialized bytes over the cap.
+        let minimal_metadata = json!({"truncated": true});
         while serde_json::to_string(context).map(|s| s.len()).unwrap_or(0) > max_bytes {
             if !context.recent_tool_results.is_empty() {
                 context.recent_tool_results.pop();
@@ -389,9 +403,28 @@ pub(crate) fn enforce_harness_context_byte_budget(
                     context.system_prompt.len() / 2,
                 );
                 context.system_prompt = bounded;
+            } else if context.truncation_metadata.is_some()
+                && context.truncation_metadata.as_ref() != Some(&minimal_metadata)
+            {
+                context.truncation_metadata = Some(minimal_metadata.clone());
+            } else if let Some(msg) = context.last_user_message.as_ref()
+                && !msg.is_empty()
+            {
+                let (bounded, _) = truncate_utf8_str_bytes(msg, msg.len() / 2);
+                context.last_user_message = if bounded.is_empty() {
+                    None
+                } else {
+                    Some(bounded)
+                };
+            } else if !context.system_prompt.is_empty() {
+                let (bounded, _) = truncate_utf8_str_bytes(
+                    &context.system_prompt,
+                    context.system_prompt.len() / 2,
+                );
+                context.system_prompt = bounded;
+            } else if context.truncation_metadata.is_some() {
+                context.truncation_metadata = None;
             } else {
-                // Keep minimal truncation flag if budget is extremely tight.
-                context.truncation_metadata = Some(json!({"truncated": true}));
                 break;
             }
         }
@@ -1040,7 +1073,10 @@ pub(crate) async fn build_harness_context(
         truncated_fields,
         dropped_history_items,
     );
-    if serde_json::to_vec(&context)?.len() > policy.defaults.max_context_bytes {
+    let final_wire_bytes = serde_json::to_vec(&context)?.len().saturating_add(
+        crate::provider::render_harness_system_prompt(&context.system_prompt).len(),
+    );
+    if final_wire_bytes > policy.defaults.max_context_bytes {
         return Err(AppError::bad_request(
             "required harness context exceeds the configured byte budget",
         ));
@@ -1675,10 +1711,10 @@ pub(crate) async fn provider_client_for_session(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ProviderPricing {
-    per_request_cents: f64,
-    per_1k_prompt_tokens_cents: Option<f64>,
-    per_1k_completion_tokens_cents: Option<f64>,
+pub(crate) struct ProviderPricing {
+    pub(crate) per_request_cents: f64,
+    pub(crate) per_1k_prompt_tokens_cents: Option<f64>,
+    pub(crate) per_1k_completion_tokens_cents: Option<f64>,
 }
 
 const CONSERVATIVE_FALLBACK_PROMPT_CENTS_PER_1K: f64 = 0.1;
@@ -1707,18 +1743,104 @@ fn env_fallback_explicit_pricing() -> Option<ProviderPricing> {
     })
 }
 
-fn env_fallback_effective_pricing() -> ProviderPricing {
-    env_fallback_explicit_pricing().unwrap_or(ProviderPricing {
+fn conservative_fallback_pricing() -> ProviderPricing {
+    ProviderPricing {
         per_request_cents: 0.0,
         per_1k_prompt_tokens_cents: Some(CONSERVATIVE_FALLBACK_PROMPT_CENTS_PER_1K),
         per_1k_completion_tokens_cents: Some(CONSERVATIVE_FALLBACK_COMPLETION_CENTS_PER_1K),
-    })
+    }
 }
 
-fn provider_cost_usd_micros(
+fn env_fallback_effective_pricing() -> ProviderPricing {
+    env_fallback_explicit_pricing().unwrap_or_else(conservative_fallback_pricing)
+}
+
+fn validate_pricing_number(value: &Value, field: &str) -> Result<f64, AppError> {
+    let number = value.as_f64().ok_or_else(|| {
+        AppError::bad_request(format!(
+            "provider {field} must be a non-negative finite number"
+        ))
+    })?;
+    if !number.is_finite() || number < 0.0 {
+        return Err(AppError::bad_request(format!(
+            "provider {field} must be a non-negative finite number"
+        )));
+    }
+    Ok(number)
+}
+
+fn validate_pricing_object_fields(
+    pricing: &serde_json::Map<String, Value>,
+    prefix: &str,
+) -> Result<(), AppError> {
+    for key in [
+        "per_request_cents",
+        "per_1k_prompt_tokens_cents",
+        "per_1k_completion_tokens_cents",
+    ] {
+        if let Some(value) = pricing.get(key)
+            && !value.is_null()
+        {
+            validate_pricing_number(value, &format!("{prefix}.{key}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_provider_pricing_config(config: &Value) -> Result<(), AppError> {
+    let Some(pricing_value) = config.get("pricing") else {
+        return Ok(());
+    };
+    if pricing_value.is_null() {
+        return Ok(());
+    }
+    let pricing = pricing_value
+        .as_object()
+        .ok_or_else(|| AppError::bad_request("provider config.pricing must be a JSON object"))?;
+    validate_pricing_object_fields(pricing, "config.pricing")?;
+    if let Some(models_value) = pricing.get("models")
+        && !models_value.is_null()
+    {
+        let models = models_value.as_object().ok_or_else(|| {
+            AppError::bad_request("provider config.pricing.models must be a JSON object")
+        })?;
+        for (model_name, model_pricing_value) in models {
+            let model_pricing = model_pricing_value.as_object().ok_or_else(|| {
+                AppError::bad_request(format!(
+                    "provider config.pricing.models.{model_name} must be a JSON object"
+                ))
+            })?;
+            validate_pricing_object_fields(
+                model_pricing,
+                &format!("config.pricing.models.{model_name}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_provider_pricing(pricing: ProviderPricing) -> Result<(), AppError> {
+    if !pricing.per_request_cents.is_finite()
+        || pricing.per_request_cents < 0.0
+        || pricing
+            .per_1k_prompt_tokens_cents
+            .is_some_and(|rate| !rate.is_finite() || rate < 0.0)
+        || pricing
+            .per_1k_completion_tokens_cents
+            .is_some_and(|rate| !rate.is_finite() || rate < 0.0)
+    {
+        return Err(AppError::bad_request(
+            "provider pricing components must be non-negative finite numbers",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn provider_cost_usd_micros(
     pricing: ProviderPricing,
     usage: Option<&crate::provider::ProviderTokenUsage>,
 ) -> Result<i64, AppError> {
+    validate_provider_pricing(pricing)?;
     let mut cost_cents = pricing.per_request_cents;
     if let Some(usage) = usage {
         cost_cents += token_cost_cents(usage.prompt_tokens, pricing.per_1k_prompt_tokens_cents);
@@ -1733,7 +1855,7 @@ fn provider_cost_usd_micros(
         ));
     }
     let micros = (cost_cents * 10_000.0).ceil();
-    if micros > i64::MAX as f64 {
+    if !micros.is_finite() || micros >= i64::MAX as f64 {
         return Err(AppError::bad_request("provider pricing exceeds cost range"));
     }
     Ok(micros as i64)
@@ -1888,8 +2010,9 @@ pub(crate) async fn enforce_provider_budget(
         }
     }
     if let Some(limit) = provider_daily_cost_limit_cents(provider) {
+        let pricing = effective_stored_provider_pricing_for_daily_budget(provider)?;
         let used = provider_estimated_cost_cents_since(state, provider, since).await?;
-        let next_request_cost = provider_per_request_cost_cents(provider);
+        let next_request_cost = pricing.per_request_cents;
         if used + next_request_cost > limit {
             return Err(AppError::forbidden(format!(
                 "provider {} exceeded daily cost budget {limit:.2} cents",
@@ -1915,7 +2038,7 @@ pub(crate) fn provider_daily_cost_limit_cents(provider: &ProviderRecord) -> Opti
         .get("budget")
         .and_then(|budget| budget.get("daily_cost_limit_cents"))
         .and_then(Value::as_f64)
-        .filter(|limit| *limit >= 0.0)
+        .filter(|limit| limit.is_finite() && *limit >= 0.0)
 }
 
 pub(crate) fn provider_per_request_cost_cents(provider: &ProviderRecord) -> f64 {
@@ -1924,6 +2047,7 @@ pub(crate) fn provider_per_request_cost_cents(provider: &ProviderRecord) -> f64 
         .get("pricing")
         .and_then(|pricing| pricing.get("per_request_cents"))
         .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .unwrap_or(0.0)
 }
 
@@ -1933,6 +2057,7 @@ pub(crate) fn provider_prompt_token_price_cents(provider: &ProviderRecord) -> Op
         .get("pricing")
         .and_then(|pricing| pricing.get("per_1k_prompt_tokens_cents"))
         .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
 pub(crate) fn provider_completion_token_price_cents(provider: &ProviderRecord) -> Option<f64> {
@@ -1941,30 +2066,65 @@ pub(crate) fn provider_completion_token_price_cents(provider: &ProviderRecord) -
         .get("pricing")
         .and_then(|pricing| pricing.get("per_1k_completion_tokens_cents"))
         .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
-fn provider_has_configured_pricing(provider: &ProviderRecord) -> bool {
-    provider
-        .config
-        .get("pricing")
-        .and_then(Value::as_object)
-        .is_some_and(|pricing| {
-            [
-                "per_request_cents",
-                "per_1k_prompt_tokens_cents",
-                "per_1k_completion_tokens_cents",
-            ]
-            .iter()
-            .any(|key| pricing.get(*key).and_then(Value::as_f64).is_some())
+fn parse_stored_provider_pricing(
+    provider: &ProviderRecord,
+) -> Result<Option<ProviderPricing>, AppError> {
+    validate_provider_pricing_config(&provider.config)?;
+    let Some(pricing) = provider.config.get("pricing").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let per_request = pricing
+        .get("per_request_cents")
+        .filter(|value| !value.is_null())
+        .map(|value| validate_pricing_number(value, "config.pricing.per_request_cents"))
+        .transpose()?;
+    let per_1k_prompt = pricing
+        .get("per_1k_prompt_tokens_cents")
+        .filter(|value| !value.is_null())
+        .map(|value| validate_pricing_number(value, "config.pricing.per_1k_prompt_tokens_cents"))
+        .transpose()?;
+    let per_1k_completion = pricing
+        .get("per_1k_completion_tokens_cents")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            validate_pricing_number(value, "config.pricing.per_1k_completion_tokens_cents")
         })
+        .transpose()?;
+    if per_request.is_none() && per_1k_prompt.is_none() && per_1k_completion.is_none() {
+        return Ok(None);
+    }
+    let parsed = ProviderPricing {
+        per_request_cents: per_request.unwrap_or(0.0),
+        per_1k_prompt_tokens_cents: per_1k_prompt,
+        per_1k_completion_tokens_cents: per_1k_completion,
+    };
+    validate_provider_pricing(parsed)?;
+    Ok(Some(parsed))
 }
 
-fn stored_provider_pricing(provider: &ProviderRecord) -> ProviderPricing {
-    ProviderPricing {
-        per_request_cents: provider_per_request_cost_cents(provider),
-        per_1k_prompt_tokens_cents: provider_prompt_token_price_cents(provider),
-        per_1k_completion_tokens_cents: provider_completion_token_price_cents(provider),
-    }
+fn effective_stored_provider_pricing(
+    provider: &ProviderRecord,
+) -> Result<ProviderPricing, AppError> {
+    Ok(parse_stored_provider_pricing(provider)?.unwrap_or_else(conservative_fallback_pricing))
+}
+
+fn effective_stored_provider_pricing_for_daily_budget(
+    provider: &ProviderRecord,
+) -> Result<ProviderPricing, AppError> {
+    Ok(parse_stored_provider_pricing(provider)?.unwrap_or_else(|| {
+        if provider.provider_type == "mock" {
+            ProviderPricing {
+                per_request_cents: 0.0,
+                per_1k_prompt_tokens_cents: None,
+                per_1k_completion_tokens_cents: None,
+            }
+        } else {
+            conservative_fallback_pricing()
+        }
+    }))
 }
 
 async fn prior_session_cost_usd_micros(
@@ -1991,7 +2151,7 @@ async fn prior_session_cost_usd_micros(
                 let stored = state.provider_by_name(label).await?.ok_or_else(|| {
                     AppError::forbidden("historical provider pricing is unavailable")
                 })?;
-                stored_provider_pricing(&stored)
+                effective_stored_provider_pricing(&stored)?
             };
             prices.insert(label, Some(price));
             Some(price)
@@ -2018,6 +2178,7 @@ pub(crate) async fn provider_estimated_cost_cents_since(
     provider: &ProviderRecord,
     since: DateTime<Utc>,
 ) -> Result<f64, AppError> {
+    let pricing = effective_stored_provider_pricing_for_daily_budget(provider)?;
     let mut cost = 0.0;
     for session in state.list_sessions().await? {
         for event in state.list_events(session.id).await? {
@@ -2029,7 +2190,7 @@ pub(crate) async fn provider_estimated_cost_cents_since(
                 continue;
             }
             if event.event_type == "llm.request" {
-                cost += provider_per_request_cost_cents(provider);
+                cost += pricing.per_request_cents;
             }
             if event.event_type == "llm.response" {
                 let prompt_tokens = event
@@ -2044,12 +2205,8 @@ pub(crate) async fn provider_estimated_cost_cents_since(
                     .and_then(|usage| usage.get("completion_tokens"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                cost +=
-                    token_cost_cents(prompt_tokens, provider_prompt_token_price_cents(provider));
-                cost += token_cost_cents(
-                    completion_tokens,
-                    provider_completion_token_price_cents(provider),
-                );
+                cost += token_cost_cents(prompt_tokens, pricing.per_1k_prompt_tokens_cents);
+                cost += token_cost_cents(completion_tokens, pricing.per_1k_completion_tokens_cents);
             }
         }
     }
@@ -2668,19 +2825,20 @@ pub(crate) async fn run_session_loop(
         stored,
     } = provider_client_for_session(state, id).await?;
     let is_mock_provider = provider.name() == MOCK_PROVIDER_CLIENT;
-    let configured_pricing = stored
-        .as_ref()
-        .filter(|record| provider_has_configured_pricing(record))
-        .map(stored_provider_pricing)
-        .or_else(|| {
-            if stored.is_none() && !is_mock_provider {
-                env_fallback_explicit_pricing()
-            } else {
-                None
-            }
+    let configured_pricing = match stored.as_ref() {
+        Some(record) => parse_stored_provider_pricing(record)?,
+        None if !is_mock_provider => env_fallback_explicit_pricing(),
+        None => None,
+    };
+    let explicit_grant_cost_budget = explicit_definition_cost_budget
+        || active_task_grant.as_ref().is_some_and(|(_, grant)| {
+            grant.parent_grant_id.is_some()
+                && grant
+                    .max_cost_usd_micros
+                    .is_some_and(|limit| limit < policy_defaults.max_cost_usd_micros)
         });
     if let Some((run, grant)) = active_task_grant.as_ref()
-        && explicit_definition_cost_budget
+        && explicit_grant_cost_budget
         && configured_pricing.is_none()
     {
         let reason = "task grant cost budget requires a stored provider with pricing";
@@ -2696,11 +2854,10 @@ pub(crate) async fn run_session_loop(
         return Err(AppError::forbidden(reason));
     }
     let pricing = if !is_mock_provider {
-        Some(
-            stored
-                .as_ref()
-                .map_or_else(env_fallback_effective_pricing, stored_provider_pricing),
-        )
+        Some(match stored.as_ref() {
+            Some(record) => effective_stored_provider_pricing(record)?,
+            None => env_fallback_effective_pricing(),
+        })
     } else if active_task_grant.is_some() {
         configured_pricing
     } else {
@@ -2772,6 +2929,15 @@ pub(crate) async fn run_session_loop(
             .await?;
         return Err(AppError::forbidden(reason));
     }
+    let updated_task_grant = if let Some((_, grant)) = active_task_grant.as_ref() {
+        let cost_usd_micros = pricing
+            .map(|price| provider_cost_usd_micros(price, provider_response.usage.as_ref()))
+            .transpose()?
+            .unwrap_or(0);
+        Some(state.add_task_grant_cost(grant.id, cost_usd_micros).await?)
+    } else {
+        None
+    };
     let turn_tokens = provider_response
         .usage
         .as_ref()
@@ -2779,10 +2945,11 @@ pub(crate) async fn run_session_loop(
     if prior_total_tokens.saturating_add(turn_tokens) > effective_max_tokens {
         let reason = "session token budget exceeded by provider response";
         if let Some((run, grant)) = active_task_grant.as_ref() {
+            let denied_grant = updated_task_grant.as_ref().unwrap_or(grant);
             record_task_grant_denied(
                 state,
                 id,
-                Some(grant),
+                Some(denied_grant),
                 Some(run.id),
                 "session_loop.tokens",
                 reason,
@@ -2792,12 +2959,9 @@ pub(crate) async fn run_session_loop(
         return Err(AppError::forbidden(reason));
     }
 
-    if let Some((run, grant)) = active_task_grant.as_ref() {
-        let cost_usd_micros = pricing
-            .map(|price| provider_cost_usd_micros(price, provider_response.usage.as_ref()))
-            .transpose()?
-            .unwrap_or(0);
-        let updated = state.add_task_grant_cost(grant.id, cost_usd_micros).await?;
+    if let (Some((run, _)), Some(updated)) =
+        (active_task_grant.as_ref(), updated_task_grant.as_ref())
+    {
         let effective_cost_limit = updated
             .max_cost_usd_micros
             .map_or(policy_defaults.max_cost_usd_micros, |limit| {
@@ -2808,7 +2972,7 @@ pub(crate) async fn run_session_loop(
             record_task_grant_denied(
                 state,
                 id,
-                Some(&updated),
+                Some(updated),
                 Some(run.id),
                 "session_loop.provider",
                 reason,

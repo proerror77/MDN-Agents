@@ -2739,12 +2739,12 @@ async fn session_loop_job_lease_renewal_is_owner_fenced() {
         .expect("start session loop job");
 
     let renewed = state
-        .renew_session_loop_job_lease(queued.id, "worker-a", 600)
+        .renew_session_loop_job_lease(queued.id, "worker-a", running.attempt_count, 600)
         .await
         .expect("owning worker renews session loop lease");
     assert!(renewed.lease_expires_at > running.lease_expires_at);
     let stale = state
-        .renew_session_loop_job_lease(queued.id, "worker-b", 600)
+        .renew_session_loop_job_lease(queued.id, "worker-b", running.attempt_count, 600)
         .await
         .expect_err("stale worker cannot renew session loop lease");
     assert_eq!(stale.status, StatusCode::NOT_FOUND);
@@ -2772,7 +2772,7 @@ async fn session_loop_job_lease_renewal_is_owner_fenced() {
     assert_eq!(reclaimed.worker_id.as_deref(), Some("worker-b"));
     assert_eq!(reclaimed.attempt_count, 2);
     let stale_completion = state
-        .complete_session_loop_job(queued.id, "worker-a")
+        .complete_session_loop_job(queued.id, "worker-a", running.attempt_count)
         .await
         .expect_err("old session loop owner stays fenced after recovery");
     assert_eq!(stale_completion.status, StatusCode::NOT_FOUND);
@@ -34399,12 +34399,12 @@ async fn session_loop_job_enqueue_preserves_queued_job_while_another_job_runs() 
     assert_eq!(blocked_start.status, StatusCode::NOT_FOUND);
 
     let stale_complete = state
-        .complete_session_loop_job(running.id, "loop-worker-b")
+        .complete_session_loop_job(running.id, "loop-worker-b", running.attempt_count)
         .await
         .expect_err("stale worker cannot complete another worker's loop job");
     assert_eq!(stale_complete.status, StatusCode::NOT_FOUND);
     let completed = state
-        .complete_session_loop_job(running.id, "loop-worker-a")
+        .complete_session_loop_job(running.id, "loop-worker-a", running.attempt_count)
         .await
         .expect("owning worker can complete loop job");
     assert_eq!(completed.status, SessionLoopJobStatus::Completed);

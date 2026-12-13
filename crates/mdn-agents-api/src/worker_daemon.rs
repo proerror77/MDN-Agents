@@ -258,6 +258,7 @@ impl WorkerBackend for ManagedWorker {
             .iter()
             .filter(|job| {
                 job.status == crate::SessionLoopJobStatus::Running
+                    && job.lease_expires_at.is_some_and(|deadline| deadline > now)
                     && !session_loop_job_ready_for_worker(job, now)
             })
             .map(|job| job.session_id.to_string())

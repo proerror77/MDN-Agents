@@ -572,10 +572,6 @@ async fn task_grant_lineage_denial(
     grant: &TaskGrant,
 ) -> Result<Option<String>, AppError> {
     let now = Utc::now();
-    let policy_defaults = match grant.session_id.or(grant.grantee_session_id) {
-        Some(session_id) => state.policy_for_session(session_id).await?.defaults,
-        None => state.active_policy().await?.defaults,
-    };
     for candidate in state.task_grant_lineage(grant.id).await? {
         if let Some(step_id) = candidate.workflow_step_run_id {
             let step = state.get_workflow_step_run(step_id).await?;
@@ -583,6 +579,7 @@ async fn task_grant_lineage_denial(
                 return Ok(Some("task grant workflow step is terminal".to_string()));
             }
         }
+        let policy_defaults = state.policy_defaults_for_task_grant(&candidate).await?;
         if let Some((reason, expire)) =
             crate::store_workflows::task_grant_runtime_denial_with_defaults(
                 &candidate,

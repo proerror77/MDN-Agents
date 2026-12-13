@@ -1447,12 +1447,12 @@ async fn workflow_turn_end_does_not_complete_an_unfinished_task() {
         .enqueue_session_loop_job(session.id, None, "test turn")
         .await
         .unwrap();
-    state
+    let running = state
         .start_session_loop_job(job.id, "worker-turn-test")
         .await
         .unwrap();
     let completed = state
-        .complete_session_loop_job(job.id, "worker-turn-test")
+        .complete_session_loop_job(running.id, "worker-turn-test", running.attempt_count)
         .await
         .unwrap();
     let refs = collect_session_runtime_refs(&state, session.id)
@@ -1725,12 +1725,12 @@ async fn assert_context_reads_are_session_scoped(state: &AppState, session: &Ses
         .enqueue_session_loop_job(session.id, None, "context test")
         .await
         .unwrap();
-    state
+    let running = state
         .start_session_loop_job(job.id, "primary-worker")
         .await
         .unwrap();
     let job = state
-        .complete_session_loop_job(job.id, "primary-worker")
+        .complete_session_loop_job(running.id, "primary-worker", running.attempt_count)
         .await
         .unwrap();
     let updated =
@@ -2046,7 +2046,7 @@ async fn workflow_step_completion_keeps_shared_session_open_until_last_step() {
             "step completion must leave shared conversation available for graph continuation"
         );
         let completed_job = state
-            .complete_session_loop_job(job.id, "workflow-worker")
+            .complete_session_loop_job(job.id, "workflow-worker", job.attempt_count)
             .await
             .unwrap();
         let updated = update_workflow_step_after_worker_session(
