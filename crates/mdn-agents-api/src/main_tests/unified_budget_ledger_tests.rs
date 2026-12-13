@@ -1181,7 +1181,8 @@ async fn postgres_budget_ledger_amendment_unsent_and_failed_unbilled_release() -
             st == StatusCode::CONFLICT,
             "expected 409, got {st}: {bad_unsent}"
         );
-        anyhow::ensure!(bad_unsent["error"]["code"] == "INVALID_RECONCILE_TRANSITION");
+        anyhow::ensure!(bad_unsent["error"]["code"] == "RECONCILE_CONFLICT");
+        anyhow::ensure!(bad_unsent["error"]["reason"] == "invalid_reconcile_transition");
 
         // Explicit failed_unbilled releases 100% hold cleanly
         let (st, _, rec2) = send_json_request(
@@ -1669,7 +1670,7 @@ async fn postgres_budget_ledger_amendment_past_lease_expiry_conservative_hold_an
         anyhow::ensure!(summary["totals"]["actual_settled"]["tokens"] == 0);
         anyhow::ensure!(summary["reservations"][0]["status"] == "expired_held_unknown");
 
-        // Attempting unsent on expired_held_unknown -> 409 INVALID_RECONCILE_TRANSITION
+        // Attempting unsent on expired_held_unknown -> 409 RECONCILE_CONFLICT (invalid_reconcile_transition)
         let (st, _, bad) = send_json_request(
             &app,
             Method::POST,
@@ -1679,7 +1680,8 @@ async fn postgres_budget_ledger_amendment_past_lease_expiry_conservative_hold_an
         )
         .await;
         anyhow::ensure!(st == StatusCode::CONFLICT);
-        anyhow::ensure!(bad["error"]["code"] == "INVALID_RECONCILE_TRANSITION");
+        anyhow::ensure!(bad["error"]["code"] == "RECONCILE_CONFLICT");
+        anyhow::ensure!(bad["error"]["reason"] == "invalid_reconcile_transition");
 
         // Late recovery reconcile(succeeded, actual={200, 100, 1200}) -> settles cleanly!
         let late = json!({
@@ -2291,32 +2293,73 @@ async fn postgres_budget_ledger_tenant_isolation_rls_and_auth_fail_closed() -> R
     let svc_auth = "Bearer budget-svc-token-strict-test-0123456789";
 
     let outcome: Result<()> = async {
-        // 1. Unauthenticated call rejected with 401
-        let (st, _, _) = send_json_request(
-            &app,
-            Method::POST,
-            "/v1/budgets/reservations",
-            &[("x-mdn-agents-tenant-id", &tenant_a_str)],
-            Some(sample_reserve_payload(
-                "unauth-1",
-                Some(tenant_a),
-                "mdn-foundry",
-                None,
-                None,
-                None,
-                "openai",
-                "gpt-5",
-                10,
-                10,
-                10,
-                Some(60),
-            )),
-        )
-        .await;
-        anyhow::ensure!(
-            st == StatusCode::UNAUTHORIZED,
-            "expected 401 unauthenticated, got {st}"
-        );
+        // 1. Unauthenticated calls rejected with 401 across ALL 5 endpoints (reserve, dispatch, reconcile, ledger, summary)
+        let dummy_res_id = Uuid::new_v4();
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/v1/budgets/reservations".to_string(),
+                Some(sample_reserve_payload(
+                    "unauth-1",
+                    Some(tenant_a),
+                    "mdn-foundry",
+                    None,
+                    None,
+                    None,
+                    "openai",
+                    "gpt-5",
+                    10,
+                    10,
+                    10,
+                    Some(60),
+                )),
+            ),
+            (
+                Method::POST,
+                format!("/v1/budgets/reservations/{dummy_res_id}/dispatch"),
+                Some(json!({})),
+            ),
+            (
+                Method::POST,
+                format!("/v1/budgets/reservations/{dummy_res_id}/reconcile"),
+                Some(json!({
+                    "outcome": "unsent",
+                    "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+                })),
+            ),
+            (Method::GET, "/v1/budgets/ledger".to_string(), None),
+            (Method::GET, "/v1/budgets/summary".to_string(), None),
+        ] {
+            let (st, _, _) = send_json_request(
+                &app,
+                method.clone(),
+                &uri,
+                &[("x-mdn-agents-tenant-id", &tenant_a_str)],
+                body.clone(),
+            )
+            .await;
+            anyhow::ensure!(
+                st == StatusCode::UNAUTHORIZED,
+                "expected 401 unauthenticated for {method} {uri}, got {st}"
+            );
+
+            // Also verify forged/invalid bearer token fails closed with 401 on every endpoint
+            let (st, _, _) = send_json_request(
+                &app,
+                method.clone(),
+                &uri,
+                &[
+                    ("x-mdn-agents-tenant-id", &tenant_a_str),
+                    ("authorization", "Bearer invalid-budget-service-token"),
+                ],
+                body,
+            )
+            .await;
+            anyhow::ensure!(
+                st == StatusCode::UNAUTHORIZED,
+                "expected 401 invalid bearer for {method} {uri}, got {st}"
+            );
+        }
 
         // 2. Runtime bridge token (mf_rtb_*) rejected with 401
         let (st, _, _) = send_json_request(
@@ -2512,6 +2555,37 @@ async fn postgres_budget_ledger_tenant_isolation_rls_and_auth_fail_closed() -> R
                 .is_some_and(Vec::is_empty)
         );
         anyhow::ensure!(ledger_b["entries"].as_array().is_some_and(Vec::is_empty));
+
+        let (st, _, summary_b) = send_json_request(
+            &app,
+            Method::GET,
+            "/v1/budgets/summary",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_b_str),
+                ("authorization", svc_auth),
+            ],
+            None,
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(summary_b["tenant_id"] == json!(tenant_b));
+        anyhow::ensure!(summary_b["totals"]["reserved_held"]["tokens"] == 0);
+        anyhow::ensure!(summary_b["totals"]["actual_settled"]["tokens"] == 0);
+        anyhow::ensure!(summary_b["totals"]["open_reservation_count"] == 0);
+        anyhow::ensure!(summary_b["totals"]["ledger_entry_count"] == 0);
+        anyhow::ensure!(
+            summary_b["reservations"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        anyhow::ensure!(
+            summary_b["buckets"].as_array().is_some_and(|arr| {
+                arr.iter().all(|b| {
+                    b["scope_level"] == "global" || b["bucket_key"] != format!("tenant:{tenant_a}")
+                })
+            }),
+            "tenant B summary must not leak tenant A buckets: {summary_b}"
+        );
 
         // 8. Global kill switch blocks BOTH Tenant A and Tenant B under NOBYPASSRLS
         let (st, _, _) = send_json_request(
@@ -2821,6 +2895,411 @@ async fn postgres_budget_ledger_external_runtime_usage_accounting_and_shared_buc
         .await
         .expect_err("external runtime gate must block active kill switch");
         anyhow::ensure!(gate_err.message.contains("KILL_SWITCH_ACTIVE"));
+
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_companion_state_machine_and_truthful_replay_invariants()
+-> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Companion State Machine Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let headers = [
+        ("x-mdn-agents-subject", "admin-companion"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let outcome: Result<()> = async {
+        // --- Reservation A: walk reserved -> dispatched -> held_unknown -> settled ---
+        // Verify truthful reserve replay status, strict /dispatch gating, and unsent rejection at every post-dispatch state!
+        let payload_a = sample_reserve_payload(
+            "companion-state-a",
+            Some(tenant_id),
+            "mdn-foundry",
+            Some("agent-sm"),
+            Some("sess-sm"),
+            Some("run-sm-a"),
+            "openai",
+            "gpt-5",
+            600,
+            400,
+            5000,
+            Some(120),
+        );
+        let (st, _, created_a) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_a.clone()),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        anyhow::ensure!(created_a["status"] == "reserved");
+        let id_a = created_a["reservation_id"]
+            .as_str()
+            .context("id_a")?
+            .to_string();
+
+        // 1. Replay while reserved -> replayed: true, status: "reserved"
+        let (st, _, rep_reserved) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_a.clone()),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rep_reserved["replayed"] == true);
+        anyhow::ensure!(rep_reserved["status"] == "reserved");
+
+        // 2. Dispatch -> dispatched; replay reserve MUST report status: "dispatched"
+        let (st, _, disp_a) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(disp_a["status"] == "dispatched");
+        anyhow::ensure!(disp_a["replayed"] == false);
+
+        let (st, _, rep_dispatched) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_a.clone()),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rep_dispatched["replayed"] == true);
+        anyhow::ensure!(
+            rep_dispatched["status"] == "dispatched",
+            "reserve replay must report actual status 'dispatched', got: {rep_dispatched}"
+        );
+
+        // Reject unsent on dispatched -> 409 RECONCILE_CONFLICT, hold unchanged
+        let (st, _, err_unsent_disp) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "unsent" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(err_unsent_disp["error"]["code"] == "RECONCILE_CONFLICT");
+        anyhow::ensure!(err_unsent_disp["error"]["reason"] == "invalid_reconcile_transition");
+        let (_, _, sum_disp) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(sum_disp["totals"]["reserved_held"]["tokens"] == 1000);
+        anyhow::ensure!(sum_disp["totals"]["reserved_held"]["cost_microusd"] == 5000);
+
+        // 3. Transition to held_unknown via outcome_unknown
+        let (st, _, held_a) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "outcome_unknown", "error_code": "stream_reset" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(held_a["status"] == "held_unknown");
+
+        // Replay reserve MUST report status: "held_unknown"
+        let (st, _, rep_held) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_a.clone()),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rep_held["replayed"] == true);
+        anyhow::ensure!(
+            rep_held["status"] == "held_unknown",
+            "reserve replay must report actual status 'held_unknown', got: {rep_held}"
+        );
+
+        // /dispatch on held_unknown MUST reject with 409
+        let (st, _, disp_held_err) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CONFLICT,
+            "expected 409 dispatching held_unknown, got {st}: {disp_held_err}"
+        );
+        anyhow::ensure!(disp_held_err["error"]["code"] == "INVALID_RESERVATION_STATE");
+
+        // reconcile(unsent) on held_unknown MUST reject with 409 and keep 100% hold!
+        let (st, _, err_unsent_held) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "unsent" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(err_unsent_held["error"]["code"] == "RECONCILE_CONFLICT");
+        let (_, _, sum_held) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(sum_held["totals"]["reserved_held"]["tokens"] == 1000);
+        anyhow::ensure!(sum_held["totals"]["reserved_held"]["cost_microusd"] == 5000);
+
+        // 4. Settle via succeeded
+        let (st, _, settled_a) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 300, "output_tokens": 100, "actual_cost_microusd": 1800 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(settled_a["status"] == "settled");
+
+        // Replay reserve MUST report status: "settled"
+        let (st, _, rep_settled) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_a),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rep_settled["replayed"] == true);
+        anyhow::ensure!(
+            rep_settled["status"] == "settled",
+            "reserve replay must report actual status 'settled', got: {rep_settled}"
+        );
+
+        // /dispatch on settled MUST reject with 409
+        let (st, _, disp_settled_err) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(disp_settled_err["error"]["code"] == "INVALID_RESERVATION_STATE");
+
+        // reconcile(unsent) on settled MUST reject with 409 RECONCILE_CONFLICT and keep settled totals unchanged
+        let (st, _, err_unsent_settled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_a}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "unsent" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(err_unsent_settled["error"]["code"] == "RECONCILE_CONFLICT");
+        let (_, _, sum_settled) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(sum_settled["totals"]["reserved_held"]["tokens"] == 0);
+        anyhow::ensure!(sum_settled["totals"]["actual_settled"]["tokens"] == 400);
+        anyhow::ensure!(sum_settled["totals"]["actual_settled"]["cost_microusd"] == 1800);
+
+        // --- Reservation B: reserved expires before /dispatch -> /dispatch 409, reserve replay reports expired_held_unknown ---
+        let payload_b = sample_reserve_payload(
+            "companion-state-b-expired-reserved",
+            Some(tenant_id),
+            "mdn-foundry",
+            Some("agent-sm"),
+            Some("sess-sm"),
+            Some("run-sm-b"),
+            "openai",
+            "gpt-5",
+            250,
+            250,
+            2000,
+            Some(10),
+        );
+        let (st, _, created_b) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_b.clone()),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        let id_b = created_b["reservation_id"]
+            .as_str()
+            .context("id_b")?
+            .to_string();
+
+        sqlx::query(
+            "UPDATE budget_reservations SET expires_at = NOW() - INTERVAL '10 seconds' WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&id_b)?)
+        .execute(&pool)
+        .await?;
+
+        // Direct reserve replay (without any prior reaper call) MUST reap conservatively and report status: "expired_held_unknown"
+        let (st, _, rep_exp_b) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_b),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rep_exp_b["replayed"] == true);
+        anyhow::ensure!(
+            rep_exp_b["status"] == "expired_held_unknown",
+            "reserve replay must never fabricate 'reserved' for expired lease: {rep_exp_b}"
+        );
+
+        // /dispatch on expired_held_unknown MUST reject with 409
+        let (st, _, disp_exp_b) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_b}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(disp_exp_b["error"]["code"] == "INVALID_RESERVATION_STATE");
+
+        // reconcile(unsent) on expired_held_unknown MUST reject with 409 and retain 100% hold (500 tokens / 2000 microusd)
+        let (st, _, unsent_exp_b) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_b}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "unsent" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(unsent_exp_b["error"]["code"] == "RECONCILE_CONFLICT");
+
+        // --- Reservation C: dispatched expires BEFORE reaper runs -> /dispatch MUST reject with 409 RESERVATION_EXPIRED ---
+        let payload_c = sample_reserve_payload(
+            "companion-state-c-expired-dispatched",
+            Some(tenant_id),
+            "mdn-foundry",
+            Some("agent-sm"),
+            Some("sess-sm"),
+            Some("run-sm-c"),
+            "openai",
+            "gpt-5",
+            300,
+            200,
+            3000,
+            Some(10),
+        );
+        let (st, _, created_c) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_c.clone()),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        let id_c = created_c["reservation_id"]
+            .as_str()
+            .context("id_c")?
+            .to_string();
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_c}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        sqlx::query(
+            "UPDATE budget_reservations SET expires_at = NOW() - INTERVAL '10 seconds' WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&id_c)?)
+        .execute(&pool)
+        .await?;
+
+        let (st, _, disp_exp_c) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_c}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CONFLICT,
+            "expired dispatched reservation must reject /dispatch with 409, got {st}: {disp_exp_c}"
+        );
+        anyhow::ensure!(disp_exp_c["error"]["code"] == "RESERVATION_EXPIRED");
+
+        // Reserve replay on C also truthfully reports expired_held_unknown
+        let (st, _, rep_exp_c) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload_c),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rep_exp_c["replayed"] == true);
+        anyhow::ensure!(rep_exp_c["status"] == "expired_held_unknown");
+
+        // Final check: both B (500/2000) and C (500/3000) retain 100% conservative hold (1000 tokens / 5000 microusd)!
+        let (_, _, final_sum) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(final_sum["totals"]["expired_held_unknown_count"] == 2);
+        anyhow::ensure!(final_sum["totals"]["reserved_held"]["tokens"] == 1000);
+        anyhow::ensure!(final_sum["totals"]["reserved_held"]["cost_microusd"] == 5000);
 
         Ok(())
     }

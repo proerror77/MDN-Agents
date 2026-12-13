@@ -23238,7 +23238,7 @@ fn test_state_with_worker(execution_worker: Arc<dyn ExecutionWorker>) -> AppStat
     }
     AppState {
         process_role: ProcessRole::Worker,
-        store: StoreBackend::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
+        store: StoreBackend::memory(),
         execution_queue: ExecutionQueue::default(),
         execution_worker,
         authorizer: Arc::new(RoleBasedAuthorizer),

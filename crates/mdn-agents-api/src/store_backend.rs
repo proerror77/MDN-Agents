@@ -108,3 +108,10 @@ pub(crate) enum StoreBackend {
     Memory(Arc<RwLock<MemoryStore>>),
     Postgres(PgPool),
 }
+
+impl StoreBackend {
+    #[inline(never)]
+    pub(crate) fn memory() -> Self {
+        Self::Memory(Arc::new(RwLock::new(MemoryStore::default())))
+    }
+}
