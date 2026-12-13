@@ -193,10 +193,21 @@ class ClientEndToEndTestCase(unittest.TestCase):
 
             gen = requester.generate_cases(
                 ds["id"],
-                {"source_kind": "recent_sessions", "session_ids": [session["id"]], "persist": True},
+                {
+                    "source_kind": "recent_sessions",
+                    "session_ids": [session["id"]],
+                    "rubric": "Verify escalation cites policy thresholds without leaking PII.",
+                    "persist": True,
+                },
             )
             self.assertTrue(gen["persisted"])
             self.assertEqual(len(gen["created_cases"]), 1)
+
+            with self.assertRaises(MdnValidationError):
+                requester.generate_cases(
+                    ds["id"],
+                    {"source_kind": "recent_sessions", "rubric": {"not": "a-string"}},
+                )
 
             with self.assertRaises(MdnValidationError):
                 requester.run_eval(ds["id"], {"agent_id": agent["id"], "trials_per_case": 99})
@@ -263,12 +274,46 @@ class ClientEndToEndTestCase(unittest.TestCase):
             self.assertEqual(len(preview["specialists"]), 6)
 
             evolve_run = requester.create_evolve_run(evolve_req)
-            detail = requester.execute_evolve_run(evolve_run["id"])
+            self.assertEqual(evolve_run["limits"]["max_iterations"], 5)
+            self.assertEqual(evolve_run["limits"]["max_spend_usd"], 5.0)
+            self.assertIsNone(evolve_run["fde_proposal_id"])
+
+            with self.assertRaises(MdnValidationError):
+                requester.execute_evolve_run(evolve_run["id"], {"candidate_overrides": {"bad": True}})
+
+            detail = requester.execute_evolve_run(
+                evolve_run["id"],
+                {
+                    "max_iterations_this_call": 1,
+                    "candidate_overrides": [
+                        {
+                            "name": "flash-v1",
+                            "model": {"provider": "deepseek", "name": "deepseek-flash"},
+                            "system_prompt": "Concise consultation prompt.",
+                            "rationale": "Reduce spend while maintaining pass rate.",
+                        }
+                    ],
+                },
+            )
             self.assertEqual(detail["run"]["status"], "proposal_ready")
             prop_id = detail["proposal"]["id"]
+            self.assertEqual(detail["run"]["fde_proposal_id"], prop_id)
+            self.assertIsNotNone(detail["run"]["evidence_summary"])
+            self.assertEqual(detail["insights"][0]["category"], "cost_reduction")
+            self.assertEqual(detail["insights"][0]["severity"], "info")
+            self.assertTrue(detail["insights"][0]["node_id"])
+            self.assertEqual(detail["artifacts"][0]["artifact_kind"], "workflow_revision")
+            self.assertTrue(detail["artifacts"][0]["node_id"])
 
             graph = requester.get_agent_graph(evolve_run["id"])
             self.assertEqual(len(graph["nodes"]), 7)
+            self.assertEqual(graph["proposal_id"], prop_id)
+            self.assertEqual(graph["edges"][0]["from_node_id"], f"{evolve_run['id']}:orchestrator")
+            self.assertEqual(graph["edges"][0]["to_node_id"], f"{evolve_run['id']}:analysis")
+            self.assertEqual(graph["edges"][0]["kind"], "handoff")
+            self.assertEqual(graph["edges"][0]["intent"], "analyze_workflow_revisions")
+            self.assertEqual(graph["insights"][0]["category"], "latency_profile")
+            self.assertEqual(graph["artifacts"][0]["artifact_kind"], "workflow_revision")
 
             resumed = requester.resume_evolve_run(
                 evolve_run["id"],

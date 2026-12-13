@@ -863,7 +863,10 @@ export async function createLocalMockServer(
     if (method === "POST" && dsGenCasesMatch) {
       const dsId = decodeURIComponent(dsGenCasesMatch[1] ?? "");
       if (!evalDatasets.has(dsId)) return sendJson(res, 404, { error: "dataset not found" });
-      const input = (body ?? {}) as { source_kind?: string; persist?: boolean };
+      const input = (body ?? {}) as { source_kind?: string; persist?: boolean; rubric?: unknown };
+      if (input.rubric !== undefined && input.rubric !== null && typeof input.rubric !== "string") {
+        return sendJson(res, 400, { error: "rubric must be a string" });
+      }
       const draft = {
         input: { prompt: "Generated fixture case", source: input.source_kind ?? "recent_sessions" },
         expected: { status: "passed" },
@@ -1200,6 +1203,7 @@ export async function createLocalMockServer(
     if (method === "POST" && pathname === "/api/evolve/runs") {
       const input = (body ?? {}) as Record<string, unknown>;
       const id = crypto.randomUUID();
+      const limitsInput = (input["limits"] as JsonObject | undefined) ?? {};
       const run: EvolveFleetRun = {
         id,
         status: "created",
@@ -1207,14 +1211,19 @@ export async function createLocalMockServer(
         target: (input["target"] as JsonObject) ?? {},
         goal: (input["goal"] as JsonObject) ?? {},
         validation: (input["validation"] as JsonObject) ?? {},
-        limits: (input["limits"] as JsonObject) ?? {},
+        limits: {
+          allowed_models: (limitsInput["allowed_models"] as unknown as { provider: string; name: string }[]) ?? [],
+          allowed_prompt_fields: (limitsInput["allowed_prompt_fields"] as string[]) ?? ["systemPrompt", "goal"],
+          max_iterations: Number(limitsInput["max_iterations"] ?? 5),
+          max_cases: Number(limitsInput["max_cases"] ?? 10),
+          max_spend_usd: Number(limitsInput["max_spend_usd"] ?? 5),
+        },
         brief: String(input["brief"] ?? "Generated brief"),
-        proposal_id: null,
+        fde_proposal_id: null,
         session_id: crypto.randomUUID(),
         current_iteration: 0,
-        max_iterations: Number(((input["limits"] as JsonObject) ?? {})["max_iterations"] ?? 5),
         total_spend_usd: 0,
-        max_spend_usd: Number(((input["limits"] as JsonObject) ?? {})["max_spend_usd"] ?? 5),
+        evidence_summary: null,
         created_by: subjectFromReq(req),
         created_at: nowIso(),
         updated_at: nowIso(),
@@ -1267,23 +1276,56 @@ export async function createLocalMockServer(
       run.status = "proposal_ready";
       run.current_iteration = 1;
       run.total_spend_usd = 0.42;
-      run.proposal_id = propId;
+      run.fde_proposal_id = propId;
+      run.evidence_summary = { cost_delta_pct: -45, validation_pass_rate: 1.0 };
       run.updated_at = nowIso();
       evolveRuns.set(runId, run);
+      const execInput = (body ?? {}) as { candidate_overrides?: unknown };
+      if (
+        execInput.candidate_overrides !== undefined &&
+        !Array.isArray(execInput.candidate_overrides)
+      ) {
+        return sendJson(res, 400, {
+          error: "candidate_overrides must be an array of EvolveCandidateVariantSpec",
+        });
+      }
+      const roles = [
+        "orchestrator",
+        "analysis",
+        "test_creation",
+        "model_swapping",
+        "prompt_engineering",
+        "evaluation",
+        "proposal_writing",
+      ];
+      const nodes = roles.map((role) => ({
+        id: `${runId}:${role}`,
+        run_id: runId,
+        role,
+        status: "completed",
+        session_thread_id: crypto.randomUUID(),
+      }));
       return sendJson(res, 200, {
         run,
         proposal,
-        nodes: [
-          { role: "orchestrator", status: "completed" },
-          { role: "analysis", status: "completed" },
-          { role: "test_creation", status: "completed" },
-          { role: "model_swapping", status: "completed" },
-          { role: "prompt_engineering", status: "completed" },
-          { role: "evaluation", status: "completed" },
-          { role: "proposal_writing", status: "completed" },
+        nodes,
+        insights: [
+          {
+            id: crypto.randomUUID(),
+            node_id: `${runId}:evaluation`,
+            category: "cost_reduction",
+            severity: "info",
+            summary: "Switching to deepseek-flash reduces cost by 45%",
+          },
         ],
-        insights: [{ summary: "Switching to deepseek-flash reduces cost by 45%" }],
-        artifacts: [{ kind: "workflow_revision", digest: proposal.artifact_digest }],
+        artifacts: [
+          {
+            id: crypto.randomUUID(),
+            node_id: `${runId}:proposal_writing`,
+            artifact_kind: "workflow_revision",
+            digest: proposal.artifact_digest,
+          },
+        ],
       });
     }
 
@@ -1292,30 +1334,59 @@ export async function createLocalMockServer(
       const runId = decodeURIComponent(evolveRunGraphMatch[1] ?? "");
       const run = evolveRuns.get(runId);
       if (!run) return sendJson(res, 404, { error: "evolve run not found" });
+      const roles = [
+        "orchestrator",
+        "analysis",
+        "test_creation",
+        "model_swapping",
+        "prompt_engineering",
+        "evaluation",
+        "proposal_writing",
+      ];
+      const nodes = roles.map((role) => ({
+        id: `${runId}:${role}`,
+        run_id: runId,
+        role,
+        status: "completed",
+        session_thread_id: crypto.randomUUID(),
+      }));
       return sendJson(res, 200, {
         run_id: runId,
         session_id: run.session_id ?? crypto.randomUUID(),
         status: run.status,
         goal: run.goal ?? {},
         current_iteration: run.current_iteration ?? 0,
-        max_iterations: run.max_iterations ?? 5,
+        max_iterations: run.limits?.max_iterations ?? 5,
         total_spend_usd: run.total_spend_usd ?? 0,
-        max_spend_usd: run.max_spend_usd ?? 5,
+        max_spend_usd: run.limits?.max_spend_usd ?? 5,
         manager_plan: { id: crypto.randomUUID(), steps: 6 },
         threads: [],
-        nodes: [
-          { id: "orchestrator", role: "orchestrator", status: "completed" },
-          { id: "analysis", role: "analysis", status: "completed" },
-          { id: "test_creation", role: "test_creation", status: "completed" },
-          { id: "model_swapping", role: "model_swapping", status: "completed" },
-          { id: "prompt_engineering", role: "prompt_engineering", status: "completed" },
-          { id: "evaluation", role: "evaluation", status: "completed" },
-          { id: "proposal_writing", role: "proposal_writing", status: "completed" },
+        nodes,
+        edges: [
+          {
+            from_node_id: `${runId}:orchestrator`,
+            to_node_id: `${runId}:analysis`,
+            kind: "handoff",
+            intent: "analyze_workflow_revisions",
+          },
         ],
-        edges: [{ from: "orchestrator", to: "analysis" }],
-        insights: [{ summary: "Baseline p95 latency is 2.1s" }],
-        artifacts: [{ kind: "workflow_revision" }],
-        proposal_id: run.proposal_id ?? null,
+        insights: [
+          {
+            id: crypto.randomUUID(),
+            node_id: `${runId}:analysis`,
+            category: "latency_profile",
+            severity: "info",
+            summary: "Baseline p95 latency is 2.1s",
+          },
+        ],
+        artifacts: [
+          {
+            id: crypto.randomUUID(),
+            node_id: `${runId}:proposal_writing`,
+            artifact_kind: "workflow_revision",
+          },
+        ],
+        proposal_id: run.fde_proposal_id ?? null,
       });
     }
 
@@ -1333,9 +1404,17 @@ export async function createLocalMockServer(
       evolveRuns.set(runId, run);
       return sendJson(res, 200, {
         run,
-        proposal: run.proposal_id ? (fdeProposals.get(run.proposal_id) ?? null) : null,
+        proposal: run.fde_proposal_id ? (fdeProposals.get(run.fde_proposal_id) ?? null) : null,
         nodes: [],
-        insights: [{ summary: `Resumed with instructions: ${input.instructions ?? ""}` }],
+        insights: [
+          {
+            id: crypto.randomUUID(),
+            node_id: `${runId}:orchestrator`,
+            category: "resume",
+            severity: "info",
+            summary: `Resumed with instructions: ${input.instructions ?? ""}`,
+          },
+        ],
         artifacts: [],
       });
     }

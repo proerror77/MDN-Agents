@@ -115,9 +115,15 @@ class ThirdPartyAdaptersTestCase(unittest.TestCase):
             denied_cb = adk.before_tool_callback("unmapped_tool", {})
             self.assertEqual(denied_cb["status"], "denied")
 
-            mutable_args = {"object_id": "cust-3", "workflow_run_id": "spoof"}
+            mutable_args = {
+                "object_id": "cust-3",
+                "workflow_run_id": "spoof",
+                "args": {"query": "active_deals", "session_id": "nested-spoof"},
+            }
             self.assertIsNone(adk.before_tool_callback("fetch_customer", mutable_args))
             self.assertNotIn("workflow_run_id", mutable_args)
+            self.assertNotIn("session_id", mutable_args["args"])
+            self.assertEqual(mutable_args["args"]["query"], "active_deals")
 
             adk_resp, adk_out = adk.invoke_adk_tool("write_report", {"path": "a.md", "content": "x"})
             self.assertTrue(adk_out.suspended_for_approval)

@@ -534,7 +534,7 @@ export interface GenerateEvalCasesInput {
   base_revision?: string | number;
   limit?: number;
   grading_kind?: string;
-  rubric?: JsonValue;
+  rubric?: string;
   judge_profile?: string;
   persist?: boolean;
   [key: string]: unknown;
@@ -899,6 +899,59 @@ export interface EvolveFleetRunFilter {
   status?: EvolveFleetRunStatus | string;
 }
 
+export interface EvolveCandidateVariantSpec {
+  name: string;
+  model?: ModelSpec | null;
+  system_prompt?: string | null;
+  no_tool_reminder?: string | null;
+  goal?: string | null;
+  rationale?: string | null;
+}
+
+export interface EvolveFleetNode {
+  id: string;
+  run_id?: string;
+  role: string;
+  status: string;
+  goal?: string | null;
+  session_thread_id?: string | null;
+  specialist_session_id?: string | null;
+  summary?: string | null;
+  iteration?: number;
+  [key: string]: unknown;
+}
+
+export interface EvolveFleetInsight {
+  id?: string;
+  node_id: string | null;
+  category: string;
+  severity: string;
+  title?: string | null;
+  summary: string;
+  details?: JsonValue;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface EvolveFleetArtifact {
+  id?: string;
+  node_id: string | null;
+  artifact_kind: string;
+  title?: string | null;
+  digest?: string | null;
+  payload?: JsonValue;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface EvolveFleetGraphEdge {
+  from_node_id: string;
+  to_node_id: string;
+  kind: string;
+  intent?: string | null;
+  [key: string]: unknown;
+}
+
 export interface EvolveFleetRun {
   id: string;
   status: EvolveFleetRunStatus | string;
@@ -906,14 +959,20 @@ export interface EvolveFleetRun {
   target?: JsonObject;
   goal?: JsonObject;
   validation?: JsonObject;
-  limits?: JsonObject;
+  limits?: {
+    allowed_models?: ModelSpec[];
+    allowed_prompt_fields?: string[];
+    max_iterations?: number;
+    max_cases?: number;
+    max_spend_usd?: number;
+    [key: string]: unknown;
+  };
   brief?: string;
-  proposal_id?: string | null;
+  fde_proposal_id?: string | null;
   session_id?: string | null;
   current_iteration?: number;
-  max_iterations?: number;
   total_spend_usd?: number;
-  max_spend_usd?: number;
+  evidence_summary?: JsonValue | null;
   created_by?: string;
   created_at?: string;
   updated_at?: string;
@@ -923,15 +982,15 @@ export interface EvolveFleetRun {
 export interface EvolveFleetRunDetail {
   run: EvolveFleetRun;
   proposal?: FdeProposalRecord | null;
-  nodes: JsonArray;
-  insights: JsonArray;
-  artifacts: JsonArray;
+  nodes: EvolveFleetNode[];
+  insights: EvolveFleetInsight[];
+  artifacts: EvolveFleetArtifact[];
 }
 
 export interface ExecuteEvolveRunInput {
   max_iterations_this_call?: number;
   additional_instructions?: string;
-  candidate_overrides?: JsonObject;
+  candidate_overrides?: EvolveCandidateVariantSpec[];
   [key: string]: unknown;
 }
 
@@ -946,10 +1005,10 @@ export interface EvolveAgentGraph {
   max_spend_usd: number;
   manager_plan?: JsonObject | null;
   threads: JsonArray;
-  nodes: JsonArray;
-  edges: JsonArray;
-  insights: JsonArray;
-  artifacts: JsonArray;
+  nodes: EvolveFleetNode[];
+  edges: EvolveFleetGraphEdge[];
+  insights: EvolveFleetInsight[];
+  artifacts: EvolveFleetArtifact[];
   proposal_id?: string | null;
 }
 

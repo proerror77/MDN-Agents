@@ -8,6 +8,7 @@ import {
   createLocalMockServer,
   createOpenAiAgentsSdkAdapter,
   type GovernedApprovalSuspended,
+  type JsonObject,
 } from "../src/index.ts";
 
 describe("Third-party Pro-Code SDK adapters (fail-closed, zero bypass)", () => {
@@ -172,9 +173,10 @@ describe("Third-party Pro-Code SDK adapters (fail-closed, zero bypass)", () => {
       });
       assert.equal(deniedBefore?.["status"], "denied");
 
-      const allowedArgs: Record<string, string> = {
+      const allowedArgs: JsonObject = {
         object_id: "cust-4",
         task_grant_id: "spoofed",
+        args: { query: "active_deals", session_id: "nested-spoof" },
       };
       const allowedBefore = await callbacks.beforeToolCallback({
         toolName: "fetch_customer",
@@ -182,6 +184,8 @@ describe("Third-party Pro-Code SDK adapters (fail-closed, zero bypass)", () => {
       });
       assert.equal(allowedBefore, undefined);
       assert.equal("task_grant_id" in allowedArgs, false);
+      assert.equal("session_id" in (allowedArgs["args"] as JsonObject), false);
+      assert.equal((allowedArgs["args"] as JsonObject)["query"], "active_deals");
 
       await callbacks.beforeModelCallback({ agentName: "adk-agent", invocationId: "inv-1" });
       await callbacks.afterAgentCallback({

@@ -682,6 +682,9 @@ class MdnAgentClient:
         )
 
     def generate_cases(self, dataset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        rubric = payload.get("rubric")
+        if rubric is not None and not isinstance(rubric, str):
+            raise MdnValidationError("generate_cases rubric must be a string")
         return self._request_json(
             "POST",
             f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/generate-cases",
@@ -845,10 +848,16 @@ class MdnAgentClient:
     def execute_evolve_run(
         self, run_id: str, payload: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        body = payload or {}
+        overrides = body.get("candidate_overrides")
+        if overrides is not None and not isinstance(overrides, list):
+            raise MdnValidationError(
+                "execute_evolve_run candidate_overrides must be a list of candidate variant specs"
+            )
         return self._request_json(
             "POST",
             f"/api/evolve/runs/{urllib.parse.quote(run_id, safe='')}/execute",
-            body=payload or {},
+            body=body,
         )
 
     def get_agent_graph(self, run_id: str) -> dict[str, Any]:

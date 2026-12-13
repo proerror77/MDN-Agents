@@ -759,6 +759,9 @@ export class MdnAgentClient {
     datasetId: string,
     input: GenerateEvalCasesInput,
   ): Promise<GenerateEvalCasesResponse> {
+    if (input.rubric !== undefined && typeof input.rubric !== "string") {
+      throw new MdnValidationError("generateCases rubric must be a string");
+    }
     return await this.requestJson<GenerateEvalCasesResponse>(
       `/api/eval/datasets/${encodeURIComponent(datasetId)}/generate-cases`,
       {
@@ -934,6 +937,11 @@ export class MdnAgentClient {
     runId: string,
     input: ExecuteEvolveRunInput = {},
   ): Promise<EvolveFleetRunDetail> {
+    if (input.candidate_overrides !== undefined && !Array.isArray(input.candidate_overrides)) {
+      throw new MdnValidationError(
+        "executeEvolveRun candidate_overrides must be an array of candidate variant specs",
+      );
+    }
     return await this.requestJson<EvolveFleetRunDetail>(
       `/api/evolve/runs/${encodeURIComponent(runId)}/execute`,
       {

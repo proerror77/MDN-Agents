@@ -256,6 +256,7 @@ describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", ()
       const generated = await requesterClient.generateCases(dataset.id, {
         source_kind: "recent_sessions",
         session_ids: [session.id],
+        rubric: "Verify escalation cites policy thresholds without leaking PII.",
         persist: true,
       });
       assert.equal(generated.persisted, true);
@@ -340,13 +341,38 @@ describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", ()
 
       const evolveRun = await requesterClient.createEvolveRun(evolveInput);
       assert.equal(evolveRun.status, "created");
+      assert.equal(evolveRun.limits?.max_iterations, 5);
+      assert.equal(evolveRun.limits?.max_spend_usd, 5);
 
-      const execDetail = await requesterClient.executeEvolveRun(evolveRun.id);
+      const execDetail = await requesterClient.executeEvolveRun(evolveRun.id, {
+        max_iterations_this_call: 1,
+        candidate_overrides: [
+          {
+            name: "flash-v1",
+            model: { provider: "deepseek", name: "deepseek-flash" },
+            system_prompt: "Concise governed consultation prompt.",
+            rationale: "Lower token cost while preserving validation.",
+          },
+        ],
+      });
       assert.equal(execDetail.run.status, "proposal_ready");
-      assert.ok(execDetail.proposal?.id);
+      assert.equal(execDetail.run.fde_proposal_id, execDetail.proposal?.id);
+      assert.ok(execDetail.run.evidence_summary);
+      assert.equal(execDetail.insights[0]?.category, "cost_reduction");
+      assert.equal(execDetail.insights[0]?.severity, "info");
+      assert.ok(execDetail.insights[0]?.node_id);
+      assert.equal(execDetail.artifacts[0]?.artifact_kind, "workflow_revision");
+      assert.ok(execDetail.artifacts[0]?.node_id);
 
       const graph = await requesterClient.getAgentGraph(evolveRun.id);
       assert.equal(graph.nodes.length, 7); // orchestrator + 6 specialists
+      assert.equal(graph.proposal_id, execDetail.run.fde_proposal_id);
+      assert.equal(graph.edges[0]?.from_node_id, `${evolveRun.id}:orchestrator`);
+      assert.equal(graph.edges[0]?.to_node_id, `${evolveRun.id}:analysis`);
+      assert.equal(graph.edges[0]?.kind, "handoff");
+      assert.equal(graph.edges[0]?.intent, "analyze_workflow_revisions");
+      assert.equal(graph.insights[0]?.category, "latency_profile");
+      assert.equal(graph.artifacts[0]?.artifact_kind, "workflow_revision");
 
       const resumed = await requesterClient.resumeEvolveRun(evolveRun.id, {
         instructions: "Tighten escalation guardrail",

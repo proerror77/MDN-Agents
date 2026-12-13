@@ -504,6 +504,8 @@ class GoogleAdkAdapter:
             for key in list(args.keys()):
                 if key not in clean:
                     del args[key]
+                else:
+                    args[key] = clean[key]
             return None
         except MdnBridgePolicyError as exc:
             return {"status": "denied", "error": exc.message}

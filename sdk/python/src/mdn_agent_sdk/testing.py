@@ -797,6 +797,9 @@ class LocalMockMdnServer:
             m = re.match(r"^/api/eval/datasets/([^/]+)/generate-cases$", pathname)
             if method == "POST" and m:
                 ds_id = urllib.parse.unquote(m.group(1))
+                rubric = (body or {}).get("rubric")
+                if rubric is not None and not isinstance(rubric, str):
+                    return self._send_json(handler, 400, {"error": "rubric must be a string"})
                 draft = {
                     "input": {"prompt": "Generated fixture case"},
                     "expected": {"status": "passed"},
@@ -1018,6 +1021,7 @@ class LocalMockMdnServer:
             if method == "POST" and pathname == "/api/evolve/runs":
                 rid = str(uuid.uuid4())
                 inp = body or {}
+                limits_in = inp.get("limits") or {}
                 run = {
                     "id": rid,
                     "status": "created",
@@ -1025,9 +1029,18 @@ class LocalMockMdnServer:
                     "target": inp.get("target", {}),
                     "goal": inp.get("goal", {}),
                     "validation": inp.get("validation", {}),
-                    "limits": inp.get("limits", {}),
+                    "limits": {
+                        "allowed_models": limits_in.get("allowed_models", []),
+                        "allowed_prompt_fields": limits_in.get("allowed_prompt_fields", ["systemPrompt", "goal"]),
+                        "max_iterations": int(limits_in.get("max_iterations", 5)),
+                        "max_cases": int(limits_in.get("max_cases", 10)),
+                        "max_spend_usd": float(limits_in.get("max_spend_usd", 5.0)),
+                    },
+                    "fde_proposal_id": None,
                     "session_id": str(uuid.uuid4()),
                     "current_iteration": 0,
+                    "total_spend_usd": 0.0,
+                    "evidence_summary": None,
                     "created_by": subject,
                     "created_at": _now_iso(),
                 }
@@ -1043,6 +1056,11 @@ class LocalMockMdnServer:
                 run = self.evolve_runs.get(rid)
                 if not run:
                     return self._send_json(handler, 404, {"error": "evolve run not found"})
+                overrides = (body or {}).get("candidate_overrides")
+                if overrides is not None and not isinstance(overrides, list):
+                    return self._send_json(
+                        handler, 400, {"error": "candidate_overrides must be a list"}
+                    )
                 prop = {
                     "id": str(uuid.uuid4()),
                     "status": "awaiting_human_approval",
@@ -1054,16 +1072,52 @@ class LocalMockMdnServer:
                 self.fde_proposals[prop["id"]] = prop
                 run["status"] = "proposal_ready"
                 run["current_iteration"] = 1
-                run["proposal_id"] = prop["id"]
+                run["total_spend_usd"] = 0.42
+                run["fde_proposal_id"] = prop["id"]
+                run["evidence_summary"] = {"cost_delta_pct": -45, "validation_pass_rate": 1.0}
+                roles = (
+                    "orchestrator",
+                    "analysis",
+                    "test_creation",
+                    "model_swapping",
+                    "prompt_engineering",
+                    "evaluation",
+                    "proposal_writing",
+                )
+                nodes = [
+                    {
+                        "id": f"{rid}:{r}",
+                        "run_id": rid,
+                        "role": r,
+                        "status": "completed",
+                        "session_thread_id": str(uuid.uuid4()),
+                    }
+                    for r in roles
+                ]
                 return self._send_json(
                     handler,
                     200,
                     {
                         "run": run,
                         "proposal": prop,
-                        "nodes": [{"role": r} for r in ("orchestrator", "analysis", "test_creation", "model_swapping", "prompt_engineering", "evaluation", "proposal_writing")],
-                        "insights": [{"summary": "45% cheaper on deepseek-flash"}],
-                        "artifacts": [{"kind": "workflow_revision"}],
+                        "nodes": nodes,
+                        "insights": [
+                            {
+                                "id": str(uuid.uuid4()),
+                                "node_id": f"{rid}:evaluation",
+                                "category": "cost_reduction",
+                                "severity": "info",
+                                "summary": "45% cheaper on deepseek-flash",
+                            }
+                        ],
+                        "artifacts": [
+                            {
+                                "id": str(uuid.uuid4()),
+                                "node_id": f"{rid}:proposal_writing",
+                                "artifact_kind": "workflow_revision",
+                                "digest": prop["artifact_digest"],
+                            }
+                        ],
                     },
                 )
 
@@ -1073,6 +1127,25 @@ class LocalMockMdnServer:
                 run = self.evolve_runs.get(rid)
                 if not run:
                     return self._send_json(handler, 404, {"error": "evolve run not found"})
+                roles = (
+                    "orchestrator",
+                    "analysis",
+                    "test_creation",
+                    "model_swapping",
+                    "prompt_engineering",
+                    "evaluation",
+                    "proposal_writing",
+                )
+                nodes = [
+                    {
+                        "id": f"{rid}:{r}",
+                        "run_id": rid,
+                        "role": r,
+                        "status": "completed",
+                        "session_thread_id": str(uuid.uuid4()),
+                    }
+                    for r in roles
+                ]
                 return self._send_json(
                     handler,
                     200,
@@ -1080,11 +1153,37 @@ class LocalMockMdnServer:
                         "run_id": rid,
                         "session_id": run["session_id"],
                         "status": run["status"],
-                        "nodes": [{"role": r} for r in ("orchestrator", "analysis", "test_creation", "model_swapping", "prompt_engineering", "evaluation", "proposal_writing")],
-                        "edges": [{"from": "orchestrator", "to": "analysis"}],
-                        "insights": [],
-                        "artifacts": [],
-                        "proposal_id": run.get("proposal_id"),
+                        "goal": run["goal"],
+                        "current_iteration": run["current_iteration"],
+                        "max_iterations": run["limits"]["max_iterations"],
+                        "total_spend_usd": run["total_spend_usd"],
+                        "max_spend_usd": run["limits"]["max_spend_usd"],
+                        "nodes": nodes,
+                        "edges": [
+                            {
+                                "from_node_id": f"{rid}:orchestrator",
+                                "to_node_id": f"{rid}:analysis",
+                                "kind": "handoff",
+                                "intent": "analyze_workflow_revisions",
+                            }
+                        ],
+                        "insights": [
+                            {
+                                "id": str(uuid.uuid4()),
+                                "node_id": f"{rid}:analysis",
+                                "category": "latency_profile",
+                                "severity": "info",
+                                "summary": "Baseline p95 latency is 2.1s",
+                            }
+                        ],
+                        "artifacts": [
+                            {
+                                "id": str(uuid.uuid4()),
+                                "node_id": f"{rid}:proposal_writing",
+                                "artifact_kind": "workflow_revision",
+                            }
+                        ],
+                        "proposal_id": run.get("fde_proposal_id"),
                     },
                 )
 
