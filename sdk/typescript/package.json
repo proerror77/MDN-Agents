@@ -1,0 +1,45 @@
+{
+  "name": "@mdn/agent-sdk",
+  "version": "0.3.0",
+  "description": "Pro-Code TypeScript Agent SDK for MDN Agents — governed agents, sessions, SSE replay, Runtime Bridge, AIP Evals, AIP Evolve, and third-party SDK adapters.",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./adapters/claude-agent-sdk": {
+      "types": "./src/adapters/claude-agent-sdk.ts",
+      "import": "./src/adapters/claude-agent-sdk.ts"
+    },
+    "./adapters/openai-agents-sdk": {
+      "types": "./src/adapters/openai-agents-sdk.ts",
+      "import": "./src/adapters/openai-agents-sdk.ts"
+    },
+    "./adapters/google-adk": {
+      "types": "./src/adapters/google-adk.ts",
+      "import": "./src/adapters/google-adk.ts"
+    },
+    "./testing": {
+      "types": "./src/testing/index.ts",
+      "import": "./src/testing/index.ts"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "keywords": [
+    "mdn-agents",
+    "agent-sdk",
+    "aip-evals",
+    "aip-evolve",
+    "mcp",
+    "governance"
+  ],
+  "license": "UNLICENSED"
+}
