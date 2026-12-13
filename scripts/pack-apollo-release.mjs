@@ -108,7 +108,10 @@ export function validateEvolveProvenance(raw) {
   };
 }
 
-/** Deterministic canonical JSON serialization matching `MDN-Apollo/fleet-report.mjs`. */
+/**
+ * `mdn-jcs-v1` (RFC 8785) canonical JSON matching `MDN-Apollo/fleet-report.mjs`; the vectors in
+ * `contracts/canonical-json/mdn-jcs-v1.json` are shared byte-for-byte with MDN-Apollo and MDN-Foundry.
+ */
 export function canonicalJson(value) {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
