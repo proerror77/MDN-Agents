@@ -131,12 +131,16 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     released_tokens BIGINT NULL CHECK (released_tokens IS NULL OR released_tokens >= 0),
     released_cost_microusd BIGINT NULL CHECK (released_cost_microusd IS NULL OR released_cost_microusd >= 0),
     provider_request_id TEXT NULL,
+    provider_request_id_bound BOOLEAN NOT NULL DEFAULT FALSE,
     error_code TEXT NULL,
     settlement_proof JSONB NULL,
     ledger_entry_id UUID NULL,
     effective_limits JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_budget_reservations_provider_request_id_bound CHECK (
+        provider_request_id IS NULL OR provider_request_id_bound = TRUE
+    ),
     CONSTRAINT uq_budget_reservations_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
 );
 

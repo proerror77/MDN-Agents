@@ -468,6 +468,7 @@ pub(crate) struct BudgetReservationRecord {
     pub(crate) released_tokens: Option<i64>,
     pub(crate) released_cost_microusd: Option<i64>,
     pub(crate) provider_request_id: Option<String>,
+    pub(crate) provider_request_id_bound: bool,
     pub(crate) error_code: Option<String>,
     pub(crate) settlement_proof: Option<Value>,
     pub(crate) ledger_entry_id: Option<Uuid>,

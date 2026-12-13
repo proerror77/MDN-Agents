@@ -679,9 +679,15 @@ pub(crate) async fn execute_and_grade_live_case(
         }
         None => (0, 0, 0),
     };
-    let _ = budget_reservation
-        .settle_succeeded(state, prompt_tokens, completion_tokens, 0, None)
-        .await;
+    if response.usage.is_none() || (prompt_tokens == 0 && completion_tokens == 0) {
+        let _ = budget_reservation
+            .settle_error(state, false, Some("missing_provider_usage".to_string()))
+            .await;
+    } else {
+        let _ = budget_reservation
+            .settle_succeeded(state, prompt_tokens, completion_tokens, 0, None)
+            .await;
+    }
 
     // Extract effective live answer (explicit final_message or complete_task summary).
     let raw_final_message = response
@@ -1252,6 +1258,8 @@ pub(crate) async fn execute_and_grade_live_case(
                         .and_then(Value::as_str)
                         .unwrap_or("eval_judge")
                         .to_string();
+                    let (est_judge_in, est_judge_out) =
+                        crate::budget_ledger_runtime::estimate_eval_judge_tokens(&judge_req);
                     match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
                         state,
                         format!("agents:eval-judge:{}:{}", case.id, Uuid::new_v4()),
@@ -1266,8 +1274,8 @@ pub(crate) async fn execute_and_grade_live_case(
                         None,
                         None,
                         Some("eval.judge".to_string()),
-                        0,
-                        0,
+                        est_judge_in,
+                        est_judge_out,
                         0,
                     )
                     .await
@@ -1331,7 +1339,7 @@ pub(crate) async fn execute_and_grade_live_case(
                                 match judge_call {
                                     Ok(Ok(resp)) => {
                                         let _ = judge_budget_res
-                                            .settle_succeeded(state, 0, 0, 0, None)
+                                            .settle_eval_judge_response(state, &resp)
                                             .await;
                                         judge_passed = resp.passed;
                                         let redacted_msg = redact_eval_secret_text(
@@ -2554,9 +2562,15 @@ async fn execute_and_grade_stateful_live_case(
             .as_ref()
             .map(|u| (u.prompt_tokens.max(0), u.completion_tokens.max(0)))
             .unwrap_or((0, 0));
-        let _ = turn_budget_res
-            .settle_succeeded(state, turn_in, turn_out, 0, None)
-            .await;
+        if response.usage.is_none() || (turn_in == 0 && turn_out == 0) {
+            let _ = turn_budget_res
+                .settle_error(state, false, Some("missing_provider_usage".to_string()))
+                .await;
+        } else {
+            let _ = turn_budget_res
+                .settle_succeeded(state, turn_in, turn_out, 0, None)
+                .await;
+        }
 
         if let Some(usage) = response.usage.as_ref() {
             let p = usage.prompt_tokens.max(0);
@@ -3307,6 +3321,8 @@ async fn execute_and_grade_stateful_live_case(
                         .and_then(Value::as_str)
                         .unwrap_or("eval_judge")
                         .to_string();
+                    let (est_judge_in, est_judge_out) =
+                        crate::budget_ledger_runtime::estimate_eval_judge_tokens(&judge_req);
                     match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
                         state,
                         format!("agents:eval-judge-stateful:{}:{}", case.id, Uuid::new_v4()),
@@ -3321,8 +3337,8 @@ async fn execute_and_grade_stateful_live_case(
                         None,
                         None,
                         Some("eval.stateful_judge".to_string()),
-                        0,
-                        0,
+                        est_judge_in,
+                        est_judge_out,
                         0,
                     )
                     .await
@@ -3386,7 +3402,7 @@ async fn execute_and_grade_stateful_live_case(
                                 {
                                     Ok(Ok(resp)) => {
                                         let _ = judge_budget_res
-                                            .settle_succeeded(state, 0, 0, 0, None)
+                                            .settle_eval_judge_response(state, &resp)
                                             .await;
                                         judge_passed = resp.passed;
                                         let redacted_msg = redact_eval_secret_text(

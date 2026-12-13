@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     AppError, AppState, Principal, Role, TenantRuntimeMode,
+    eval_judge::{EvalJudgeRequest, EvalJudgeResponse},
     types::budget_ledger::{
         BudgetActualUsage, BudgetCaller, BudgetEstimate, BudgetLedgerError, BudgetReconcileOutcome,
         BudgetReservationContext, BudgetReservationScope, BudgetSettlementProof,
@@ -320,6 +321,89 @@ pub(crate) async fn record_external_runtime_usage_in_ledger(
         .map_err(BudgetLedgerError::into_app_error)
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MeasuredInternalUsage {
+    pub(crate) input_tokens: i64,
+    pub(crate) output_tokens: i64,
+    pub(crate) actual_cost_microusd: i64,
+    pub(crate) provider_request_id: Option<String>,
+    pub(crate) proof: Option<BudgetSettlementProof>,
+}
+
+pub(crate) fn estimate_eval_judge_tokens(request: &EvalJudgeRequest) -> (i64, i64) {
+    let est_input =
+        ((serde_json::to_string(request).map(|s| s.len()).unwrap_or(0) / 4) as i64).max(1);
+    (est_input, 256)
+}
+
+fn usage_object_has_measured_fields(usage: &Value) -> bool {
+    let Some(obj) = usage.as_object() else {
+        return false;
+    };
+    [
+        "input_tokens",
+        "prompt_tokens",
+        "output_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "actual_cost_microusd",
+        "cost_microusd",
+        "cost_usd",
+        "total_cost_usd",
+        "cost_cents",
+    ]
+    .iter()
+    .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+pub(crate) fn extract_eval_judge_usage(
+    response: &EvalJudgeResponse,
+) -> Option<MeasuredInternalUsage> {
+    let usage = response
+        .usage
+        .as_ref()
+        .or_else(|| response.details.get("usage"))
+        .filter(|value| usage_object_has_measured_fields(value))?;
+    let (mut input_tokens, output_tokens, total_tokens, actual_cost_microusd) =
+        parse_external_usage_amounts(usage);
+    if input_tokens == 0 && output_tokens == 0 && total_tokens > 0 {
+        input_tokens = total_tokens;
+    }
+    let provider_request_id = response
+        .provider_request_id
+        .as_deref()
+        .or_else(|| usage.get("provider_request_id").and_then(Value::as_str))
+        .or_else(|| usage.get("request_id").and_then(Value::as_str))
+        .or_else(|| {
+            response
+                .details
+                .get("provider_request_id")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| response.details.get("request_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let proof = response
+        .details
+        .get("settlement_proof")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<BudgetSettlementProof>(value).ok());
+    let has_measured_usage = input_tokens > 0 || output_tokens > 0 || actual_cost_microusd > 0;
+    let has_explicit_zero_attestation =
+        provider_request_id.is_some() && proof.as_ref().is_some_and(|p| p.attested_zero_usage);
+    if !has_measured_usage && !has_explicit_zero_attestation {
+        return None;
+    }
+    Some(MeasuredInternalUsage {
+        input_tokens,
+        output_tokens,
+        actual_cost_microusd,
+        provider_request_id,
+        proof,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct InternalBudgetReservation {
     pub(crate) tenant_id: Uuid,
@@ -418,29 +502,34 @@ impl InternalBudgetReservation {
         actual_cost_microusd: i64,
         provider_request_id: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Uuid>, BudgetLedgerError>> + Send + 'a>> {
+        self.settle_succeeded_with_proof(
+            state,
+            input_tokens,
+            output_tokens,
+            actual_cost_microusd,
+            provider_request_id,
+            None,
+        )
+    }
+
+    /// Settles a successful internal provider invocation using exact measured usage and
+    /// an optional explicit attestation proof. NEVER synthesizes fake `internal-receipt`
+    /// IDs or `attested_zero_usage=true` proofs for unmeasured/zero-usage calls.
+    #[inline(never)]
+    pub(crate) fn settle_succeeded_with_proof<'a>(
+        self,
+        state: &'a AppState,
+        input_tokens: i64,
+        output_tokens: i64,
+        actual_cost_microusd: i64,
+        provider_request_id: Option<String>,
+        proof: Option<BudgetSettlementProof>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Uuid>, BudgetLedgerError>> + Send + 'a>> {
         Box::pin(async move {
             let caller = BudgetCaller::internal(self.tenant_id, self.subject_id.clone());
             let in_tok = input_tokens.max(0);
             let out_tok = output_tokens.max(0);
             let cost = actual_cost_microusd.max(0);
-            let is_zero_usage = in_tok == 0 && out_tok == 0 && cost == 0;
-            let effective_provider_request_id = if is_zero_usage {
-                provider_request_id
-                    .or_else(|| Some(format!("internal-receipt:{}", self.reservation_id)))
-            } else {
-                provider_request_id
-            };
-            let proof = if is_zero_usage {
-                Some(BudgetSettlementProof {
-                    kind: Some("internal_runtime_receipt".to_string()),
-                    http_status: Some(200),
-                    attested_zero_usage: true,
-                    receipt_ref: Some(self.reservation_id.to_string()),
-                    reason: Some("verified_zero_usage_internal_completion".to_string()),
-                })
-            } else {
-                None
-            };
             let resp = state
                 .reconcile_budget_reservation(
                     &caller,
@@ -452,13 +541,42 @@ impl InternalBudgetReservation {
                             output_tokens: out_tok,
                             actual_cost_microusd: cost,
                         },
-                        provider_request_id: effective_provider_request_id,
+                        provider_request_id,
                         error_code: None,
                         proof,
                     },
                 )
                 .await?;
             Ok(resp.ledger_entry_id)
+        })
+    }
+
+    /// Settles an eval-judge invocation using real reported telemetry when present;
+    /// when the judge returns no usage telemetry (or unattested zero usage), settles
+    /// conservatively as `outcome_unknown` (`held_unknown`) rather than forging a
+    /// zero-usage attestation.
+    #[inline(never)]
+    pub(crate) fn settle_eval_judge_response<'a>(
+        self,
+        state: &'a AppState,
+        response: &'a EvalJudgeResponse,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Uuid>, BudgetLedgerError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(measured) = extract_eval_judge_usage(response) {
+                self.settle_succeeded_with_proof(
+                    state,
+                    measured.input_tokens,
+                    measured.output_tokens,
+                    measured.actual_cost_microusd,
+                    measured.provider_request_id,
+                    measured.proof,
+                )
+                .await
+            } else {
+                self.settle_error(state, false, Some("missing_judge_usage".to_string()))
+                    .await?;
+                Ok(None)
+            }
         })
     }
 

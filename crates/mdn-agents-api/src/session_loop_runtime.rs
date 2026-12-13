@@ -1756,28 +1756,29 @@ async fn run_provider_harness_with_pricing(
         }
     };
 
-    let budget_ledger_entry_id =
-        if response.usage.is_none() && provider.name() != MOCK_PROVIDER_CLIENT {
-            // Provider returned a response without token usage: retain hold conservatively as held_unknown.
+    let budget_ledger_entry_id = {
+        let (actual_in, actual_out) = response
+            .usage
+            .as_ref()
+            .map(|u| (u.prompt_tokens.max(0), u.completion_tokens.max(0)))
+            .unwrap_or((0, 0));
+        let actual_cost = pricing
+            .map(|price| provider_cost_usd_micros(price, response.usage.as_ref()))
+            .transpose()?
+            .unwrap_or(0);
+        if response.usage.is_none() || (actual_in == 0 && actual_out == 0 && actual_cost == 0) {
+            // Provider returned no measured usage telemetry: retain hold conservatively as held_unknown.
             let _ = budget_reservation
                 .settle_error(state, false, Some("missing_provider_usage".to_string()))
                 .await;
             None
         } else {
-            let (actual_in, actual_out) = response
-                .usage
-                .as_ref()
-                .map(|u| (u.prompt_tokens.max(0), u.completion_tokens.max(0)))
-                .unwrap_or((0, 0));
-            let actual_cost = pricing
-                .map(|price| provider_cost_usd_micros(price, response.usage.as_ref()))
-                .transpose()?
-                .unwrap_or(0);
             budget_reservation
                 .settle_succeeded(state, actual_in, actual_out, actual_cost, None)
                 .await
                 .map_err(BudgetLedgerError::into_app_error)?
-        };
+        }
+    };
 
     state
         .append_event(
