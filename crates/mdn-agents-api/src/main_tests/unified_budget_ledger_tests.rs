@@ -1,0 +1,2834 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use super::*;
+use axum::{
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode},
+};
+use serde_json::{Value, json};
+use sqlx::Executor;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+async fn send_json_request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = if let Some(payload) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("build json request")
+    } else {
+        builder.body(Body::empty()).expect("build empty request")
+    };
+    let response = app.clone().oneshot(req).await.expect("oneshot request");
+    let status = response.status();
+    let resp_headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let json_body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }));
+    (status, resp_headers, json_body)
+}
+
+fn sample_reserve_payload(
+    idempotency_key: &str,
+    tenant_id: Option<Uuid>,
+    source_service: &str,
+    agent_id: Option<&str>,
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    provider: &str,
+    model: &str,
+    input_tokens: i64,
+    max_output_tokens: i64,
+    estimated_cost_microusd: i64,
+    lease_ttl_seconds: Option<i32>,
+) -> Value {
+    let mut obj = json!({
+        "idempotency_key": idempotency_key,
+        "scope": {
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "run_id": run_id,
+        },
+        "context": {
+            "source_service": source_service,
+            "ontology_id": "ont-crm",
+            "workflow_id": "wf-1",
+            "step_id": "step-1",
+            "actor_id": "actor-1",
+            "provider": provider,
+            "model": model,
+            "route": "/v1/chat/completions",
+        },
+        "estimate": {
+            "input_tokens": input_tokens,
+            "max_output_tokens": max_output_tokens,
+            "estimated_cost_microusd": estimated_cost_microusd,
+        },
+    });
+    if let Some(tid) = tenant_id {
+        obj["tenant_id"] = json!(tid);
+    }
+    if let Some(ttl) = lease_ttl_seconds {
+        obj["lease_ttl_seconds"] = json!(ttl);
+    }
+    obj
+}
+
+#[derive(Clone, Copy)]
+enum CountableProviderMode {
+    Success {
+        prompt_tokens: i64,
+        completion_tokens: i64,
+    },
+    PreExecutionReject400,
+    AcceptThenDropMidStream,
+}
+
+async fn spawn_countable_mock_provider(
+    mode: CountableProviderMode,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind countable mock provider");
+    let addr = listener.local_addr().expect("mock provider addr");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = counter.clone();
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counter_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            match mode {
+                CountableProviderMode::PreExecutionReject400 => {
+                    let body = r#"{"error":{"message":"invalid model parameter","type":"invalid_request_error"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+                CountableProviderMode::AcceptThenDropMidStream => {
+                    // Send HTTP 200 SSE headers + partial delta, then abruptly close TCP socket
+                    // without [DONE] or usage to simulate accepted-then-disconnected mid-stream drop.
+                    let partial = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "\r\n",
+                        "3f\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"partial output\"}}]}\n\n\r\n"
+                    );
+                    let _ = stream.write_all(partial.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    drop(stream);
+                }
+                CountableProviderMode::Success {
+                    prompt_tokens,
+                    completion_tokens,
+                } => {
+                    let total = prompt_tokens + completion_tokens;
+                    let body = json!({
+                        "id": "chatcmpl-countable-1",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "Completed safely.",
+                                "tool_calls": [{
+                                    "id": "call_complete_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "complete_task",
+                                        "arguments": "{\"status\":\"completed\",\"summary\":\"Completed safely.\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": total
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    });
+
+    (format!("http://{addr}"), counter, handle)
+}
+
+async fn setup_pg_budget_pool(
+    database_url: &str,
+    default_tenant_id: Uuid,
+    max_connections: u32,
+) -> Result<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(max_connections)
+        .after_connect(move |conn, _| {
+            let setting = format!("SET mandoforge.tenant_id = '{default_tenant_id}'");
+            Box::pin(async move {
+                conn.execute(setting.as_str()).await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |conn, _| {
+            Box::pin(async move {
+                let tid = current_request_tenant_id(default_tenant_id);
+                let setting = format!("SET mandoforge.tenant_id = '{tid}'");
+                conn.execute(setting.as_str()).await?;
+                Ok(true)
+            })
+        })
+        .connect(database_url)
+        .await?;
+    Ok(pool)
+}
+
+async fn reset_global_budget_state(admin_pool: &PgPool) -> Result<()> {
+    sqlx::query("DELETE FROM budget_policies WHERE scope_level = 'global'")
+        .execute(admin_pool)
+        .await?;
+    sqlx::query("DELETE FROM budget_kill_switches WHERE scope_level = 'global'")
+        .execute(admin_pool)
+        .await?;
+    sqlx::query(
+        "UPDATE budget_buckets
+         SET reserved_tokens = 0,
+             settled_tokens = 0,
+             reserved_cost_microusd = 0,
+             settled_cost_microusd = 0,
+             window_requests = 0,
+             window_tokens = 0,
+             rate_window_started_at = NOW(),
+             updated_at = NOW()
+         WHERE bucket_key = 'global'",
+    )
+    .execute(admin_pool)
+    .await?;
+    Ok(())
+}
+
+async fn cleanup_pg_tenant(admin_pool: &PgPool, tenant_id: Uuid) -> Result<()> {
+    // Delete dependent test rows in FK-safe order (budget_* tables cascade from tenants).
+    for sql in [
+        "DELETE FROM audit_logs WHERE tenant_id = $1",
+        "DELETE FROM session_loop_jobs WHERE tenant_id = $1",
+        "DELETE FROM session_threads WHERE tenant_id = $1",
+        "DELETE FROM approvals WHERE tenant_id = $1",
+        "DELETE FROM tool_calls WHERE tenant_id = $1",
+        "DELETE FROM artifacts WHERE tenant_id = $1",
+        "DELETE FROM session_events WHERE tenant_id = $1",
+        "DELETE FROM sessions WHERE tenant_id = $1",
+        "DELETE FROM eval_runs WHERE tenant_id = $1",
+        "DELETE FROM eval_cases WHERE tenant_id = $1",
+        "DELETE FROM eval_datasets WHERE tenant_id = $1",
+        "DELETE FROM agent_versions WHERE agent_id IN (SELECT id FROM agents WHERE tenant_id = $1)",
+        "DELETE FROM agents WHERE tenant_id = $1",
+        "DELETE FROM tenants WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(tenant_id).execute(admin_pool).await?;
+    }
+    Ok(())
+}
+
+async fn create_pg_tenant(admin_pool: &PgPool, tenant_id: Uuid, name: &str) -> Result<()> {
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(name)
+        .bind(format!("budget-test-{}", tenant_id.simple()))
+        .execute(admin_pool)
+        .await?;
+    Ok(())
+}
+
+fn pg_test_state(pool: PgPool, tenant_id: Uuid, mode: TenantRuntimeMode) -> AppState {
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool, tenant_id);
+    state.tenant_id = tenant_id;
+    state.tenant_runtime_mode = mode;
+    state
+}
+
+fn test_create_agent(
+    name: &str,
+    kind: &str,
+    provider: &str,
+    model: &str,
+    system_prompt: &str,
+    tools: Vec<&str>,
+) -> CreateAgent {
+    serde_json::from_value(json!({
+        "name": name,
+        "kind": kind,
+        "provider": provider,
+        "model": model,
+        "system_prompt": system_prompt,
+        "tools": tools,
+    }))
+    .expect("deserialize CreateAgent")
+}
+
+#[tokio::test]
+async fn memory_budget_ledger_http_validation_and_unproven_zero_release_rejected() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let tenant_id = state.configured_tenant_id();
+    let app = build_router(state);
+    let admin_headers = [
+        ("x-mdn-agents-subject", "admin-1"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    // 1. Invalid negative estimate -> 400
+    let (status, _, body) = send_json_request(
+        &app,
+        Method::POST,
+        "/v1/budgets/reservations",
+        &admin_headers,
+        Some(sample_reserve_payload(
+            "bad-neg",
+            Some(tenant_id),
+            "mdn-foundry",
+            None,
+            None,
+            None,
+            "openai",
+            "gpt-5",
+            -1,
+            100,
+            10,
+            Some(60),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "INVALID_REQUEST");
+
+    // 2. Invalid lease_ttl_seconds out of bounds -> 400
+    let (status, _, body) = send_json_request(
+        &app,
+        Method::POST,
+        "/v1/budgets/reservations",
+        &admin_headers,
+        Some(sample_reserve_payload(
+            "bad-ttl",
+            Some(tenant_id),
+            "mdn-foundry",
+            None,
+            None,
+            None,
+            "openai",
+            "gpt-5",
+            100,
+            100,
+            10,
+            Some(5),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "invalid_lease_ttl");
+
+    // 3. Valid reserve -> 201 Created, then unproven zero release via outcome="failed" -> 400 UNPROVEN_ZERO_RELEASE
+    let (status, _, created) = send_json_request(
+        &app,
+        Method::POST,
+        "/v1/budgets/reservations",
+        &admin_headers,
+        Some(sample_reserve_payload(
+            "mem-unproven-1",
+            Some(tenant_id),
+            "mdn-foundry",
+            Some("agent-1"),
+            Some("sess-1"),
+            Some("run-1"),
+            "openai",
+            "gpt-5",
+            500,
+            500,
+            2000,
+            Some(60),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let res_id = created["reservation_id"].as_str().expect("reservation_id");
+
+    let (status, _, body) = send_json_request(
+        &app,
+        Method::POST,
+        &format!("/v1/budgets/reservations/{res_id}/reconcile"),
+        &admin_headers,
+        Some(json!({
+            "outcome": "failed",
+            "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "UNPROVEN_ZERO_RELEASE");
+
+    // 4. Explicit unsent BEFORE dispatch -> 200 OK, 100% hold released
+    let (status, _, settled) = send_json_request(
+        &app,
+        Method::POST,
+        &format!("/v1/budgets/reservations/{res_id}/reconcile"),
+        &admin_headers,
+        Some(json!({
+            "outcome": "unsent",
+            "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settled["status"], "settled");
+    assert_eq!(settled["outcome"], "unsent");
+    assert_eq!(settled["released"]["tokens"], 1000);
+    assert_eq!(settled["released"]["cost_microusd"], 2000);
+    assert_eq!(settled["held"]["tokens"], 0);
+}
+
+struct CountableJudgeClient {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl EvalJudgeClient for CountableJudgeClient {
+    async fn grade(
+        &self,
+        _config: &EvalJudgeConfig,
+        _request: EvalJudgeRequest,
+    ) -> Result<EvalJudgeResponse, AppError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(EvalJudgeResponse {
+            passed: true,
+            score: Some(1.0),
+            message: "ok".to_string(),
+            details: json!({}),
+        })
+    }
+}
+
+#[tokio::test]
+async fn memory_budget_ledger_eval_judge_kill_switch_blocks_before_invocation() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.eval_judge_config = Some(EvalJudgeConfig {
+        endpoint: "http://127.0.0.1:9999/judge".to_string(),
+        timeout_seconds: 5,
+    });
+    state.eval_judge_client = Arc::new(CountableJudgeClient {
+        calls: judge_calls.clone(),
+    });
+    let tenant_id = state.configured_tenant_id();
+    let app = build_router(state.clone());
+    let admin_headers = [
+        ("x-mdn-agents-subject", "admin-judge"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let agent = state
+        .create_agent(test_create_agent(
+            "Judge Test Agent",
+            "orchestrator",
+            "mock",
+            "gpt-5",
+            "System",
+            vec!["file.read"],
+        ))
+        .await
+        .expect("create agent");
+    let dataset = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "judge-budget-ds".to_string(),
+            description: None,
+        })
+        .await
+        .expect("create dataset");
+    let _case = state
+        .create_eval_case(
+            dataset.id,
+            CreateEvalCase {
+                input: json!({"prompt": "Evaluate this"}),
+                expected: Some(json!({"pass": true})),
+                grading_policy: json!({"kind": "judge"}),
+            },
+        )
+        .await
+        .expect("create eval case");
+
+    // Enable kill switch for provider = "eval_judge"
+    let (st, _, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/v1/budgets/kill-switches",
+        &admin_headers,
+        Some(json!({
+            "scope_level": "provider",
+            "provider": "eval_judge",
+            "enabled": true,
+            "reason": "stop_judge"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let denied_run = state
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval run completes with failed case");
+    assert_eq!(denied_run.status, "failed");
+    assert_eq!(denied_run.details["passed_count"], 0);
+    assert_eq!(denied_run.details["case_count"], 1);
+    assert_eq!(
+        judge_calls.load(Ordering::SeqCst),
+        0,
+        "kill switch must block eval_judge BEFORE grade() is invoked"
+    );
+
+    // Disable kill switch -> judge runs cleanly and writes settled ledger entry!
+    let (st, _, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/v1/budgets/kill-switches",
+        &admin_headers,
+        Some(json!({
+            "scope_level": "provider",
+            "provider": "eval_judge",
+            "enabled": false,
+            "reason": "resume_judge"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let ok_run = state
+        .create_eval_run(
+            dataset.id,
+            CreateEvalRun {
+                agent_id: agent.id,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval run succeeds");
+    assert_eq!(ok_run.status, "completed");
+    assert_eq!(ok_run.details["passed_count"], 1);
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 1);
+
+    let (_, _, ledger) = send_json_request(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/budgets/ledger?provider=eval_judge&agent_id={}",
+            agent.id
+        ),
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(ledger["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ledger["entries"][0]["tenant_id"], json!(tenant_id));
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_idempotency_and_conflicts() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Idempotency Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let headers = [
+        ("x-mdn-agents-subject", "admin-idem"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let outcome: Result<()> = async {
+        // Reserve first time -> 201 Created
+        let payload = sample_reserve_payload(
+            "idem-key-1",
+            Some(tenant_id),
+            "mdn-foundry",
+            Some("agent-idem"),
+            Some("session-idem"),
+            Some("run-idem"),
+            "openai",
+            "gpt-5-mini",
+            1000,
+            3500,
+            12_000,
+            Some(300),
+        );
+        let (status, _, first) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload.clone()),
+        )
+        .await;
+        anyhow::ensure!(
+            status == StatusCode::CREATED,
+            "expected 201, got {status}: {first}"
+        );
+        anyhow::ensure!(first["replayed"] == false);
+        anyhow::ensure!(first["reserved"]["tokens"] == 4500);
+        anyhow::ensure!(first["reserved"]["cost_microusd"] == 12_000);
+        let reservation_id = first["reservation_id"]
+            .as_str()
+            .context("reservation_id")?
+            .to_string();
+
+        // Exact replay -> 200 OK, same reservation_id, replayed: true, single bucket deduction
+        let (status, _, replay) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload),
+        )
+        .await;
+        anyhow::ensure!(
+            status == StatusCode::OK,
+            "expected 200 on replay, got {status}: {replay}"
+        );
+        anyhow::ensure!(replay["replayed"] == true);
+        anyhow::ensure!(replay["reservation_id"] == first["reservation_id"]);
+
+        let (_, _, summary) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(summary["totals"]["reserved_held"]["tokens"] == 4500);
+        anyhow::ensure!(summary["totals"]["reserved_held"]["cost_microusd"] == 12_000);
+
+        // Mismatched payload with same idempotency_key -> 409 IDEMPOTENCY_CONFLICT
+        let mismatch = sample_reserve_payload(
+            "idem-key-1",
+            Some(tenant_id),
+            "mdn-foundry",
+            Some("agent-idem"),
+            Some("session-idem"),
+            Some("run-idem"),
+            "openai",
+            "gpt-5-mini",
+            1001,
+            3500,
+            12_000,
+            Some(300),
+        );
+        let (status, _, conflict) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(mismatch),
+        )
+        .await;
+        anyhow::ensure!(
+            status == StatusCode::CONFLICT,
+            "expected 409, got {status}: {conflict}"
+        );
+        anyhow::ensure!(conflict["error"]["code"] == "IDEMPOTENCY_CONFLICT");
+        anyhow::ensure!(conflict["error"]["reason"] == "idempotency_payload_mismatch");
+        anyhow::ensure!(conflict["error"]["retryable"] == false);
+
+        // Reconcile succeeded -> 200 OK, immutable ledger_entry_id
+        let reconcile_body = json!({
+            "outcome": "succeeded",
+            "actual": {
+                "input_tokens": 1200,
+                "output_tokens": 350,
+                "actual_cost_microusd": 4200
+            },
+            "provider_request_id": "req-123"
+        });
+        let (status, _, settled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{reservation_id}/reconcile"),
+            &headers,
+            Some(reconcile_body.clone()),
+        )
+        .await;
+        anyhow::ensure!(
+            status == StatusCode::OK,
+            "expected 200, got {status}: {settled}"
+        );
+        anyhow::ensure!(settled["status"] == "settled");
+        anyhow::ensure!(settled["replayed"] == false);
+        anyhow::ensure!(settled["settled"]["total_tokens"] == 1550);
+        anyhow::ensure!(settled["settled"]["actual_cost_microusd"] == 4200);
+        anyhow::ensure!(settled["released"]["tokens"] == 2950);
+        anyhow::ensure!(settled["released"]["cost_microusd"] == 7800);
+        let ledger_entry_id = settled["ledger_entry_id"]
+            .as_str()
+            .context("ledger_entry_id")?
+            .to_string();
+
+        // Exact reconcile replay -> 200 OK, replayed: true, identical ledger_entry_id
+        let (status, _, settled_replay) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{reservation_id}/reconcile"),
+            &headers,
+            Some(reconcile_body),
+        )
+        .await;
+        anyhow::ensure!(status == StatusCode::OK);
+        anyhow::ensure!(settled_replay["replayed"] == true);
+        anyhow::ensure!(settled_replay["ledger_entry_id"] == settled["ledger_entry_id"]);
+
+        // Conflicting reconcile -> 409 RECONCILE_CONFLICT
+        let (status, _, rec_conflict) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{reservation_id}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": {
+                    "input_tokens": 1200,
+                    "output_tokens": 351,
+                    "actual_cost_microusd": 4200
+                }
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            status == StatusCode::CONFLICT,
+            "expected 409, got {status}: {rec_conflict}"
+        );
+        anyhow::ensure!(rec_conflict["error"]["code"] == "RECONCILE_CONFLICT");
+        anyhow::ensure!(rec_conflict["error"]["reason"] == "reconcile_payload_mismatch");
+        anyhow::ensure!(rec_conflict["error"]["retryable"] == false);
+
+        // Verify DB-level immutability trigger rejects UPDATE on budget_ledger_entries
+        let update_err =
+            sqlx::query("UPDATE budget_ledger_entries SET actual_cost_microusd = 0 WHERE id = $1")
+                .bind(Uuid::parse_str(&ledger_entry_id)?)
+                .execute(&pool)
+                .await
+                .expect_err("ledger entry must be immutable");
+        anyhow::ensure!(
+            update_err.to_string().contains("immutable"),
+            "expected immutability trigger error, got: {update_err}"
+        );
+
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_concurrent_exhaustion_zero_overdraft_zero_deadlocks() -> Result<()>
+{
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Concurrency Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 24).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let headers = [
+        ("x-mdn-agents-subject", "admin-race"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let outcome: Result<()> = async {
+        // Set tight caps: global = 10_000 tokens, tenant = 5_000 tokens & 25_000 microusd
+        let (s1, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "global",
+                "max_tokens": 10_000,
+                "max_cost_microusd": 100_000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(s1 == StatusCode::OK);
+
+        let (s2, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "tenant",
+                "max_tokens": 5_000,
+                "max_cost_microusd": 25_000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(s2 == StatusCode::OK);
+
+        // Spawn 24 concurrent callers (mixing mdn-foundry and mdn-agents across varied agent/session/run scopes),
+        // each requesting 1000 tokens + 5000 microusd -> at most 5 can succeed!
+        let mut tasks = Vec::new();
+        for i in 0..24usize {
+            let app_clone = app.clone();
+            let source_service = if i % 2 == 0 {
+                "mdn-foundry"
+            } else {
+                "mdn-agents"
+            };
+            let agent = format!("agent-{}", i % 3);
+            let session = format!("session-{}", i % 4);
+            let run = format!("run-{}", i % 5);
+            let key = format!("race-key-{i}");
+            tasks.push(tokio::spawn(async move {
+                send_json_request(
+                    &app_clone,
+                    Method::POST,
+                    "/v1/budgets/reservations",
+                    &[
+                        ("x-mdn-agents-subject", "admin-race"),
+                        ("x-mdn-agents-roles", "admin"),
+                    ],
+                    Some(sample_reserve_payload(
+                        &key,
+                        Some(tenant_id),
+                        source_service,
+                        Some(&agent),
+                        Some(&session),
+                        Some(&run),
+                        "openai",
+                        "gpt-5",
+                        600,
+                        400,
+                        5_000,
+                        Some(300),
+                    )),
+                )
+                .await
+            }));
+        }
+
+        let mut created_count = 0usize;
+        let mut denied_budget_count = 0usize;
+        for task in tasks {
+            let (status, _, body) = task.await?;
+            match status {
+                StatusCode::CREATED => created_count += 1,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    anyhow::ensure!(body["error"]["code"] == "BUDGET_EXCEEDED", "got {body}");
+                    anyhow::ensure!(body["error"]["reason"] == "budget_exhausted");
+                    anyhow::ensure!(body["error"]["retryable"] == false);
+                    anyhow::ensure!(body["error"]["scope_level"] == "tenant");
+                    denied_budget_count += 1;
+                }
+                other => anyhow::bail!("unexpected status {other} in concurrency race: {body}"),
+            }
+        }
+        anyhow::ensure!(
+            created_count == 5,
+            "expected exactly 5 winners, got {created_count}"
+        );
+        anyhow::ensure!(
+            denied_budget_count == 19,
+            "expected 19 denials, got {denied_budget_count}"
+        );
+
+        // Verify zero overdraft in bucket readback
+        let (_, _, summary) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(summary["totals"]["reserved_held"]["tokens"] == 5_000);
+        anyhow::ensure!(summary["totals"]["reserved_held"]["cost_microusd"] == 25_000);
+
+        // Now test 16 concurrent callers racing with the EXACT SAME idempotency_key (on a raised limit):
+        // must produce 1 CREATED + 15 OK(replayed:true) and exactly 1 deduction, zero 23505 errors!
+        let _ = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "tenant",
+                "max_tokens": 10_000,
+                "max_cost_microusd": 50_000,
+                "enabled": true
+            })),
+        )
+        .await;
+
+        let shared_payload = sample_reserve_payload(
+            "same-key-race",
+            Some(tenant_id),
+            "mdn-foundry",
+            Some("agent-same"),
+            Some("session-same"),
+            Some("run-same"),
+            "openai",
+            "gpt-5",
+            250,
+            250,
+            1_000,
+            Some(300),
+        );
+        let mut idem_tasks = Vec::new();
+        for _ in 0..16 {
+            let app_clone = app.clone();
+            let body_clone = shared_payload.clone();
+            idem_tasks.push(tokio::spawn(async move {
+                send_json_request(
+                    &app_clone,
+                    Method::POST,
+                    "/v1/budgets/reservations",
+                    &[
+                        ("x-mdn-agents-subject", "admin-race"),
+                        ("x-mdn-agents-roles", "admin"),
+                    ],
+                    Some(body_clone),
+                )
+                .await
+            }));
+        }
+        let mut idem_created = 0usize;
+        let mut idem_replayed = 0usize;
+        let mut seen_res_id: Option<String> = None;
+        for task in idem_tasks {
+            let (status, _, body) = task.await?;
+            let rid = body["reservation_id"]
+                .as_str()
+                .context("reservation_id")?
+                .to_string();
+            if let Some(prev) = &seen_res_id {
+                anyhow::ensure!(
+                    prev == &rid,
+                    "all concurrent replays must share one reservation_id"
+                );
+            } else {
+                seen_res_id = Some(rid);
+            }
+            match status {
+                StatusCode::CREATED => {
+                    anyhow::ensure!(body["replayed"] == false);
+                    idem_created += 1;
+                }
+                StatusCode::OK => {
+                    anyhow::ensure!(body["replayed"] == true);
+                    idem_replayed += 1;
+                }
+                other => anyhow::bail!("unexpected status {other} in idempotency race: {body}"),
+            }
+        }
+        anyhow::ensure!(idem_created == 1, "expected 1 created, got {idem_created}");
+        anyhow::ensure!(
+            idem_replayed == 15,
+            "expected 15 replayed, got {idem_replayed}"
+        );
+
+        let (_, _, summary2) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(summary2["totals"]["reserved_held"]["tokens"] == 5_500);
+        anyhow::ensure!(summary2["totals"]["reserved_held"]["cost_microusd"] == 26_000);
+
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_amendment_unsent_and_failed_unbilled_release() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Amendment Unsent Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let headers = [
+        ("x-mdn-agents-subject", "admin-amend-1"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let (mock_url, provider_requests, mock_handle) =
+        spawn_countable_mock_provider(CountableProviderMode::PreExecutionReject400).await;
+
+    let outcome: Result<()> = async {
+        // Tight tenant cap = 1000 tokens / 5000 microusd
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "tenant",
+                "max_tokens": 1000,
+                "max_cost_microusd": 5000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        // Case A: Provably unsent BEFORE dispatch -> releases 100% cleanly
+        let (st, _, res1) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "amend-unsent-1",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-a"),
+                Some("sess-a"),
+                Some("run-a"),
+                "openai",
+                "gpt-5",
+                500,
+                500,
+                5000,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        let id1 = res1["reservation_id"].as_str().context("id1")?;
+
+        let (st, _, rec1) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id1}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "unsent",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rec1["status"] == "settled");
+        anyhow::ensure!(rec1["released"]["tokens"] == 1000);
+        anyhow::ensure!(rec1["released"]["cost_microusd"] == 5000);
+        anyhow::ensure!(rec1["held"]["tokens"] == 0);
+        anyhow::ensure!(provider_requests.load(Ordering::SeqCst) == 0);
+
+        // Case B: Subsequent request succeeds, calls /dispatch (idempotent), provider returns HTTP 400
+        // (explicit non-billing rejection), attempt unsent -> 409, then failed_unbilled -> releases 100%!
+        let (st, _, res2) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "amend-unbilled-2",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-a"),
+                Some("sess-a"),
+                Some("run-a"),
+                "openai",
+                "gpt-5",
+                500,
+                500,
+                5000,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        let id2 = res2["reservation_id"].as_str().context("id2")?;
+
+        // Dispatch twice to verify idempotency of /dispatch
+        let (st, _, disp1) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id2}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(disp1["status"] == "dispatched");
+        anyhow::ensure!(disp1["replayed"] == false);
+
+        let (st, _, disp2) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id2}/dispatch"),
+            &headers,
+            None,
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(disp2["replayed"] == true);
+
+        // Actually invoke countable mock provider -> gets HTTP 400 non-billing rejection
+        let http_resp = reqwest::Client::new()
+            .post(format!("{mock_url}/v1/chat/completions"))
+            .json(&json!({"model": "gpt-5"}))
+            .send()
+            .await?;
+        anyhow::ensure!(http_resp.status() == reqwest::StatusCode::BAD_REQUEST);
+        anyhow::ensure!(provider_requests.load(Ordering::SeqCst) == 1);
+
+        // Cannot claim "unsent" after dispatch!
+        let (st, _, bad_unsent) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id2}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "unsent",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CONFLICT,
+            "expected 409, got {st}: {bad_unsent}"
+        );
+        anyhow::ensure!(bad_unsent["error"]["code"] == "INVALID_RECONCILE_TRANSITION");
+
+        // Explicit failed_unbilled releases 100% hold cleanly
+        let (st, _, rec2) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id2}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "failed_unbilled",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 },
+                "error_code": "provider_400_invalid_request"
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(rec2["status"] == "settled");
+        anyhow::ensure!(rec2["outcome"] == "failed_unbilled");
+        anyhow::ensure!(rec2["released"]["tokens"] == 1000);
+        anyhow::ensure!(rec2["held"]["tokens"] == 0);
+
+        // Subsequent full-budget request now succeeds cleanly!
+        let (st, _, res3) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "amend-followup-3",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-a"),
+                Some("sess-a"),
+                Some("run-a"),
+                "openai",
+                "gpt-5",
+                500,
+                500,
+                5000,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CREATED,
+            "subsequent request must succeed: {res3}"
+        );
+
+        Ok(())
+    }
+    .await;
+
+    mock_handle.abort();
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_amendment_outcome_unknown_disconnect_and_late_recovery()
+-> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Amendment Disconnect Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state.clone());
+    let headers = [
+        ("x-mdn-agents-subject", "admin-disconnect"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let (mock_url, provider_requests, mock_handle) =
+        spawn_countable_mock_provider(CountableProviderMode::AcceptThenDropMidStream).await;
+
+    let outcome: Result<()> = async {
+        // Seed an agent & session backed by the countable disconnecting mock provider
+        let agent = state
+            .create_agent(test_create_agent(
+                "Disconnect Budget Agent",
+                "orchestrator",
+                "disconnect-provider",
+                "gpt-5-disconnect",
+                "Test conservative hold on stream drop.",
+                vec!["file.read"],
+            ))
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let session = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: "Disconnect session".to_string(),
+                message: Some("Execute one turn".to_string()),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        // Set tight tenant cap so the conservative hold blocks any concurrent/follow-up attempt
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "tenant",
+                "max_tokens": 2000,
+                "max_cost_microusd": 50_000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        // Run internal provider harness against the disconnecting provider
+        let client = OpenAiCompatibleProviderClient::from_parts(
+            mock_url.clone(),
+            "sk-synthetic-disconnect",
+            "gpt-5-disconnect",
+        )
+        .map_err(|e| anyhow::anyhow!(e.message))?
+        .with_budget_limits(1000, 64 * 1024);
+
+        let err = run_provider_harness(
+            &state,
+            session.id,
+            &client,
+            "disconnect-provider",
+            None,
+            None,
+            Some(1000),
+        )
+        .await
+        .expect_err("mid-stream disconnect must fail");
+        let _ = err;
+
+        // Strictly 1 provider request (zero automatic retry!)
+        anyhow::ensure!(
+            provider_requests.load(Ordering::SeqCst) == 1,
+            "expected strictly 1 provider request on disconnect, got {}",
+            provider_requests.load(Ordering::SeqCst)
+        );
+
+        // Readback via GET /v1/budgets/summary & /v1/budgets/ledger
+        let (st, _, summary) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(
+            summary["totals"]["held_unknown_count"] == 1,
+            "summary: {summary}"
+        );
+        let held_tokens = summary["totals"]["reserved_held"]["tokens"]
+            .as_i64()
+            .context("held_tokens")?;
+        anyhow::ensure!(
+            held_tokens > 0,
+            "100% of reserved hold must remain held: {summary}"
+        );
+        anyhow::ensure!(summary["totals"]["actual_settled"]["tokens"] == 0);
+
+        let res_view = summary["reservations"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .context("expected reservation in summary")?;
+        anyhow::ensure!(res_view["status"] == "held_unknown");
+        anyhow::ensure!(res_view["retryable"] == false);
+        let reservation_id = res_view["reservation_id"]
+            .as_str()
+            .context("reservation_id")?
+            .to_string();
+
+        // Replay outcome_unknown -> idempotent 200 OK, replayed: true, hold retained
+        let (st, _, replay_unknown) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{reservation_id}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "outcome_unknown" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(replay_unknown["status"] == "held_unknown");
+        anyhow::ensure!(replay_unknown["replayed"] == true);
+        anyhow::ensure!(replay_unknown["retryable"] == false);
+        anyhow::ensure!(replay_unknown["held"]["tokens"] == held_tokens);
+        anyhow::ensure!(replay_unknown["released"]["tokens"] == 0);
+
+        // Concurrent/subsequent caller cannot overdraft while held_unknown!
+        let (st, _, blocked) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "blocked-during-held-unknown",
+                Some(tenant_id),
+                "mdn-foundry",
+                None,
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                1500,
+                500,
+                1000,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS,
+            "must block overdraft while held_unknown: {blocked}"
+        );
+        anyhow::ensure!(blocked["error"]["code"] == "BUDGET_EXCEEDED");
+
+        // Late final reconciliation with exact actual usage -> settles cleanly!
+        let late_payload = json!({
+            "outcome": "succeeded",
+            "actual": {
+                "input_tokens": 120,
+                "output_tokens": 45,
+                "actual_cost_microusd": 3500
+            },
+            "provider_request_id": "late-receipt-001"
+        });
+        let (st, _, late_settled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{reservation_id}/reconcile"),
+            &headers,
+            Some(late_payload.clone()),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::OK,
+            "late reconcile failed: {late_settled}"
+        );
+        anyhow::ensure!(late_settled["status"] == "settled");
+        anyhow::ensure!(late_settled["replayed"] == false);
+        anyhow::ensure!(late_settled["settled"]["total_tokens"] == 165);
+        anyhow::ensure!(late_settled["settled"]["actual_cost_microusd"] == 3500);
+        anyhow::ensure!(late_settled["held"]["tokens"] == 0);
+        let ledger_entry_id = late_settled["ledger_entry_id"]
+            .as_str()
+            .context("ledger_entry_id")?
+            .to_string();
+
+        // Duplicate late receipt -> replayed: true, same ledger_entry_id, unchanged totals
+        let (st, _, dup_late) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{reservation_id}/reconcile"),
+            &headers,
+            Some(late_payload),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(dup_late["replayed"] == true);
+        anyhow::ensure!(dup_late["ledger_entry_id"] == ledger_entry_id);
+
+        // Conflicting late receipt -> 409 RECONCILE_CONFLICT
+        let (st, _, conflict_late) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{reservation_id}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": {
+                    "input_tokens": 200,
+                    "output_tokens": 45,
+                    "actual_cost_microusd": 4000
+                }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(conflict_late["error"]["code"] == "RECONCILE_CONFLICT");
+
+        // Final readback: provider_requests == 1, reserved_held == 0, actual_settled == 165 / 3500
+        let (_, _, final_summary) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(provider_requests.load(Ordering::SeqCst) == 1);
+        anyhow::ensure!(final_summary["totals"]["reserved_held"]["tokens"] == 0);
+        anyhow::ensure!(final_summary["totals"]["reserved_held"]["cost_microusd"] == 0);
+        anyhow::ensure!(final_summary["totals"]["actual_settled"]["tokens"] == 165);
+        anyhow::ensure!(final_summary["totals"]["actual_settled"]["cost_microusd"] == 3500);
+        anyhow::ensure!(final_summary["totals"]["held_unknown_count"] == 0);
+
+        let (_, _, ledger_resp) =
+            send_json_request(&app, Method::GET, "/v1/budgets/ledger", &headers, None).await;
+        anyhow::ensure!(ledger_resp["entries"].as_array().map(Vec::len) == Some(1));
+        anyhow::ensure!(ledger_resp["entries"][0]["ledger_entry_id"] == ledger_entry_id);
+
+        Ok(())
+    }
+    .await;
+
+    mock_handle.abort();
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_amendment_past_lease_expiry_conservative_hold_and_concurrent_race()
+-> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Amendment Expiry Race Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 20).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let headers = [
+        ("x-mdn-agents-subject", "admin-expiry"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let (mock_url, provider_requests, mock_handle) =
+        spawn_countable_mock_provider(CountableProviderMode::Success {
+            prompt_tokens: 200,
+            completion_tokens: 100,
+        })
+        .await;
+
+    let outcome: Result<()> = async {
+        // Tight tenant + run cap = 1000 tokens / 5000 microusd
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "tenant",
+                "max_tokens": 1000,
+                "max_cost_microusd": 5000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        // Reserve 900 tokens / 4500 microusd -> dispatch -> send 1 provider call -> caller crashes before reconcile!
+        let (st, _, res1) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "expiry-race-orig",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-exp"),
+                Some("sess-exp"),
+                Some("run-exp"),
+                "openai",
+                "gpt-5",
+                500,
+                400,
+                4500,
+                Some(10),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+        let res_id = res1["reservation_id"]
+            .as_str()
+            .context("reservation_id")?
+            .to_string();
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_id}/dispatch"),
+            &headers,
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        // Simulate the 1 transmitted provider request before caller crashes / times out on reconcile
+        let _ = reqwest::Client::new()
+            .post(format!("{mock_url}/v1/chat/completions"))
+            .json(&json!({"model": "gpt-5"}))
+            .send()
+            .await?;
+        anyhow::ensure!(provider_requests.load(Ordering::SeqCst) == 1);
+
+        // Advance lease past expiry in Postgres to simulate passing lease TTL without reconcile
+        sqlx::query(
+            "UPDATE budget_reservations
+             SET expires_at = NOW() - INTERVAL '15 seconds'
+             WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&res_id)?)
+        .execute(&pool)
+        .await?;
+
+        // Spawn 16 concurrent new reserve callers racing past expires_at (asking for 500 tokens / 2500 microusd each):
+        // conservative hold MUST prevent premature release -> ALL 16 get 429 BUDGET_EXCEEDED, 0 overdraft!
+        let mut race_tasks = Vec::new();
+        for i in 0..16usize {
+            let app_clone = app.clone();
+            let key = format!("post-expiry-racer-{i}");
+            race_tasks.push(tokio::spawn(async move {
+                send_json_request(
+                    &app_clone,
+                    Method::POST,
+                    "/v1/budgets/reservations",
+                    &[
+                        ("x-mdn-agents-subject", "admin-expiry"),
+                        ("x-mdn-agents-roles", "admin"),
+                    ],
+                    Some(sample_reserve_payload(
+                        &key,
+                        Some(tenant_id),
+                        "mdn-foundry",
+                        Some("agent-exp"),
+                        Some("sess-exp"),
+                        Some("run-exp"),
+                        "openai",
+                        "gpt-5",
+                        300,
+                        200,
+                        2500,
+                        Some(60),
+                    )),
+                )
+                .await
+            }));
+        }
+        for task in race_tasks {
+            let (status, _, body) = task.await?;
+            anyhow::ensure!(
+                status == StatusCode::TOO_MANY_REQUESTS,
+                "post-expiry concurrent caller must not overdraft, got {status}: {body}"
+            );
+            anyhow::ensure!(body["error"]["code"] == "BUDGET_EXCEEDED");
+            anyhow::ensure!(body["error"]["retryable"] == false);
+        }
+        anyhow::ensure!(provider_requests.load(Ordering::SeqCst) == 1);
+
+        // Verify readback shows expired_held_unknown with 100% hold retained!
+        let (_, _, summary) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(
+            summary["totals"]["expired_held_unknown_count"] == 1,
+            "summary: {summary}"
+        );
+        anyhow::ensure!(summary["totals"]["reserved_held"]["tokens"] == 900);
+        anyhow::ensure!(summary["totals"]["reserved_held"]["cost_microusd"] == 4500);
+        anyhow::ensure!(summary["totals"]["actual_settled"]["tokens"] == 0);
+        anyhow::ensure!(summary["reservations"][0]["status"] == "expired_held_unknown");
+
+        // Attempting unsent on expired_held_unknown -> 409 INVALID_RECONCILE_TRANSITION
+        let (st, _, bad) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_id}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "unsent" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(bad["error"]["code"] == "INVALID_RECONCILE_TRANSITION");
+
+        // Late recovery reconcile(succeeded, actual={200, 100, 1200}) -> settles cleanly!
+        let late = json!({
+            "outcome": "succeeded",
+            "actual": {
+                "input_tokens": 200,
+                "output_tokens": 100,
+                "actual_cost_microusd": 1200
+            },
+            "provider_request_id": "recovery-receipt-99"
+        });
+        let (st, _, settled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_id}/reconcile"),
+            &headers,
+            Some(late.clone()),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "late reconcile failed: {settled}");
+        anyhow::ensure!(settled["status"] == "settled");
+        anyhow::ensure!(settled["settled"]["total_tokens"] == 300);
+        anyhow::ensure!(settled["settled"]["actual_cost_microusd"] == 1200);
+        anyhow::ensure!(settled["released"]["tokens"] == 600);
+        anyhow::ensure!(settled["released"]["cost_microusd"] == 3300);
+        anyhow::ensure!(settled["held"]["tokens"] == 0);
+        let entry_id = settled["ledger_entry_id"]
+            .as_str()
+            .context("ledger_entry_id")?
+            .to_string();
+
+        // Duplicate late receipt -> replayed: true, same ledger_entry_id
+        let (st, _, dup) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_id}/reconcile"),
+            &headers,
+            Some(late),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+        anyhow::ensure!(dup["replayed"] == true);
+        anyhow::ensure!(dup["ledger_entry_id"] == entry_id);
+
+        // Conflicting late receipt -> 409 RECONCILE_CONFLICT
+        let (st, _, conflict) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_id}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "failed_unbilled",
+                "actual": { "input_tokens": 0, "output_tokens": 0, "actual_cost_microusd": 0 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CONFLICT);
+        anyhow::ensure!(conflict["error"]["code"] == "RECONCILE_CONFLICT");
+
+        // Readback: reserved_held == 0, actual_settled == 300 / 1200, provider_requests == 1
+        let (_, _, after_summary) =
+            send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
+        anyhow::ensure!(after_summary["totals"]["reserved_held"]["tokens"] == 0);
+        anyhow::ensure!(after_summary["totals"]["reserved_held"]["cost_microusd"] == 0);
+        anyhow::ensure!(after_summary["totals"]["actual_settled"]["tokens"] == 300);
+        anyhow::ensure!(after_summary["totals"]["actual_settled"]["cost_microusd"] == 1200);
+        anyhow::ensure!(provider_requests.load(Ordering::SeqCst) == 1);
+
+        // New reservation for 500 tokens / 2500 microusd now succeeds (300+500 <= 1000, 1200+2500 <= 5000)!
+        let (st, _, next_ok) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "post-recovery-ok",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-exp"),
+                Some("sess-exp"),
+                Some("run-exp"),
+                "openai",
+                "gpt-5",
+                300,
+                200,
+                2500,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CREATED,
+            "expected post-recovery reserve ok: {next_ok}"
+        );
+
+        Ok(())
+    }
+    .await;
+
+    mock_handle.abort();
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_instant_kill_switches_all_scopes_and_recovery() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Kill Switch Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state.clone());
+    let headers = [
+        ("x-mdn-agents-subject", "admin-ks"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let (mock_url, provider_requests, mock_handle) =
+        spawn_countable_mock_provider(CountableProviderMode::Success {
+            prompt_tokens: 50,
+            completion_tokens: 20,
+        })
+        .await;
+
+    let outcome: Result<()> = async {
+        let cases = vec![
+            ("global", json!({ "scope_level": "global", "enabled": true, "reason": "global_halt" })),
+            ("tenant", json!({ "scope_level": "tenant", "enabled": true, "reason": "tenant_halt" })),
+            ("agent", json!({ "scope_level": "agent", "scope_key": "agent-ks", "enabled": true, "reason": "agent_halt" })),
+            ("session", json!({ "scope_level": "session", "scope_key": "sess-ks", "enabled": true, "reason": "session_halt" })),
+            ("run", json!({ "scope_level": "run", "scope_key": "run-ks", "enabled": true, "reason": "run_halt" })),
+            ("provider", json!({ "scope_level": "provider", "provider": "openai", "enabled": true, "reason": "provider_halt" })),
+            ("model", json!({ "scope_level": "model", "model": "gpt-5-turbo", "enabled": true, "reason": "model_halt" })),
+        ];
+
+        for (expected_scope, enable_body) in cases {
+            let (st, _, _) = send_json_request(
+                &app,
+                Method::PUT,
+                "/v1/budgets/kill-switches",
+                &headers,
+                Some(enable_body.clone()),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::OK, "failed to enable {expected_scope} kill switch");
+
+            // Matching reservation immediately blocked with 403 KILL_SWITCH_ACTIVE
+            let (st, _, denied) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &headers,
+                Some(sample_reserve_payload(
+                    &format!("ks-denied-{expected_scope}"),
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    Some("agent-ks"),
+                    Some("sess-ks"),
+                    Some("run-ks"),
+                    "openai",
+                    "gpt-5-turbo",
+                    100,
+                    100,
+                    500,
+                    Some(60),
+                )),
+            )
+            .await;
+            anyhow::ensure!(
+                st == StatusCode::FORBIDDEN,
+                "expected 403 for {expected_scope} kill switch, got {st}: {denied}"
+            );
+            anyhow::ensure!(denied["error"]["code"] == "KILL_SWITCH_ACTIVE");
+            anyhow::ensure!(denied["error"]["reason"] == "kill_switch_active");
+            anyhow::ensure!(denied["error"]["scope_level"] == expected_scope);
+            anyhow::ensure!(denied["error"]["retryable"] == false);
+
+            // Disable immediately and verify immediate recovery
+            let mut disable_body = enable_body.clone();
+            disable_body["enabled"] = json!(false);
+            let (st, _, _) = send_json_request(
+                &app,
+                Method::PUT,
+                "/v1/budgets/kill-switches",
+                &headers,
+                Some(disable_body),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::OK);
+
+            let (st, _, ok_res) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &headers,
+                Some(sample_reserve_payload(
+                    &format!("ks-recovered-{expected_scope}"),
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    Some("agent-ks"),
+                    Some("sess-ks"),
+                    Some("run-ks"),
+                    "openai",
+                    "gpt-5-turbo",
+                    100,
+                    100,
+                    500,
+                    Some(60),
+                )),
+            )
+            .await;
+            anyhow::ensure!(
+                st == StatusCode::CREATED,
+                "expected immediate recovery after disabling {expected_scope}: {ok_res}"
+            );
+        }
+
+        // Verify global kill switch blocks internal provider harness BEFORE any HTTP model call!
+        let agent = state
+            .create_agent(test_create_agent(
+                "KS Agent",
+                "specialist",
+                "ks-provider",
+                "gpt-5-turbo",
+                "Test kill switch",
+                vec!["file.read"],
+            ))
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let session = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: "KS session".to_string(),
+                message: Some("Hello".to_string()),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let _ = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &headers,
+            Some(json!({
+                "scope_level": "global",
+                "provider": "ks-provider",
+                "enabled": true,
+                "reason": "emergency_provider_stop"
+            })),
+        )
+        .await;
+
+        let client = OpenAiCompatibleProviderClient::from_parts(
+            mock_url.clone(),
+            "sk-synthetic-ks",
+            "gpt-5-turbo",
+        )
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+        let err = run_provider_harness(
+            &state,
+            session.id,
+            &client,
+            "ks-provider",
+            None,
+            None,
+            Some(256),
+        )
+        .await
+        .expect_err("kill switch must block internal provider call");
+        anyhow::ensure!(err.message.contains("KILL_SWITCH_ACTIVE"), "got: {}", err.message);
+        anyhow::ensure!(
+            provider_requests.load(Ordering::SeqCst) == 0,
+            "provider must receive 0 calls while kill switch is active"
+        );
+
+        // Disable switch -> provider call now executes cleanly
+        let _ = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &headers,
+            Some(json!({
+                "scope_level": "global",
+                "provider": "ks-provider",
+                "enabled": false,
+                "reason": "recovered"
+            })),
+        )
+        .await;
+        let _turn = run_provider_harness(
+            &state,
+            session.id,
+            &client,
+            "ks-provider",
+            None,
+            None,
+            Some(256),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+        anyhow::ensure!(provider_requests.load(Ordering::SeqCst) == 1);
+
+        Ok(())
+    }
+    .await;
+
+    mock_handle.abort();
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_rpm_and_tpm_rate_limits() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Rate Limit Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let headers = [
+        ("x-mdn-agents-subject", "admin-rl"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let outcome: Result<()> = async {
+        // 1. RPM limit = 2 on agent-rpm
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": "agent-rpm",
+                "max_rpm": 2,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        for i in 0..2 {
+            let (st, _, _) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &headers,
+                Some(sample_reserve_payload(
+                    &format!("rpm-ok-{i}"),
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    Some("agent-rpm"),
+                    None,
+                    None,
+                    "openai",
+                    "gpt-5",
+                    100,
+                    100,
+                    100,
+                    Some(60),
+                )),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::CREATED);
+        }
+
+        let (st, resp_headers, limited) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "rpm-exceeded",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-rpm"),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                100,
+                100,
+                100,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS,
+            "expected 429, got {st}: {limited}"
+        );
+        anyhow::ensure!(limited["error"]["code"] == "RATE_LIMITED");
+        anyhow::ensure!(limited["error"]["reason"] == "rpm_limit_exceeded");
+        anyhow::ensure!(limited["error"]["scope_level"] == "agent");
+        anyhow::ensure!(limited["error"]["retryable"] == true);
+        let retry_after = limited["error"]["retry_after_seconds"]
+            .as_i64()
+            .context("retry_after_seconds")?;
+        anyhow::ensure!(retry_after > 0 && retry_after <= 60);
+        anyhow::ensure!(resp_headers.get("retry-after").is_some());
+
+        // 2. TPM limit = 1000 on agent-tpm
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": "agent-tpm",
+                "max_tpm": 1000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "tpm-ok-1",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-tpm"),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                400,
+                200,
+                100,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED);
+
+        let (st, _, tpm_limited) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "tpm-exceeded-2",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some("agent-tpm"),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                300,
+                200,
+                100,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::TOO_MANY_REQUESTS);
+        anyhow::ensure!(tpm_limited["error"]["code"] == "RATE_LIMITED");
+        anyhow::ensure!(tpm_limited["error"]["reason"] == "tpm_limit_exceeded");
+        anyhow::ensure!(tpm_limited["error"]["retryable"] == true);
+        anyhow::ensure!(
+            tpm_limited["error"]["retry_after_seconds"]
+                .as_i64()
+                .is_some_and(|v| v > 0)
+        );
+
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_tenant_isolation_rls_and_auth_fail_closed() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _no_dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust_tenant = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let _trust_subject = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "1");
+    let _svc_token = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "budget-svc-token-strict-test-0123456789",
+    );
+    let _dev_admin = EnvVarGuard::set(
+        "MDN_AGENTS_DEV_ADMIN_TOKEN",
+        "budget-dev-admin-strict-test-0123456789",
+    );
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    // Verify pg_class ENABLE + FORCE ROW LEVEL SECURITY on all 5 budget tables
+    for table in [
+        "budget_policies",
+        "budget_buckets",
+        "budget_kill_switches",
+        "budget_reservations",
+        "budget_ledger_entries",
+    ] {
+        let (rls_enabled, rls_forced): (bool, bool) = sqlx::query_as(
+            "SELECT c.relrowsecurity, c.relforcerowsecurity
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relname = $1",
+        )
+        .bind(table)
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(rls_enabled, "{table} must have ENABLE ROW LEVEL SECURITY");
+        anyhow::ensure!(rls_forced, "{table} must have FORCE ROW LEVEL SECURITY");
+    }
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let role_name = format!("mdn_budget_rls_{}", &suffix[..12]);
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_a, "Budget RLS Tenant A").await?;
+    create_pg_tenant(&admin_pool, tenant_b, "Budget RLS Tenant B").await?;
+
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role_name} NOLOGIN NOBYPASSRLS;
+         GRANT USAGE ON SCHEMA public TO {role_name};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+
+    let role_name_clone = role_name.clone();
+    let rls_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |conn, _| {
+            let set_role = format!("SET ROLE {role_name_clone}");
+            let set_tenant = format!("SET mandoforge.tenant_id = '{tenant_a}'");
+            Box::pin(async move {
+                conn.execute(set_role.as_str()).await?;
+                conn.execute(set_tenant.as_str()).await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |conn, _| {
+            Box::pin(async move {
+                let tid = current_request_tenant_id(tenant_a);
+                let set_tenant = format!("SET mandoforge.tenant_id = '{tid}'");
+                conn.execute(set_tenant.as_str()).await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url)
+        .await?;
+
+    let state = pg_test_state(rls_pool.clone(), tenant_a, TenantRuntimeMode::TenantRouted);
+    let app = build_router(state);
+
+    let tenant_a_str = tenant_a.to_string();
+    let tenant_b_str = tenant_b.to_string();
+    let admin_auth = "Bearer budget-dev-admin-strict-test-0123456789";
+    let svc_auth = "Bearer budget-svc-token-strict-test-0123456789";
+
+    let outcome: Result<()> = async {
+        // 1. Unauthenticated call rejected with 401
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &[("x-mdn-agents-tenant-id", &tenant_a_str)],
+            Some(sample_reserve_payload(
+                "unauth-1",
+                Some(tenant_a),
+                "mdn-foundry",
+                None,
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                10,
+                10,
+                10,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::UNAUTHORIZED,
+            "expected 401 unauthenticated, got {st}"
+        );
+
+        // 2. Runtime bridge token (mf_rtb_*) rejected with 401
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_a_str),
+                ("authorization", "Bearer mf_rtb_forged_token"),
+            ],
+            Some(sample_reserve_payload(
+                "bridge-reject",
+                Some(tenant_a),
+                "mdn-foundry",
+                None,
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                10,
+                10,
+                10,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::UNAUTHORIZED,
+            "expected 401 for bridge token, got {st}"
+        );
+
+        // 3. Service token CANNOT mutate policies or kill switches -> 403/401 fail-closed
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_a_str),
+                ("authorization", svc_auth),
+            ],
+            Some(json!({ "scope_level": "tenant", "max_tokens": 99999, "enabled": true })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN,
+            "service token must not mutate policies, got {st}"
+        );
+
+        // 4. Tenant mismatch in request body rejected with 403 TENANT_MISMATCH
+        let (st, _, mismatch) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_a_str),
+                ("authorization", svc_auth),
+            ],
+            Some(sample_reserve_payload(
+                "tenant-mismatch-1",
+                Some(tenant_b),
+                "mdn-foundry",
+                None,
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                100,
+                100,
+                500,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::FORBIDDEN,
+            "expected 403 mismatch, got {st}: {mismatch}"
+        );
+        anyhow::ensure!(mismatch["error"]["code"] == "TENANT_MISMATCH");
+
+        // 5. Tenant A creates policy + reservation via service token (under NOBYPASSRLS role!)
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_a_str),
+                ("authorization", admin_auth),
+            ],
+            Some(json!({ "scope_level": "tenant", "max_tokens": 5000, "enabled": true })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, res_a) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_a_str),
+                ("authorization", svc_auth),
+            ],
+            Some(sample_reserve_payload(
+                "tenant-a-only",
+                Some(tenant_a),
+                "mdn-foundry",
+                Some("agent-a"),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                300,
+                200,
+                1500,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CREATED,
+            "tenant A reserve failed: {res_a}"
+        );
+        let res_a_id = res_a["reservation_id"].as_str().context("res_a_id")?;
+
+        // 6. Tenant B cannot dispatch or reconcile Tenant A's reservation (404 under FORCE RLS!)
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_a_id}/dispatch"),
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_b_str),
+                ("authorization", svc_auth),
+            ],
+            Some(json!({})),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::NOT_FOUND,
+            "cross-tenant dispatch must fail closed: {st}"
+        );
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_a_id}/reconcile"),
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_b_str),
+                ("authorization", svc_auth),
+            ],
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 100, "output_tokens": 50, "actual_cost_microusd": 500 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::NOT_FOUND,
+            "cross-tenant reconcile must fail closed: {st}"
+        );
+
+        // 7. Tenant B sees ZERO of Tenant A's policies, reservations, or ledger entries
+        let (_, _, pol_b) = send_json_request(
+            &app,
+            Method::GET,
+            "/v1/budgets/policies",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_b_str),
+                ("authorization", svc_auth),
+            ],
+            None,
+        )
+        .await;
+        anyhow::ensure!(
+            pol_b["policies"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(|p| p["tenant_id"].is_null())),
+            "tenant B must not see tenant A policies: {pol_b}"
+        );
+
+        let (_, _, ledger_b) = send_json_request(
+            &app,
+            Method::GET,
+            "/v1/budgets/ledger",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_b_str),
+                ("authorization", svc_auth),
+            ],
+            None,
+        )
+        .await;
+        anyhow::ensure!(
+            ledger_b["reservations"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        anyhow::ensure!(ledger_b["entries"].as_array().is_some_and(Vec::is_empty));
+
+        // 8. Global kill switch blocks BOTH Tenant A and Tenant B under NOBYPASSRLS
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_a_str),
+                ("authorization", admin_auth),
+            ],
+            Some(json!({ "scope_level": "global", "enabled": true, "reason": "platform_freeze" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, blocked_b) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &[
+                ("x-mdn-agents-tenant-id", &tenant_b_str),
+                ("authorization", svc_auth),
+            ],
+            Some(sample_reserve_payload(
+                "tenant-b-global-ks",
+                Some(tenant_b),
+                "mdn-foundry",
+                None,
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                10,
+                10,
+                10,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::FORBIDDEN);
+        anyhow::ensure!(blocked_b["error"]["code"] == "KILL_SWITCH_ACTIVE");
+        anyhow::ensure!(blocked_b["error"]["scope_level"] == "global");
+
+        Ok(())
+    }
+    .await;
+
+    rls_pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_a).await?;
+    cleanup_pg_tenant(&admin_pool, tenant_b).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    sqlx::raw_sql(&format!(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role_name};
+         REVOKE USAGE ON SCHEMA public FROM {role_name};
+         DROP ROLE IF EXISTS {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_external_runtime_usage_accounting_and_shared_buckets() -> Result<()>
+{
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "External Runtime Usage Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state.clone());
+    let headers = [
+        ("x-mdn-agents-subject", "admin-ext"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+
+    let outcome: Result<()> = async {
+        let agent = state
+            .create_agent(test_create_agent(
+                "Delegated Codex Agent",
+                "orchestrator",
+                "mock",
+                "codex-5",
+                "External runtime test",
+                vec!["agent_cli.exec"],
+            ))
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let session = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: "Delegated runtime session".to_string(),
+                message: None,
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let session_str = session.id.to_string();
+        let agent_str = agent.id.to_string();
+
+        // Set session cap = 1000 tokens
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "session",
+                "scope_key": session_str,
+                "max_tokens": 1000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        // Record codex_cli & claude_code external runtime.usage via record_runtime_adapter_turn_metadata
+        let codex_cfg = execution::AgentCliProfileConfig {
+            command: "codex".to_string(),
+            args: vec![],
+            env: Vec::new(),
+            timeout_seconds: Some(60),
+            remote_computer_required: false,
+            runtime_type: "codex_cli".to_string(),
+            source: execution::AgentCliProfileConfigSource::Environment,
+        };
+        let codex_events = vec![execution::RuntimeAdapterEvent {
+            index: 0,
+            adapter_event_type: "turn.completed".to_string(),
+            event: json!({
+                "type": "turn.completed",
+                "turn_id": "turn-codex-1",
+                "usage": {
+                    "input_tokens": 300,
+                    "output_tokens": 150,
+                    "total_tokens": 450,
+                    "cost_microusd": 1800
+                }
+            }),
+        }];
+        execution::record_runtime_adapter_turn_metadata(
+            &state,
+            session.id,
+            "codex-cli",
+            &codex_cfg,
+            &codex_events,
+            &[],
+            None,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        // Re-ingesting identical turn metadata must be idempotent (zero double charge!)
+        execution::record_runtime_adapter_turn_metadata(
+            &state,
+            session.id,
+            "codex-cli",
+            &codex_cfg,
+            &codex_events,
+            &[],
+            None,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let claude_cfg = execution::AgentCliProfileConfig {
+            command: "claude".to_string(),
+            args: vec![],
+            env: Vec::new(),
+            timeout_seconds: Some(60),
+            remote_computer_required: false,
+            runtime_type: "claude_code".to_string(),
+            source: execution::AgentCliProfileConfigSource::Environment,
+        };
+        let claude_events = vec![execution::RuntimeAdapterEvent {
+            index: 0,
+            adapter_event_type: "result".to_string(),
+            event: json!({
+                "type": "result",
+                "turn_id": "turn-claude-2",
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 100,
+                    "total_tokens": 300,
+                    "cost_microusd": 1200
+                }
+            }),
+        }];
+        execution::record_runtime_adapter_turn_metadata(
+            &state,
+            session.id,
+            "claude-code",
+            &claude_cfg,
+            &claude_events,
+            &[],
+            None,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        // Verify runtime.usage events carry ledger_entry_id
+        let events = state
+            .list_events(session.id)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let usage_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "runtime.usage")
+            .collect();
+        anyhow::ensure!(!usage_events.is_empty());
+        for ev in &usage_events {
+            anyhow::ensure!(
+                ev.payload["ledger_entry_id"].as_str().is_some(),
+                "runtime.usage event must include ledger_entry_id: {}",
+                ev.payload
+            );
+        }
+
+        // Verify ledger & summary show exact 450 + 300 = 750 tokens, 3000 microusd across buckets!
+        let (_, _, ledger) = send_json_request(
+            &app,
+            Method::GET,
+            "/v1/budgets/ledger?source_service=external-runtime",
+            &headers,
+            None,
+        )
+        .await;
+        anyhow::ensure!(
+            ledger["entries"].as_array().map(Vec::len) == Some(2),
+            "expected exactly 2 deduplicated external-runtime ledger entries: {ledger}"
+        );
+
+        let (_, _, summary) = send_json_request(
+            &app,
+            Method::GET,
+            &format!("/v1/budgets/summary?session_id={session_str}&agent_id={agent_str}"),
+            &headers,
+            None,
+        )
+        .await;
+        anyhow::ensure!(summary["totals"]["actual_settled"]["tokens"] == 750);
+        anyhow::ensure!(summary["totals"]["actual_settled"]["cost_microusd"] == 3000);
+
+        // Cross-service mdn-foundry reservation for 300 tokens on the SAME session now fails with 429 BUDGET_EXCEEDED
+        // because 750 (external-runtime) + 300 > 1000!
+        let (st, _, blocked) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "shared-bucket-check",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(&agent_str),
+                Some(&session_str),
+                None,
+                "openai",
+                "gpt-5",
+                200,
+                100,
+                500,
+                Some(60),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS,
+            "expected 429 on shared session bucket: {blocked}"
+        );
+        anyhow::ensure!(blocked["error"]["code"] == "BUDGET_EXCEEDED");
+        anyhow::ensure!(blocked["error"]["scope_level"] == "session");
+
+        // Pre-launch external runtime gate blocks when kill switch enabled
+        let _ = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/kill-switches",
+            &headers,
+            Some(json!({
+                "scope_level": "provider",
+                "provider": "pi",
+                "enabled": true,
+                "reason": "stop_pi"
+            })),
+        )
+        .await;
+        let gate_err = crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+            &state, session.id, "pi", None,
+        )
+        .await
+        .expect_err("external runtime gate must block active kill switch");
+        anyhow::ensure!(gate_err.message.contains("KILL_SWITCH_ACTIVE"));
+
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
