@@ -1193,7 +1193,38 @@ impl AppState {
                 );
             }
         };
-        let _ = budget_res.mark_dispatched(self).await;
+        if let Err(dispatch_err) = budget_res.mark_dispatched(self).await {
+            let _ = budget_res
+                .settle_error(self, true, Some(dispatch_err.code.to_string()))
+                .await;
+            crate::budget_ledger_runtime::record_budget_denial_audit(
+                self,
+                None,
+                "judge",
+                &dispatch_err,
+                "eval_judge",
+                &judge_model,
+            )
+            .await;
+            let error_message = format!(
+                "budget ledger denied eval judge dispatch ({}): {}",
+                dispatch_err.code, dispatch_err.message
+            );
+            return EvalCaseResult::fail(
+                case.id,
+                "judge",
+                error_message.clone(),
+                json!({
+                    "configured": true,
+                    "error": error_message,
+                    "execution_error": true,
+                    "error_code": dispatch_err.code,
+                    "judge": runtime.evidence,
+                    "agent_id": agent_version.agent_id,
+                    "agent_version_id": agent_version.id,
+                }),
+            );
+        }
         match self.eval_judge_client.grade(&runtime.config, request).await {
             Ok(response) => {
                 let _ = budget_res.settle_succeeded(self, 0, 0, 0, None).await;

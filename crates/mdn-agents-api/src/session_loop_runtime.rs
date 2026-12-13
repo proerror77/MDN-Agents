@@ -1680,6 +1680,18 @@ async fn run_provider_harness_with_pricing(
     let requested_output = context.step_output.clone();
 
     if let Err(dispatch_error) = budget_reservation.mark_dispatched(state).await {
+        let _ = budget_reservation
+            .settle_error(state, true, Some(dispatch_error.code.to_string()))
+            .await;
+        crate::budget_ledger_runtime::record_budget_denial_audit(
+            state,
+            Some(session_id),
+            "agent",
+            &dispatch_error,
+            provider_label,
+            &budget_model,
+        )
+        .await;
         return Err(dispatch_error.into_app_error());
     }
 
