@@ -3203,6 +3203,8 @@ impl AppState {
         query: &BudgetLedgerListQuery,
     ) -> Result<BudgetLedgerResponse, BudgetLedgerError> {
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
+        let offset = query.offset.unwrap_or(0).max(0);
+        let reservation_id = query.reservation_id;
         let source_service = query
             .source_service
             .as_deref()
@@ -3258,8 +3260,9 @@ impl AppState {
                        AND ($6::text IS NULL OR provider = $6)
                        AND ($7::text IS NULL OR model = $7)
                        AND ($8::text IS NULL OR outcome = $8)
-                     ORDER BY created_at DESC
-                     LIMIT $9",
+                       AND ($9::uuid IS NULL OR reservation_id = $9)
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT $10 OFFSET $11",
                 )
                 .bind(auth_tenant_id)
                 .bind(source_service)
@@ -3269,7 +3272,9 @@ impl AppState {
                 .bind(provider)
                 .bind(model)
                 .bind(outcome)
+                .bind(reservation_id)
                 .bind(limit)
+                .bind(offset)
                 .fetch_all(&mut *tx)
                 .await?;
 
@@ -3282,8 +3287,9 @@ impl AppState {
                        AND ($5::text IS NULL OR run_id = $5)
                        AND ($6::text IS NULL OR provider = $6)
                        AND ($7::text IS NULL OR model = $7)
-                     ORDER BY created_at DESC
-                     LIMIT $8",
+                       AND ($8::uuid IS NULL OR id = $8)
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT $9 OFFSET $10",
                 )
                 .bind(auth_tenant_id)
                 .bind(source_service)
@@ -3292,7 +3298,9 @@ impl AppState {
                 .bind(run_id)
                 .bind(provider)
                 .bind(model)
+                .bind(reservation_id)
                 .bind(limit)
+                .bind(offset)
                 .fetch_all(&mut *tx)
                 .await?;
 
@@ -3316,6 +3324,7 @@ impl AppState {
                     auth_tenant_id,
                     now,
                 );
+                let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
                 let mut entries: Vec<BudgetLedgerEntryRecord> = guard
                     .budget_ledger
                     .ledger_entries
@@ -3329,11 +3338,18 @@ impl AppState {
                             && provider.is_none_or(|p| e.context.provider == p)
                             && model.is_none_or(|m| e.context.model == m)
                             && outcome.is_none_or(|o| e.outcome == o)
+                            && reservation_id.is_none_or(|rid| e.reservation_id == Some(rid))
                     })
                     .cloned()
                     .collect();
-                entries.sort_by_key(|entry| std::cmp::Reverse(entry.created_at));
-                entries.truncate(limit as usize);
+                entries.sort_by_key(|entry| {
+                    std::cmp::Reverse((entry.created_at, entry.ledger_entry_id))
+                });
+                let entries: Vec<BudgetLedgerEntryRecord> = entries
+                    .into_iter()
+                    .skip(offset_usize)
+                    .take(limit as usize)
+                    .collect();
 
                 let mut reservations: Vec<BudgetReservationView> = guard
                     .budget_ledger
@@ -3347,12 +3363,18 @@ impl AppState {
                             && run_id.is_none_or(|r_id| r.run_id.as_deref() == Some(r_id))
                             && provider.is_none_or(|p| r.provider == p)
                             && model.is_none_or(|m| r.model == m)
+                            && reservation_id.is_none_or(|rid| r.id == rid)
                     })
                     .cloned()
                     .map(BudgetReservationView::from)
                     .collect();
-                reservations.sort_by_key(|res| std::cmp::Reverse(res.created_at));
-                reservations.truncate(limit as usize);
+                reservations
+                    .sort_by_key(|res| std::cmp::Reverse((res.created_at, res.reservation_id)));
+                let reservations: Vec<BudgetReservationView> = reservations
+                    .into_iter()
+                    .skip(offset_usize)
+                    .take(limit as usize)
+                    .collect();
 
                 Ok(BudgetLedgerResponse {
                     tenant_id: auth_tenant_id,

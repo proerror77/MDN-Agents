@@ -5683,3 +5683,460 @@ async fn postgres_budget_ledger_internal_runtime_zero_usage_never_forged_and_unm
     admin_pool.close().await;
     outcome
 }
+
+#[tokio::test]
+async fn memory_budget_ledger_reservation_id_filter_and_offset_pagination() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _svc_tok = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "svc-mem-ledger-page-token-0123456789",
+    );
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state);
+    let svc_headers = [(
+        "authorization",
+        "Bearer svc-mem-ledger-page-token-0123456789",
+    )];
+
+    let mut reservation_ids = Vec::new();
+    let mut ledger_entry_ids = Vec::new();
+    for i in 0..5usize {
+        let (st, _, res) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &svc_headers,
+            Some(json!({
+                "idempotency_key": format!("mem-page-{i}"),
+                "scope": { "agent_id": "ag-page" },
+                "context": { "source_service": "mdn-foundry", "provider": "openai", "model": "gpt-5" },
+                "estimate": { "input_tokens": 50, "max_output_tokens": 50, "estimated_cost_microusd": 200 },
+                "lease_ttl_seconds": 60
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+        let res_id = res["reservation_id"].as_str().unwrap().to_string();
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_id}/dispatch"),
+            &svc_headers,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, rec) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_id}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 10 + i as i64, "output_tokens": 5, "actual_cost_microusd": 50 + i as i64 },
+                "provider_request_id": format!("mem-pid-{i}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rec}");
+        reservation_ids.push(res_id);
+        ledger_entry_ids.push(rec["ledger_entry_id"].as_str().unwrap().to_string());
+    }
+
+    // Exact reservation_id lookup returns strictly 1 matching entry and 1 reservation.
+    let target_res = &reservation_ids[0];
+    let target_entry = &ledger_entry_ids[0];
+    let (st, _, exact) = send_json_request(
+        &app,
+        Method::GET,
+        &format!("/v1/budgets/ledger?reservation_id={target_res}"),
+        &svc_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exact}");
+    assert_eq!(exact["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(exact["reservations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(exact["entries"][0]["ledger_entry_id"], json!(target_entry));
+    assert_eq!(
+        exact["entries"][0]["provider_request_id"],
+        json!("mem-pid-0")
+    );
+
+    // Offset pagination covers all 5 entries with zero duplicates and handles negative/overflow offsets.
+    let mut seen = std::collections::HashSet::new();
+    for (offset, expected_len) in [(0, 2), (2, 2), (4, 1), (10, 0)] {
+        let (st, _, page) = send_json_request(
+            &app,
+            Method::GET,
+            &format!("/v1/budgets/ledger?limit=2&offset={offset}"),
+            &svc_headers,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), expected_len);
+        for e in entries {
+            seen.insert(e["ledger_entry_id"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(seen.len(), 5);
+
+    let (st, _, neg_page) = send_json_request(
+        &app,
+        Method::GET,
+        "/v1/budgets/ledger?limit=2&offset=-99",
+        &svc_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{neg_page}");
+    assert_eq!(neg_page["entries"].as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_reservation_id_filter_offset_pagination_and_rls() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust_tenant = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let _svc_tok = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "svc-pg-ledger-page-token-0123456789",
+    );
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_a, "Ledger Pagination Tenant A").await?;
+    create_pg_tenant(&admin_pool, tenant_b, "Ledger Pagination Tenant B").await?;
+
+    // Run HTTP queries through an unprivileged NOSUPERUSER NOBYPASSRLS role so PG FORCE RLS
+    // is empirically enforced on cross-tenant reservation_id lookups.
+    let role_name = format!(
+        "mdn_ledger_page_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    sqlx::raw_sql(&format!(
+        "DO $$
+         BEGIN
+             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role_name}') THEN
+                 CREATE ROLE {role_name} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+             END IF;
+         END $$;
+         GRANT USAGE ON SCHEMA public TO {role_name};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+
+    let default_tenant = Uuid::nil();
+    let role_clone = role_name.clone();
+    let rls_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |conn, _| {
+            let set_role = format!("SET ROLE {role_clone}");
+            Box::pin(async move {
+                conn.execute(set_role.as_str()).await?;
+                let tid = current_request_tenant_id(default_tenant);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |conn, _| {
+            Box::pin(async move {
+                let tid = current_request_tenant_id(default_tenant);
+                conn.execute(format!("SET mandoforge.tenant_id = '{tid}'").as_str())
+                    .await?;
+                conn.execute("SET mandoforge.platform_admin = 'false'")
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&database_url)
+        .await?;
+
+    let app = build_router(pg_test_state(
+        rls_pool.clone(),
+        default_tenant,
+        TenantRuntimeMode::TenantRouted,
+    ));
+    let tenant_a_str = tenant_a.to_string();
+    let tenant_b_str = tenant_b.to_string();
+    let svc_a = [
+        ("x-mdn-agents-tenant-id", tenant_a_str.as_str()),
+        (
+            "authorization",
+            "Bearer svc-pg-ledger-page-token-0123456789",
+        ),
+    ];
+    let svc_b = [
+        ("x-mdn-agents-tenant-id", tenant_b_str.as_str()),
+        (
+            "authorization",
+            "Bearer svc-pg-ledger-page-token-0123456789",
+        ),
+    ];
+
+    let outcome: Result<()> = async {
+        // 1. Create the oldest reservation & settled ledger entry for Tenant A via real HTTP.
+        let (st, _, oldest_res) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &svc_a,
+            Some(json!({
+                "idempotency_key": "oldest-buried-reservation",
+                "scope": { "agent_id": "ag-page", "session_id": "sess-page", "run_id": "run-page" },
+                "context": { "source_service": "mdn-foundry", "provider": "openai", "model": "gpt-5" },
+                "estimate": { "input_tokens": 60, "max_output_tokens": 40, "estimated_cost_microusd": 312 },
+                "lease_ttl_seconds": 120
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED, "{st} {oldest_res}");
+        let oldest_res_id = Uuid::parse_str(oldest_res["reservation_id"].as_str().unwrap())?;
+
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{oldest_res_id}/dispatch"),
+            &svc_a,
+            Some(json!({ "provider_request_id": "oldest-buried-req-1" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, oldest_settled) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{oldest_res_id}/reconcile"),
+            &svc_a,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 17, "output_tokens": 23, "actual_cost_microusd": 88 }
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{st} {oldest_settled}");
+        let oldest_entry_id = Uuid::parse_str(oldest_settled["ledger_entry_id"].as_str().unwrap())?;
+
+        let oldest_created_at: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT created_at FROM budget_ledger_entries WHERE id = $1",
+        )
+        .bind(oldest_entry_id)
+        .fetch_one(&admin_pool)
+        .await?;
+
+        // 2. Insert 260 newer reservations + settled ledger entries for Tenant A so the oldest
+        //    entry is buried behind 260 newer rows (261 total entries > default 100 and > 200).
+        let synthetic_fp = "a".repeat(64);
+        sqlx::query(
+            "WITH seq AS (
+                 SELECT
+                     g,
+                     gen_random_uuid() AS res_id,
+                     gen_random_uuid() AS entry_id,
+                     $2 + make_interval(secs => g) AS ts
+                 FROM generate_series(1, 260) AS g
+             ),
+             ins_res AS (
+                 INSERT INTO budget_reservations (
+                     id, tenant_id, idempotency_key, request_fingerprint,
+                     created_by_subject, created_by_principal_kind,
+                     agent_id, session_id, run_id,
+                     source_service, provider, model,
+                     estimate_input_tokens, estimate_max_output_tokens,
+                     reserved_tokens, reserved_cost_microusd, lease_ttl_seconds,
+                     status, retryable, expires_at, dispatched_at, settled_at,
+                     settled_outcome, actual_input_tokens, actual_output_tokens,
+                     actual_total_tokens, actual_cost_microusd,
+                     released_tokens, released_cost_microusd,
+                     provider_request_id, provider_request_id_bound,
+                     ledger_entry_id, created_at, updated_at
+                 )
+                 SELECT
+                     res_id, $1, 'newer-buried-' || g, $3,
+                     'mdn-budget-service', 'service',
+                     'ag-page', 'sess-page', 'run-page',
+                     'mdn-foundry', 'openai', 'gpt-5',
+                     20, 10,
+                     30, 100, 120,
+                     'settled', FALSE, ts + interval '120 seconds', ts, ts,
+                     'succeeded', 10, 5,
+                     15, 50,
+                     15, 50,
+                     'newer-pid-' || g, TRUE,
+                     entry_id, ts, ts
+                 FROM seq
+                 RETURNING id
+             )
+             INSERT INTO budget_ledger_entries (
+                 id, tenant_id, reservation_id, idempotency_key,
+                 agent_id, session_id, run_id,
+                 source_service, provider, model, outcome,
+                 reserved_tokens, reserved_cost_microusd,
+                 input_tokens, output_tokens, total_tokens, actual_cost_microusd,
+                 released_tokens, released_cost_microusd,
+                 provider_request_id, created_at
+             )
+             SELECT
+                 entry_id, $1, res_id, 'newer-buried-' || g,
+                 'ag-page', 'sess-page', 'run-page',
+                 'mdn-foundry', 'openai', 'gpt-5', 'succeeded',
+                 30, 100,
+                 10, 5, 15, 50,
+                 15, 50,
+                 'newer-pid-' || g, ts
+             FROM seq",
+        )
+        .bind(tenant_a)
+        .bind(oldest_created_at)
+        .bind(&synthetic_fp)
+        .execute(&admin_pool)
+        .await?;
+
+        // 3. Default GET /v1/budgets/ledger (limit=100, offset=0) returns 100 newest rows and
+        //    does NOT contain the buried oldest entry.
+        let (st, _, default_page) =
+            send_json_request(&app, Method::GET, "/v1/budgets/ledger", &svc_a, None).await;
+        anyhow::ensure!(st == StatusCode::OK, "{st} {default_page}");
+        let default_entries = default_page["entries"].as_array().unwrap();
+        anyhow::ensure!(default_entries.len() == 100);
+        anyhow::ensure!(
+            !default_entries
+                .iter()
+                .any(|e| e["ledger_entry_id"] == json!(oldest_entry_id)),
+            "oldest entry should be buried past default limit=100"
+        );
+
+        // 4. Exact filter GET /v1/budgets/ledger?reservation_id=<oldest> deterministically
+        //    locates the buried oldest entry (len == 1) and exact reservation!
+        let (st, _, exact_resp) = send_json_request(
+            &app,
+            Method::GET,
+            &format!("/v1/budgets/ledger?reservation_id={oldest_res_id}"),
+            &svc_a,
+            None,
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{st} {exact_resp}");
+        let exact_entries = exact_resp["entries"].as_array().unwrap();
+        let exact_reservations = exact_resp["reservations"].as_array().unwrap();
+        anyhow::ensure!(
+            exact_entries.len() == 1 && exact_reservations.len() == 1,
+            "expected exactly 1 entry & 1 reservation, got entries={} reservations={}",
+            exact_entries.len(),
+            exact_reservations.len()
+        );
+        anyhow::ensure!(exact_entries[0]["ledger_entry_id"] == json!(oldest_entry_id));
+        anyhow::ensure!(exact_entries[0]["reservation_id"] == json!(oldest_res_id));
+        anyhow::ensure!(exact_entries[0]["provider_request_id"] == json!("oldest-buried-req-1"));
+        anyhow::ensure!(exact_entries[0]["settled"]["input_tokens"] == 17);
+        anyhow::ensure!(exact_entries[0]["settled"]["output_tokens"] == 23);
+        anyhow::ensure!(exact_entries[0]["settled"]["total_tokens"] == 40);
+        anyhow::ensure!(exact_entries[0]["settled"]["actual_cost_microusd"] == 88);
+        anyhow::ensure!(exact_reservations[0]["reservation_id"] == json!(oldest_res_id));
+        anyhow::ensure!(exact_reservations[0]["ledger_entry_id"] == json!(oldest_entry_id));
+
+        // 5. Offset pagination GET /v1/budgets/ledger?limit=100&offset=200 paginates past entry
+        //    #200 and locates the oldest entry cleanly; 3 pages cover all 261 entries with 0 gaps.
+        let mut all_ids = std::collections::HashSet::new();
+        for (offset, expected_count) in [(0, 100usize), (100, 100usize), (200, 61usize)] {
+            let (st, _, page) = send_json_request(
+                &app,
+                Method::GET,
+                &format!("/v1/budgets/ledger?limit=100&offset={offset}"),
+                &svc_a,
+                None,
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::OK, "offset={offset} failed: {st} {page}");
+            let entries = page["entries"].as_array().unwrap();
+            let reservations = page["reservations"].as_array().unwrap();
+            anyhow::ensure!(
+                entries.len() == expected_count && reservations.len() == expected_count,
+                "offset={offset}: expected {expected_count}, got entries={} reservations={}",
+                entries.len(),
+                reservations.len()
+            );
+            if offset == 200 {
+                let oldest = entries.last().unwrap();
+                anyhow::ensure!(oldest["ledger_entry_id"] == json!(oldest_entry_id));
+                anyhow::ensure!(oldest["reservation_id"] == json!(oldest_res_id));
+                anyhow::ensure!(oldest["provider_request_id"] == json!("oldest-buried-req-1"));
+                anyhow::ensure!(oldest["settled"]["total_tokens"] == 40);
+                anyhow::ensure!(oldest["settled"]["actual_cost_microusd"] == 88);
+            }
+            for e in entries {
+                all_ids.insert(e["ledger_entry_id"].as_str().unwrap().to_string());
+            }
+        }
+        anyhow::ensure!(
+            all_ids.len() == 261,
+            "expected 261 unique ledger entries across 3 pages, got {}",
+            all_ids.len()
+        );
+
+        // Negative offset clamps safely to 0.
+        let (st, _, neg_resp) = send_json_request(
+            &app,
+            Method::GET,
+            "/v1/budgets/ledger?limit=10&offset=-42",
+            &svc_a,
+            None,
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::OK && neg_resp["entries"].as_array().map(Vec::len) == Some(10),
+            "{st} {neg_resp}"
+        );
+
+        // 6. Cross-tenant GET /v1/budgets/ledger?reservation_id=<tenant_a_res_id> as Tenant B
+        //    MUST return 0 entries and 0 reservations under PG FORCE RLS.
+        let (st, _, cross_resp) = send_json_request(
+            &app,
+            Method::GET,
+            &format!("/v1/budgets/ledger?reservation_id={oldest_res_id}"),
+            &svc_b,
+            None,
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{st} {cross_resp}");
+        anyhow::ensure!(
+            cross_resp["entries"].as_array().map(Vec::len) == Some(0)
+                && cross_resp["reservations"].as_array().map(Vec::len) == Some(0),
+            "cross-tenant reservation_id lookup MUST return 0 rows under FORCE RLS: {cross_resp}"
+        );
+
+        Ok(())
+    }
+    .await;
+
+    rls_pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_a).await?;
+    cleanup_pg_tenant(&admin_pool, tenant_b).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    sqlx::raw_sql(&format!(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role_name};
+         REVOKE USAGE ON SCHEMA public FROM {role_name};
+         DROP ROLE IF EXISTS {role_name};"
+    ))
+    .execute(&admin_pool)
+    .await?;
+    admin_pool.close().await;
+    outcome
+}
