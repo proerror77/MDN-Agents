@@ -97,6 +97,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0097_evolve_release_identity_and_readback.sql"));
     assert!(names.contains(&"0098_evolve_compute_ml_loop.sql"));
     assert!(names.contains(&"0099_execution_jobs_retry_backoff.sql"));
+    assert!(names.contains(&"0100_unified_budget_ledger.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -208,6 +209,33 @@ fn evolve_compute_ml_loop_migration_enforces_polymorphic_checks_four_eyes_and_rl
     assert!(migration.contains("ALTER TABLE evolve_compute_releases ENABLE ROW LEVEL SECURITY"));
     assert!(migration.contains("ALTER TABLE evolve_compute_releases FORCE ROW LEVEL SECURITY"));
     assert!(migration.contains("tenant_isolation_evolve_compute_releases"));
+}
+
+#[test]
+fn unified_budget_ledger_migration_enforces_five_levels_conservative_hold_immutability_and_rls() {
+    let migration = include_str!("../../../../db/migrations/0100_unified_budget_ledger.sql");
+    for table in [
+        "budget_policies",
+        "budget_buckets",
+        "budget_kill_switches",
+        "budget_reservations",
+        "budget_ledger_entries",
+    ] {
+        assert!(migration.contains(&format!("CREATE TABLE IF NOT EXISTS {table}")));
+        assert!(migration.contains(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")));
+        assert!(migration.contains(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY")));
+        assert!(migration.contains(&format!("tenant_isolation_{table}")));
+    }
+    assert!(migration.contains("VALUES ('global', NULL, 0, 'global', 'global')"));
+    assert!(migration.contains(
+        "CHECK (status IN ('reserved', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled'))"
+    ));
+    assert!(migration.contains("CHECK (lease_ttl_seconds BETWEEN 10 AND 3600)"));
+    assert!(migration.contains(
+        "CONSTRAINT uq_budget_reservations_tenant_idempotency UNIQUE (tenant_id, idempotency_key)"
+    ));
+    assert!(migration.contains("trg_budget_ledger_entries_immutable"));
+    assert!(migration.contains("budget_ledger_entries rows are immutable"));
 }
 
 #[test]
@@ -1359,6 +1387,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0090_fde_proposals.sql"),
         include_str!("../../../../db/migrations/0096_evolve_jobs.sql"),
         include_str!("../../../../db/migrations/0098_evolve_compute_ml_loop.sql"),
+        include_str!("../../../../db/migrations/0100_unified_budget_ledger.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

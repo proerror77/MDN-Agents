@@ -4408,7 +4408,26 @@ async fn run_codex(
             "codex sandbox mode requires approval",
         ));
     }
-    match codex_execution_strategy(&request)? {
+    let codex_strategy = codex_execution_strategy(&request)?;
+    let gate_runtime_type = match codex_strategy {
+        CodexExecutionStrategy::AppServer => "codex_app_server",
+        CodexExecutionStrategy::Cli => "codex_cli",
+        CodexExecutionStrategy::Auto => {
+            if state.codex_app_server_config.is_some() {
+                "codex_app_server"
+            } else {
+                "codex_cli"
+            }
+        }
+    };
+    crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+        state,
+        session_id,
+        gate_runtime_type,
+        None,
+    )
+    .await?;
+    match codex_strategy {
         CodexExecutionStrategy::Cli => run_codex_cli(state, session_id, request, commit).await,
         CodexExecutionStrategy::AppServer => {
             run_codex_app_server(state, session_id, request, commit).await
@@ -4907,6 +4926,18 @@ async fn record_codex_app_server_runtime_turn_completed(
             .await?;
     }
     if let Some(usage) = usage.as_ref() {
+        let ledger_entry_id =
+            crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
+                state,
+                session_id,
+                "codex-app-server",
+                "codex_app_server",
+                Some(&turn.turn_id),
+                Some(run_id),
+                0,
+                usage,
+            )
+            .await?;
         state
             .append_event(
                 "runtime_adapter",
@@ -4922,6 +4953,7 @@ async fn record_codex_app_server_runtime_turn_completed(
                     "thread_id": thread_id,
                     "turn_id": turn.turn_id,
                     "usage": usage,
+                    "ledger_entry_id": ledger_entry_id,
                 }),
             )
             .await?;
@@ -5149,6 +5181,7 @@ pub(crate) fn is_forbidden_platform_secret_env_key(key: &str) -> bool {
         "MDN_AGENTS_WORKER_TOKEN"
             | "MDN_AGENTS_TRUSTED_INGRESS_TOKEN"
             | "MDN_AGENTS_DEV_ADMIN_TOKEN"
+            | "MDN_AGENTS_BUDGET_SERVICE_TOKEN"
             | "DATABASE_URL"
             | "MDN_AGENTS_MASTER_KEY"
             | "MDN_AGENTS_SECRET_KEY"
@@ -5275,6 +5308,13 @@ async fn run_agent_cli_inner(
             "agent runtime profile requires Remote Computer execution: {profile}"
         )));
     }
+    crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+        state,
+        session_id,
+        &runtime_type,
+        None,
+    )
+    .await?;
     let workspace = state.workspace_root.join(session_id.to_string());
     tokio::fs::create_dir_all(&workspace).await?;
 
@@ -6225,6 +6265,18 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
         metadata.usage_events.clone()
     };
     for usage in &usage_events {
+        let ledger_entry_id =
+            crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
+                state,
+                session_id,
+                profile,
+                &config.runtime_type,
+                metadata.turn_id.as_deref(),
+                actor_id,
+                usage.event_index,
+                &usage.value,
+            )
+            .await?;
         state
             .append_event(
                 "runtime_adapter",
@@ -6237,6 +6289,7 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
                     "turn_id": &metadata.turn_id,
                     "usage": &usage.value,
                     "source_event_index": usage.event_index,
+                    "ledger_entry_id": ledger_entry_id,
                 }),
             )
             .await?;

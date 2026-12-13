@@ -1584,6 +1584,7 @@ pub(crate) struct ProviderTurn {
     interaction_revision: Option<i64>,
 }
 
+#[cfg(test)]
 pub(crate) async fn run_provider_harness(
     state: &AppState,
     session_id: Uuid,
@@ -1592,6 +1593,30 @@ pub(crate) async fn run_provider_harness(
     pending_event_seq_start: Option<i64>,
     pending_event_seq_end: Option<i64>,
     remaining_output_tokens: Option<u32>,
+) -> Result<ProviderTurn, AppError> {
+    run_provider_harness_with_pricing(
+        state,
+        session_id,
+        provider,
+        provider_label,
+        pending_event_seq_start,
+        pending_event_seq_end,
+        remaining_output_tokens,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_provider_harness_with_pricing(
+    state: &AppState,
+    session_id: Uuid,
+    provider: &dyn ProviderClient,
+    provider_label: &str,
+    pending_event_seq_start: Option<i64>,
+    pending_event_seq_end: Option<i64>,
+    remaining_output_tokens: Option<u32>,
+    pricing: Option<ProviderPricing>,
 ) -> Result<ProviderTurn, AppError> {
     let mut context = build_harness_context(
         state,
@@ -1607,7 +1632,153 @@ pub(crate) async fn run_provider_harness(
                 .map_or(remaining, |limit| limit.min(remaining)),
         );
     }
+
     let span_id = Uuid::new_v4();
+    let (budget_scope, budget_workflow_id, session_model_hint) =
+        crate::budget_ledger_runtime::resolve_session_budget_scope(state, session_id).await;
+    let budget_model = session_model_hint.unwrap_or_else(|| provider.name().to_string());
+    let actor_kind = match state.get_session(session_id).await {
+        Ok(session) => state
+            .get_agent(session.agent_id)
+            .await
+            .ok()
+            .map(|agent| agent.kind),
+        Err(_) => None,
+    };
+
+    let serialized_context_bytes = serde_json::to_string(&context)
+        .map(|s| s.len())
+        .unwrap_or(0)
+        .saturating_add(context.system_prompt.len());
+    let est_input_tokens = ((serialized_context_bytes / 4) as i64).max(1);
+    let mut est_max_output_tokens = context
+        .max_output_tokens
+        .map(i64::from)
+        .unwrap_or(i64::from(crate::policy::DEFAULT_POLICY_MAX_OUTPUT_TOKENS))
+        .max(0);
+
+    let tenant_id = state.current_tenant_id();
+    let headroom = match state
+        .inspect_budget_gate_and_headroom(tenant_id, &budget_scope, provider_label, &budget_model)
+        .await
+    {
+        Ok(headroom) => headroom,
+        Err(budget_error) => {
+            crate::budget_ledger_runtime::record_budget_denial_audit(
+                state,
+                Some(session_id),
+                "agent",
+                &budget_error,
+                provider_label,
+                &budget_model,
+            )
+            .await;
+            return Err(budget_error.into_app_error());
+        }
+    };
+    if let Some(Some(rem_tokens)) = headroom.get("remaining_tokens") {
+        let avail_output = (*rem_tokens - est_input_tokens).max(0);
+        if avail_output < est_max_output_tokens {
+            est_max_output_tokens = avail_output;
+            if avail_output > 0 {
+                let clamped = u32::try_from(avail_output).unwrap_or(u32::MAX);
+                context.max_output_tokens = Some(
+                    context
+                        .max_output_tokens
+                        .map_or(clamped, |limit| limit.min(clamped)),
+                );
+            }
+        }
+    }
+    let est_cost_microusd = match pricing {
+        Some(price) => {
+            let mut cost = provider_cost_usd_micros(
+                price,
+                Some(&crate::provider::ProviderTokenUsage {
+                    prompt_tokens: est_input_tokens,
+                    completion_tokens: est_max_output_tokens,
+                    total_tokens: est_input_tokens.saturating_add(est_max_output_tokens),
+                }),
+            )
+            .unwrap_or(0);
+            if let Some(Some(rem_cost)) = headroom.get("remaining_cost_microusd")
+                && cost > *rem_cost
+                && est_max_output_tokens > 0
+            {
+                let input_only_cost = provider_cost_usd_micros(
+                    price,
+                    Some(&crate::provider::ProviderTokenUsage {
+                        prompt_tokens: est_input_tokens,
+                        completion_tokens: 0,
+                        total_tokens: est_input_tokens,
+                    }),
+                )
+                .unwrap_or(0);
+                if input_only_cost <= *rem_cost
+                    && let Some(comp_cents_per_1k) = price.per_1k_completion_tokens_cents
+                    && comp_cents_per_1k > 0.0
+                {
+                    let avail_micros = (*rem_cost - input_only_cost) as f64;
+                    let affordable_output =
+                        ((avail_micros / (comp_cents_per_1k * 10.0)).floor() as i64).max(0);
+                    est_max_output_tokens = est_max_output_tokens.min(affordable_output);
+                    if est_max_output_tokens > 0 {
+                        let clamped = u32::try_from(est_max_output_tokens).unwrap_or(u32::MAX);
+                        context.max_output_tokens = Some(
+                            context
+                                .max_output_tokens
+                                .map_or(clamped, |limit| limit.min(clamped)),
+                        );
+                    }
+                    cost = provider_cost_usd_micros(
+                        price,
+                        Some(&crate::provider::ProviderTokenUsage {
+                            prompt_tokens: est_input_tokens,
+                            completion_tokens: est_max_output_tokens,
+                            total_tokens: est_input_tokens.saturating_add(est_max_output_tokens),
+                        }),
+                    )
+                    .unwrap_or(cost);
+                }
+            }
+            cost
+        }
+        None => 0,
+    };
+
+    let mut budget_reservation =
+        match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+            state,
+            format!("agents:session:{session_id}:span:{span_id}"),
+            budget_scope,
+            provider_label.to_string(),
+            budget_model.clone(),
+            actor_kind,
+            budget_workflow_id,
+            context.step_output.as_ref().map(|s| s.step_id.to_string()),
+            Some("session_loop.provider".to_string()),
+            est_input_tokens,
+            est_max_output_tokens,
+            est_cost_microusd,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(budget_error) => {
+                crate::budget_ledger_runtime::record_budget_denial_audit(
+                    state,
+                    Some(session_id),
+                    "agent",
+                    &budget_error,
+                    provider_label,
+                    &budget_model,
+                )
+                .await;
+                return Err(budget_error.into_app_error());
+            }
+        };
+    let budget_reservation_id = budget_reservation.reservation_id;
+
     state
         .append_event(
             "agent",
@@ -1618,6 +1789,7 @@ pub(crate) async fn run_provider_harness(
                 "span_id": span_id,
                 "provider": provider_label,
                 "client": provider.name(),
+                "budget_reservation_id": budget_reservation_id,
                 "context": context
             }),
         )
@@ -1628,14 +1800,31 @@ pub(crate) async fn run_provider_harness(
             Some(span_id),
             session_id,
             "llm.request",
-            json!({"span_id": span_id, "provider": provider_label, "client": provider.name(), "model": provider.model(), "context": context}),
+            json!({
+                "span_id": span_id,
+                "provider": provider_label,
+                "client": provider.name(),
+                "model": provider.model(),
+                "budget_reservation_id": budget_reservation_id,
+                "context": context
+            }),
         )
         .await?;
     let interaction_revision = context.interaction.as_ref().map(|i| i.revision);
     let requested_output = context.step_output.clone();
+
+    if let Err(dispatch_error) = budget_reservation.mark_dispatched(state).await {
+        return Err(dispatch_error.into_app_error());
+    }
+
     let response = match provider.complete(context).await {
         Ok(response) => response,
         Err(error) => {
+            let unbilled =
+                crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
+            let _ = budget_reservation
+                .settle_error(state, unbilled, Some(error.status.as_u16().to_string()))
+                .await;
             let error_message = error.message.clone();
             state
                 .append_event(
@@ -1647,6 +1836,7 @@ pub(crate) async fn run_provider_harness(
                         "span_id": span_id,
                         "provider": provider_label,
                         "client": provider.name(),
+                        "budget_reservation_id": budget_reservation_id,
                         "status": "failed",
                         "error": error_message.clone(),
                     }),
@@ -1662,6 +1852,7 @@ pub(crate) async fn run_provider_harness(
                         "span_id": span_id,
                         "provider": provider_label,
                         "client": provider.name(),
+                        "budget_reservation_id": budget_reservation_id,
                         "status": "failed",
                     }),
                 )
@@ -1677,6 +1868,7 @@ pub(crate) async fn run_provider_harness(
                     json!({
                         "provider": provider_label,
                         "client": provider.name(),
+                        "budget_reservation_id": budget_reservation_id,
                         "status": "failed",
                         "error": error_message,
                     }),
@@ -1685,13 +1877,48 @@ pub(crate) async fn run_provider_harness(
             return Err(error);
         }
     };
+
+    let budget_ledger_entry_id =
+        if response.usage.is_none() && provider.name() != MOCK_PROVIDER_CLIENT {
+            // Provider returned a response without token usage: retain hold conservatively as held_unknown.
+            let _ = budget_reservation
+                .settle_error(state, false, Some("missing_provider_usage".to_string()))
+                .await;
+            None
+        } else {
+            let (actual_in, actual_out) = response
+                .usage
+                .as_ref()
+                .map(|u| (u.prompt_tokens.max(0), u.completion_tokens.max(0)))
+                .unwrap_or((0, 0));
+            let actual_cost = pricing
+                .map(|price| provider_cost_usd_micros(price, response.usage.as_ref()))
+                .transpose()?
+                .unwrap_or(0);
+            budget_reservation
+                .settle_succeeded(state, actual_in, actual_out, actual_cost, None)
+                .await
+                .map_err(BudgetLedgerError::into_app_error)?
+        };
+
     state
         .append_event(
             "agent",
             Some(span_id),
             session_id,
             "llm.response",
-            json!({"span_id": span_id, "provider": provider_label, "client": provider.name(), "model": provider.model(), "plan": &response.plan, "tool_calls": &response.tool_calls, "final_message": &response.final_message, "usage": &response.usage}),
+            json!({
+                "span_id": span_id,
+                "provider": provider_label,
+                "client": provider.name(),
+                "model": provider.model(),
+                "budget_reservation_id": budget_reservation_id,
+                "budget_ledger_entry_id": budget_ledger_entry_id,
+                "plan": &response.plan,
+                "tool_calls": &response.tool_calls,
+                "final_message": &response.final_message,
+                "usage": &response.usage
+            }),
         )
         .await?;
     state
@@ -1704,6 +1931,8 @@ pub(crate) async fn run_provider_harness(
                 "span_id": span_id,
                 "provider": provider_label,
                 "client": provider.name(),
+                "budget_reservation_id": budget_reservation_id,
+                "budget_ledger_entry_id": budget_ledger_entry_id,
                 "status": "completed",
                 "tool_call_count": response.tool_calls.len(),
                 "final_message_present": response.final_message.is_some(),
@@ -3155,7 +3384,7 @@ pub(crate) async fn run_session_loop(
         response: provider_response,
         requested_output,
         interaction_revision,
-    } = run_provider_harness(
+    } = run_provider_harness_with_pricing(
         state,
         id,
         provider.as_ref(),
@@ -3163,6 +3392,7 @@ pub(crate) async fn run_session_loop(
         job.pending_event_seq_start,
         job.pending_event_seq_end,
         Some(u32::try_from(effective_max_tokens - prior_total_tokens).unwrap_or(u32::MAX)),
+        pricing,
     )
     .await?;
 

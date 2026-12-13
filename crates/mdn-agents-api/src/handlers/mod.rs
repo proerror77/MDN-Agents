@@ -4,6 +4,7 @@ pub(crate) mod agents;
 pub(crate) mod approval_notifications;
 pub(crate) mod approvals;
 pub(crate) mod audit_logs;
+pub(crate) mod budget_ledger;
 pub(crate) mod codex_app_server;
 pub(crate) mod collaboration;
 pub(crate) mod deployment;

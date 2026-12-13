@@ -113,6 +113,8 @@ mod scheduler_due_run_tests;
 mod streamable_http_mcp_tests;
 #[path = "main_tests/tenant_worker_controller_tests.rs"]
 mod tenant_worker_controller_tests;
+#[path = "main_tests/unified_budget_ledger_tests.rs"]
+mod unified_budget_ledger_tests;
 #[path = "main_tests/wave1_budgets_and_brakes_tests.rs"]
 mod wave1_budgets_and_brakes_tests;
 #[path = "main_tests/worker_readiness_tests.rs"]

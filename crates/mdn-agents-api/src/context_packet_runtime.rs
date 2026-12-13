@@ -3310,6 +3310,7 @@ pub(crate) fn resolve_request_tenant_id(
         (TenantRuntimeMode::TenantRouted, Some(tenant_id))
             if insecure_dev_auth_enabled()
                 || trusted_tenant_header_enabled()
+                || crate::budget_ledger_runtime::budget_service_token_authenticated(headers)
                 || (worker_token_authenticated(headers)
                     && state.process_role == ProcessRole::Worker
                     && tenant_id == state.configured_tenant_id()) =>

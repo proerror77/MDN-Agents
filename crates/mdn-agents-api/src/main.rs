@@ -55,6 +55,7 @@ mod agent_runtime_profile_release;
 mod approval_runtime;
 mod artifact_files;
 mod authorization;
+mod budget_ledger_runtime;
 mod canonical_json;
 mod cli_input;
 mod codex_app_server;
@@ -124,6 +125,7 @@ mod store_approvals;
 mod store_artifacts;
 mod store_audit;
 mod store_backend;
+mod store_budget_ledger;
 mod store_codex_app_server;
 mod store_context_packets;
 mod store_cost_alert_routes;
@@ -376,6 +378,7 @@ pub(crate) use types::artifact::{
     RemoteComputerArtifactSyncResponse,
 };
 pub(crate) use types::audit::AuditLog;
+pub(crate) use types::budget_ledger::*;
 pub(crate) use types::codex_app_server::{
     CodexAppServerControlPlaneAttentionItem, CodexAppServerControlPlaneSummary,
     CodexAppServerDeploymentReadiness, CodexAppServerOpsValidationRun, CodexAppServerPollRequest,
@@ -751,6 +754,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .merge(handlers::github::router())
         .merge(handlers::eval::router())
         .merge(handlers::foundry::router())
+        .merge(handlers::budget_ledger::router())
         .merge(handlers::usage::router())
         .merge(handlers::scheduler::router())
         .merge(handlers::observability::router())
