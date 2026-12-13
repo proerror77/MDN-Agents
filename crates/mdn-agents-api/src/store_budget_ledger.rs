@@ -1422,7 +1422,6 @@ impl AppState {
         .await?
         {
             let existing = reservation_row_to_record(&existing_row);
-            tx.commit().await?;
             if existing.request_fingerprint != input.request_fingerprint {
                 return Err(BudgetLedgerError::conflict(
                     "IDEMPOTENCY_CONFLICT",
@@ -1430,6 +1429,7 @@ impl AppState {
                     "idempotency_key already used with a different reservation payload",
                 ));
             }
+            tx.commit().await?;
             return Ok((reserve_response_from_record(&existing, true), false));
         }
 
@@ -1619,6 +1619,26 @@ impl AppState {
                 let record = reservation_row_to_record(&row);
                 match record.status.as_str() {
                     "dispatched" => {
+                        if record.expires_at <= now {
+                            sqlx::query(
+                                "UPDATE budget_reservations
+                                 SET status = 'expired_held_unknown',
+                                     expired_at = COALESCE(expired_at, $2),
+                                     retryable = FALSE,
+                                     updated_at = $2
+                                 WHERE id = $1",
+                            )
+                            .bind(record.id)
+                            .bind(now)
+                            .execute(&mut *tx)
+                            .await?;
+                            tx.commit().await?;
+                            return Err(BudgetLedgerError::conflict(
+                                "RESERVATION_EXPIRED",
+                                "reservation_expired",
+                                "dispatched budget reservation expired and is held conservatively as expired_held_unknown",
+                            ));
+                        }
                         let dispatched_at = record.dispatched_at.unwrap_or(record.updated_at);
                         tx.commit().await?;
                         Ok(DispatchBudgetReservationResponse {
@@ -1700,17 +1720,30 @@ impl AppState {
                     return Err(BudgetLedgerError::not_found("budget reservation not found"));
                 }
                 match record.status.as_str() {
-                    "dispatched" => Ok(DispatchBudgetReservationResponse {
-                        reservation_id: record.id,
-                        status: "dispatched".to_string(),
-                        replayed: true,
-                        dispatched_at: record.dispatched_at.unwrap_or(record.updated_at),
-                        expires_at: record.expires_at,
-                        reserved: BudgetReservedAmounts {
-                            tokens: record.reserved_tokens,
-                            cost_microusd: record.reserved_cost_microusd,
-                        },
-                    }),
+                    "dispatched" => {
+                        if record.expires_at <= now {
+                            record.status = "expired_held_unknown".to_string();
+                            record.expired_at.get_or_insert(now);
+                            record.retryable = false;
+                            record.updated_at = now;
+                            return Err(BudgetLedgerError::conflict(
+                                "RESERVATION_EXPIRED",
+                                "reservation_expired",
+                                "dispatched budget reservation expired and is held conservatively as expired_held_unknown",
+                            ));
+                        }
+                        Ok(DispatchBudgetReservationResponse {
+                            reservation_id: record.id,
+                            status: "dispatched".to_string(),
+                            replayed: true,
+                            dispatched_at: record.dispatched_at.unwrap_or(record.updated_at),
+                            expires_at: record.expires_at,
+                            reserved: BudgetReservedAmounts {
+                                tokens: record.reserved_tokens,
+                                cost_microusd: record.reserved_cost_microusd,
+                            },
+                        })
+                    }
                     "reserved" => {
                         if record.expires_at <= now {
                             record.status = "expired_held_unknown".to_string();
@@ -1832,7 +1865,7 @@ impl AppState {
 
                 if outcome == BudgetReconcileOutcome::Unsent && existing.status != "reserved" {
                     return Err(BudgetLedgerError::conflict(
-                        "INVALID_RECONCILE_TRANSITION",
+                        "RECONCILE_CONFLICT",
                         "invalid_reconcile_transition",
                         format!(
                             "cannot reconcile reservation in status '{}' as 'unsent'",
@@ -2071,7 +2104,7 @@ impl AppState {
             // Commit any conservative expired_held_unknown transition so readback is accurate.
             tx.commit().await?;
             return Err(BudgetLedgerError::conflict(
-                "INVALID_RECONCILE_TRANSITION",
+                "RECONCILE_CONFLICT",
                 "invalid_reconcile_transition",
                 format!(
                     "cannot reconcile reservation in status '{}' as 'unsent'",

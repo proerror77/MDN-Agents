@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -2101,6 +2103,36 @@ pub(crate) fn evolve_job_locks() -> &'static AsyncRwLock<HashMap<Uuid, Arc<Async
 /// If `max_rounds_this_run` is `Some(k)`, executes at most `k` new rounds and leaves
 /// the job in `running` status if more rounds remain (enabling deterministic worker step
 /// execution and crash-restart testing).
+#[inline(never)]
+fn execute_compute_ml_evolve_job_boxed<'a>(
+    state: &'a AppState,
+    job_id: Uuid,
+    actor_subject: &'a str,
+    max_rounds_this_run: Option<i32>,
+) -> Pin<Box<dyn Future<Output = Result<EvolveJobDetail, AppError>> + Send + 'a>> {
+    Box::pin(crate::execute_compute_ml_evolve_job(
+        state,
+        job_id,
+        actor_subject,
+        max_rounds_this_run,
+    ))
+}
+
+#[inline(never)]
+fn execute_agent_behavior_evolve_job_boxed<'a>(
+    state: &'a AppState,
+    job_id: Uuid,
+    actor_subject: &'a str,
+    max_rounds_this_run: Option<i32>,
+) -> Pin<Box<dyn Future<Output = Result<EvolveJobDetail, AppError>> + Send + 'a>> {
+    Box::pin(execute_agent_behavior_evolve_job(
+        state,
+        job_id,
+        actor_subject,
+        max_rounds_this_run,
+    ))
+}
+
 pub(crate) async fn execute_evolve_job(
     state: &AppState,
     job_id: Uuid,
@@ -2109,7 +2141,7 @@ pub(crate) async fn execute_evolve_job(
 ) -> Result<EvolveJobDetail, AppError> {
     let initial_job = state.get_evolve_job(job_id).await?;
     if crate::EvolveTargetKind::parse(&initial_job.target_kind)?.is_compute() {
-        return crate::execute_compute_ml_evolve_job(
+        return execute_compute_ml_evolve_job_boxed(
             state,
             job_id,
             actor_subject,
@@ -2117,7 +2149,15 @@ pub(crate) async fn execute_evolve_job(
         )
         .await;
     }
+    execute_agent_behavior_evolve_job_boxed(state, job_id, actor_subject, max_rounds_this_run).await
+}
 
+async fn execute_agent_behavior_evolve_job(
+    state: &AppState,
+    job_id: Uuid,
+    actor_subject: &str,
+    max_rounds_this_run: Option<i32>,
+) -> Result<EvolveJobDetail, AppError> {
     // Serialize execution per job_id to prevent concurrent duplicate rounds.
     let job_lock = {
         let mut locks = evolve_job_locks().write().await;

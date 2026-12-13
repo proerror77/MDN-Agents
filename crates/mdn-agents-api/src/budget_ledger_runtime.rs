@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::pin::Pin;
+
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -242,10 +245,12 @@ pub(crate) struct InternalBudgetReservation {
 
 impl InternalBudgetReservation {
     /// Reserves budget for an internal MDN Agents model invocation (`orchestrator`,
-    /// `specialist`, `eval_live_replay`, `judge`).
+    /// `specialist`, `eval_live_replay`, `judge`). Boxed so callers' async state machines
+    /// stay compact under debug stack limits.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn reserve(
-        state: &AppState,
+    #[inline(never)]
+    pub(crate) fn reserve<'a>(
+        state: &'a AppState,
         idempotency_key: String,
         scope: BudgetReservationScope,
         provider: String,
@@ -257,78 +262,88 @@ impl InternalBudgetReservation {
         input_tokens: i64,
         max_output_tokens: i64,
         estimated_cost_microusd: i64,
-    ) -> Result<Self, BudgetLedgerError> {
-        let tenant_id = state.current_tenant_id();
-        let request = ReserveBudgetRequest {
-            idempotency_key,
-            tenant_id: Some(tenant_id),
-            scope,
-            context: BudgetReservationContext {
-                source_service: "mdn-agents".to_string(),
-                ontology_id: None,
-                workflow_id,
-                step_id,
-                actor_id,
-                provider,
-                model,
-                route,
-            },
-            estimate: BudgetEstimate {
-                input_tokens: input_tokens.max(0),
-                max_output_tokens: max_output_tokens.max(0),
-                estimated_cost_microusd: estimated_cost_microusd.max(0),
-            },
-            lease_ttl_seconds: Some(300),
-        };
-        let (response, _created) = Box::pin(state.reserve_budget(tenant_id, &request)).await?;
-        Ok(Self {
-            tenant_id,
-            reservation_id: response.reservation_id,
-            dispatched: false,
+    ) -> Pin<Box<dyn Future<Output = Result<Self, BudgetLedgerError>> + Send + 'a>> {
+        Box::pin(async move {
+            let tenant_id = state.current_tenant_id();
+            let request = ReserveBudgetRequest {
+                idempotency_key,
+                tenant_id: Some(tenant_id),
+                scope,
+                context: BudgetReservationContext {
+                    source_service: "mdn-agents".to_string(),
+                    ontology_id: None,
+                    workflow_id,
+                    step_id,
+                    actor_id,
+                    provider,
+                    model,
+                    route,
+                },
+                estimate: BudgetEstimate {
+                    input_tokens: input_tokens.max(0),
+                    max_output_tokens: max_output_tokens.max(0),
+                    estimated_cost_microusd: estimated_cost_microusd.max(0),
+                },
+                lease_ttl_seconds: Some(300),
+            };
+            let (response, _created) = state.reserve_budget(tenant_id, &request).await?;
+            Ok(Self {
+                tenant_id,
+                reservation_id: response.reservation_id,
+                dispatched: false,
+            })
         })
     }
 
     /// Marks the pre-send dispatch fence before transmitting the provider request.
-    pub(crate) async fn mark_dispatched(
-        &mut self,
-        state: &AppState,
-    ) -> Result<(), BudgetLedgerError> {
-        Box::pin(state.dispatch_budget_reservation(
-            self.tenant_id,
-            self.reservation_id,
-            Some(&DispatchBudgetReservationRequest {
-                provider_request_id: None,
-            }),
-        ))
-        .await?;
-        self.dispatched = true;
-        Ok(())
+    #[inline(never)]
+    pub(crate) fn mark_dispatched<'a>(
+        &'a mut self,
+        state: &'a AppState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BudgetLedgerError>> + Send + 'a>> {
+        Box::pin(async move {
+            state
+                .dispatch_budget_reservation(
+                    self.tenant_id,
+                    self.reservation_id,
+                    Some(&DispatchBudgetReservationRequest {
+                        provider_request_id: None,
+                    }),
+                )
+                .await?;
+            self.dispatched = true;
+            Ok(())
+        })
     }
 
-    pub(crate) async fn settle_succeeded(
+    #[inline(never)]
+    pub(crate) fn settle_succeeded<'a>(
         self,
-        state: &AppState,
+        state: &'a AppState,
         input_tokens: i64,
         output_tokens: i64,
         actual_cost_microusd: i64,
         provider_request_id: Option<String>,
-    ) -> Result<Option<Uuid>, BudgetLedgerError> {
-        let resp = Box::pin(state.reconcile_budget_reservation(
-            self.tenant_id,
-            self.reservation_id,
-            &ReconcileBudgetRequest {
-                outcome: BudgetReconcileOutcome::Succeeded.as_str().to_string(),
-                actual: BudgetActualUsage {
-                    input_tokens: input_tokens.max(0),
-                    output_tokens: output_tokens.max(0),
-                    actual_cost_microusd: actual_cost_microusd.max(0),
-                },
-                provider_request_id,
-                error_code: None,
-            },
-        ))
-        .await?;
-        Ok(resp.ledger_entry_id)
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Uuid>, BudgetLedgerError>> + Send + 'a>> {
+        Box::pin(async move {
+            let resp = state
+                .reconcile_budget_reservation(
+                    self.tenant_id,
+                    self.reservation_id,
+                    &ReconcileBudgetRequest {
+                        outcome: BudgetReconcileOutcome::Succeeded.as_str().to_string(),
+                        actual: BudgetActualUsage {
+                            input_tokens: input_tokens.max(0),
+                            output_tokens: output_tokens.max(0),
+                            actual_cost_microusd: actual_cost_microusd.max(0),
+                        },
+                        provider_request_id,
+                        error_code: None,
+                    },
+                )
+                .await?;
+            Ok(resp.ledger_entry_id)
+        })
     }
 
     /// Reconciles an error strictly respecting the conservative hold invariant:
@@ -338,31 +353,35 @@ impl InternalBudgetReservation {
     ///   `failed_unbilled`.
     /// - Otherwise (transport error, stream abort, timeout, HTTP 5xx), transitions to
     ///   `held_unknown` via `outcome_unknown` with 100% hold retained and `retryable = false`!
-    pub(crate) async fn settle_error(
+    #[inline(never)]
+    pub(crate) fn settle_error<'a>(
         self,
-        state: &AppState,
+        state: &'a AppState,
         explicitly_unbilled: bool,
         error_code: Option<String>,
-    ) -> Result<(), BudgetLedgerError> {
-        let outcome = if !self.dispatched {
-            BudgetReconcileOutcome::Unsent
-        } else if explicitly_unbilled {
-            BudgetReconcileOutcome::FailedUnbilled
-        } else {
-            BudgetReconcileOutcome::OutcomeUnknown
-        };
-        let _ = Box::pin(state.reconcile_budget_reservation(
-            self.tenant_id,
-            self.reservation_id,
-            &ReconcileBudgetRequest {
-                outcome: outcome.as_str().to_string(),
-                actual: BudgetActualUsage::default(),
-                provider_request_id: None,
-                error_code,
-            },
-        ))
-        .await?;
-        Ok(())
+    ) -> Pin<Box<dyn Future<Output = Result<(), BudgetLedgerError>> + Send + 'a>> {
+        Box::pin(async move {
+            let outcome = if !self.dispatched {
+                BudgetReconcileOutcome::Unsent
+            } else if explicitly_unbilled {
+                BudgetReconcileOutcome::FailedUnbilled
+            } else {
+                BudgetReconcileOutcome::OutcomeUnknown
+            };
+            let _ = state
+                .reconcile_budget_reservation(
+                    self.tenant_id,
+                    self.reservation_id,
+                    &ReconcileBudgetRequest {
+                        outcome: outcome.as_str().to_string(),
+                        actual: BudgetActualUsage::default(),
+                        provider_request_id: None,
+                        error_code,
+                    },
+                )
+                .await?;
+            Ok(())
+        })
     }
 }
 
@@ -389,38 +408,41 @@ pub(crate) fn provider_error_is_confirmed_unbilled(error: &AppError) -> bool {
     false
 }
 
-pub(crate) async fn record_budget_denial_audit(
-    state: &AppState,
+#[inline(never)]
+pub(crate) fn record_budget_denial_audit<'a>(
+    state: &'a AppState,
     session_id: Option<Uuid>,
-    actor_type: &str,
-    error: &BudgetLedgerError,
-    provider: &str,
-    model: &str,
-) {
-    let payload = json!({
-        "code": error.code,
-        "reason": error.reason,
-        "scope_level": error.scope_level,
-        "retryable": error.retryable,
-        "retry_after_seconds": error.retry_after_seconds,
-        "provider": provider,
-        "model": model,
-        "message": error.message,
-    });
-    if let Some(sid) = session_id {
+    actor_type: &'a str,
+    error: &'a BudgetLedgerError,
+    provider: &'a str,
+    model: &'a str,
+) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let payload = json!({
+            "code": error.code,
+            "reason": error.reason,
+            "scope_level": error.scope_level,
+            "retryable": error.retryable,
+            "retry_after_seconds": error.retry_after_seconds,
+            "provider": provider,
+            "model": model,
+            "message": error.message,
+        });
+        if let Some(sid) = session_id {
+            let _ = state
+                .append_event("system", None, sid, "budget.denied", payload.clone())
+                .await;
+        }
         let _ = state
-            .append_event("system", None, sid, "budget.denied", payload.clone())
+            .append_audit_log(crate::new_audit_log(
+                session_id,
+                actor_type,
+                None,
+                "budget.denied",
+                "budget_reservation",
+                None,
+                payload,
+            ))
             .await;
-    }
-    let _ = state
-        .append_audit_log(crate::new_audit_log(
-            session_id,
-            actor_type,
-            None,
-            "budget.denied",
-            "budget_reservation",
-            None,
-            payload,
-        ))
-        .await;
+    })
 }
