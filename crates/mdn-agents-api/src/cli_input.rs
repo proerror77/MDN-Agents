@@ -16,6 +16,7 @@ pub(crate) const DELTA_ENV: &str = "MDN_AGENTS_RESUME_DELTA_EVENTS";
 enum Transport {
     Codex,
     Claude,
+    Grok,
     File,
     Legacy,
 }
@@ -37,6 +38,7 @@ impl Transport {
         match (config.runtime_type.as_str(), executable) {
             ("codex_cli", Some("codex" | "codex.exe")) => Self::Codex,
             ("claude_code", Some("claude" | "claude.exe")) => Self::Claude,
+            ("grok_cli", Some("grok" | "grok.exe" | "grok-cli" | "grok_cli")) => Self::Grok,
             _ => Self::Legacy,
         }
     }
@@ -121,12 +123,20 @@ impl CliInputs {
         task: &str,
         resume_ref: Option<&str>,
     ) -> Result<(), AppError> {
-        let mut args: Vec<&str> = config
-            .args
-            .iter()
-            .chain(extra_args)
-            .map(String::as_str)
-            .collect();
+        let grok_owned_args = if config.runtime_type == "grok_cli" {
+            Some(crate::grok_cli_launch_args(&config.args, extra_args)?)
+        } else {
+            None
+        };
+        let mut args: Vec<&str> = match grok_owned_args.as_ref() {
+            Some(composed) => composed.iter().map(String::as_str).collect(),
+            None => config
+                .args
+                .iter()
+                .chain(extra_args)
+                .map(String::as_str)
+                .collect(),
+        };
         let mode = Transport::for_profile(config);
         let framed = mode == Transport::Claude
             && (args
@@ -143,6 +153,15 @@ impl CliInputs {
         if mode == Transport::Codex && large && args.last() == Some(&"-") {
             args.pop();
         }
+        let grok_trailing_prompt = if config.runtime_type == "grok_cli"
+            && args
+                .last()
+                .is_some_and(|flag| matches!(*flag, "-p" | "--single"))
+        {
+            args.pop()
+        } else {
+            None
+        };
 
         // Wrappers keep their original small-argument protocol. The standard executables use
         // their own documented resume switches; wrapper profiles can consume the existing resume env.
@@ -153,8 +172,8 @@ impl CliInputs {
         if mode == Transport::Claude && !args.iter().any(|arg| matches!(*arg, "-p" | "--print")) {
             command.arg("--print");
         }
-        if let Some(id) =
-            resume_ref.filter(|_| matches!(mode, Transport::Codex | Transport::Claude))
+        if let Some(id) = resume_ref
+            .filter(|_| matches!(mode, Transport::Codex | Transport::Claude | Transport::Grok))
         {
             if id.starts_with('-') || id.is_empty() {
                 return Err(AppError::bad_request(
@@ -172,13 +191,13 @@ impl CliInputs {
                 Transport::Codex => {
                     command.args(["resume", id]);
                 }
-                Transport::Claude => {
+                Transport::Claude | Transport::Grok => {
                     let mut explicit = false;
                     for (index, arg) in args.iter().enumerate() {
                         let target = match *arg {
                             "--continue" | "-c" => {
                                 return Err(AppError::bad_request(
-                                    "Claude --continue cannot select a delegated session by ID",
+                                    "CLI --continue cannot select a delegated session by ID",
                                 ));
                             }
                             "--resume" | "-r" => Some(args.get(index + 1).copied().unwrap_or("")),
@@ -187,7 +206,7 @@ impl CliInputs {
                         if let Some(target) = target {
                             if target != id || explicit {
                                 return Err(AppError::bad_request(
-                                    "configured Claude resume target does not match the delegated session",
+                                    "configured CLI resume target does not match the delegated session",
                                 ));
                             }
                             explicit = true;
@@ -199,6 +218,9 @@ impl CliInputs {
                 }
                 _ => {}
             }
+        }
+        if let Some(prompt_flag) = grok_trailing_prompt {
+            command.arg(prompt_flag);
         }
         if !large && !framed {
             command

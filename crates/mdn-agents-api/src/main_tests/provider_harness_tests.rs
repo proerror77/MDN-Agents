@@ -3442,6 +3442,12 @@ async fn managed_openai_provider_reads_action_a_tool_result_and_passes_runtime_i
                             "tenant_scope": {},
                             "side_effect_classes": ["account_mutation"]
                         },
+                        "approval_policy": {
+                            "ontology_read_before_action_override": {
+                                "enabled": true,
+                                "reason": "multi_action_tool_result_readback_test_fixture"
+                            }
+                        },
                         "external_effects": {
                             "publish": false,
                             "payment": false,
@@ -3744,6 +3750,12 @@ fi
                             "allowed_tool_names": ["apply_ontology_action"],
                             "tenant_scope": {},
                             "side_effect_classes": ["account_mutation"]
+                        },
+                        "approval_policy": {
+                            "ontology_read_before_action_override": {
+                                "enabled": true,
+                                "reason": "multi_action_tool_result_readback_test_fixture"
+                            }
                         },
                         "external_effects": {
                             "publish": false,

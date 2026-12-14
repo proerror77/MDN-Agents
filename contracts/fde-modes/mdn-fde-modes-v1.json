@@ -1,0 +1,379 @@
+{
+  "contract": "mdn-fde-modes-v1",
+  "registry_version": "fde-modes-v1",
+  "digest_contract": "mdn-jcs-v1",
+  "default_mode": "exploration",
+  "agent_profile": "foundry_fde",
+  "description": "Shared cross-repository registry for canonical AI FDE mode IDs, artifact kinds, safety boundaries, DB check constraints, and the 6-key canonical evolve_provenance contract across MDN-Agents, MDN-Foundry, and MDN-Apollo. Keep mode IDs, artifact kinds, and evolve_provenance keys synchronized across repositories.",
+  "db_check_constraints": [
+    "sessions_fde_mode_check",
+    "fde_proposals_mode_check"
+  ],
+  "canonical_mode_ids": [
+    "data_integration",
+    "ontology_editing",
+    "governance_triage",
+    "exploration",
+    "functions_editing",
+    "workshop_builder",
+    "ontology_assistant",
+    "evolve"
+  ],
+  "canonical_artifact_kinds": [
+    "pipeline_draft",
+    "ontology_branch",
+    "wasm_function",
+    "workshop_view",
+    "read_only_analysis",
+    "workflow_revision"
+  ],
+  "canonical_verification_statuses": [
+    "passed",
+    "failed",
+    "skipped"
+  ],
+  "modes": [
+    {
+      "id": "data_integration",
+      "label": "Data Integration",
+      "status": "active",
+      "default_artifact_kind": "pipeline_draft",
+      "allowed_artifact_kinds": [
+        "pipeline_draft",
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read",
+        "dry_run",
+        "branch_write"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      }
+    },
+    {
+      "id": "ontology_editing",
+      "label": "Ontology Editing",
+      "status": "active",
+      "default_artifact_kind": "ontology_branch",
+      "allowed_artifact_kinds": [
+        "ontology_branch",
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read",
+        "dry_run",
+        "branch_write"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      }
+    },
+    {
+      "id": "governance_triage",
+      "label": "Governance Triage",
+      "status": "active",
+      "default_artifact_kind": "read_only_analysis",
+      "allowed_artifact_kinds": [
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read",
+        "dry_run"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      }
+    },
+    {
+      "id": "exploration",
+      "label": "Exploration",
+      "status": "active",
+      "default_artifact_kind": "read_only_analysis",
+      "allowed_artifact_kinds": [
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      }
+    },
+    {
+      "id": "functions_editing",
+      "label": "Functions Editing",
+      "status": "active",
+      "default_artifact_kind": "wasm_function",
+      "allowed_artifact_kinds": [
+        "wasm_function",
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read",
+        "dry_run",
+        "branch_write"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      }
+    },
+    {
+      "id": "workshop_builder",
+      "label": "Workshop Builder",
+      "status": "active",
+      "default_artifact_kind": "workshop_view",
+      "allowed_artifact_kinds": [
+        "workshop_view",
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read",
+        "dry_run",
+        "branch_write"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      }
+    },
+    {
+      "id": "ontology_assistant",
+      "label": "Ontology Assistant",
+      "status": "active",
+      "default_artifact_kind": "read_only_analysis",
+      "allowed_artifact_kinds": [
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read",
+        "dry_run",
+        "governed_action"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      }
+    },
+    {
+      "id": "evolve",
+      "label": "AIP Evolve",
+      "status": "active",
+      "default_artifact_kind": "workflow_revision",
+      "allowed_artifact_kinds": [
+        "workflow_revision",
+        "read_only_analysis"
+      ],
+      "sandbox_only": true,
+      "allowed_tool_scopes": [
+        "read",
+        "dry_run",
+        "trial_scenario"
+      ],
+      "safety_boundaries": {
+        "mutates_production": false,
+        "branch_or_draft_only": true,
+        "requires_four_eyes_approval": true,
+        "allow_auto_apply": false
+      },
+      "introduced_in": "0108_aip_evolve_fleet.sql"
+    }
+  ],
+  "artifact_schemas": {
+    "workflow_revision": {
+      "kind": "workflow_revision",
+      "digest_contract": "mdn-jcs-v1",
+      "required_fields": [
+        "kind",
+        "workflowId",
+        "baseRevision",
+        "candidateRevision",
+        "candidateStepConfig"
+      ],
+      "optional_fields": [
+        "targetType",
+        "target_ontology",
+        "evolveRunId"
+      ],
+      "apply_outcomes": [
+        "applied",
+        "execution_failed"
+      ],
+      "stale_base_failure_reason": "stale_base"
+    }
+  },
+  "evolve_provenance": {
+    "contract": "mdn-evolve-provenance-v1",
+    "key_convention": "snake_case",
+    "deny_unknown_fields": true,
+    "canonical_keys": [
+      "candidate_digest",
+      "proposal_id",
+      "eval_run_id",
+      "holdout_eval_run_id",
+      "agent_version_id",
+      "delivery_mode"
+    ],
+    "required_keys": [
+      "candidate_digest",
+      "proposal_id",
+      "eval_run_id",
+      "delivery_mode"
+    ],
+    "optional_keys": [
+      "holdout_eval_run_id",
+      "agent_version_id"
+    ],
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate_digest",
+        "proposal_id",
+        "eval_run_id",
+        "delivery_mode"
+      ],
+      "properties": {
+        "candidate_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "64-character lowercase hex SHA-256 digest without sha256: prefix."
+        },
+        "proposal_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "eval_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "holdout_eval_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "agent_version_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "delivery_mode": {
+          "type": "string",
+          "enum": [
+            "behavior_config_only",
+            "artifact_backed"
+          ]
+        }
+      }
+    },
+    "conformance_vectors": {
+      "valid": [
+        {
+          "name": "full_six_key_artifact_backed",
+          "value": {
+            "candidate_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "proposal_id": "prop_01JEVOLVE",
+            "eval_run_id": "eval-run:2026.12.14-01",
+            "holdout_eval_run_id": "holdout-eval:2026.12.14-01",
+            "agent_version_id": "av_123456",
+            "delivery_mode": "artifact_backed"
+          }
+        },
+        {
+          "name": "minimal_four_required_keys_behavior_config_only",
+          "value": {
+            "candidate_digest": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "proposal_id": "prop-min-1",
+            "eval_run_id": "eval-min-1",
+            "delivery_mode": "behavior_config_only"
+          }
+        }
+      ],
+      "invalid": [
+        {
+          "name": "reject_unknown_extra_field",
+          "reason": "unknown_field",
+          "value": {
+            "candidate_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "proposal_id": "prop-1",
+            "eval_run_id": "eval-1",
+            "delivery_mode": "artifact_backed",
+            "extra_field": "forged"
+          }
+        },
+        {
+          "name": "reject_sha256_prefixed_candidate_digest",
+          "reason": "invalid_candidate_digest",
+          "value": {
+            "candidate_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "proposal_id": "prop-1",
+            "eval_run_id": "eval-1",
+            "delivery_mode": "artifact_backed"
+          }
+        },
+        {
+          "name": "reject_uppercase_candidate_digest",
+          "reason": "invalid_candidate_digest",
+          "value": {
+            "candidate_digest": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            "proposal_id": "prop-1",
+            "eval_run_id": "eval-1",
+            "delivery_mode": "artifact_backed"
+          }
+        },
+        {
+          "name": "reject_unsafe_proposal_id",
+          "reason": "invalid_identifier",
+          "value": {
+            "candidate_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "proposal_id": "../escape",
+            "eval_run_id": "eval-1",
+            "delivery_mode": "artifact_backed"
+          }
+        },
+        {
+          "name": "reject_unknown_delivery_mode",
+          "reason": "invalid_delivery_mode",
+          "value": {
+            "candidate_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "proposal_id": "prop-1",
+            "eval_run_id": "eval-1",
+            "delivery_mode": "direct_push"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -14,12 +14,12 @@ use crate::{
     PolicyRevision, Project, ProjectGitHubBinding, ProviderAccess, ProviderRecord, RemoteComputer,
     RemoteComputerAttachment, RemoteComputerJobAssignment, RemoteComputerLease,
     RemoteComputerSidecarHeartbeat, RemoteComputerStateLock, RuntimeBridgeToken,
-    RuntimeDelegatedAction, SecretRecord, SemanticLink, SemanticObject, SemanticSource, Session,
-    SessionEvent, SessionLoopJob, SessionThread, Squad, SquadMember, TaskGrant, Team,
-    TenantInvitation, ToolCall, UsageRollup, WorkItem, WorkItemActivityEntry, WorkItemAssignment,
-    WorkItemReview, WorkflowDefinition, WorkflowPackBinding, WorkflowPackInstallation,
-    WorkflowPackProfileAsset, WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun,
-    WorkflowTransition,
+    RuntimeDelegatedAction, RuntimeTurn, SecretRecord, SemanticLink, SemanticObject,
+    SemanticSource, Session, SessionEvent, SessionLoopJob, SessionThread, Squad, SquadMember,
+    TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup, WorkItem, WorkItemActivityEntry,
+    WorkItemAssignment, WorkItemReview, WorkflowDefinition, WorkflowPackBinding,
+    WorkflowPackInstallation, WorkflowPackProfileAsset, WorkflowPackRuntimeObject, WorkflowRun,
+    WorkflowStepRun, WorkflowTransition,
 };
 
 #[derive(Default)]
@@ -98,6 +98,7 @@ pub(crate) struct MemoryStore {
     pub(crate) project_github_bindings: HashMap<Uuid, ProjectGitHubBinding>,
     pub(crate) runtime_bridge_tokens: HashMap<Uuid, RuntimeBridgeToken>,
     pub(crate) runtime_delegated_actions: HashMap<Uuid, RuntimeDelegatedAction>,
+    pub(crate) runtime_turns: HashMap<Uuid, RuntimeTurn>,
     pub(crate) foundry_ontology_dependencies: HashMap<Uuid, FoundryOntologyDependency>,
     pub(crate) fde_proposals: HashMap<Uuid, FdeProposalRecord>,
 }

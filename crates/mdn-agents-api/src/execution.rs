@@ -1167,6 +1167,60 @@ async fn execute_approved_mcp_call(
         .mcp_server_for_session_tool(approval.session_id, &request.server, &request.tool)
         .await?;
 
+    if crate::mcp_gateway::is_ontology_write_action_tool(&request.tool) {
+        let session = state.get_session(approval.session_id).await?;
+        let agent = state.get_agent(session.agent_id).await?;
+        let agent_version = state
+            .agent_version_for_session(approval.session_id)
+            .await
+            .ok();
+        let task_grant = if let Some(grant_id) = tool_call.task_grant_id {
+            Some(state.get_task_grant(grant_id).await?)
+        } else {
+            None
+        };
+        if let Some(read_guard) =
+            crate::ontology_read_guard::evaluate_ontology_read_before_action_guard(
+                state,
+                approval.session_id,
+                &agent,
+                agent_version.as_ref(),
+                task_grant.as_ref(),
+                Some(approval),
+                scoped_server.as_ref(),
+                &request,
+            )
+            .await?
+        {
+            if read_guard.is_blocked() {
+                commit.begin().await?;
+                crate::ontology_read_guard::record_ontology_read_guard_outcome(
+                    state,
+                    approval.session_id,
+                    "worker",
+                    Some(tool_call.id),
+                    Some(approval.id),
+                    "execution_boundary",
+                    &read_guard,
+                )
+                .await?;
+                return Err(AppError::forbidden(read_guard.reason).with_known_execution_outcome());
+            }
+            if read_guard.is_overridden() {
+                crate::ontology_read_guard::record_ontology_read_guard_outcome(
+                    state,
+                    approval.session_id,
+                    "worker",
+                    Some(tool_call.id),
+                    Some(approval.id),
+                    "execution_boundary",
+                    &read_guard,
+                )
+                .await?;
+            }
+        }
+    }
+
     if let Some(server) = scoped_server
         .as_ref()
         .filter(|server| is_streamable_http_transport(&server.transport))
@@ -3901,8 +3955,13 @@ async fn execute_approved_remote_computer_agent_cli(
     let runtime_type = profile_config.runtime_type.clone();
     let mut environment = BTreeMap::new();
     environment.extend(profile_config.env.iter().cloned());
-    let mut args = profile_config.args.clone();
-    args.extend(request.args.clone());
+    let args = if runtime_type == "grok_cli" {
+        crate::grok_cli_launch_args(&profile_config.args, &request.args)?
+    } else {
+        let mut combined = profile_config.args.clone();
+        combined.extend(request.args.clone());
+        combined
+    };
     let runtime_request = SandboxRuntimeRequest::new(
         approval.session_id,
         request
@@ -4802,7 +4861,12 @@ async fn record_codex_app_server_runtime_turn_started(
     turn: &CodexTurnResponse,
     turn_request: &CodexTurnRequest,
 ) -> Result<(), AppError> {
-    state
+    let resume_handle = json!({
+        "source": "codex_app_server",
+        "thread_id": thread_id,
+        "turn_id": turn.turn_id,
+    });
+    let started_event = state
         .append_event(
             "runtime_adapter",
             Some(run_id),
@@ -4817,19 +4881,50 @@ async fn record_codex_app_server_runtime_turn_started(
                 "thread_id": thread_id,
                 "turn_id": turn.turn_id,
                 "status": turn.status,
-                "resume_handle": {
-                    "source": "codex_app_server",
-                    "thread_id": thread_id,
-                    "turn_id": turn.turn_id,
-                },
+                "resume_handle": &resume_handle,
                 "request": {
                     "message": turn_request.message,
                     "metadata": turn_request.metadata,
                 },
             }),
         )
-        .await
-        .map(|_| ())
+        .await?;
+    let now = Utc::now();
+    let projection_id = crate::deterministic_record_id(
+        session_id,
+        "runtime_turn",
+        &[&run_id.to_string(), &turn.turn_id],
+    );
+    state
+        .record_runtime_turn_projection(crate::RuntimeTurn {
+            id: projection_id,
+            session_id,
+            profile: "codex-app-server".to_string(),
+            runtime_type: "codex_app_server".to_string(),
+            turn_id: Some(turn.turn_id.clone()),
+            status: crate::store_runtime_turns::normalize_runtime_turn_status(
+                turn.status.as_deref(),
+                false,
+            ),
+            resume_handle: Some(resume_handle),
+            output_schema: None,
+            output_schema_validation: None,
+            usage: None,
+            timing: None,
+            duration_ms: None,
+            item_count: 0,
+            tool_call_count: 0,
+            recorded_event_count: 1,
+            final_artifact_id: None,
+            started_event_id: Some(started_event.id),
+            completed_event_id: None,
+            started_at: Some(started_event.created_at),
+            completed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+    Ok(())
 }
 
 async fn record_codex_app_server_runtime_item(
@@ -4984,7 +5079,7 @@ async fn record_codex_app_server_runtime_turn_completed(
             }),
         )
         .await?;
-    state
+    let completed_event = state
         .append_event(
             "runtime_adapter",
             Some(run_id),
@@ -5005,8 +5100,46 @@ async fn record_codex_app_server_runtime_turn_completed(
                 "final_artifact_id": artifact.id,
             }),
         )
-        .await
-        .map(|_| ())
+        .await?;
+    let now = Utc::now();
+    let projection_id = crate::deterministic_record_id(
+        session_id,
+        "runtime_turn",
+        &[&run_id.to_string(), &turn.turn_id],
+    );
+    let recorded_event_count =
+        (tool_calls.len() + usize::from(usage.is_some()) + 2).min(i32::MAX as usize) as i32;
+    state
+        .record_runtime_turn_projection(crate::RuntimeTurn {
+            id: projection_id,
+            session_id,
+            profile: "codex-app-server".to_string(),
+            runtime_type: "codex_app_server".to_string(),
+            turn_id: Some(turn.turn_id.clone()),
+            status: crate::store_runtime_turns::normalize_runtime_turn_status(Some(status), true),
+            resume_handle: Some(json!({
+                "source": "codex_app_server",
+                "thread_id": thread_id,
+                "turn_id": turn.turn_id,
+            })),
+            output_schema: None,
+            output_schema_validation: None,
+            usage,
+            timing: None,
+            duration_ms: None,
+            item_count: i32::try_from(poll_attempts).unwrap_or(i32::MAX),
+            tool_call_count: i32::try_from(tool_calls.len()).unwrap_or(i32::MAX),
+            recorded_event_count,
+            final_artifact_id: Some(artifact.id),
+            started_event_id: None,
+            completed_event_id: Some(completed_event.id),
+            started_at: None,
+            completed_at: Some(completed_event.created_at),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+    Ok(())
 }
 
 fn codex_app_server_final_message(result: &Value) -> Option<String> {
@@ -5873,6 +6006,15 @@ fn managed_agent_cli_profile_config(
             "agent runtime profile {profile} is not executable through agent_cli.exec"
         )));
     }
+    if managed_profile.runtime_type == "grok_cli" {
+        let gate = crate::evaluate_agent_runtime_profile_release_gate(&managed_profile);
+        if gate.fail_closed {
+            return Err(AppError::bad_request(format!(
+                "grok_cli runtime profile {profile} failed governed release gate: {}",
+                gate.blocking_reasons.join("; ")
+            )));
+        }
+    }
     let env = managed_profile
         .env
         .as_object()
@@ -5964,6 +6106,7 @@ pub(crate) fn runtime_adapter_event_type(event: &Value) -> String {
         .or_else(|| event.get("event_type"))
         .or_else(|| event.get("subtype"))
         .or_else(|| event.get("msg"))
+        .or_else(|| event.get("role"))
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string()
@@ -6140,9 +6283,13 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
     let mut recorded_event_count = 0;
     let mut final_artifact_count = 0;
     let mut final_artifact_id = None;
+    let mut started_event_id = None;
+    let mut started_at = None;
+    let mut completed_event_id = None;
+    let mut completed_at = None;
 
     if let Some(started_event_index) = metadata.started_event_index {
-        state
+        let started_event = state
             .append_event(
                 "runtime_adapter",
                 actor_id,
@@ -6159,6 +6306,8 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
                 }),
             )
             .await?;
+        started_event_id = Some(started_event.id);
+        started_at = Some(started_event.created_at);
         recorded_event_count += 1;
     }
 
@@ -6294,7 +6443,7 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
     }
 
     if let Some(completed_event_index) = metadata.completed_event_index {
-        state
+        let completed_event = state
             .append_event(
                 "runtime_adapter",
                 actor_id,
@@ -6317,8 +6466,42 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
                 }),
             )
             .await?;
+        completed_event_id = Some(completed_event.id);
+        completed_at = Some(completed_event.created_at);
         recorded_event_count += 1;
     }
+
+    let now = Utc::now();
+    let projected_status = crate::store_runtime_turns::normalize_runtime_turn_status(
+        metadata.status.as_deref(),
+        completed_event_id.is_some() || final_artifact_id.is_some(),
+    );
+    state
+        .record_runtime_turn_projection(crate::RuntimeTurn {
+            id: Uuid::new_v4(),
+            session_id,
+            profile: profile.to_string(),
+            runtime_type: config.runtime_type.clone(),
+            turn_id: metadata.turn_id.clone(),
+            status: projected_status,
+            resume_handle: metadata.resume_handle.clone(),
+            output_schema: metadata.output_schema.clone(),
+            output_schema_validation: metadata.output_schema_validation.clone(),
+            usage: metadata.usage.clone(),
+            timing: metadata.timing.clone(),
+            duration_ms: metadata.duration_ms,
+            item_count: i32::try_from(metadata.items.len()).unwrap_or(i32::MAX),
+            tool_call_count: i32::try_from(metadata.tool_calls.len()).unwrap_or(i32::MAX),
+            recorded_event_count: i32::try_from(recorded_event_count).unwrap_or(i32::MAX),
+            final_artifact_id,
+            started_event_id,
+            completed_event_id,
+            started_at,
+            completed_at: completed_at.or_else(|| final_artifact_id.map(|_| now)),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
 
     Ok(RuntimeAdapterTurnRecording {
         event_count: recorded_event_count,
@@ -6411,6 +6594,9 @@ fn is_runtime_turn_started_event(adapter_event_type: &str) -> bool {
             | "task.started"
             | "agent_start"
             | "turn_start"
+            | "init"
+            | "message_start"
+            | "stream_start"
     )
 }
 
@@ -6435,6 +6621,9 @@ fn is_runtime_turn_completed_event(adapter_event_type: &str) -> bool {
             | "task.failed"
             | "turn_end"
             | "agent_end"
+            | "message_stop"
+            | "stream_end"
+            | "done"
     )
 }
 
@@ -6448,6 +6637,18 @@ fn is_runtime_turn_completed_event_value(adapter_event_type: &str, event: &Value
                     matches!(
                         subtype,
                         "success" | "completed" | "failed" | "failure" | "error"
+                    )
+                }))
+        || (matches!(adapter_event_type, "assistant" | "message")
+            && event
+                .get("finish_reason")
+                .or_else(|| event.get("stop_reason"))
+                .or_else(|| event.get("message").and_then(|m| m.get("stop_reason")))
+                .and_then(Value::as_str)
+                .is_some_and(|reason| {
+                    matches!(
+                        reason,
+                        "stop" | "end_turn" | "completed" | "length" | "error" | "failed"
                     )
                 }))
 }
@@ -6688,6 +6889,19 @@ fn runtime_adapter_status(adapter_event_type: &str, event: &Value) -> Option<Str
                         "failed" | "failure" | "error" => Some("failed".to_string()),
                         _ => None,
                     })
+            } else if matches!(adapter_event_type, "message_stop" | "stream_end" | "done") {
+                Some("completed".to_string())
+            } else if let Some(reason) = event
+                .get("finish_reason")
+                .or_else(|| event.get("stop_reason"))
+                .or_else(|| event.get("message").and_then(|m| m.get("stop_reason")))
+                .and_then(Value::as_str)
+            {
+                match reason {
+                    "stop" | "end_turn" | "completed" | "length" => Some("completed".to_string()),
+                    "error" | "failed" => Some("failed".to_string()),
+                    _ => None,
+                }
             } else {
                 None
             }
@@ -6734,7 +6948,61 @@ fn runtime_adapter_tool_call_values(adapter_event_type: &str, event: &Value) -> 
     if is_runtime_tool_call_event(adapter_event_type) {
         return vec![runtime_adapter_tool_call_value(adapter_event_type, event)];
     }
-    claude_stream_json_tool_use_values(adapter_event_type, event)
+    let mut calls = claude_stream_json_tool_use_values(adapter_event_type, event);
+    calls.extend(streaming_messages_json_tool_calls(
+        adapter_event_type,
+        event,
+    ));
+    calls
+}
+
+fn streaming_messages_json_tool_calls(adapter_event_type: &str, event: &Value) -> Vec<Value> {
+    if !matches!(
+        adapter_event_type,
+        "assistant" | "message" | "assistant.message"
+    ) {
+        return Vec::new();
+    }
+    event
+        .get("tool_calls")
+        .or_else(|| event.get("message").and_then(|m| m.get("tool_calls")))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let mut tool_call = Map::new();
+                    tool_call.insert(
+                        "adapter_event_type".to_string(),
+                        Value::String(adapter_event_type.to_string()),
+                    );
+                    if let Some(id) = item.get("id").or_else(|| item.get("call_id")) {
+                        tool_call.insert("call_id".to_string(), id.clone());
+                    }
+                    if let Some(func) = item.get("function") {
+                        if let Some(name) = func.get("name") {
+                            tool_call.insert("tool".to_string(), name.clone());
+                        }
+                        if let Some(raw_args) = func.get("arguments") {
+                            let parsed = raw_args
+                                .as_str()
+                                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                                .unwrap_or_else(|| raw_args.clone());
+                            tool_call.insert("args".to_string(), parsed);
+                        }
+                    } else {
+                        if let Some(name) = item.get("name").or_else(|| item.get("tool")) {
+                            tool_call.insert("tool".to_string(), name.clone());
+                        }
+                        if let Some(args) = item.get("args").or_else(|| item.get("arguments")) {
+                            tool_call.insert("args".to_string(), args.clone());
+                        }
+                    }
+                    Value::Object(tool_call)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn claude_stream_json_tool_use_values(adapter_event_type: &str, event: &Value) -> Vec<Value> {
