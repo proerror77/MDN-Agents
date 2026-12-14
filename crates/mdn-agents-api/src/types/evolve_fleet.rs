@@ -344,7 +344,7 @@ impl EvolveFleetValidationInput {
             }
             "representative_cases" => {
                 let raw = self.count.unwrap_or(DEFAULT_EVOLVE_FLEET_MAX_CASES);
-                if raw < 1 || raw > MAX_EVOLVE_FLEET_MAX_CASES {
+                if !(1..=MAX_EVOLVE_FLEET_MAX_CASES).contains(&raw) {
                     return Err(AppError::bad_request(format!(
                         "validation.count must be between 1 and {MAX_EVOLVE_FLEET_MAX_CASES}"
                     )));
