@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["four_eyes_required", "approver_role", "apply_permission"],
+  "properties": {
+    "four_eyes_required": { "const": true },
+    "approver_role": { "type": "string", "minLength": 1 },
+    "apply_permission": { "const": "manage_definition" }
+  }
+}

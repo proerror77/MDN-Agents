@@ -1,0 +1,7 @@
+id: analysis
+role: reader
+instructions: >-
+  Inspect target Foundry workflow revisions, cognitive step llm/goal configs,
+  recent execution traces, cognitive evidence, and failure diagnostics strictly
+  read-only. Detect baseRevision drift (stale_base) immediately and record
+  grounded insights for downstream specialists.

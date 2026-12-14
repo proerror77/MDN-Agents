@@ -2315,7 +2315,10 @@ impl AppState {
         )
     }
 
-    async fn ensure_eval_dataset_exists(&self, dataset_id: Uuid) -> Result<(), AppError> {
+    pub(crate) async fn ensure_eval_dataset_exists(
+        &self,
+        dataset_id: Uuid,
+    ) -> Result<(), AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 if inner.read().await.eval_datasets.contains_key(&dataset_id) {

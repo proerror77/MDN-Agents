@@ -1,0 +1,5 @@
+four_eyes_required: true
+approver_role: approver
+apply_permission: manage_definition
+requester_self_approval: forbidden
+auto_publish: false

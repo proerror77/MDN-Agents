@@ -1389,6 +1389,12 @@ async fn streamable_http_mcp_mdn_foundry_discover_health_vault_sse_and_scope_pin
                             "tenant_scope": {},
                             "side_effect_classes": ["account_mutation"]
                         },
+                        "approval_policy": {
+                            "ontology_read_before_action_override": {
+                                "enabled": true,
+                                "reason": "commit_token_binding_and_target_drift_test_fixture"
+                            }
+                        },
                         "external_effects": {
                             "publish": false,
                             "payment": false,

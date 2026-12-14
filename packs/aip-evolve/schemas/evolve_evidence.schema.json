@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mdn-agents.dev/packs/aip-evolve/schemas/evolve_evidence.schema.json",
+  "title": "AIP Evolve Evidence Payload (Section 7.7)",
+  "type": "object",
+  "required": [
+    "overall_passed",
+    "evolve_run_id",
+    "workflow_id",
+    "base_revision",
+    "engine_objective",
+    "baseline_metrics",
+    "per_variant",
+    "per_case",
+    "confidence",
+    "limitations",
+    "blocked_cases_count",
+    "trial_receipt_digests"
+  ],
+  "properties": {
+    "overall_passed": { "type": "boolean" },
+    "evolve_run_id": { "type": "string", "format": "uuid" },
+    "workflow_id": { "type": "string", "minLength": 1 },
+    "base_revision": { "type": "string", "minLength": 1 },
+    "candidate_revision": { "type": "string" },
+    "engine_objective": { "enum": ["minimize_cost", "minimize_latency", "maximize_quality", "balanced"] },
+    "baseline_metrics": { "type": "object" },
+    "candidate_metrics": { "type": "object" },
+    "deltas": { "type": "object" },
+    "per_variant": { "type": "array", "items": { "type": "object" } },
+    "per_case": { "type": "array", "items": { "type": "object" } },
+    "confidence": {
+      "type": "object",
+      "required": ["tier", "sample_size", "blocked_cases_total", "rationale"],
+      "properties": {
+        "tier": { "enum": ["high", "medium", "low"] },
+        "sample_size": { "type": "integer", "minimum": 0 },
+        "blocked_cases_total": { "type": "integer", "minimum": 0 },
+        "rationale": { "type": "string" }
+      }
+    },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "blocked_cases_count": { "type": "integer", "minimum": 0 },
+    "trial_receipt_ids": { "type": "array", "items": { "type": "string" } },
+    "trial_receipt_digests": { "type": "array", "items": { "type": "string" } }
+  }
+}

@@ -62,6 +62,8 @@ mod agent_manager_delegation_tests;
 mod approval_notification_controller_tests;
 #[path = "main_tests/codex_app_server_tests.rs"]
 mod codex_app_server_tests;
+#[path = "main_tests/core_gaps_tests.rs"]
+mod core_gaps_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
 #[path = "main_tests/eval_aip_platform_tests.rs"]
@@ -70,6 +72,8 @@ mod eval_aip_platform_tests;
 mod eval_evolve_tests;
 #[path = "main_tests/evolve_compute_ml_tests.rs"]
 mod evolve_compute_ml_tests;
+#[path = "main_tests/evolve_fleet_tests.rs"]
+mod evolve_fleet_tests;
 #[path = "main_tests/evolve_jobs_tests.rs"]
 mod evolve_jobs_tests;
 #[path = "main_tests/execution_queue_tests.rs"]

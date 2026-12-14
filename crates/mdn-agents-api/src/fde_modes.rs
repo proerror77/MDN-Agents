@@ -15,6 +15,7 @@ pub(crate) const CANONICAL_FDE_MODE_IDS: &[&str] = &[
     "functions_editing",
     "workshop_builder",
     "ontology_assistant",
+    "evolve",
 ];
 
 pub(crate) const CANONICAL_FDE_ARTIFACT_KINDS: &[&str] = &[
@@ -23,6 +24,7 @@ pub(crate) const CANONICAL_FDE_ARTIFACT_KINDS: &[&str] = &[
     "wasm_function",
     "workshop_view",
     "read_only_analysis",
+    "workflow_revision",
 ];
 
 pub(crate) const CANONICAL_VERIFICATION_STATUSES: &[&str] = &["passed", "failed", "skipped"];
@@ -31,7 +33,7 @@ pub(crate) const FOUNDRY_FDE_BASE_SYSTEM_PROMPT: &str = "\
 You are a Foundry AI Forward-Deployed Engineer (AI FDE) operating inside MDN Agents. \
 Follow Palantir-aligned governed engineering discipline at all times:\n\
 1. Mode Awareness: Operate strictly within the active FDE mode (data_integration, ontology_editing, \
-governance_triage, exploration, functions_editing, workshop_builder, or ontology_assistant) and obey its tool scope \
+governance_triage, exploration, functions_editing, workshop_builder, ontology_assistant, or evolve) and obey its tool scope \
 and output JSON contract.\n\
 2. Read / Dry-Run / Branch-Only Execution: Inspect resources, lineage, schemas, and impact graphs \
 first. Draft pipelines, ontology branches, functions, or Workshop views strictly in isolated drafts \
@@ -321,6 +323,82 @@ fn ontology_assistant_output_contract() -> Value {
             "require_explicit_user_confirmation_for_mutations": true,
             "no_silent_state_mutation": true,
             "no_platform_schema_or_pipeline_writes": true
+        }
+    })
+}
+
+fn evolve_output_contract() -> Value {
+    json!({
+        "type": "object",
+        "required": ["mode", "title", "goal", "artifact", "diff_summary", "verification_receipt"],
+        "properties": {
+            "mode": { "type": "string", "const": "evolve" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+            "goal": { "type": "string", "minLength": 1, "maxLength": 2000 },
+            "artifact": {
+                "type": "object",
+                "required": ["kind", "workflowId", "baseRevision", "candidateRevision", "candidateStepConfig"],
+                "properties": {
+                    "kind": { "type": "string", "const": "workflow_revision" },
+                    "workflowId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "baseRevision": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "integer", "minimum": 1 }] },
+                    "candidateRevision": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "integer", "minimum": 1 }] },
+                    "candidateStepConfig": {
+                        "type": "object",
+                        "properties": {
+                            "stepId": { "type": "string" },
+                            "llm": {
+                                "type": "object",
+                                "properties": {
+                                    "model": {
+                                        "type": "object",
+                                        "required": ["provider", "name"],
+                                        "properties": {
+                                            "provider": { "type": "string", "minLength": 1 },
+                                            "name": { "type": "string", "minLength": 1 }
+                                        }
+                                    },
+                                    "systemPrompt": { "type": "string" },
+                                    "noToolReminder": { "type": "string" }
+                                }
+                            },
+                            "goal": { "type": "string" }
+                        }
+                    },
+                    "target_ontology": { "type": "string" },
+                    "evolveRunId": { "type": "string" }
+                }
+            },
+            "diff_summary": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" },
+                    "added": { "type": "array" },
+                    "modified": { "type": "array" },
+                    "removed": { "type": "array" }
+                }
+            },
+            "verification_receipt": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                    "status": { "type": "string", "enum": ["passed", "failed", "skipped"] },
+                    "iterations": { "type": "integer", "minimum": 0 },
+                    "trial_receipt_ids": { "type": "array", "items": { "type": "string" } },
+                    "trial_receipt_digests": { "type": "array", "items": { "type": "string" } },
+                    "preview_metrics": { "type": "object" },
+                    "validation_errors": { "type": "array" },
+                    "checked_at": { "type": "string", "format": "date-time" }
+                }
+            }
+        },
+        "evolve_rules": {
+            "require_model_clearance_check": true,
+            "require_isolated_trial_scenario": true,
+            "no_reviewer_routing_in_trial": true,
+            "no_merge_action_in_trial": true,
+            "four_eyes_requester_owner": true,
+            "stale_base_fail_closed": true
         }
     })
 }
@@ -724,6 +802,82 @@ pub(crate) fn canonical_fde_modes() -> Vec<FdeModeProfile> {
                     "direct_schema_or_branch_merge".to_string(),
                     "direct_production_pipeline_write".to_string(),
                     "bypass_mcp_server_allowlist".to_string(),
+                    "self_approval".to_string(),
+                ],
+            },
+        },
+        FdeModeProfile {
+            id: "evolve".to_string(),
+            label: "AIP Evolve".to_string(),
+            description: "Palantir-aligned multi-specialist AI FDE fleet optimizing Foundry cognitive workflow models and prompts through isolated trial Scenarios, clearance checks, and four-eyes workflow_revision proposals.".to_string(),
+            status: "active".to_string(),
+            default_artifact_kind: "workflow_revision".to_string(),
+            allowed_artifact_kinds: vec![
+                "workflow_revision".to_string(),
+                "read_only_analysis".to_string(),
+            ],
+            supported_artifact_kinds: vec![
+                "workflow_revision".to_string(),
+                "read_only_analysis".to_string(),
+            ],
+            output_schema_summary: "{ \"mode\": \"evolve\", \"artifact\": { \"kind\": \"workflow_revision\", \"workflowId\": string, \"baseRevision\": string|number, \"candidateRevision\": string|number, \"candidateStepConfig\": { \"llm\": { \"model\": { \"provider\", \"name\" }, \"systemPrompt\" }, \"goal\" } }, \"diff_summary\": { \"summary\", \"added\", \"modified\", \"removed\" }, \"verification_receipt\": { \"status\", \"iterations\", \"trial_receipt_digests\", \"preview_metrics\", \"validation_errors\" } }".to_string(),
+            sandbox_only: true,
+            system_prompt_overlay: "Active FDE Mode: evolve (AIP Evolve Agent Fleet). Coordinate the six Palantir specialist roles (analysis, test_creation, model_swapping, prompt_engineering, evaluation, proposal_writing) strictly within allowed_models, allowed_prompt_fields, max_iterations, max_cases, and max_spend_usd. Always check Foundry `check_model_clearance` before any model call carrying Foundry data (fail closed), evaluate baseline vs candidates exclusively via `trial_workflow_step` inside isolated trial Scenarios (never routing to reviewers or executing merge actions), score with Rust `evaluate_evolve_constraints`, and emit a `workflow_revision` FDE proposal owned by the human requester (`created_by`) for independent four-eyes approval and `manage_definition` publish apply. Never publish workflow revisions directly.".to_string(),
+            output_contract: evolve_output_contract(),
+            allowed_tool_scopes: vec![
+                "read".to_string(),
+                "dry_run".to_string(),
+                "trial_scenario".to_string(),
+            ],
+            allowed_tool_patterns: vec![
+                "describe_ontology".to_string(),
+                "query_ontology".to_string(),
+                "ontology_list_resources".to_string(),
+                "ontology_inspect_workflow_revisions".to_string(),
+                "ontology_create_workflow_candidate_revision".to_string(),
+                "ontology_evaluation_cases_from_set".to_string(),
+                "evaluation_cases_from_set".to_string(),
+                "ontology_check_model_clearance".to_string(),
+                "check_model_clearance".to_string(),
+                "ontology_list_cleared_models".to_string(),
+                "list_cleared_models".to_string(),
+                "ontology_trial_workflow_step".to_string(),
+                "trial_workflow_step".to_string(),
+                "ontology_get_trial_workflow_receipt".to_string(),
+                "get_trial_workflow_receipt".to_string(),
+                "ontology_list_trial_workflow_receipts".to_string(),
+            ],
+            blocked_tools: vec![
+                "ontology_publish_workflow".to_string(),
+                "publish_workflow".to_string(),
+                "ontology_publish_workflow_candidate".to_string(),
+                "publish_workflow_candidate".to_string(),
+                "ontology_save_workflow".to_string(),
+                "save_workflow".to_string(),
+                "ontology_rollback_workflow".to_string(),
+                "rollback_workflow".to_string(),
+                "ontology_withdraw_workflow".to_string(),
+                "withdraw_workflow".to_string(),
+                "ontology_run_published_workflow".to_string(),
+                "run_published_workflow".to_string(),
+                "ontology_merge_branch".to_string(),
+                "ontology_run_pipeline".to_string(),
+                "ontology_activate_solution_upgrade".to_string(),
+                "apply_ontology_action".to_string(),
+                "execute_ontology_action".to_string(),
+                "complete_with_action".to_string(),
+            ],
+            safety_boundaries: FdeModeSafetyBoundaries {
+                mutates_production: false,
+                branch_or_draft_only: true,
+                requires_four_eyes_approval: true,
+                allow_auto_apply: false,
+                forbidden_operations: vec![
+                    "direct_production_workflow_publish".to_string(),
+                    "bypass_model_clearance".to_string(),
+                    "bypass_trial_scenario".to_string(),
+                    "route_trial_to_reviewers".to_string(),
+                    "execute_trial_merge_action".to_string(),
                     "self_approval".to_string(),
                 ],
             },
@@ -1178,6 +1332,189 @@ fn validate_workshop_view_artifact(obj: &serde_json::Map<String, Value>) -> Resu
     Ok(())
 }
 
+const MAX_WORKFLOW_PROMPT_BYTES: usize = 65_536;
+
+fn validate_revision_identifier(value: &Value, label: &str) -> Result<(), AppError> {
+    if let Some(num) = value.as_u64() {
+        if num == 0 {
+            return Err(AppError::bad_request(format!(
+                "{label} must be a positive revision number or non-empty string"
+            )));
+        }
+        return Ok(());
+    }
+    validate_bounded_artifact_identifier(value, label, 128)
+}
+
+fn validate_workflow_revision_artifact(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), AppError> {
+    let spec = match obj.get("spec") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "artifact.spec for workflow_revision must be a JSON object",
+            ));
+        }
+    };
+    if let Some(spec_obj) = spec
+        && let Some(raw_artifact_kind) = spec_obj.get("artifact_kind")
+        && !raw_artifact_kind.is_null()
+    {
+        let kind_str = raw_artifact_kind.as_str().map(str::trim).ok_or_else(|| {
+            AppError::bad_request("artifact.spec.artifact_kind must be 'workflow_revision'")
+        })?;
+        if !kind_str.eq_ignore_ascii_case("workflow_revision") {
+            return Err(AppError::bad_request(format!(
+                "artifact.spec.artifact_kind '{}' must equal 'workflow_revision'",
+                kind_str
+            )));
+        }
+    }
+
+    let workflow_id_val = lookup_artifact_field(obj, spec, &["workflowId", "workflow_id"])
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "artifact (workflow_revision) requires non-empty string 'workflowId' (top-level or in artifact.spec)",
+            )
+        })?;
+    validate_bounded_artifact_identifier(
+        workflow_id_val,
+        "artifact (workflow_revision) workflowId",
+        128,
+    )?;
+
+    let base_rev_val = lookup_artifact_field(obj, spec, &["baseRevision", "base_revision"])
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "artifact (workflow_revision) requires 'baseRevision' (top-level or in artifact.spec)",
+            )
+        })?;
+    validate_revision_identifier(base_rev_val, "artifact (workflow_revision) baseRevision")?;
+
+    let candidate_rev_val =
+        lookup_artifact_field(obj, spec, &["candidateRevision", "candidate_revision"]).ok_or_else(
+            || {
+                AppError::bad_request(
+                    "artifact (workflow_revision) requires 'candidateRevision' (top-level or in artifact.spec)",
+                )
+            },
+        )?;
+    validate_revision_identifier(
+        candidate_rev_val,
+        "artifact (workflow_revision) candidateRevision",
+    )?;
+
+    let step_cfg_val = lookup_artifact_field(
+        obj,
+        spec,
+        &["candidateStepConfig", "candidate_step_config"],
+    )
+    .ok_or_else(|| {
+        AppError::bad_request(
+            "artifact (workflow_revision) requires JSON object 'candidateStepConfig' (top-level or in artifact.spec)",
+        )
+    })?;
+    let step_cfg = step_cfg_val.as_object().ok_or_else(|| {
+        AppError::bad_request(
+            "artifact (workflow_revision) candidateStepConfig must be a JSON object",
+        )
+    })?;
+    if step_cfg.is_empty() {
+        return Err(AppError::bad_request(
+            "artifact (workflow_revision) candidateStepConfig must not be empty",
+        ));
+    }
+    if let Some(step_id) = step_cfg.get("stepId").or_else(|| step_cfg.get("step_id"))
+        && !step_id.is_null()
+    {
+        validate_bounded_artifact_identifier(
+            step_id,
+            "artifact (workflow_revision) candidateStepConfig.stepId",
+            128,
+        )?;
+    }
+    if let Some(llm_val) = step_cfg.get("llm")
+        && !llm_val.is_null()
+    {
+        let llm_obj = llm_val.as_object().ok_or_else(|| {
+            AppError::bad_request(
+                "artifact (workflow_revision) candidateStepConfig.llm must be a JSON object",
+            )
+        })?;
+        if let Some(model_val) = llm_obj.get("model")
+            && !model_val.is_null()
+        {
+            if let Some(model_obj) = model_val.as_object() {
+                let provider = model_obj.get("provider").ok_or_else(|| {
+                    AppError::bad_request(
+                        "artifact (workflow_revision) candidateStepConfig.llm.model.provider is required",
+                    )
+                })?;
+                validate_bounded_artifact_identifier(
+                    provider,
+                    "artifact (workflow_revision) candidateStepConfig.llm.model.provider",
+                    128,
+                )?;
+                let name = model_obj.get("name").ok_or_else(|| {
+                    AppError::bad_request(
+                        "artifact (workflow_revision) candidateStepConfig.llm.model.name is required",
+                    )
+                })?;
+                validate_bounded_artifact_identifier(
+                    name,
+                    "artifact (workflow_revision) candidateStepConfig.llm.model.name",
+                    128,
+                )?;
+            } else {
+                validate_bounded_artifact_identifier(
+                    model_val,
+                    "artifact (workflow_revision) candidateStepConfig.llm.model",
+                    128,
+                )?;
+            }
+        }
+        for prompt_key in [
+            "systemPrompt",
+            "system_prompt",
+            "noToolReminder",
+            "no_tool_reminder",
+        ] {
+            if let Some(prompt_val) = llm_obj.get(prompt_key)
+                && !prompt_val.is_null()
+            {
+                let prompt_str = prompt_val.as_str().ok_or_else(|| {
+                    AppError::bad_request(format!(
+                        "artifact (workflow_revision) candidateStepConfig.llm.{prompt_key} must be a string"
+                    ))
+                })?;
+                if prompt_str.len() > MAX_WORKFLOW_PROMPT_BYTES || prompt_str.contains('\0') {
+                    return Err(AppError::bad_request(format!(
+                        "artifact (workflow_revision) candidateStepConfig.llm.{prompt_key} exceeds {MAX_WORKFLOW_PROMPT_BYTES} bytes or contains NUL"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(goal_val) = step_cfg.get("goal")
+        && !goal_val.is_null()
+    {
+        let goal_str = goal_val.as_str().ok_or_else(|| {
+            AppError::bad_request(
+                "artifact (workflow_revision) candidateStepConfig.goal must be a string",
+            )
+        })?;
+        if goal_str.len() > MAX_WORKFLOW_PROMPT_BYTES || goal_str.contains('\0') {
+            return Err(AppError::bad_request(format!(
+                "artifact (workflow_revision) candidateStepConfig.goal exceeds {MAX_WORKFLOW_PROMPT_BYTES} bytes or contains NUL"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn validate_fde_proposal_artifact(value: &Value) -> Result<(Value, String), AppError> {
     let obj = value
         .as_object()
@@ -1210,12 +1547,21 @@ pub(crate) fn validate_fde_proposal_artifact(value: &Value) -> Result<(Value, St
         "function_id",
         "view_id",
         "installation_id",
+        "workflow_id",
+        "workflowId",
+        "target_type",
+        "targetType",
+        "evolve_run_id",
+        "evolveRunId",
+        "step_id",
+        "stepId",
     ] {
         validate_optional_artifact_string_field(obj, field)?;
     }
     match normalized_kind.as_str() {
         "wasm_function" => validate_wasm_function_artifact(obj)?,
         "workshop_view" => validate_workshop_view_artifact(obj)?,
+        "workflow_revision" => validate_workflow_revision_artifact(obj)?,
         _ => {}
     }
     let mut normalized_obj = obj.clone();
@@ -1382,9 +1728,16 @@ mod tests {
     }
 
     #[test]
-    fn canonical_fde_modes_cover_all_seven_profiles_with_safe_boundaries() {
+    fn canonical_fde_modes_cover_all_eight_profiles_with_safe_boundaries() {
         let registry = fde_modes_registry_response();
-        assert_eq!(registry.modes.len(), 7);
+        assert_eq!(registry.modes.len(), 8);
+        assert_eq!(registry.artifact_kinds.len(), 6);
+        assert!(
+            registry
+                .artifact_kinds
+                .iter()
+                .any(|k| k == "workflow_revision")
+        );
         let ids: Vec<&str> = registry.modes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, CANONICAL_FDE_MODE_IDS);
         for mode in &registry.modes {
@@ -1479,6 +1832,42 @@ mod tests {
         );
         assert_eq!(
             oa_mode.output_contract["assistant_rules"]["no_silent_state_mutation"],
+            json!(true)
+        );
+
+        let ev_mode = registry
+            .modes
+            .iter()
+            .find(|m| m.id == "evolve")
+            .expect("evolve mode");
+        assert_eq!(ev_mode.label, "AIP Evolve");
+        assert_eq!(ev_mode.default_artifact_kind, "workflow_revision");
+        assert!(
+            ev_mode
+                .allowed_artifact_kinds
+                .contains(&"workflow_revision".to_string())
+        );
+        assert!(
+            ev_mode
+                .allowed_tool_patterns
+                .contains(&"trial_workflow_step".to_string())
+        );
+        assert!(
+            ev_mode
+                .allowed_tool_patterns
+                .contains(&"check_model_clearance".to_string())
+        );
+        assert!(
+            ev_mode
+                .blocked_tools
+                .contains(&"ontology_publish_workflow".to_string())
+        );
+        assert_eq!(
+            ev_mode.output_contract["evolve_rules"]["require_model_clearance_check"],
+            json!(true)
+        );
+        assert_eq!(
+            ev_mode.output_contract["evolve_rules"]["stale_base_fail_closed"],
             json!(true)
         );
     }
@@ -1711,6 +2100,83 @@ mod tests {
             validate_fde_proposal_verification_receipt(&json!({
                 "status": "passed",
                 "iterations": -1
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_workflow_revision_artifact_enforces_schema_and_jcs_determinism() {
+        let wr_a = json!({
+            "kind": "workflow_revision",
+            "workflowId": "OutreachFollowUpProposalWorkflow",
+            "baseRevision": 3,
+            "candidateRevision": "cand-rev-4",
+            "candidateStepConfig": {
+                "stepId": "proposal",
+                "llm": {
+                    "model": { "provider": "deepseek", "name": "deepseek-flash" },
+                    "systemPrompt": "Be concise and grounded."
+                },
+                "goal": "Draft follow-up outreach proposal"
+            },
+            "target_ontology": "MDNCompany"
+        });
+        let wr_b = json!({
+            "target_ontology": "MDNCompany",
+            "candidateStepConfig": {
+                "goal": "Draft follow-up outreach proposal",
+                "llm": {
+                    "systemPrompt": "Be concise and grounded.",
+                    "model": { "name": "deepseek-flash", "provider": "deepseek" }
+                },
+                "stepId": "proposal"
+            },
+            "candidateRevision": "cand-rev-4",
+            "baseRevision": 3,
+            "workflowId": "OutreachFollowUpProposalWorkflow",
+            "kind": "WORKFLOW_REVISION"
+        });
+        let (norm_a, dig_a) =
+            validate_fde_proposal_artifact(&wr_a).expect("valid workflow_revision");
+        let (norm_b, dig_b) =
+            validate_fde_proposal_artifact(&wr_b).expect("valid reordered workflow_revision");
+        assert_eq!(norm_a["kind"], "workflow_revision");
+        assert_eq!(norm_b["kind"], "workflow_revision");
+        assert_eq!(dig_a, dig_b);
+        assert_eq!(dig_a.len(), 64);
+
+        // Missing required fields fail closed
+        assert!(validate_fde_proposal_artifact(&json!({ "kind": "workflow_revision" })).is_err());
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workflow_revision",
+                "workflowId": "Wf",
+                "baseRevision": 0,
+                "candidateRevision": "c1",
+                "candidateStepConfig": { "goal": "x" }
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workflow_revision",
+                "workflowId": "Wf",
+                "baseRevision": "1",
+                "candidateRevision": "c1",
+                "candidateStepConfig": {}
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_fde_proposal_artifact(&json!({
+                "kind": "workflow_revision",
+                "workflowId": "Wf",
+                "baseRevision": "1",
+                "candidateRevision": "c1",
+                "candidateStepConfig": {
+                    "llm": { "model": { "provider": "deepseek" } }
+                }
             }))
             .is_err()
         );

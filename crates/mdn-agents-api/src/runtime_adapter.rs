@@ -25,6 +25,7 @@ pub(crate) enum RuntimeAdapterLogMode {
     CodexJsonl,
     ClaudeStreamJson,
     PiRpcJsonl,
+    GrokStreamingMessagesJson,
     GenericJsonl,
     Stdout,
 }
@@ -35,6 +36,7 @@ impl RuntimeAdapterLogMode {
             Self::CodexJsonl => "codex_jsonl",
             Self::ClaudeStreamJson => "claude_stream_json",
             Self::PiRpcJsonl => "pi_rpc_jsonl",
+            Self::GrokStreamingMessagesJson => "grok_streaming_messages_json",
             Self::GenericJsonl => "generic_jsonl",
             Self::Stdout => "stdout",
         }
@@ -272,6 +274,24 @@ const RUNTIME_ADAPTER_REGISTRY: &[RuntimeAdapterDescriptor] = &[
         },
     },
     RuntimeAdapterDescriptor {
+        name: "grok_cli",
+        workflow_delegation_allowed: true,
+        cli_executable: true,
+        requires_managed_gate: true,
+        allowed_commands: &["grok", "grok-cli", "grok_cli"],
+        log_mode: RuntimeAdapterLogMode::GrokStreamingMessagesJson,
+        supports_turn_metadata: true,
+        capabilities: RuntimeCapabilitySet {
+            streaming_events: true,
+            pre_action_interception: PreActionInterceptionMode::McpBridge,
+            native_resume: true,
+            active_cancel: true,
+            subagent_grant_attenuation: true,
+            structured_output: true,
+            supports_remote_computer: true,
+        },
+    },
+    RuntimeAdapterDescriptor {
         name: "gemini",
         workflow_delegation_allowed: true,
         cli_executable: true,
@@ -384,7 +404,7 @@ impl RuntimeAdapterRegistry {
             })
             .ok_or_else(|| {
                 AppError::bad_request(
-                    "runtime_adapter must be codex_app_server, codex_cli, claude_code, pi, gemini, opencode, aider, or hosted",
+                    "runtime_adapter must be codex_app_server, codex_cli, claude_code, pi, grok_cli, gemini, opencode, aider, or hosted",
                 )
             })
     }

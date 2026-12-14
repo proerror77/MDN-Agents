@@ -1,0 +1,8 @@
+id: test-creation
+role: analyzer
+instructions: >-
+  Build or extend deterministic validation fixture recipes for Foundry
+  trial_workflow_step seeded from evaluation_cases_from_set (at most 8 objects
+  per call), past cognitive inputs, or an existing MDN Agents eval suite. Attach
+  clear validation expectations/rubrics and persist cases in an MDN Agents eval
+  dataset capped at limits.max_cases.

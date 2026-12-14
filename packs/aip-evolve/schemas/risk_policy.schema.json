@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["max_iterations", "max_cases", "max_spend_usd", "fail_closed_model_clearance"],
+  "properties": {
+    "max_iterations": { "type": "integer", "minimum": 1, "maximum": 20 },
+    "max_cases": { "type": "integer", "minimum": 1, "maximum": 50 },
+    "max_spend_usd": { "type": "number", "exclusiveMinimum": 0 },
+    "fail_closed_model_clearance": { "const": true }
+  }
+}

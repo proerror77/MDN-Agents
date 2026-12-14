@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use crate::{AgentRuntimeProfile, AgentRuntimeProfileReleaseGate, RuntimeAdapterRegistry};
+use crate::{
+    AgentRuntimeProfile, AgentRuntimeProfileReleaseGate, AppError, RuntimeAdapterRegistry,
+};
 
 pub(crate) fn evaluate_agent_runtime_profile_release_gate(
     profile: &AgentRuntimeProfile,
@@ -48,6 +50,9 @@ pub(crate) fn evaluate_agent_runtime_profile_release_gate(
             profile.runtime_type
         ));
     }
+    if profile.runtime_type == "grok_cli" {
+        blocking_reasons.extend(validate_grok_cli_profile_contract(profile));
+    }
     if profile.runtime_type == "hosted" {
         blocking_reasons.push(
             "hosted runtimes are reserved until a production hosted-runtime policy is installed"
@@ -76,6 +81,202 @@ pub(crate) fn evaluate_agent_runtime_profile_release_gate(
         allowed_commands,
         blocking_reasons,
     }
+}
+
+/// Validates governed `grok_cli` profile arguments (Issue #41):
+/// - Rejects permission-bypass flags (`--yolo`, `--always-approve`,
+///   `--permission-mode bypassPermissions`, `--dangerously-skip-permissions`)
+/// - Rejects `--include-partial-messages`
+/// - Requires `--output-format streaming-messages-json`
+/// - Requires trailing headless-prompt flag (`-p` or `--single`)
+pub(crate) fn validate_grok_cli_profile_contract(profile: &AgentRuntimeProfile) -> Vec<String> {
+    validate_grok_cli_args(&profile.default_args, true)
+}
+
+fn is_bypass_permissions_mode(raw: &str) -> bool {
+    let normalized: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect();
+    normalized == "bypasspermissions"
+}
+
+/// Validates `grok_cli` arguments for forbidden permission bypass / partial-message flags
+/// and, when `require_contract_flags` is true, required governed output format and trailing prompt flag.
+pub(crate) fn validate_grok_cli_args(args: &[String], require_contract_flags: bool) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut has_streaming_messages_json = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw = args[idx].trim();
+        let lower = raw.to_ascii_lowercase();
+
+        if lower == "--yolo" || lower.starts_with("--yolo=") {
+            violations.push(
+                "grok_cli forbids permission-bypass flag --yolo; business actions must remain on MandoForge approval governance".to_string(),
+            );
+        } else if lower == "--always-approve" || lower.starts_with("--always-approve=") {
+            violations.push(
+                "grok_cli forbids permission-bypass flag --always-approve; business actions must remain on MandoForge approval governance".to_string(),
+            );
+        } else if lower == "--dangerously-skip-permissions"
+            || lower.starts_with("--dangerously-skip-permissions=")
+        {
+            violations.push(
+                "grok_cli forbids permission-bypass flag --dangerously-skip-permissions"
+                    .to_string(),
+            );
+        } else if lower == "--permission-mode" {
+            match args.get(idx + 1).map(|v| v.trim()) {
+                None | Some("") => {
+                    violations.push("grok_cli --permission-mode requires a value".to_string());
+                }
+                Some(next) if next.starts_with('-') => {
+                    violations.push(format!(
+                        "grok_cli --permission-mode cannot take flag-like value '{next}'"
+                    ));
+                    // Do NOT skip `idx + 1`; inspect it as a flag on the next iteration.
+                }
+                Some(next) => {
+                    if is_bypass_permissions_mode(next) {
+                        violations.push(
+                            "grok_cli forbids --permission-mode bypassPermissions; business actions must remain on MandoForge approval governance".to_string(),
+                        );
+                    }
+                    idx += 1;
+                }
+            }
+        } else if let Some(mode_val) = lower.strip_prefix("--permission-mode=") {
+            if is_bypass_permissions_mode(mode_val) {
+                violations.push(
+                    "grok_cli forbids --permission-mode=bypassPermissions; business actions must remain on MandoForge approval governance".to_string(),
+                );
+            }
+        } else if lower == "--include-partial-messages"
+            || lower.starts_with("--include-partial-messages=")
+        {
+            violations.push(
+                "grok_cli forbids --include-partial-messages to keep streaming-messages-json turn normalization deterministic".to_string(),
+            );
+        } else if lower == "--output-format" {
+            match args.get(idx + 1).map(|v| v.trim()) {
+                None | Some("") => {
+                    violations.push(
+                        "grok_cli --output-format requires streaming-messages-json".to_string(),
+                    );
+                }
+                Some(next) if next.starts_with('-') => {
+                    violations.push(format!(
+                        "grok_cli --output-format cannot take flag-like value '{next}'"
+                    ));
+                    // Do NOT skip `idx + 1`; inspect it as a flag on the next iteration.
+                }
+                Some(next) => {
+                    if next.eq_ignore_ascii_case("streaming-messages-json") {
+                        has_streaming_messages_json = true;
+                    } else {
+                        violations.push(format!(
+                            "grok_cli forbids non-governed --output-format '{next}'; only streaming-messages-json is allowed"
+                        ));
+                    }
+                    idx += 1;
+                }
+            }
+        } else if let Some(fmt_val) = lower.strip_prefix("--output-format=") {
+            if fmt_val == "streaming-messages-json" {
+                has_streaming_messages_json = true;
+            } else {
+                violations.push(format!(
+                    "grok_cli forbids non-governed --output-format='{fmt_val}'; only streaming-messages-json is allowed"
+                ));
+            }
+        }
+
+        idx += 1;
+    }
+
+    if require_contract_flags {
+        if !has_streaming_messages_json {
+            violations.push(
+                "grok_cli profile requires --output-format streaming-messages-json".to_string(),
+            );
+        }
+        let has_trailing_prompt_flag = args
+            .last()
+            .is_some_and(|flag| matches!(flag.trim(), "-p" | "--single"));
+        if !has_trailing_prompt_flag {
+            violations.push(
+                "grok_cli profile requires a trailing headless-prompt flag (-p or --single)"
+                    .to_string(),
+            );
+        }
+    }
+
+    violations
+}
+
+/// Composes `grok_cli` launch arguments from profile default args + per-request args
+/// while rejecting forbidden permission-bypass / partial-message flags and preserving
+/// the trailing headless-prompt flag (`-p` or `--single`) immediately before the prompt.
+pub(crate) fn grok_cli_launch_args(
+    default_args: &[String],
+    request_args: &[String],
+) -> Result<Vec<String>, AppError> {
+    let mut violations = validate_grok_cli_args(default_args, false);
+    violations.extend(validate_grok_cli_args(request_args, false));
+
+    let mut composed = default_args.to_vec();
+    let mut trailing_prompt_flag: Option<String> = None;
+    if composed.last().is_some_and(|flag| {
+        let trimmed = flag.trim();
+        trimmed.eq_ignore_ascii_case("-p") || trimmed.eq_ignore_ascii_case("--single")
+    }) {
+        trailing_prompt_flag = composed.pop().map(|flag| flag.trim().to_ascii_lowercase());
+    }
+
+    let mut extra = request_args.to_vec();
+    if extra.last().is_some_and(|flag| {
+        let trimmed = flag.trim();
+        trimmed.eq_ignore_ascii_case("-p") || trimmed.eq_ignore_ascii_case("--single")
+    }) {
+        let extra_flag = extra.pop().map(|flag| flag.trim().to_ascii_lowercase());
+        if trailing_prompt_flag.is_none() {
+            trailing_prompt_flag = extra_flag;
+        }
+    }
+    if extra.iter().any(|flag| {
+        let lower = flag.trim().to_ascii_lowercase();
+        lower == "-p"
+            || lower == "--single"
+            || lower.starts_with("-p=")
+            || lower.starts_with("--single=")
+    }) {
+        violations.push(
+            "grok_cli request_args cannot contain mid-list or inline -p / --single prompt flags"
+                .to_string(),
+        );
+    }
+    composed.extend(extra);
+
+    if let Some(flag) = trailing_prompt_flag {
+        composed.push(flag);
+    } else {
+        composed.push("-p".to_string());
+    }
+
+    // Re-validate the final composed argument vector so split-token smuggling across
+    // default_args + request_args cannot slip through.
+    violations.extend(validate_grok_cli_args(&composed, false));
+    if !violations.is_empty() {
+        return Err(AppError::bad_request(format!(
+            "grok_cli launch arguments rejected: {}",
+            violations.join("; ")
+        )));
+    }
+    Ok(composed)
 }
 
 fn agent_runtime_profile_command_allowlisted(command: &str, allowed_commands: &[String]) -> bool {

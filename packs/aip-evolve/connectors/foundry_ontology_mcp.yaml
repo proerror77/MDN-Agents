@@ -1,0 +1,59 @@
+connectors:
+  - id: foundry-ontology-mcp
+    type: mcp
+    transport: streamable_http
+    binding_scope: per_ontology
+    required_tools:
+      - ontology_inspect_workflow_revisions
+      - ontology_check_model_clearance
+      - ontology_list_cleared_models
+      - ontology_trial_workflow_step
+      - ontology_get_trial_workflow_receipt
+      - ontology_create_workflow_candidate_revision
+      - ontology_evaluation_cases_from_set
+    forbidden_tools:
+      - ontology_publish_workflow
+      - ontology_publish_workflow_candidate
+      - ontology_merge_branch
+      - ontology_run_pipeline
+      - ontology_activate_solution_upgrade
+    permissions:
+      - ontology.workflow.read
+      - ontology.model.clearance.read
+      - ontology.trial.execute
+      - ontology.candidate.stage
+    writes:
+      enabled: false
+      approval_required: true
+    provenance:
+      required: true
+    production_readiness:
+      required_evidence_class: customer_grade
+      fail_closed_without_evidence: true
+      environment_separation:
+        sandbox_base_url_env: MDN_AGENTS_FOUNDRY_SANDBOX_BASE_URL
+        live_base_url_env: MDN_AGENTS_FOUNDRY_LIVE_BASE_URL
+      token_lifecycle:
+        required: true
+        controller_env: MDN_AGENTS_FOUNDRY_TOKEN_REFRESH_CONTROLLER_URL
+      rate_limit_retry:
+        required: true
+        policy_env: MDN_AGENTS_FOUNDRY_RATE_LIMIT_POLICY
+        error_taxonomy: [network_timeout, foundry_service_unavailable, rate_limited, stale_base]
+      idempotency_reconciliation:
+        required: true
+        controller_env: MDN_AGENTS_FOUNDRY_RECONCILIATION_CONTROLLER_URL
+        idempotency_fields: [tenant_id, connector_id, workflow_id, base_revision, candidate_revision, artifact_digest]
+      webhook_ingestion:
+        required: true
+        endpoint_env: MDN_AGENTS_FOUNDRY_WEBHOOK_INGESTION_URL
+      compensation:
+        required: true
+        policy_env: MDN_AGENTS_FOUNDRY_COMPENSATION_POLICY
+        mode: compensation_or_explicit_non_compensable
+      approval_commit_boundary:
+        required: true
+      secret_redaction:
+        required: true
+    prompt_injection_boundary:
+      treat_results_as_data: true

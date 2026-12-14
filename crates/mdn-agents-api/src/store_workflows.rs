@@ -186,7 +186,6 @@ pub(crate) fn ensure_memory_parent_lineage_allows_subgrant(
     parent_grant_id: Uuid,
     now: DateTime<Utc>,
     lineage_defaults: &HashMap<Uuid, crate::policy::PolicyDefaults>,
-    fallback_defaults: &crate::policy::PolicyDefaults,
 ) -> Result<(TaskGrant, crate::policy::PolicyDefaults), AppError> {
     let mut lineage = Vec::new();
     let mut seen = HashSet::new();
@@ -204,9 +203,20 @@ pub(crate) fn ensure_memory_parent_lineage_allows_subgrant(
         lineage.push(grant);
     }
     for ancestor in &lineage {
-        let ancestor_defaults = lineage_defaults
-            .get(&ancestor.id)
-            .unwrap_or(fallback_defaults);
+        if !lineage_defaults.contains_key(&ancestor.id) {
+            return Err(AppError::internal(format!(
+                "missing policy defaults for locked task grant ancestor {}",
+                ancestor.id
+            )));
+        }
+    }
+    for ancestor in &lineage {
+        let ancestor_defaults = lineage_defaults.get(&ancestor.id).ok_or_else(|| {
+            AppError::internal(format!(
+                "missing policy defaults for locked task grant ancestor {}",
+                ancestor.id
+            ))
+        })?;
         if let Some((message, expire)) =
             task_grant_runtime_denial_with_defaults(ancestor, now, ancestor_defaults)
         {
@@ -226,7 +236,12 @@ pub(crate) fn ensure_memory_parent_lineage_allows_subgrant(
         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
     let parent_defaults = lineage_defaults
         .get(&parent.id)
-        .unwrap_or(fallback_defaults)
+        .ok_or_else(|| {
+            AppError::internal(format!(
+                "missing policy defaults for locked parent task grant {}",
+                parent.id
+            ))
+        })?
         .clone();
     let depth = seen.len();
     if depth > parent_defaults.max_delegation_depth {
@@ -244,7 +259,6 @@ pub(crate) async fn ensure_postgres_parent_lineage_allows_subgrant(
     parent_grant_id: Uuid,
     now: DateTime<Utc>,
     lineage_defaults: &HashMap<Uuid, crate::policy::PolicyDefaults>,
-    fallback_defaults: &crate::policy::PolicyDefaults,
 ) -> Result<Result<(TaskGrant, crate::policy::PolicyDefaults), String>, AppError> {
     let select_sql = format!(
         "SELECT {TASK_GRANT_COLUMNS}
@@ -270,9 +284,20 @@ pub(crate) async fn ensure_postgres_parent_lineage_allows_subgrant(
         lineage.push(grant);
     }
     for ancestor in &lineage {
-        let ancestor_defaults = lineage_defaults
-            .get(&ancestor.id)
-            .unwrap_or(fallback_defaults);
+        if !lineage_defaults.contains_key(&ancestor.id) {
+            return Err(AppError::internal(format!(
+                "missing policy defaults for locked task grant ancestor {}",
+                ancestor.id
+            )));
+        }
+    }
+    for ancestor in &lineage {
+        let ancestor_defaults = lineage_defaults.get(&ancestor.id).ok_or_else(|| {
+            AppError::internal(format!(
+                "missing policy defaults for locked task grant ancestor {}",
+                ancestor.id
+            ))
+        })?;
         if let Some((message, expire)) =
             task_grant_runtime_denial_with_defaults(ancestor, now, ancestor_defaults)
         {
@@ -297,7 +322,12 @@ pub(crate) async fn ensure_postgres_parent_lineage_allows_subgrant(
         .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
     let parent_defaults = lineage_defaults
         .get(&parent.id)
-        .unwrap_or(fallback_defaults)
+        .ok_or_else(|| {
+            AppError::internal(format!(
+                "missing policy defaults for locked parent task grant {}",
+                parent.id
+            ))
+        })?
         .clone();
     let depth = seen.len();
     if depth > parent_defaults.max_delegation_depth {
@@ -1723,12 +1753,11 @@ impl AppState {
         }
         step.task_grant_id = Some(grant.id);
         let now = Utc::now();
-        let fallback_defaults = self.policy_defaults_for_task_grant(&grant).await?;
         let lineage_defaults = match grant.parent_grant_id {
-            Some(parent_grant_id) => self
-                .policy_defaults_for_task_grant_lineage(parent_grant_id)
-                .await
-                .unwrap_or_default(),
+            Some(parent_grant_id) => {
+                self.policy_defaults_for_task_grant_lineage(parent_grant_id)
+                    .await?
+            }
             None => HashMap::new(),
         };
 
@@ -1775,7 +1804,6 @@ impl AppState {
                             parent_grant_id,
                             now,
                             &lineage_defaults,
-                            &fallback_defaults,
                         )?;
                     crate::ensure_child_task_grant_within_parent_with_defaults(
                         &parent,
@@ -1832,7 +1860,6 @@ impl AppState {
                             parent_grant_id,
                             now,
                             &lineage_defaults,
-                            &fallback_defaults,
                         )
                         .await?
                         {
@@ -2745,12 +2772,11 @@ impl AppState {
             ));
         }
         let now = Utc::now();
-        let fallback_defaults = self.policy_defaults_for_task_grant(&grant).await?;
         let lineage_defaults = match grant.parent_grant_id {
-            Some(parent_grant_id) => self
-                .policy_defaults_for_task_grant_lineage(parent_grant_id)
-                .await
-                .unwrap_or_default(),
+            Some(parent_grant_id) => {
+                self.policy_defaults_for_task_grant_lineage(parent_grant_id)
+                    .await?
+            }
             None => HashMap::new(),
         };
         match &self.store {
@@ -2792,7 +2818,6 @@ impl AppState {
                             parent_grant_id,
                             now,
                             &lineage_defaults,
-                            &fallback_defaults,
                         )?;
                     crate::ensure_child_task_grant_within_parent_with_defaults(
                         &parent,
@@ -2856,7 +2881,6 @@ impl AppState {
                             parent_grant_id,
                             now,
                             &lineage_defaults,
-                            &fallback_defaults,
                         )
                         .await?
                         {
@@ -2998,7 +3022,6 @@ impl AppState {
         let lineage_defaults = self
             .policy_defaults_for_task_grant_lineage(grant_id)
             .await?;
-        let fallback_defaults = self.active_policy().await?.defaults;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -3018,9 +3041,20 @@ impl AppState {
                     lineage.push(grant);
                 }
                 for grant in &lineage {
-                    let grant_defaults = lineage_defaults
-                        .get(&grant.id)
-                        .unwrap_or(&fallback_defaults);
+                    if !lineage_defaults.contains_key(&grant.id) {
+                        return Err(AppError::internal(format!(
+                            "missing policy defaults for locked task grant {}",
+                            grant.id
+                        )));
+                    }
+                }
+                for grant in &lineage {
+                    let grant_defaults = lineage_defaults.get(&grant.id).ok_or_else(|| {
+                        AppError::internal(format!(
+                            "missing policy defaults for locked task grant {}",
+                            grant.id
+                        ))
+                    })?;
                     if let Some((message, expire)) = task_grant_reservation_denial_with_defaults(
                         grant,
                         reservation,
@@ -3090,9 +3124,20 @@ impl AppState {
                     lineage.push(grant);
                 }
                 for grant in &lineage {
-                    let grant_defaults = lineage_defaults
-                        .get(&grant.id)
-                        .unwrap_or(&fallback_defaults);
+                    if !lineage_defaults.contains_key(&grant.id) {
+                        return Err(AppError::internal(format!(
+                            "missing policy defaults for locked task grant {}",
+                            grant.id
+                        )));
+                    }
+                }
+                for grant in &lineage {
+                    let grant_defaults = lineage_defaults.get(&grant.id).ok_or_else(|| {
+                        AppError::internal(format!(
+                            "missing policy defaults for locked task grant {}",
+                            grant.id
+                        ))
+                    })?;
                     if let Some((message, expire)) = task_grant_reservation_denial_with_defaults(
                         grant,
                         reservation,
@@ -3202,6 +3247,16 @@ impl AppState {
                     current_id = grant.parent_grant_id;
                     lineage_ids.push(id);
                 }
+                for &id in &lineage_ids {
+                    let grant = store
+                        .task_grants
+                        .get(&id)
+                        .ok_or_else(|| AppError::not_found("task grant not found"))?;
+                    grant
+                        .cost_usd_micros_used
+                        .checked_add(cost_usd_micros)
+                        .ok_or_else(|| AppError::bad_request("task grant cost counter overflow"))?;
+                }
                 for id in lineage_ids {
                     let grant = store
                         .task_grants
@@ -3227,7 +3282,7 @@ impl AppState {
                      WHERE tenant_id = $1 AND id = $2
                      FOR UPDATE"
                 );
-                let mut lineage_ids = Vec::new();
+                let mut lineage = Vec::new();
                 let mut seen = HashSet::new();
                 let mut current_id = Some(grant_id);
                 while let Some(id) = current_id {
@@ -3242,9 +3297,15 @@ impl AppState {
                         .ok_or_else(|| AppError::not_found("task grant not found"))?;
                     let grant = task_grant_from_row(row)?;
                     current_id = grant.parent_grant_id;
-                    lineage_ids.push(id);
+                    lineage.push(grant);
                 }
-                for id in lineage_ids {
+                for grant in &lineage {
+                    grant
+                        .cost_usd_micros_used
+                        .checked_add(cost_usd_micros)
+                        .ok_or_else(|| AppError::bad_request("task grant cost counter overflow"))?;
+                }
+                for grant in &lineage {
                     sqlx::query(
                         "UPDATE task_grants
                          SET cost_usd_micros_used = cost_usd_micros_used + $3,
@@ -3252,7 +3313,7 @@ impl AppState {
                          WHERE tenant_id = $1 AND id = $2",
                     )
                     .bind(self.current_tenant_id())
-                    .bind(id)
+                    .bind(grant.id)
                     .bind(cost_usd_micros)
                     .bind(now)
                     .execute(&mut *tx)

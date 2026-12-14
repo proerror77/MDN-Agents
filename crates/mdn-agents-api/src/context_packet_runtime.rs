@@ -3788,6 +3788,36 @@ pub(crate) async fn execute_tool_invocation_with_id(
         .and_then(|gate| gate.get("status"))
         .and_then(Value::as_str)
         == Some("blocked");
+    let ontology_read_guard_receipt = if policy_decision.decision != "denied"
+        && !semantic_context_gate_blocked
+        && name == "mcp.call"
+    {
+        if let Ok(mcp_req) = serde_json::from_value::<McpCallRequest>(input.args.clone())
+            && crate::mcp_gateway::is_ontology_write_action_tool(&mcp_req.tool)
+        {
+            let scoped_server = state
+                .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
+                .await?;
+            crate::ontology_read_guard::evaluate_ontology_read_before_action_guard(
+                state,
+                input.session_id,
+                &agent,
+                Some(&agent_version),
+                task_grant.as_ref(),
+                None,
+                scoped_server.as_ref(),
+                &mcp_req,
+            )
+            .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ontology_read_guard_blocked = ontology_read_guard_receipt
+        .as_ref()
+        .is_some_and(crate::ontology_read_guard::OntologyReadGuardReceipt::is_blocked);
     let mut policy_decision_payload = json!({
         "decision": policy_decision.decision,
         "reason": policy_decision.reason.clone(),
@@ -3799,6 +3829,9 @@ pub(crate) async fn execute_tool_invocation_with_id(
     }
     if let Some(pre_gate) = pre_action_dependency_gate {
         policy_decision_payload["pre_action_dependency_gate"] = pre_gate;
+    }
+    if let Some(ref read_guard) = ontology_read_guard_receipt {
+        policy_decision_payload["ontology_read_guard"] = serde_json::to_value(read_guard)?;
     }
     if let Some(binding) = commit_binding.as_ref() {
         policy_decision_payload["approval_commit_binding"] = json!({
@@ -3820,7 +3853,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
             .as_ref()
             .map(|binding| binding.target_binding.clone())
             .unwrap_or_else(empty_json_object),
-        status: if semantic_context_gate_blocked {
+        status: if semantic_context_gate_blocked || ontology_read_guard_blocked {
             "denied"
         } else {
             match policy_decision.decision {
@@ -3835,7 +3868,10 @@ pub(crate) async fn execute_tool_invocation_with_id(
         policy_decision: policy_decision_payload,
         result: None,
         error: None,
-        started_at: if policy_decision.decision == "allowed" && !semantic_context_gate_blocked {
+        started_at: if policy_decision.decision == "allowed"
+            && !semantic_context_gate_blocked
+            && !ontology_read_guard_blocked
+        {
             Some(Utc::now())
         } else {
             None
@@ -3905,6 +3941,43 @@ pub(crate) async fn execute_tool_invocation_with_id(
             ))
             .await?;
         return Err(AppError::forbidden(reason));
+    }
+
+    if let Some(ref read_guard) = ontology_read_guard_receipt {
+        if read_guard.is_blocked() {
+            let result = json!({
+                "status": "denied",
+                "code": read_guard.code,
+                "reason": read_guard.reason,
+                "ontology_read_guard": read_guard,
+            });
+            crate::ontology_read_guard::record_ontology_read_guard_outcome(
+                state,
+                input.session_id,
+                "system",
+                Some(tool_call.id),
+                None,
+                "proposal_boundary",
+                read_guard,
+            )
+            .await?;
+            state
+                .update_tool_call_status(tool_call.id, "denied", Some(result), None)
+                .await?;
+            return Err(AppError::forbidden(read_guard.reason.clone()));
+        }
+        if read_guard.is_overridden() {
+            crate::ontology_read_guard::record_ontology_read_guard_outcome(
+                state,
+                input.session_id,
+                "system",
+                Some(tool_call.id),
+                None,
+                "proposal_boundary",
+                read_guard,
+            )
+            .await?;
+        }
     }
 
     if policy_decision.decision == "denied" {

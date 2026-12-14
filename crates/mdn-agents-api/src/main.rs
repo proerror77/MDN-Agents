@@ -73,6 +73,7 @@ mod eval_live_replay;
 mod eval_runtime;
 mod evolve_compute_ml;
 mod evolve_engine;
+mod evolve_fleet;
 mod execution;
 mod execution_queue;
 mod fde_modes;
@@ -85,6 +86,7 @@ mod mcp_gateway;
 mod native_connectors;
 mod observability;
 mod observability_runtime;
+mod ontology_read_guard;
 mod pi_rpc_adapter;
 mod policy;
 mod policy_rollout_runtime;
@@ -135,6 +137,7 @@ mod store_entities;
 mod store_environments;
 mod store_eval;
 mod store_events;
+mod store_evolve_fleet;
 mod store_evolve_jobs;
 mod store_fde_proposals;
 mod store_foundry_dependencies;
@@ -148,6 +151,7 @@ mod store_remote_computers;
 mod store_rows;
 mod store_runtime_bridge;
 mod store_runtime_profiles;
+mod store_runtime_turns;
 mod store_secret_records;
 mod store_seed;
 mod store_semantic_kernel;
@@ -181,7 +185,11 @@ mod workflow_step_execution;
 mod workflow_task_grants;
 
 pub(crate) use agent_release_automation::*;
-pub(crate) use agent_runtime_profile_release::evaluate_agent_runtime_profile_release_gate;
+#[cfg(test)]
+pub(crate) use agent_runtime_profile_release::validate_grok_cli_profile_contract;
+pub(crate) use agent_runtime_profile_release::{
+    evaluate_agent_runtime_profile_release_gate, grok_cli_launch_args,
+};
 pub(crate) use approval_runtime::*;
 pub(crate) use artifact_files::{
     artifact_type_from_path, discover_artifact_files, normalize_codex_artifact_path,
@@ -218,6 +226,7 @@ use eval_judge::{EvalJudgeRequest, EvalJudgeResponse, ReservedEvalJudgeClient};
 pub(crate) use eval_runtime::*;
 pub(crate) use evolve_compute_ml::*;
 pub(crate) use evolve_engine::*;
+pub(crate) use evolve_fleet::*;
 use execution::{
     AgentCliExecutionOptions, AgentCliRequest, AgentCliStreamingOutcome, ExecutionWorker,
     ExecutionWorkerOutcome, InlineExecutionWorker, QueueBackedExecutionWorker, claim_execution_job,
@@ -344,6 +353,7 @@ pub(crate) use store_entities::{
     agent_release_enforcement_required, configured_agent_release_environment,
 };
 pub(crate) use store_fde_proposals::*;
+pub(crate) use store_runtime_turns::{RuntimeTurn, RuntimeTurnListFilter};
 pub(crate) use telemetry_events::telemetry_status_for_event;
 pub(crate) use tenant_isolation_runtime::*;
 pub(crate) use types::agent::{
@@ -428,6 +438,7 @@ pub(crate) use types::eval::{
     VerifyEvalEvolveProposal, default_eval_target_kind_string, default_evolve_delivery_mode_string,
     default_evolve_round_state_string, default_evolve_target_kind_string,
 };
+pub(crate) use types::evolve_fleet::*;
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{
     CreateMcpServerRecord, McpServerDeploymentReadiness, McpServerDeploymentValidationRun,
@@ -771,6 +782,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         handlers::packs::router,
         handlers::github::router,
         handlers::eval::router,
+        handlers::evolve_fleet::router,
         handlers::foundry::router,
         handlers::budget_ledger::router,
         handlers::usage::router,
