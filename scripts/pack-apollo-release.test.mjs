@@ -8,12 +8,26 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   buildReleaseEnvelope,
+  canonicalJson,
   packApolloRelease,
   validateEvolveProvenance,
   verifyReleaseEnvelope,
 } from "./pack-apollo-release.mjs";
 
 const script = fileURLToPath(new URL("./pack-apollo-release.mjs", import.meta.url));
+
+test("canonicalJson conforms to the shared mdn-jcs-v1 vectors", () => {
+  const vectors = JSON.parse(
+    readFileSync(new URL("../contracts/canonical-json/mdn-jcs-v1.json", import.meta.url), "utf8"),
+  );
+  assert.equal(vectors.contract, "mdn-jcs-v1");
+  assert.ok(vectors.cases.length >= 20, `vector file lost cases: ${vectors.cases.length}`);
+  for (const vector of vectors.cases) {
+    const canonical = canonicalJson(JSON.parse(vector.input));
+    assert.equal(canonical, vector.canonical, vector.name);
+    assert.equal(createHash("sha256").update(canonical, "utf8").digest("hex"), vector.sha256, vector.name);
+  }
+});
 const image = `example.invalid/mdn-agents@sha256:${"ab".repeat(32)}`;
 
 function fixture(t) {
