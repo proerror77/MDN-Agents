@@ -1349,6 +1349,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                         .renew_session_loop_job_lease(
                             running_job.id,
                             &worker_id,
+                            running_job.attempt_count,
                             WORKER_JOB_LEASE_SECONDS,
                         )
                         .await,
@@ -1584,7 +1585,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 )
                 .await?;
             let completed_job = state
-                .complete_session_loop_job(running_job.id, &worker_id)
+                .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
                 .await?;
             let session = set_managed_session_status(
                 state,
@@ -1719,7 +1720,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             )
             .await?;
             let completed_job = state
-                .complete_session_loop_job(running_job.id, &worker_id)
+                .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
                 .await?;
             let keeps_session_open =
                 workflow_step_keeps_session_open(state, session_id, Some(claim.task_grant.id))
@@ -1924,7 +1925,7 @@ async fn complete_delegated_runtime_waiting_approval(
     reason: String,
 ) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
     let completed_job = state
-        .complete_session_loop_job(running_job.id, worker_id)
+        .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
         .await?;
     let session = set_managed_session_status(
         state,
@@ -2270,7 +2271,7 @@ async fn complete_delegated_runtime_cancelled(
         )
         .await?;
     let completed_job = state
-        .complete_session_loop_job(running_job.id, worker_id)
+        .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
         .await?;
     let session = set_managed_session_status(
         state,
@@ -2368,7 +2369,7 @@ pub(crate) async fn complete_delegated_runtime_requires_action(
     output_payload: Option<Value>,
 ) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
     let completed_job = state
-        .complete_session_loop_job(running_job.id, worker_id)
+        .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
         .await?;
     let session = set_managed_session_status(
         state,
@@ -2706,7 +2707,7 @@ pub(crate) async fn run_workflow_compensation_adapter_step(
         )
         .await?;
     let completed_job = state
-        .complete_session_loop_job(loop_running.id, &worker_id)
+        .complete_session_loop_job(loop_running.id, &worker_id, loop_running.attempt_count)
         .await?;
     state
         .append_event(

@@ -24,6 +24,30 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
         "approval_policy",
         default_task_grant_approval_policy,
     );
+    let policy = state.policy_for_session(session.id).await?;
+    let defaults = &policy.defaults;
+    let max_turns = Some(
+        workflow_definition_root_task_grant_budget_i32(definition, "max_turns")?
+            .map_or(defaults.max_turns, |value| value.min(defaults.max_turns)),
+    );
+    let max_tool_calls = Some(
+        workflow_definition_root_task_grant_budget_i32(definition, "max_tool_calls")?
+            .map_or(defaults.max_tool_calls, |value| {
+                value.min(defaults.max_tool_calls)
+            }),
+    );
+    let max_runtime_seconds = Some(
+        workflow_definition_root_task_grant_budget_i32(definition, "max_runtime_seconds")?
+            .map_or(defaults.max_runtime_seconds, |value| {
+                value.min(defaults.max_runtime_seconds)
+            }),
+    );
+    let max_cost_usd_micros = Some(
+        workflow_definition_root_task_grant_budget_i64(definition, "max_cost_usd_micros")?
+            .map_or(defaults.max_cost_usd_micros, |value| {
+                value.min(defaults.max_cost_usd_micros)
+            }),
+    );
     let grant = TaskGrant {
         id: Uuid::new_v4(),
         workflow_run_id: run.id,
@@ -40,19 +64,10 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
         risk_level: "low".to_string(),
         status: "active".to_string(),
         expires_at: None,
-        max_turns: workflow_definition_root_task_grant_budget_i32(definition, "max_turns")?,
-        max_tool_calls: workflow_definition_root_task_grant_budget_i32(
-            definition,
-            "max_tool_calls",
-        )?,
-        max_runtime_seconds: workflow_definition_root_task_grant_budget_i32(
-            definition,
-            "max_runtime_seconds",
-        )?,
-        max_cost_usd_micros: workflow_definition_root_task_grant_budget_i64(
-            definition,
-            "max_cost_usd_micros",
-        )?,
+        max_turns,
+        max_tool_calls,
+        max_runtime_seconds,
+        max_cost_usd_micros,
         turns_used: 0,
         tool_calls_used: 0,
         cost_usd_micros_used: 0,
@@ -564,8 +579,13 @@ async fn task_grant_lineage_denial(
                 return Ok(Some("task grant workflow step is terminal".to_string()));
             }
         }
+        let policy_defaults = state.policy_defaults_for_task_grant(&candidate).await?;
         if let Some((reason, expire)) =
-            crate::store_workflows::task_grant_runtime_denial(&candidate, now)
+            crate::store_workflows::task_grant_runtime_denial_with_defaults(
+                &candidate,
+                now,
+                &policy_defaults,
+            )
         {
             if expire && candidate.status == "active" {
                 state

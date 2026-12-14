@@ -8,39 +8,13 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
     let tool_calls = state.list_tool_calls(None).await?;
     let approvals = state.list_approvals().await?;
     let providers = state.list_providers().await?;
-    let provider_request_prices: HashMap<_, _> = providers
+    let providers_by_name: HashMap<_, _> = providers
         .iter()
-        .filter_map(|provider| {
-            provider
-                .config
-                .get("pricing")
-                .and_then(|pricing| pricing.get("per_request_cents"))
-                .and_then(Value::as_f64)
-                .map(|price| (provider.name.clone(), price))
-        })
+        .map(|provider| (provider.name.as_str(), provider))
         .collect();
-    let provider_prompt_token_prices: HashMap<_, _> = providers
-        .iter()
-        .filter_map(|provider| {
-            provider
-                .config
-                .get("pricing")
-                .and_then(|pricing| pricing.get("per_1k_prompt_tokens_cents"))
-                .and_then(Value::as_f64)
-                .map(|price| (provider.name.clone(), price))
-        })
-        .collect();
-    let provider_completion_token_prices: HashMap<_, _> = providers
-        .iter()
-        .filter_map(|provider| {
-            provider
-                .config
-                .get("pricing")
-                .and_then(|pricing| pricing.get("per_1k_completion_tokens_cents"))
-                .and_then(Value::as_f64)
-                .map(|price| (provider.name.clone(), price))
-        })
-        .collect();
+    let mut resolved_prices = HashMap::new();
+    let mut provider_cost_micros = HashMap::<String, u128>::new();
+    let mut provider_token_cost_micros = HashMap::<String, u128>::new();
 
     let mut event_count = 0;
     let mut provider_request_count = 0;
@@ -59,14 +33,21 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let pricing = resolve_usage_event_pricing(
+                    &provider,
+                    &providers_by_name,
+                    &event,
+                    &mut resolved_prices,
+                )?;
                 let usage = by_provider.entry(provider.clone()).or_default();
                 if event.event_type == "llm.request" {
                     provider_request_count += 1;
                     usage.request_count += 1;
-                    usage.estimated_cost_cents += provider_request_prices
-                        .get(&provider)
-                        .copied()
-                        .unwrap_or(0.0);
+                    if let Some(pricing) = pricing {
+                        let req_micros = event_llm_request_cost_usd_micros(pricing)?;
+                        let entry = provider_cost_micros.entry(provider.clone()).or_insert(0);
+                        *entry = entry.saturating_add(req_micros);
+                    }
                 } else {
                     provider_response_count += 1;
                     usage.response_count += 1;
@@ -94,18 +75,37 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
                     prompt_tokens += event_prompt_tokens;
                     completion_tokens += event_completion_tokens;
                     total_tokens += event_total_tokens;
-                    let token_cost = token_cost_cents(
-                        event_prompt_tokens,
-                        provider_prompt_token_prices.get(&provider).copied(),
-                    ) + token_cost_cents(
-                        event_completion_tokens,
-                        provider_completion_token_prices.get(&provider).copied(),
-                    );
-                    usage.token_cost_cents += token_cost;
-                    usage.estimated_cost_cents += token_cost;
+                    if let Some(pricing) = pricing {
+                        let tok_micros = event_llm_response_token_cost_usd_micros(
+                            pricing,
+                            event_prompt_tokens,
+                            event_completion_tokens,
+                        )?;
+                        let token_entry = provider_token_cost_micros
+                            .entry(provider.clone())
+                            .or_insert(0);
+                        *token_entry = token_entry.saturating_add(tok_micros);
+                        let cost_entry = provider_cost_micros.entry(provider.clone()).or_insert(0);
+                        *cost_entry = cost_entry.saturating_add(tok_micros);
+                    }
                 }
             }
         }
+    }
+
+    let mut total_provider_cost_micros = 0u128;
+    for (provider_name, usage) in &mut by_provider {
+        let token_micros = provider_token_cost_micros
+            .get(provider_name)
+            .copied()
+            .unwrap_or(0);
+        let cost_micros = provider_cost_micros
+            .get(provider_name)
+            .copied()
+            .unwrap_or(0);
+        usage.token_cost_cents = usd_micros_to_cents(token_micros);
+        usage.estimated_cost_cents = usd_micros_to_cents(cost_micros);
+        total_provider_cost_micros = total_provider_cost_micros.saturating_add(cost_micros);
     }
 
     let mut by_tool = HashMap::<String, ToolUsageSummary>::new();
@@ -133,13 +133,7 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
         }
     }
 
-    let mut estimated_provider_cost_cents: f64 = by_provider
-        .values()
-        .map(|usage| usage.estimated_cost_cents)
-        .sum();
-    if estimated_provider_cost_cents == 0.0 {
-        estimated_provider_cost_cents = 0.0;
-    }
+    let estimated_provider_cost_cents = usd_micros_to_cents(total_provider_cost_micros);
     let provider_budgets = build_provider_budget_statuses(state, &providers).await?;
     Ok(UsageSummary {
         session_count: sessions.len(),
@@ -656,12 +650,17 @@ pub(crate) async fn build_provider_budget_statuses(
         let request_count = state
             .provider_request_count_since(&provider.name, since)
             .await?;
-        let estimated_cost_cents =
-            provider_estimated_cost_cents_since(state, provider, since).await?;
+        let estimated_cost_micros =
+            provider_estimated_cost_usd_micros_since(state, provider, since).await?;
+        let estimated_cost_cents = usd_micros_to_cents(estimated_cost_micros);
         let request_budget_used_percent =
             daily_request_limit.map(|limit| percent_used(request_count as f64, limit as f64));
-        let cost_budget_used_percent =
-            daily_cost_limit_cents.map(|limit| percent_used(estimated_cost_cents, limit));
+        let cost_budget_used_percent = daily_cost_limit_cents.map(|limit| {
+            percent_used(
+                estimated_cost_micros as f64,
+                limit_cents_to_usd_micros(limit) as f64,
+            )
+        });
         let max_used_percent = request_budget_used_percent
             .into_iter()
             .chain(cost_budget_used_percent)

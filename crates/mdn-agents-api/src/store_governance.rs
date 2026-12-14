@@ -2679,6 +2679,7 @@ impl AppState {
         &self,
         input: CreateProviderRecord,
     ) -> Result<ProviderRecord, AppError> {
+        crate::session_loop_runtime::validate_provider_pricing_config(&input.config)?;
         let mut provider = ProviderRecord {
             id: Uuid::new_v4(),
             provider_type: input.provider_type,
@@ -2737,6 +2738,7 @@ impl AppState {
         provider_id: Uuid,
         input: CreateProviderRecord,
     ) -> Result<ProviderRecord, AppError> {
+        crate::session_loop_runtime::validate_provider_pricing_config(&input.config)?;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -2815,6 +2817,7 @@ impl AppState {
         provider_id: Uuid,
         config: Value,
     ) -> Result<ProviderRecord, AppError> {
+        crate::session_loop_runtime::validate_provider_pricing_config(&config)?;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;

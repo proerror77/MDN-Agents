@@ -285,14 +285,15 @@ async fn assign_agent_handoff_event(
     }
     let source_session = state.get_session(handoff.source_session_id).await?;
     state.ensure_session_runnable(source_session.id).await?;
+    let policy_defaults = state.policy_for_session(source_session.id).await?.defaults;
     if release_enforced {
         let (_, parent_grant) =
             require_active_task_grant_for_session(&state, source_session.id).await?;
-        task_grant_remaining_budgets(&parent_grant, Utc::now())?;
+        task_grant_remaining_budgets(&parent_grant, Utc::now(), &policy_defaults)?;
     } else if let Some((_, parent_grant)) =
         active_task_grant_for_session(&state, source_session.id).await?
     {
-        task_grant_remaining_budgets(&parent_grant, Utc::now())?;
+        task_grant_remaining_budgets(&parent_grant, Utc::now(), &policy_defaults)?;
     }
     let expected_target_version = state
         .runnable_agent_version(handoff.target_agent_id, source_session.environment_id)

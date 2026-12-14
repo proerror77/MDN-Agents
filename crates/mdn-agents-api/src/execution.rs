@@ -217,6 +217,13 @@ pub(crate) async fn claim_execution_job(
             .execution_queue
             .resume_finalizing(job_id, worker_id)
             .await
+    } else if current.status == crate::ExecutionJobStatus::Running
+        && current.attempt_count >= current.max_attempts
+    {
+        state
+            .execution_queue
+            .finalize_exhausted_running(job_id, worker_id)
+            .await
     } else {
         state.execution_queue.start(job_id, worker_id).await
     }

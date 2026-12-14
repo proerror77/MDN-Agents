@@ -109,7 +109,12 @@ pub(crate) async fn settle_session_loop_attempt(
     workflow_step: Option<WorkflowStepAttempt<'_>>,
 ) -> Result<SettledSessionLoop, AppError> {
     state
-        .renew_session_loop_job_lease(running.id, worker_id, WORKER_JOB_LEASE_SECONDS)
+        .renew_session_loop_job_lease(
+            running.id,
+            worker_id,
+            running.attempt_count,
+            WORKER_JOB_LEASE_SECONDS,
+        )
         .await?;
     let mut outcome = running.clone();
     outcome.status = if result.is_ok() {
@@ -162,7 +167,7 @@ pub(crate) async fn settle_session_loop_attempt(
     let (job, event_type, mut payload) = match error_message {
         None => {
             let job = state
-                .complete_session_loop_job(running.id, worker_id)
+                .complete_session_loop_job(running.id, worker_id, running.attempt_count)
                 .await?;
             let payload = json!({"session_loop_job_id": job.id, "status": job.status,
                 "session_status": session.status, "worker_id": worker_id});
@@ -170,7 +175,7 @@ pub(crate) async fn settle_session_loop_attempt(
         }
         Some(error) => {
             let job = state
-                .fail_session_loop_job(running.id, worker_id, &error)
+                .fail_session_loop_job(running.id, worker_id, running.attempt_count, &error)
                 .await?;
             let payload = json!({"session_loop_job_id": job.id, "status": job.status,
                 "error": error, "worker_id": worker_id});
@@ -217,7 +222,12 @@ pub(crate) async fn run_session_loop_with_lease_renewal(
                     &mut job_lease_deadline,
                     WORKER_JOB_LEASE_SECONDS,
                     state
-                        .renew_session_loop_job_lease(job.id, worker_id, WORKER_JOB_LEASE_SECONDS)
+                        .renew_session_loop_job_lease(
+                            job.id,
+                            worker_id,
+                            job.attempt_count,
+                            WORKER_JOB_LEASE_SECONDS,
+                        )
                         .await,
                     "session-loop job",
                 )?;
@@ -583,6 +593,7 @@ mod tests {
             completed_at: None,
             worker_id: Some("worker-a".to_string()),
             lease_expires_at: None,
+            available_at: None,
             claim_generation: 1,
             finalization_details: json!({}),
             attempt_count: 1,

@@ -3653,6 +3653,23 @@ pub(crate) async fn execute_tool_invocation_with_id(
     let task_grant = preview_task_grant_for_tool_invocation(state, name, &input).await?;
     let agent_version = state.agent_version_for_session(input.session_id).await?;
     let policy = state.policy_for_session(input.session_id).await?;
+    if task_grant.is_none() {
+        let elapsed_seconds = Utc::now()
+            .signed_duration_since(session.created_at)
+            .num_seconds()
+            .max(0);
+        if elapsed_seconds >= i64::from(policy.defaults.max_runtime_seconds) {
+            return Err(AppError::forbidden(
+                "session runtime budget exceeded policy default",
+            ));
+        }
+        let prior_tool_calls = state.list_tool_calls(Some(input.session_id)).await?.len();
+        if prior_tool_calls >= policy.defaults.max_tool_calls as usize {
+            return Err(AppError::forbidden(
+                "session tool call budget exceeded policy default",
+            ));
+        }
+    }
     let mut policy_decision =
         policy.evaluate_tool_for_agent_version_with_args(name, &input.args, &agent_version);
     let commit_binding = approval_commit_binding_for_session_invocation(
