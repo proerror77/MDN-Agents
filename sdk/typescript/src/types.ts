@@ -233,11 +233,9 @@ export interface SessionInteractionItem {
   revision?: number;
   event_name: string;
   context_type: string;
-  input: JsonValue;
-  state?: string;
-  subject_id?: string;
-  request_id?: string;
-  created_at?: string;
+  value: JsonValue;
+  actor_subject?: string;
+  request_id?: string | null;
 }
 
 export interface SessionInteractionSnapshot {
@@ -330,7 +328,8 @@ export interface Artifact {
   id: string;
   session_id: string;
   name: string;
-  content_type: string;
+  artifact_type: string;
+  path?: string | null;
   content: JsonValue;
   created_at: string;
 }
@@ -550,6 +549,9 @@ export interface GenerateEvalCasesResponse {
 }
 
 export interface EvalAggregateStats {
+  trials_per_case?: number;
+  total_trials?: number;
+  passed_trials?: number;
   pass_at_1: number;
   pass_at_k: number;
   pass_all_k: number;
@@ -558,11 +560,15 @@ export interface EvalAggregateStats {
   score_stddev: number;
   min_score: number;
   max_score: number;
+  avg_latency_ms?: number | null;
   latency_p50_ms: number | null;
   latency_p95_ms: number | null;
+  prompt_tokens?: number;
+  completion_tokens?: number;
   total_tokens: number;
   estimated_cost_usd: number;
   blocked_cases: number;
+  blocked_trials?: number;
 }
 
 export interface CreateEvalRunInput {
@@ -661,8 +667,15 @@ export interface EvalComparisonEntry {
   target_kind?: EvalTargetKind;
   target_ref?: JsonObject;
   trials_per_case?: number;
-  max_cost_usd?: number | null;
-  aggregate_stats?: EvalAggregateStats;
+  pass_at_1?: number | null;
+  pass_at_k?: number | null;
+  mean_score?: number | null;
+  median_score?: number | null;
+  score_stddev?: number | null;
+  latency_p50_ms?: number | null;
+  latency_p95_ms?: number | null;
+  estimated_cost_usd?: number | null;
+  blocked_cases?: number | null;
   execution_mode: string;
   runtime_adapter: string | null;
   runtime_profile_id: string | null;
@@ -867,7 +880,7 @@ export interface CreateEvolveRunInput {
   validation: {
     kind: "suite" | "representative_cases";
     dataset_id?: string;
-    object_set?: JsonValue;
+    object_set?: string;
     count?: number;
   };
   limits: {
@@ -926,9 +939,10 @@ export interface EvolveFleetInsight {
   node_id: string | null;
   category: string;
   severity: string;
-  title?: string | null;
-  summary: string;
-  details?: JsonValue;
+  title: string;
+  detail: string;
+  evidence_ref?: JsonValue;
+  iteration?: number;
   created_at?: string;
   [key: string]: unknown;
 }
@@ -1106,6 +1120,6 @@ export interface RecordFdeProposalApplyReceiptInput {
   base_release_digest?: string;
   release_digest?: string;
   error?: string;
-  details?: JsonObject;
+  result?: JsonValue;
   [key: string]: unknown;
 }

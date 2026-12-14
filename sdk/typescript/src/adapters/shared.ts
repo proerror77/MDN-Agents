@@ -80,22 +80,43 @@ export interface GovernedToolOutcome {
   raw: RuntimeBridgeToolInvocationResult;
 }
 
+export const PROTOTYPE_POLLUTION_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function sanitizeNestedValue(value: unknown, stripAuthoritative: boolean): JsonValue {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeNestedValue(item, false));
+  }
+  if (typeof value === "object" && value !== null) {
+    const out: JsonObject = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (PROTOTYPE_POLLUTION_KEYS.has(key)) {
+        continue;
+      }
+      if (stripAuthoritative && AUTHORITATIVE_OVERRIDE_KEYS.has(key)) {
+        continue;
+      }
+      const nextStrip = stripAuthoritative && key === "args";
+      Object.defineProperty(out, key, {
+        value: sanitizeNestedValue(entry, nextStrip),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return value as JsonValue;
+}
+
 export function sanitizeToolArgs(args: unknown): JsonObject {
   if (typeof args !== "object" || args === null || Array.isArray(args)) {
     return {};
   }
-  const out: JsonObject = {};
-  for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
-    if (AUTHORITATIVE_OVERRIDE_KEYS.has(key)) {
-      continue;
-    }
-    if (key === "args" && typeof value === "object" && value !== null && !Array.isArray(value)) {
-      out[key] = sanitizeToolArgs(value);
-    } else {
-      out[key] = value as JsonValue;
-    }
-  }
-  return out;
+  return sanitizeNestedValue(args, true) as JsonObject;
 }
 
 /**

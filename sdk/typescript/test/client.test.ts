@@ -360,7 +360,36 @@ describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", ()
       assert.ok(execDetail.run.evidence_summary);
       assert.equal(execDetail.insights[0]?.category, "cost_reduction");
       assert.equal(execDetail.insights[0]?.severity, "info");
+      assert.ok(execDetail.insights[0]?.title);
+      assert.ok(execDetail.insights[0]?.detail);
       assert.ok(execDetail.insights[0]?.node_id);
+
+      // URL security & validation regressions:
+      assert.throws(() => new MdnAgentClient({ baseUrl: "file:///etc/passwd" }), MdnValidationError);
+      await assert.rejects(() => requesterClient.getSession(".."), MdnValidationError);
+      await assert.rejects(() => requesterClient.getSession("."), MdnValidationError);
+      await assert.rejects(
+        () => requesterClient.runEval(dataset.id, { max_cost_usd: Number.NaN }),
+        MdnValidationError,
+      );
+      let capturedUrl = "";
+      let capturedRedirect: RequestRedirect | undefined;
+      const prefixedClient = new MdnAgentClient({
+        baseUrl: "https://gw.example.com/mdn-agents",
+        apiToken: "tok-1",
+        defaultHeaders: { authorization: "Bearer stale" },
+        fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          capturedUrl = String(input);
+          capturedRedirect = init?.redirect;
+          const hdrs = init?.headers as Record<string, string>;
+          assert.equal(Object.keys(hdrs).filter((k) => k.toLowerCase() === "authorization").length, 1);
+          assert.equal(hdrs["Authorization"], "Bearer tok-1");
+          return new Response("[]", { status: 200 });
+        }) as typeof fetch,
+      });
+      await prefixedClient.listAgents();
+      assert.equal(capturedUrl, "https://gw.example.com/mdn-agents/api/agents");
+      assert.equal(capturedRedirect, "error");
       assert.equal(execDetail.artifacts[0]?.artifact_kind, "workflow_revision");
       assert.ok(execDetail.artifacts[0]?.node_id);
 

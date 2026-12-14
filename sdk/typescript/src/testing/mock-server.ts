@@ -481,15 +481,17 @@ export async function createLocalMockServer(
           revision: Number(p["revision"] ?? 1),
           event_name: String(p["event_name"] ?? ""),
           context_type: String(p["context_type"] ?? "adjustment"),
-          input: p["input"] ?? {},
-          state: String(p["state"] ?? "review"),
-          subject_id: String(p["subject_id"] ?? ""),
-          request_id: String(p["request_id"] ?? ""),
-          created_at: ev.created_at,
+          value: p["input"] ?? {},
+          actor_subject: String(p["subject_id"] ?? ""),
+          request_id: typeof p["request_id"] === "string" ? p["request_id"] : null,
         };
       });
-      const latestItem = items[items.length - 1];
-      const state = latestItem?.state ?? def?.initial_state ?? null;
+      const latestEvent = accepted[accepted.length - 1];
+      const latestPayload = (latestEvent?.payload ?? {}) as JsonObject;
+      const state =
+        (typeof latestPayload["state"] === "string" ? latestPayload["state"] : undefined) ??
+        def?.initial_state ??
+        null;
       const allowedEvents =
         atSeq === undefined && def && state
           ? Object.entries(def.events)
@@ -1315,7 +1317,10 @@ export async function createLocalMockServer(
             node_id: `${runId}:evaluation`,
             category: "cost_reduction",
             severity: "info",
-            summary: "Switching to deepseek-flash reduces cost by 45%",
+            title: "Model cost reduction",
+            detail: "Switching to deepseek-flash reduces cost by 45%",
+            evidence_ref: { delta_cost_pct: -45 },
+            iteration: 1,
           },
         ],
         artifacts: [
@@ -1376,7 +1381,10 @@ export async function createLocalMockServer(
             node_id: `${runId}:analysis`,
             category: "latency_profile",
             severity: "info",
-            summary: "Baseline p95 latency is 2.1s",
+            title: "Baseline latency profile",
+            detail: "Baseline p95 latency is 2.1s",
+            evidence_ref: { p95_ms: 2100 },
+            iteration: 1,
           },
         ],
         artifacts: [
@@ -1412,7 +1420,10 @@ export async function createLocalMockServer(
             node_id: `${runId}:orchestrator`,
             category: "resume",
             severity: "info",
-            summary: `Resumed with instructions: ${input.instructions ?? ""}`,
+            title: "Run resumed",
+            detail: `Resumed with instructions: ${input.instructions ?? ""}`,
+            evidence_ref: {},
+            iteration: run.current_iteration ?? 1,
           },
         ],
         artifacts: [],

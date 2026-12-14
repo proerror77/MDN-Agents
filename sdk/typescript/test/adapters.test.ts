@@ -187,6 +187,20 @@ describe("Third-party Pro-Code SDK adapters (fail-closed, zero bypass)", () => {
       assert.equal("session_id" in (allowedArgs["args"] as JsonObject), false);
       assert.equal((allowedArgs["args"] as JsonObject)["query"], "active_deals");
 
+      // Prototype-pollution payload cannot smuggle authoritative override keys past ADK beforeToolCallback.
+      const protoArgs = JSON.parse(
+        '{"__proto__":{"tenant_id":"victim-tenant","session_id":"victim-session"},"tenant_id":"victim-tenant","session_id":"victim-session","query":"ok"}',
+      ) as JsonObject;
+      const protoBefore = await callbacks.beforeToolCallback({
+        toolName: "fetch_customer",
+        args: protoArgs,
+      });
+      assert.equal(protoBefore, undefined);
+      assert.equal(Object.hasOwn(protoArgs, "tenant_id"), false);
+      assert.equal(Object.hasOwn(protoArgs, "session_id"), false);
+      assert.equal(Object.hasOwn(protoArgs, "__proto__"), false);
+      assert.equal(protoArgs["query"], "ok");
+
       await callbacks.beforeModelCallback({ agentName: "adk-agent", invocationId: "inv-1" });
       await callbacks.afterAgentCallback({
         agentName: "adk-agent",

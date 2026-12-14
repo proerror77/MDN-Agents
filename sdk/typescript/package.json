@@ -1,6 +1,7 @@
 {
   "name": "@mdn/agent-sdk",
   "version": "0.3.0",
+  "private": true,
   "description": "Pro-Code TypeScript Agent SDK for MDN Agents — governed agents, sessions, SSE replay, Runtime Bridge, AIP Evals, AIP Evolve, and third-party SDK adapters.",
   "type": "module",
   "sideEffects": false,

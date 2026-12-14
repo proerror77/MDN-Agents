@@ -301,7 +301,54 @@ class ClientEndToEndTestCase(unittest.TestCase):
             self.assertIsNotNone(detail["run"]["evidence_summary"])
             self.assertEqual(detail["insights"][0]["category"], "cost_reduction")
             self.assertEqual(detail["insights"][0]["severity"], "info")
+            self.assertTrue(detail["insights"][0]["title"])
+            self.assertTrue(detail["insights"][0]["detail"])
             self.assertTrue(detail["insights"][0]["node_id"])
+
+            # Path traversal and numeric/bool validation regressions:
+            with self.assertRaises(MdnValidationError):
+                requester.get_session("..")
+            with self.assertRaises(MdnValidationError):
+                requester.get_session(".")
+            with self.assertRaises(MdnValidationError):
+                requester.run_eval(ds["id"], {"trials_per_case": True})
+            with self.assertRaises(MdnValidationError):
+                requester.run_eval(ds["id"], {"max_cost_usd": float("nan")})
+            with self.assertRaises(MdnValidationError):
+                requester.run_eval(ds["id"], {"max_cost_usd": "not-a-number"})
+
+            # Verify HTTP 3xx redirects are blocked fail-closed (no Authorization leakage).
+            import http.server
+            import threading
+
+            redirect_hits: list[str] = []
+
+            class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    redirect_hits.append(self.path)
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:9/leaked")
+                    self.end_headers()
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            httpd = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                redir_client = MdnAgentClient(
+                    base_url=f"http://127.0.0.1:{port}",
+                    api_token="secret-bearer-token",
+                )
+                with self.assertRaises(MdnAgentError) as ctx:
+                    redir_client.list_agents()
+                self.assertEqual(ctx.exception.status, 302)
+                self.assertEqual(redirect_hits, ["/api/agents"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
             self.assertEqual(detail["artifacts"][0]["artifact_kind"], "workflow_revision")
             self.assertTrue(detail["artifacts"][0]["node_id"])
 

@@ -95,6 +95,9 @@ def stream_sse_session_events(
     using stdlib `http.client`, with automatic reconnect via `?after_seq=` and
     `Last-Event-ID` plus monotonic sequence deduplication.
     """
+    trimmed_session_id = session_id.strip() if isinstance(session_id, str) else ""
+    if not trimmed_session_id or trimmed_session_id in (".", ".."):
+        raise MdnValidationError(f"Invalid session_id path segment '{session_id}'")
     cursor_seq = after_seq
     current_last_id = (
         last_event_id if last_event_id is not None else (str(after_seq) if after_seq is not None else None)
@@ -137,7 +140,7 @@ def stream_sse_session_events(
             conn.request("GET", path, headers=headers)
             resp = conn.getresponse()
 
-            if resp.status >= 400:
+            if resp.status >= 300:
                 raw_err = resp.read().decode("utf-8", errors="replace")
                 retryable = resp.status >= 500 or resp.status == 429
                 if reconnect and retryable and attempts < max_reconnects:
@@ -175,7 +178,11 @@ def stream_sse_session_events(
                         retryable=False,
                     ) from exc
 
-                if not isinstance(ev, dict) or not isinstance(ev.get("seq"), int):
+                if (
+                    not isinstance(ev, dict)
+                    or isinstance(ev.get("seq"), bool)
+                    or not isinstance(ev.get("seq"), int)
+                ):
                     raise MdnAgentError(
                         "SSE frame payload missing integer 'seq'",
                         code="SSE_PARSE_ERROR",
@@ -189,6 +196,8 @@ def stream_sse_session_events(
                 cursor_seq = seq
                 current_last_id = str(seq)
                 attempts = 0
+                if frame.retry_ms is None:
+                    delay = reconnect_delay_sec
 
                 yield ev
 
@@ -197,7 +206,7 @@ def stream_sse_session_events(
 
         except MdnAgentError:
             raise
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             if reconnect and attempts < max_reconnects:
                 attempts += 1
                 time.sleep(delay)

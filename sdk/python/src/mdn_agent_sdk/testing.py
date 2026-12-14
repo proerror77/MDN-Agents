@@ -489,12 +489,17 @@ class LocalMockMdnServer:
                         "revision": e["payload"]["revision"],
                         "event_name": e["payload"]["event_name"],
                         "context_type": e["payload"]["context_type"],
-                        "input": e["payload"]["input"],
-                        "state": e["payload"]["state"],
+                        "value": e["payload"]["input"],
+                        "actor_subject": e["payload"].get("subject_id", ""),
+                        "request_id": e["payload"].get("request_id"),
                     }
                     for e in accepted
                 ]
-                state = items[-1]["state"] if items else (defn["initial_state"] if defn else None)
+                state = (
+                    accepted[-1]["payload"].get("state")
+                    if accepted
+                    else (defn["initial_state"] if defn else None)
+                )
                 return self._send_json(
                     handler,
                     200,
@@ -1107,7 +1112,10 @@ class LocalMockMdnServer:
                                 "node_id": f"{rid}:evaluation",
                                 "category": "cost_reduction",
                                 "severity": "info",
-                                "summary": "45% cheaper on deepseek-flash",
+                                "title": "Model cost reduction",
+                                "detail": "45% cheaper on deepseek-flash",
+                                "evidence_ref": {"delta_cost_pct": -45},
+                                "iteration": 1,
                             }
                         ],
                         "artifacts": [
@@ -1173,7 +1181,10 @@ class LocalMockMdnServer:
                                 "node_id": f"{rid}:analysis",
                                 "category": "latency_profile",
                                 "severity": "info",
-                                "summary": "Baseline p95 latency is 2.1s",
+                                "title": "Baseline latency profile",
+                                "detail": "Baseline p95 latency is 2.1s",
+                                "evidence_ref": {"p95_ms": 2100},
+                                "iteration": 1,
                             }
                         ],
                         "artifacts": [

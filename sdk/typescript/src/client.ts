@@ -129,12 +129,43 @@ function normalizeBaseUrl(raw: string): string {
   if (!trimmed) {
     throw new MdnValidationError("MdnAgentClient requires a non-empty baseUrl");
   }
+  let parsed: URL;
   try {
-    new URL(trimmed);
+    parsed = new URL(trimmed);
   } catch (err) {
     throw new MdnValidationError(`Invalid baseUrl '${raw}'`, [String(err)]);
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new MdnValidationError(
+      `Invalid baseUrl '${raw}': only http: and https: protocols are supported`,
+    );
+  }
   return trimmed;
+}
+
+function encodePathSegment(raw: string, label = "identifier"): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") {
+    throw new MdnValidationError(`Invalid ${label} path segment '${raw}'`);
+  }
+  return encodeURIComponent(raw);
+}
+
+function mergeHeadersCaseInsensitive(
+  ...sources: Array<Record<string, string> | undefined>
+): Record<string, string> {
+  const canonical = new Map<string, { name: string; value: string }>();
+  for (const source of sources) {
+    if (!source) continue;
+    for (const [name, value] of Object.entries(source)) {
+      canonical.set(name.toLowerCase(), { name, value });
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const { name, value } of canonical.values()) {
+    out[name] = value;
+  }
+  return out;
 }
 
 function isAgentDefinition(input: unknown): input is AgentDefinition {
@@ -225,7 +256,7 @@ export class MdnAgentClient {
       semantic_scopes: raw.semantic_scopes ?? {},
     };
     return await this.requestJson<AgentVersion>(
-      `/api/agents/${encodeURIComponent(agentId)}/versions`,
+      `/api/agents/${encodePathSegment(agentId)}/versions`,
       {
         method: "POST",
         body: normalized,
@@ -235,25 +266,25 @@ export class MdnAgentClient {
 
   async listVersions(agentId: string): Promise<AgentVersion[]> {
     return await this.requestJson<AgentVersion[]>(
-      `/api/agents/${encodeURIComponent(agentId)}/versions`,
+      `/api/agents/${encodePathSegment(agentId)}/versions`,
     );
   }
 
   async getVersion(agentId: string, version: number): Promise<AgentVersion> {
     return await this.requestJson<AgentVersion>(
-      `/api/agents/${encodeURIComponent(agentId)}/versions/${encodeURIComponent(String(version))}`,
+      `/api/agents/${encodePathSegment(agentId)}/versions/${encodePathSegment(String(version))}`,
     );
   }
 
   async listReleases(agentId: string): Promise<AgentRelease[]> {
     return await this.requestJson<AgentRelease[]>(
-      `/api/agents/${encodeURIComponent(agentId)}/releases`,
+      `/api/agents/${encodePathSegment(agentId)}/releases`,
     );
   }
 
   async requestRelease(agentId: string, input: RequestAgentReleaseInput): Promise<AgentRelease> {
     return await this.requestJson<AgentRelease>(
-      `/api/agents/${encodeURIComponent(agentId)}/release-requests`,
+      `/api/agents/${encodePathSegment(agentId)}/release-requests`,
       {
         method: "POST",
         body: input,
@@ -273,7 +304,7 @@ export class MdnAgentClient {
   }
 
   async getSession(sessionId: string): Promise<Session> {
-    return await this.requestJson<Session>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    return await this.requestJson<Session>(`/api/sessions/${encodePathSegment(sessionId)}`);
   }
 
   async listSessions(filter: SessionListFilter = {}): Promise<Session[]> {
@@ -321,7 +352,7 @@ export class MdnAgentClient {
       headers["Idempotency-Key"] = options.idempotencyKey;
     }
     return await this.requestJson<SessionEvent[]>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/events`,
+      `/api/sessions/${encodePathSegment(sessionId)}/events`,
       {
         method: "POST",
         headers,
@@ -342,7 +373,7 @@ export class MdnAgentClient {
     options: { mode?: string } = {},
   ): Promise<SessionEvent> {
     return await this.requestJson<SessionEvent>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      `/api/sessions/${encodePathSegment(sessionId)}/messages`,
       {
         method: "POST",
         body: {
@@ -355,14 +386,14 @@ export class MdnAgentClient {
 
   async runSession(sessionId: string): Promise<Session> {
     return await this.requestJson<Session>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/run`,
+      `/api/sessions/${encodePathSegment(sessionId)}/run`,
       { method: "POST" },
     );
   }
 
   async listEvents(sessionId: string): Promise<SessionEvent[]> {
     return await this.requestJson<SessionEvent[]>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/events`,
+      `/api/sessions/${encodePathSegment(sessionId)}/events`,
     );
   }
 
@@ -388,7 +419,7 @@ export class MdnAgentClient {
     let reconnectAttempts = 0;
 
     while (!options.signal?.aborted) {
-      const url = this.buildUrl(`/api/sessions/${encodeURIComponent(sessionId)}/stream`, {
+      const url = this.buildUrl(`/api/sessions/${encodePathSegment(sessionId)}/stream`, {
         after_seq: cursorSeq,
       });
       const headers = this.buildHeaders(
@@ -453,10 +484,8 @@ export class MdnAgentClient {
         });
       }
 
-      let receivedFrame = false;
       try {
         for await (const frame of parseSseStream(response.body, options.signal)) {
-          receivedFrame = true;
           if (frame.retry !== undefined) {
             reconnectDelayMs = frame.retry;
           }
@@ -470,6 +499,9 @@ export class MdnAgentClient {
           cursorSeq = event.seq;
           lastEventId = String(event.seq);
           reconnectAttempts = 0;
+          if (frame.retry === undefined) {
+            reconnectDelayMs = options.reconnectDelayMs ?? 1_000;
+          }
 
           yield event;
 
@@ -498,9 +530,6 @@ export class MdnAgentClient {
         return;
       }
       reconnectAttempts += 1;
-      if (!receivedFrame && reconnectAttempts > maxReconnects) {
-        return;
-      }
       await sleepWithAbort(reconnectDelayMs, options.signal);
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, 5_000);
     }
@@ -517,7 +546,7 @@ export class MdnAgentClient {
       throw new MdnValidationError("limit must be an integer between 1 and 200");
     }
     return await this.requestJson<SessionInteractionSnapshot>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/interaction`,
+      `/api/sessions/${encodePathSegment(sessionId)}/interaction`,
       {
         query: {
           at_seq: options.atSeq,
@@ -560,53 +589,53 @@ export class MdnAgentClient {
 
   async listContextPackets(sessionId: string): Promise<ContextPacket[]> {
     return await this.requestJson<ContextPacket[]>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/context-packets`,
+      `/api/sessions/${encodePathSegment(sessionId)}/context-packets`,
     );
   }
 
   async getLatestContextPacket(sessionId: string): Promise<ContextPacket> {
     return await this.requestJson<ContextPacket>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/context-packet`,
+      `/api/sessions/${encodePathSegment(sessionId)}/context-packet`,
     );
   }
 
   async createContextPacket(sessionId: string): Promise<ContextPacket> {
     return await this.requestJson<ContextPacket>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/context-packet`,
+      `/api/sessions/${encodePathSegment(sessionId)}/context-packet`,
       { method: "POST" },
     );
   }
 
   async listToolCalls(sessionId?: string): Promise<ToolCall[]> {
     const path = sessionId
-      ? `/api/sessions/${encodeURIComponent(sessionId)}/tool-calls`
+      ? `/api/sessions/${encodePathSegment(sessionId)}/tool-calls`
       : "/api/tool-calls";
     return await this.requestJson<ToolCall[]>(path);
   }
 
   async listAuditLogs(sessionId?: string): Promise<AuditLog[]> {
     const path = sessionId
-      ? `/api/sessions/${encodeURIComponent(sessionId)}/audit-logs`
+      ? `/api/sessions/${encodePathSegment(sessionId)}/audit-logs`
       : "/api/audit-logs";
     return await this.requestJson<AuditLog[]>(path);
   }
 
   async listThreads(sessionId?: string): Promise<SessionThread[]> {
     const path = sessionId
-      ? `/api/sessions/${encodeURIComponent(sessionId)}/threads`
+      ? `/api/sessions/${encodePathSegment(sessionId)}/threads`
       : "/api/session-threads";
     return await this.requestJson<SessionThread[]>(path);
   }
 
   async listArtifacts(sessionId: string): Promise<Artifact[]> {
     return await this.requestJson<Artifact[]>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+      `/api/sessions/${encodePathSegment(sessionId)}/artifacts`,
     );
   }
 
   async listRuntimeTurns(sessionId: string): Promise<JsonArray> {
     return await this.requestJson<JsonArray>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/runtime-turns`,
+      `/api/sessions/${encodePathSegment(sessionId)}/runtime-turns`,
     );
   }
 
@@ -623,7 +652,7 @@ export class MdnAgentClient {
     decision: ApprovalDecisionAction,
     options: DecideApprovalOptions = {},
   ): Promise<Approval> {
-    const encodedId = encodeURIComponent(approvalId);
+    const encodedId = encodePathSegment(approvalId);
     switch (decision) {
       case "approve":
       case "reject":
@@ -716,7 +745,7 @@ export class MdnAgentClient {
 
   async addCase(datasetId: string, input: CreateEvalCaseInput): Promise<EvalCase> {
     return await this.requestJson<EvalCase>(
-      `/api/eval/datasets/${encodeURIComponent(datasetId)}/cases`,
+      `/api/eval/datasets/${encodePathSegment(datasetId)}/cases`,
       {
         method: "POST",
         body: {
@@ -730,7 +759,7 @@ export class MdnAgentClient {
 
   async listCases(datasetId: string): Promise<EvalCase[]> {
     return await this.requestJson<EvalCase[]>(
-      `/api/eval/datasets/${encodeURIComponent(datasetId)}/cases`,
+      `/api/eval/datasets/${encodePathSegment(datasetId)}/cases`,
     );
   }
 
@@ -747,7 +776,7 @@ export class MdnAgentClient {
     },
   ): Promise<EvalCase> {
     return await this.requestJson<EvalCase>(
-      `/api/eval/datasets/${encodeURIComponent(datasetId)}/cases/from-workflow-run`,
+      `/api/eval/datasets/${encodePathSegment(datasetId)}/cases/from-workflow-run`,
       {
         method: "POST",
         body: input,
@@ -763,7 +792,7 @@ export class MdnAgentClient {
       throw new MdnValidationError("generateCases rubric must be a string");
     }
     return await this.requestJson<GenerateEvalCasesResponse>(
-      `/api/eval/datasets/${encodeURIComponent(datasetId)}/generate-cases`,
+      `/api/eval/datasets/${encodePathSegment(datasetId)}/generate-cases`,
       {
         method: "POST",
         body: input,
@@ -780,11 +809,16 @@ export class MdnAgentClient {
     ) {
       throw new MdnValidationError("trials_per_case must be an integer between 1 and 10");
     }
-    if (input.max_cost_usd !== undefined && input.max_cost_usd <= 0) {
-      throw new MdnValidationError("max_cost_usd must be positive");
+    if (
+      input.max_cost_usd !== undefined &&
+      (typeof input.max_cost_usd !== "number" ||
+        !Number.isFinite(input.max_cost_usd) ||
+        input.max_cost_usd <= 0)
+    ) {
+      throw new MdnValidationError("max_cost_usd must be a finite positive number");
     }
     return await this.requestJson<EvalRun>(
-      `/api/eval/datasets/${encodeURIComponent(datasetId)}/runs`,
+      `/api/eval/datasets/${encodePathSegment(datasetId)}/runs`,
       {
         method: "POST",
         body: input,
@@ -794,14 +828,14 @@ export class MdnAgentClient {
 
   async listEvalRuns(datasetId?: string): Promise<EvalRun[]> {
     const path = datasetId
-      ? `/api/eval/datasets/${encodeURIComponent(datasetId)}/runs`
+      ? `/api/eval/datasets/${encodePathSegment(datasetId)}/runs`
       : "/api/eval/runs";
     return await this.requestJson<EvalRun[]>(path);
   }
 
   async getEvalRun(runId: string): Promise<EvalRunDetail> {
     return await this.requestJson<EvalRunDetail>(
-      `/api/eval/runs/${encodeURIComponent(runId)}`,
+      `/api/eval/runs/${encodePathSegment(runId)}`,
     );
   }
 
@@ -813,7 +847,7 @@ export class MdnAgentClient {
       throw new MdnValidationError("compareCandidates requires at least one candidate");
     }
     return await this.requestJson<EvalComparisonMatrix>(
-      `/api/eval/datasets/${encodeURIComponent(datasetId)}/compare`,
+      `/api/eval/datasets/${encodePathSegment(datasetId)}/compare`,
       {
         method: "POST",
         body: input,
@@ -826,7 +860,7 @@ export class MdnAgentClient {
     query: EvalRunTracesQuery = {},
   ): Promise<EvalRunTracesResponse> {
     return await this.requestJson<EvalRunTracesResponse>(
-      `/api/eval/runs/${encodeURIComponent(runId)}/traces`,
+      `/api/eval/runs/${encodePathSegment(runId)}/traces`,
       {
         query: {
           case_id: query.case_id,
@@ -844,12 +878,12 @@ export class MdnAgentClient {
   ): Promise<EvalRunDetail | string> {
     if (format === "csv") {
       return await this.requestText(
-        `/api/eval/runs/${encodeURIComponent(runId)}/export`,
+        `/api/eval/runs/${encodePathSegment(runId)}/export`,
         { query: { format: "csv" } },
       );
     }
     return await this.requestJson<EvalRunDetail>(
-      `/api/eval/runs/${encodeURIComponent(runId)}/export`,
+      `/api/eval/runs/${encodePathSegment(runId)}/export`,
       { query: { format: "json" } },
     );
   }
@@ -862,7 +896,7 @@ export class MdnAgentClient {
       throw new MdnValidationError("metrics-history limit must be between 1 and 200");
     }
     return await this.requestJson<EvalMetricsHistoryResponse>(
-      `/api/eval/datasets/${encodeURIComponent(datasetId)}/metrics-history`,
+      `/api/eval/datasets/${encodePathSegment(datasetId)}/metrics-history`,
       {
         query: {
           target_kind: query.target_kind,
@@ -877,7 +911,7 @@ export class MdnAgentClient {
 
   async evaluateGate(runId: string, input: EvalGateRequest = {}): Promise<EvalGateDecision> {
     return await this.requestJson<EvalGateDecision>(
-      `/api/eval/runs/${encodeURIComponent(runId)}/gate`,
+      `/api/eval/runs/${encodePathSegment(runId)}/gate`,
       {
         method: "POST",
         body: input,
@@ -887,7 +921,7 @@ export class MdnAgentClient {
 
   async getRunDrift(runId: string): Promise<EvalDriftDecision> {
     return await this.requestJson<EvalDriftDecision>(
-      `/api/eval/runs/${encodeURIComponent(runId)}/drift`,
+      `/api/eval/runs/${encodePathSegment(runId)}/drift`,
     );
   }
 
@@ -929,7 +963,7 @@ export class MdnAgentClient {
 
   async getEvolveRun(runId: string): Promise<EvolveFleetRunDetail> {
     return await this.requestJson<EvolveFleetRunDetail>(
-      `/api/evolve/runs/${encodeURIComponent(runId)}`,
+      `/api/evolve/runs/${encodePathSegment(runId)}`,
     );
   }
 
@@ -943,7 +977,7 @@ export class MdnAgentClient {
       );
     }
     return await this.requestJson<EvolveFleetRunDetail>(
-      `/api/evolve/runs/${encodeURIComponent(runId)}/execute`,
+      `/api/evolve/runs/${encodePathSegment(runId)}/execute`,
       {
         method: "POST",
         body: input,
@@ -953,7 +987,7 @@ export class MdnAgentClient {
 
   async getAgentGraph(runId: string): Promise<EvolveAgentGraph> {
     return await this.requestJson<EvolveAgentGraph>(
-      `/api/evolve/runs/${encodeURIComponent(runId)}/graph`,
+      `/api/evolve/runs/${encodePathSegment(runId)}/graph`,
     );
   }
 
@@ -965,7 +999,7 @@ export class MdnAgentClient {
       throw new MdnValidationError("resumeEvolveRun requires non-empty instructions");
     }
     return await this.requestJson<EvolveFleetRunDetail>(
-      `/api/evolve/runs/${encodeURIComponent(runId)}/resume`,
+      `/api/evolve/runs/${encodePathSegment(runId)}/resume`,
       {
         method: "POST",
         body: input,
@@ -978,7 +1012,7 @@ export class MdnAgentClient {
     input: CancelEvolveRunInput = {},
   ): Promise<EvolveFleetRun> {
     return await this.requestJson<EvolveFleetRun>(
-      `/api/evolve/runs/${encodeURIComponent(runId)}/cancel`,
+      `/api/evolve/runs/${encodePathSegment(runId)}/cancel`,
       {
         method: "POST",
         body: input,
@@ -991,7 +1025,7 @@ export class MdnAgentClient {
   }
 
   async getEvolveJob(jobId: string): Promise<JsonObject> {
-    return await this.requestJson<JsonObject>(`/api/evolve/jobs/${encodeURIComponent(jobId)}`);
+    return await this.requestJson<JsonObject>(`/api/evolve/jobs/${encodePathSegment(jobId)}`);
   }
 
   async listFdeProposals(
@@ -1004,7 +1038,7 @@ export class MdnAgentClient {
 
   async getFdeProposal(proposalId: string): Promise<FdeProposalRecord> {
     return await this.requestJson<FdeProposalRecord>(
-      `/api/fde/proposals/${encodeURIComponent(proposalId)}`,
+      `/api/fde/proposals/${encodePathSegment(proposalId)}`,
     );
   }
 
@@ -1013,7 +1047,7 @@ export class MdnAgentClient {
     input: ApproveFdeProposalInput = {},
   ): Promise<FdeProposalRecord> {
     return await this.requestJson<FdeProposalRecord>(
-      `/api/fde/proposals/${encodeURIComponent(proposalId)}/approve`,
+      `/api/fde/proposals/${encodePathSegment(proposalId)}/approve`,
       {
         method: "POST",
         body: input,
@@ -1029,7 +1063,7 @@ export class MdnAgentClient {
       throw new MdnValidationError("rejectFdeProposal requires a non-empty reason");
     }
     return await this.requestJson<FdeProposalRecord>(
-      `/api/fde/proposals/${encodeURIComponent(proposalId)}/reject`,
+      `/api/fde/proposals/${encodePathSegment(proposalId)}/reject`,
       {
         method: "POST",
         body: input,
@@ -1042,7 +1076,7 @@ export class MdnAgentClient {
     input: ContinueFdeProposalInput = {},
   ): Promise<FdeProposalRecord> {
     return await this.requestJson<FdeProposalRecord>(
-      `/api/fde/proposals/${encodeURIComponent(proposalId)}/continue`,
+      `/api/fde/proposals/${encodePathSegment(proposalId)}/continue`,
       {
         method: "POST",
         body: input,
@@ -1055,7 +1089,7 @@ export class MdnAgentClient {
     input: RecordFdeProposalApplyReceiptInput,
   ): Promise<FdeProposalRecord> {
     return await this.requestJson<FdeProposalRecord>(
-      `/api/fde/proposals/${encodeURIComponent(proposalId)}/apply-receipt`,
+      `/api/fde/proposals/${encodePathSegment(proposalId)}/apply-receipt`,
       {
         method: "POST",
         body: input,
@@ -1071,7 +1105,8 @@ export class MdnAgentClient {
     path: string,
     query?: Record<string, string | number | boolean | undefined | null>,
   ): string {
-    const url = new URL(path.startsWith("/") ? path : `/${path}`, `${this.baseUrl}/`);
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    const url = new URL(`${this.baseUrl}${normalizedPath}`);
     if (query) {
       for (const [key, value] of Object.entries(query)) {
         if (value !== undefined && value !== null) {
@@ -1086,30 +1121,29 @@ export class MdnAgentClient {
     extra: Record<string, string> | undefined,
     useBridgeAuth: boolean,
   ): Record<string, string> {
-    const headers: Record<string, string> = {
-      Accept: "application/json",
-      ...this.defaultHeaders,
-    };
+    const authHeaders: Record<string, string> = {};
     if (this.tenantId) {
-      headers["x-mdn-agents-tenant-id"] = this.tenantId;
+      authHeaders["x-mdn-agents-tenant-id"] = this.tenantId;
     }
     if (useBridgeAuth) {
-      headers["Authorization"] = `Bearer ${assertBridgeToken(this.bridgeToken)}`;
+      authHeaders["Authorization"] = `Bearer ${assertBridgeToken(this.bridgeToken)}`;
     } else {
       if (this.apiToken) {
-        headers["Authorization"] = `Bearer ${this.apiToken}`;
+        authHeaders["Authorization"] = `Bearer ${this.apiToken}`;
       }
       if (this.subject) {
-        headers["x-mdn-agents-subject"] = this.subject;
+        authHeaders["x-mdn-agents-subject"] = this.subject;
       }
       if (this.roles && this.roles.length > 0) {
-        headers["x-mdn-agents-roles"] = this.roles.join(",");
+        authHeaders["x-mdn-agents-roles"] = this.roles.join(",");
       }
     }
-    if (extra) {
-      Object.assign(headers, extra);
-    }
-    return headers;
+    return mergeHeadersCaseInsensitive(
+      { Accept: "application/json" },
+      this.defaultHeaders,
+      authHeaders,
+      extra,
+    );
   }
 
   private async executeRaw(path: string, options: RequestOptions = {}): Promise<Response> {
@@ -1118,6 +1152,7 @@ export class MdnAgentClient {
     const init: RequestInit = {
       method: options.method ?? "GET",
       headers,
+      redirect: "error",
     };
 
     if (options.body !== undefined) {
@@ -1168,6 +1203,13 @@ export class MdnAgentClient {
     } catch (err) {
       if (err instanceof MdnAgentError) {
         throw err;
+      }
+      if (options.signal?.aborted && !timedOut) {
+        throw new MdnAgentError("Request aborted by caller", {
+          code: "ABORTED",
+          retryable: false,
+          cause: err,
+        });
       }
       if (timedOut) {
         throw new MdnAgentError(`Request to ${path} timed out after ${timeoutMs}ms`, {
@@ -1371,7 +1413,8 @@ export class MdnRuntimeBridgeClient {
   }
 
   private async postJson<T>(path: string, body: unknown): Promise<T> {
-    const url = new URL(path, `${this.baseUrl}/`).toString();
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    const url = new URL(`${this.baseUrl}${normalizedPath}`).toString();
     const headers: Record<string, string> = {
       Accept: "application/json",
       "Content-Type": "application/json",
@@ -1382,12 +1425,20 @@ export class MdnRuntimeBridgeClient {
     }
 
     const controller = new AbortController();
-    const timer = this.timeoutMs > 0 ? setTimeout(() => controller.abort(), this.timeoutMs) : undefined;
+    let timedOut = false;
+    const timer =
+      this.timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, this.timeoutMs)
+        : undefined;
     try {
       const response = await this.fetchImpl(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        redirect: "error",
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -1403,7 +1454,37 @@ export class MdnRuntimeBridgeClient {
           retryable: response.status >= 500,
         });
       }
-      return (await response.json()) as T;
+      const text = await response.text();
+      if (!text.trim()) {
+        return {} as T;
+      }
+      try {
+        return JSON.parse(text) as T;
+      } catch (err) {
+        throw new MdnAgentError(`Failed to parse JSON response from ${path}`, {
+          status: response.status,
+          code: "INVALID_JSON",
+          body: text,
+          retryable: false,
+          cause: err,
+        });
+      }
+    } catch (err) {
+      if (err instanceof MdnAgentError) {
+        throw err;
+      }
+      if (timedOut) {
+        throw new MdnAgentError(`Runtime bridge request to ${path} timed out after ${this.timeoutMs}ms`, {
+          code: "TIMEOUT",
+          retryable: true,
+          cause: err,
+        });
+      }
+      throw new MdnAgentError(`Runtime bridge network error calling ${path}: ${String(err)}`, {
+        code: "NETWORK_ERROR",
+        retryable: true,
+        cause: err,
+      });
     } finally {
       if (timer) clearTimeout(timer);
     }

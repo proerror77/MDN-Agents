@@ -159,10 +159,10 @@ export function createGoogleAdkAdapter(config: GovernedBridgeAdapterConfig): Goo
         beforeToolCallback: async ({ toolName, args }) => {
           try {
             core.resolveBridgeTool(toolName);
-            // Mutate-in-place safety check: ensure caller didn't sneak top-level or nested authoritative keys.
+            // Mutate-in-place safety check: ensure caller didn't sneak top-level, nested, or prototype-chain authoritative keys.
             const clean = sanitizeToolArgs(args);
             for (const key of Object.keys(args)) {
-              if (!(key in clean)) {
+              if (!Object.hasOwn(clean, key)) {
                 delete args[key];
               } else {
                 args[key] = clean[key]!;

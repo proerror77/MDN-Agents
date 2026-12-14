@@ -11,6 +11,7 @@ from mdn_agent_sdk import (
     SessionInteractionSpec,
     effect,
     tool,
+    validate_json_schema,
 )
 
 
@@ -90,8 +91,15 @@ class PrimitivesTestCase(unittest.TestCase):
 
         create_payload = spec.to_create_agent_payload()
         self.assertEqual(create_payload["name"], "py-sales-agent")
-        self.assertIn("crm.quote.apply_discount", create_payload["tool_policy"]["require_approval_for"])
+        self.assertIn("crm.quote.apply_discount", create_payload["tool_policy"]["approval_required"])
+        self.assertNotIn("require_approval_for", create_payload["tool_policy"])
+        self.assertEqual(create_payload["tool_policy"]["blocked_tools"], ["shell.exec"])
         self.assertIn("session_interaction", create_payload["runtime_config"])
+
+        # Schema validator rejects bool-as-int in enum, unknown types, and additionalProperties without properties.
+        self.assertTrue(validate_json_schema({"enum": [1, 2]}, True))
+        self.assertTrue(validate_json_schema({"type": "nonexistent_type"}, "x"))
+        self.assertTrue(validate_json_schema({"type": "object", "additionalProperties": False}, {"x": 1}))
 
         version_payload = spec.to_create_version_payload({"model": "deepseek-chat"})
         self.assertEqual(version_payload["model"], "deepseek-chat")

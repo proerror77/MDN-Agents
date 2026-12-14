@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +46,43 @@ def _assert_bridge_token(token: str | None) -> str:
             status=401,
         )
     return trimmed
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker preventing Bearer/tenant header leakage on 3xx."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP {code} redirect blocked (fail-closed)",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _encode_path_segment(raw: str, label: str = "identifier") -> str:
+    if not isinstance(raw, str):
+        raise MdnValidationError(f"Invalid {label} path segment")
+    trimmed = raw.strip()
+    if not trimmed or trimmed in (".", ".."):
+        raise MdnValidationError(f"Invalid {label} path segment '{raw}'")
+    return urllib.parse.quote(raw, safe="")
+
+
+def _merge_headers_case_insensitive(
+    *sources: dict[str, str] | None,
+) -> dict[str, str]:
+    canonical: dict[str, tuple[str, str]] = {}
+    for source in sources:
+        if not source:
+            continue
+        for name, value in source.items():
+            canonical[name.lower()] = (name, value)
+    return {name: value for name, value in canonical.values()}
 
 
 def _normalize_base_url(raw: str) -> str:
@@ -207,9 +246,20 @@ class MdnRuntimeBridgeClient:
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self._timeout_sec) as resp:
                 raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw.strip() else {}
+                if not raw.strip():
+                    return {}
+                try:
+                    return json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise MdnAgentError(
+                        f"Failed to parse JSON response from {path}: {exc}",
+                        status=getattr(resp, "status", None),
+                        code="INVALID_JSON",
+                        body=raw,
+                        retryable=False,
+                    ) from exc
         except urllib.error.HTTPError as exc:
             err_body = _read_http_error_body(exc)
             msg = _extract_error_message(err_body, f"Runtime bridge HTTP {exc.code}")
@@ -222,7 +272,7 @@ class MdnRuntimeBridgeClient:
                 body=err_body,
                 retryable=exc.code >= 500,
             ) from exc
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise MdnAgentError(
                 f"Runtime bridge network error: {exc}",
                 code="NETWORK_ERROR",
@@ -296,29 +346,29 @@ class MdnAgentClient:
         }
         return self._request_json(
             "POST",
-            f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/versions",
+            f"/api/agents/{_encode_path_segment(agent_id)}/versions",
             body=normalized,
         )
 
     def list_versions(self, agent_id: str) -> list[dict[str, Any]]:
         return self._request_json(
-            "GET", f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/versions"
+            "GET", f"/api/agents/{_encode_path_segment(agent_id)}/versions"
         )
 
     def get_version(self, agent_id: str, version: int) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/versions/{version}"
+            "GET", f"/api/agents/{_encode_path_segment(agent_id)}/versions/{version}"
         )
 
     def list_releases(self, agent_id: str) -> list[dict[str, Any]]:
         return self._request_json(
-            "GET", f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/releases"
+            "GET", f"/api/agents/{_encode_path_segment(agent_id)}/releases"
         )
 
     def request_release(self, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request_json(
             "POST",
-            f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/release-requests",
+            f"/api/agents/{_encode_path_segment(agent_id)}/release-requests",
             body=payload,
         )
 
@@ -354,7 +404,7 @@ class MdnAgentClient:
 
     def get_session(self, session_id: str) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/sessions/{urllib.parse.quote(session_id, safe='')}"
+            "GET", f"/api/sessions/{_encode_path_segment(session_id)}"
         )
 
     def list_sessions(
@@ -417,7 +467,7 @@ class MdnAgentClient:
         extra_headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         return self._request_json(
             "POST",
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/events",
+            f"/api/sessions/{_encode_path_segment(session_id)}/events",
             body={"events": events},
             extra_headers=extra_headers,
         )
@@ -430,18 +480,18 @@ class MdnAgentClient:
             payload["mode"] = mode
         return self._request_json(
             "POST",
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/messages",
+            f"/api/sessions/{_encode_path_segment(session_id)}/messages",
             body=payload,
         )
 
     def run_session(self, session_id: str) -> dict[str, Any]:
         return self._request_json(
-            "POST", f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/run"
+            "POST", f"/api/sessions/{_encode_path_segment(session_id)}/run"
         )
 
     def list_events(self, session_id: str) -> list[dict[str, Any]]:
         return self._request_json(
-            "GET", f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/events"
+            "GET", f"/api/sessions/{_encode_path_segment(session_id)}/events"
         )
 
     def stream_session(
@@ -483,7 +533,7 @@ class MdnAgentClient:
             raise MdnValidationError("limit must be between 1 and 200")
         return self._request_json(
             "GET",
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/interaction",
+            f"/api/sessions/{_encode_path_segment(session_id)}/interaction",
             query={"at_seq": at_seq, "limit": limit},
         )
 
@@ -515,24 +565,24 @@ class MdnAgentClient:
     def list_context_packets(self, session_id: str) -> list[dict[str, Any]]:
         return self._request_json(
             "GET",
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/context-packets",
+            f"/api/sessions/{_encode_path_segment(session_id)}/context-packets",
         )
 
     def get_latest_context_packet(self, session_id: str) -> dict[str, Any]:
         return self._request_json(
             "GET",
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/context-packet",
+            f"/api/sessions/{_encode_path_segment(session_id)}/context-packet",
         )
 
     def create_context_packet(self, session_id: str) -> dict[str, Any]:
         return self._request_json(
             "POST",
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/context-packet",
+            f"/api/sessions/{_encode_path_segment(session_id)}/context-packet",
         )
 
     def list_tool_calls(self, session_id: str | None = None) -> list[dict[str, Any]]:
         path = (
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/tool-calls"
+            f"/api/sessions/{_encode_path_segment(session_id)}/tool-calls"
             if session_id
             else "/api/tool-calls"
         )
@@ -540,7 +590,7 @@ class MdnAgentClient:
 
     def list_audit_logs(self, session_id: str | None = None) -> list[dict[str, Any]]:
         path = (
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/audit-logs"
+            f"/api/sessions/{_encode_path_segment(session_id)}/audit-logs"
             if session_id
             else "/api/audit-logs"
         )
@@ -548,7 +598,7 @@ class MdnAgentClient:
 
     def list_threads(self, session_id: str | None = None) -> list[dict[str, Any]]:
         path = (
-            f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/threads"
+            f"/api/sessions/{_encode_path_segment(session_id)}/threads"
             if session_id
             else "/api/session-threads"
         )
@@ -556,12 +606,12 @@ class MdnAgentClient:
 
     def list_artifacts(self, session_id: str) -> list[dict[str, Any]]:
         return self._request_json(
-            "GET", f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/artifacts"
+            "GET", f"/api/sessions/{_encode_path_segment(session_id)}/artifacts"
         )
 
     def list_runtime_turns(self, session_id: str) -> list[dict[str, Any]]:
         return self._request_json(
-            "GET", f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/runtime-turns"
+            "GET", f"/api/sessions/{_encode_path_segment(session_id)}/runtime-turns"
         )
 
     # -----------------------------------------------------------------------
@@ -672,13 +722,13 @@ class MdnAgentClient:
             payload["expected"] = expected
         return self._request_json(
             "POST",
-            f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/cases",
+            f"/api/eval/datasets/{_encode_path_segment(dataset_id)}/cases",
             body=payload,
         )
 
     def list_cases(self, dataset_id: str) -> list[dict[str, Any]]:
         return self._request_json(
-            "GET", f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/cases"
+            "GET", f"/api/eval/datasets/{_encode_path_segment(dataset_id)}/cases"
         )
 
     def generate_cases(self, dataset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -687,26 +737,34 @@ class MdnAgentClient:
             raise MdnValidationError("generate_cases rubric must be a string")
         return self._request_json(
             "POST",
-            f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/generate-cases",
+            f"/api/eval/datasets/{_encode_path_segment(dataset_id)}/generate-cases",
             body=payload,
         )
 
     def run_eval(self, dataset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         trials = payload.get("trials_per_case")
-        if trials is not None and (not isinstance(trials, int) or not (1 <= trials <= 10)):
+        if trials is not None and (
+            isinstance(trials, bool) or not isinstance(trials, int) or not (1 <= trials <= 10)
+        ):
             raise MdnValidationError("trials_per_case must be an integer between 1 and 10")
         max_cost = payload.get("max_cost_usd")
-        if max_cost is not None and float(max_cost) <= 0:
-            raise MdnValidationError("max_cost_usd must be positive")
+        if max_cost is not None:
+            if (
+                isinstance(max_cost, bool)
+                or not isinstance(max_cost, (int, float))
+                or not math.isfinite(float(max_cost))
+                or float(max_cost) <= 0
+            ):
+                raise MdnValidationError("max_cost_usd must be a finite positive number")
         return self._request_json(
             "POST",
-            f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/runs",
+            f"/api/eval/datasets/{_encode_path_segment(dataset_id, 'dataset_id')}/runs",
             body=payload,
         )
 
     def list_eval_runs(self, dataset_id: str | None = None) -> list[dict[str, Any]]:
         path = (
-            f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/runs"
+            f"/api/eval/datasets/{_encode_path_segment(dataset_id)}/runs"
             if dataset_id
             else "/api/eval/runs"
         )
@@ -714,7 +772,7 @@ class MdnAgentClient:
 
     def get_eval_run(self, run_id: str) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/eval/runs/{urllib.parse.quote(run_id, safe='')}"
+            "GET", f"/api/eval/runs/{_encode_path_segment(run_id)}"
         )
 
     def compare_candidates(self, dataset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -722,7 +780,7 @@ class MdnAgentClient:
             raise MdnValidationError("compare_candidates requires at least one candidate")
         return self._request_json(
             "POST",
-            f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/compare",
+            f"/api/eval/datasets/{_encode_path_segment(dataset_id)}/compare",
             body=payload,
         )
 
@@ -735,14 +793,14 @@ class MdnAgentClient:
     ) -> dict[str, Any]:
         return self._request_json(
             "GET",
-            f"/api/eval/runs/{urllib.parse.quote(run_id, safe='')}/traces",
+            f"/api/eval/runs/{_encode_path_segment(run_id)}/traces",
             query={"case_id": case_id, "trial_index": trial_index},
         )
 
     def export_run(
         self, run_id: str, *, export_format: Literal["json", "csv"] = "json"
     ) -> dict[str, Any] | str:
-        path = f"/api/eval/runs/{urllib.parse.quote(run_id, safe='')}/export"
+        path = f"/api/eval/runs/{_encode_path_segment(run_id)}/export"
         if export_format == "csv":
             return self._request_text(
                 "GET",
@@ -766,7 +824,7 @@ class MdnAgentClient:
             raise MdnValidationError("metrics-history limit must be between 1 and 200")
         return self._request_json(
             "GET",
-            f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/metrics-history",
+            f"/api/eval/datasets/{_encode_path_segment(dataset_id)}/metrics-history",
             query={
                 "target_kind": target_kind,
                 "execution_mode": execution_mode,
@@ -790,13 +848,13 @@ class MdnAgentClient:
             body["require_completed"] = require_completed
         return self._request_json(
             "POST",
-            f"/api/eval/runs/{urllib.parse.quote(run_id, safe='')}/gate",
+            f"/api/eval/runs/{_encode_path_segment(run_id)}/gate",
             body=body,
         )
 
     def get_run_drift(self, run_id: str) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/eval/runs/{urllib.parse.quote(run_id, safe='')}/drift"
+            "GET", f"/api/eval/runs/{_encode_path_segment(run_id)}/drift"
         )
 
     def capture_workflow_run_case(
@@ -804,7 +862,7 @@ class MdnAgentClient:
     ) -> dict[str, Any]:
         return self._request_json(
             "POST",
-            f"/api/eval/datasets/{urllib.parse.quote(dataset_id, safe='')}/cases/from-workflow-run",
+            f"/api/eval/datasets/{_encode_path_segment(dataset_id)}/cases/from-workflow-run",
             body=payload,
         )
 
@@ -842,7 +900,7 @@ class MdnAgentClient:
 
     def get_evolve_run(self, run_id: str) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/evolve/runs/{urllib.parse.quote(run_id, safe='')}"
+            "GET", f"/api/evolve/runs/{_encode_path_segment(run_id)}"
         )
 
     def execute_evolve_run(
@@ -856,13 +914,13 @@ class MdnAgentClient:
             )
         return self._request_json(
             "POST",
-            f"/api/evolve/runs/{urllib.parse.quote(run_id, safe='')}/execute",
+            f"/api/evolve/runs/{_encode_path_segment(run_id)}/execute",
             body=body,
         )
 
     def get_agent_graph(self, run_id: str) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/evolve/runs/{urllib.parse.quote(run_id, safe='')}/graph"
+            "GET", f"/api/evolve/runs/{_encode_path_segment(run_id)}/graph"
         )
 
     def resume_evolve_run(
@@ -888,7 +946,7 @@ class MdnAgentClient:
             body["auto_execute"] = auto_execute
         return self._request_json(
             "POST",
-            f"/api/evolve/runs/{urllib.parse.quote(run_id, safe='')}/resume",
+            f"/api/evolve/runs/{_encode_path_segment(run_id)}/resume",
             body=body,
         )
 
@@ -896,7 +954,7 @@ class MdnAgentClient:
         body = {"reason": reason} if reason is not None else {}
         return self._request_json(
             "POST",
-            f"/api/evolve/runs/{urllib.parse.quote(run_id, safe='')}/cancel",
+            f"/api/evolve/runs/{_encode_path_segment(run_id)}/cancel",
             body=body,
         )
 
@@ -905,7 +963,7 @@ class MdnAgentClient:
 
     def get_evolve_job(self, job_id: str) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/evolve/jobs/{urllib.parse.quote(job_id, safe='')}"
+            "GET", f"/api/evolve/jobs/{_encode_path_segment(job_id)}"
         )
 
     def list_fde_proposals(
@@ -929,7 +987,7 @@ class MdnAgentClient:
 
     def get_fde_proposal(self, proposal_id: str) -> dict[str, Any]:
         return self._request_json(
-            "GET", f"/api/fde/proposals/{urllib.parse.quote(proposal_id, safe='')}"
+            "GET", f"/api/fde/proposals/{_encode_path_segment(proposal_id)}"
         )
 
     def approve_fde_proposal(
@@ -938,7 +996,7 @@ class MdnAgentClient:
         body = {"comment": comment} if comment is not None else {}
         return self._request_json(
             "POST",
-            f"/api/fde/proposals/{urllib.parse.quote(proposal_id, safe='')}/approve",
+            f"/api/fde/proposals/{_encode_path_segment(proposal_id)}/approve",
             body=body,
         )
 
@@ -947,7 +1005,7 @@ class MdnAgentClient:
             raise MdnValidationError("reject_fde_proposal requires a non-empty reason")
         return self._request_json(
             "POST",
-            f"/api/fde/proposals/{urllib.parse.quote(proposal_id, safe='')}/reject",
+            f"/api/fde/proposals/{_encode_path_segment(proposal_id)}/reject",
             body={"reason": reason},
         )
 
@@ -957,7 +1015,7 @@ class MdnAgentClient:
         body = {"note": note} if note is not None else {}
         return self._request_json(
             "POST",
-            f"/api/fde/proposals/{urllib.parse.quote(proposal_id, safe='')}/continue",
+            f"/api/fde/proposals/{_encode_path_segment(proposal_id)}/continue",
             body=body,
         )
 
@@ -966,7 +1024,7 @@ class MdnAgentClient:
     ) -> dict[str, Any]:
         return self._request_json(
             "POST",
-            f"/api/fde/proposals/{urllib.parse.quote(proposal_id, safe='')}/apply-receipt",
+            f"/api/fde/proposals/{_encode_path_segment(proposal_id)}/apply-receipt",
             body=payload,
         )
 
@@ -975,21 +1033,21 @@ class MdnAgentClient:
     # -----------------------------------------------------------------------
 
     def _build_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        headers: dict[str, str] = {
-            "Accept": "application/json",
-            **self._default_headers,
-        }
+        auth_headers: dict[str, str] = {}
         if self._tenant_id:
-            headers["x-mdn-agents-tenant-id"] = self._tenant_id
+            auth_headers["x-mdn-agents-tenant-id"] = self._tenant_id
         if self._api_token:
-            headers["Authorization"] = f"Bearer {self._api_token}"
+            auth_headers["Authorization"] = f"Bearer {self._api_token}"
         if self._subject:
-            headers["x-mdn-agents-subject"] = self._subject
+            auth_headers["x-mdn-agents-subject"] = self._subject
         if self._roles:
-            headers["x-mdn-agents-roles"] = ",".join(self._roles)
-        if extra:
-            headers.update(extra)
-        return headers
+            auth_headers["x-mdn-agents-roles"] = ",".join(self._roles)
+        return _merge_headers_case_insensitive(
+            {"Accept": "application/json"},
+            self._default_headers,
+            auth_headers,
+            extra,
+        )
 
     def _build_url(self, path: str, query: dict[str, Any] | None = None) -> str:
         url = f"{self.base_url}{path}"
@@ -1016,7 +1074,7 @@ class MdnAgentClient:
             data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self._timeout_sec) as resp:
                 return resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             err_body = _read_http_error_body(exc)
@@ -1028,7 +1086,7 @@ class MdnAgentClient:
                 request_id=exc.headers.get("x-request-id") if exc.headers else None,
                 retryable=exc.code >= 500 or exc.code == 429,
             ) from exc
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise MdnAgentError(
                 f"Network error calling {path}: {exc}",
                 code="NETWORK_ERROR",

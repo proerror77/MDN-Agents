@@ -40,7 +40,10 @@ def validate_json_schema(
     issues: list[str] = []
 
     if "enum" in schema:
-        if value not in schema["enum"]:
+        if not any(
+            value == option and type(value) is type(option)
+            for option in schema["enum"]
+        ):
             issues.append(f"{path}: value {value!r} must be one of {schema['enum']!r}")
             return issues
 
@@ -78,11 +81,11 @@ def validate_json_schema(
                     validate_json_schema(prop_schema, value[prop_key], f"{path}.{prop_key}")
                 )
         addl = schema.get("additionalProperties")
-        if addl is False and props:
+        if addl is False:
             for key in value:
                 if key not in props:
                     issues.append(f"{path}.{key}: additional property is not allowed")
-        elif isinstance(addl, dict) and props:
+        elif isinstance(addl, dict):
             for key, prop_val in value.items():
                 if key not in props:
                     issues.extend(validate_json_schema(addl, prop_val, f"{path}.{key}"))
@@ -109,7 +112,7 @@ def _matches_type(expected: str, value: Any) -> bool:
         return isinstance(value, list)
     if expected == "object":
         return isinstance(value, dict)
-    return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -370,16 +373,23 @@ class AgentSpec:
         return items
 
     def normalized_approval_policy(self) -> dict[str, Any]:
-        req_tools = set(self.approval_policy.get("require_approval_for", []))
+        # Server-side `evaluate_agent_version_policy` reads `approval_required`,
+        # `blocked_tools`, and `allowed_tools` (crates/mdn-agents-api/src/policy.rs).
+        req_tools = set(self.approval_policy.get("approval_required", []))
+        req_tools.update(self.approval_policy.get("require_approval_for", []))
         for spec in self.tool_specs().values():
             if spec.requires_approval:
                 req_tools.add(spec.name)
         for eff in self.effects:
             if eff.requires_approval:
                 req_tools.add(eff.name)
-        merged = dict(self.approval_policy)
-        merged["require_approval_for"] = sorted(req_tools)
-        merged.setdefault("blocked_tools", [])
+        merged = {
+            k: v
+            for k, v in self.approval_policy.items()
+            if k != "require_approval_for"
+        }
+        merged["approval_required"] = sorted(req_tools)
+        merged["blocked_tools"] = sorted(set(self.approval_policy.get("blocked_tools", [])))
         merged.setdefault("require_four_eyes", True)
         return merged
 

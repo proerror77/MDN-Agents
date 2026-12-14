@@ -67,27 +67,26 @@ export function validateJsonSchema(
   if (isPlainObject(value)) {
     if (schema.required) {
       for (const reqKey of schema.required) {
-        if (!(reqKey in value) || value[reqKey] === undefined) {
+        if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined) {
           issues.push(`${path}.${reqKey}: required property is missing`);
         }
       }
     }
     if (schema.properties) {
       for (const [propKey, propSchema] of Object.entries(schema.properties)) {
-        if (propKey in value && value[propKey] !== undefined) {
+        if (Object.hasOwn(value, propKey) && value[propKey] !== undefined) {
           issues.push(...validateJsonSchema(propSchema, value[propKey], `${path}.${propKey}`));
         }
       }
     }
-    if (schema.additionalProperties === false && schema.properties) {
-      const allowed = new Set(Object.keys(schema.properties));
+    const allowed = new Set(Object.keys(schema.properties ?? {}));
+    if (schema.additionalProperties === false) {
       for (const key of Object.keys(value)) {
         if (!allowed.has(key)) {
           issues.push(`${path}.${key}: additional property is not allowed`);
         }
       }
-    } else if (isPlainObject(schema.additionalProperties) && schema.properties) {
-      const allowed = new Set(Object.keys(schema.properties));
+    } else if (isPlainObject(schema.additionalProperties)) {
       for (const [key, propValue] of Object.entries(value)) {
         if (!allowed.has(key)) {
           issues.push(
@@ -424,10 +423,18 @@ export function defineContextItem<TValue extends JsonValue = JsonValue>(
 // ---------------------------------------------------------------------------
 
 export interface ApprovalPolicyConfig {
+  approvalRequired?: string[];
+  approval_required?: string[];
   requireApprovalFor?: string[];
+  require_approval_for?: string[];
   blockedTools?: string[];
+  blocked_tools?: string[];
+  allowedTools?: string[];
+  allowed_tools?: string[];
   requireFourEyes?: boolean;
+  require_four_eyes?: boolean;
   maxAutoApproveRisk?: RiskLevel;
+  max_auto_approve_risk?: RiskLevel;
   [key: string]: unknown;
 }
 
@@ -554,7 +561,15 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
   }
 
   // Merge approval policy with any tools/effects explicitly requiring approval.
-  const approvalRequiredTools = new Set<string>(options.approvalPolicy?.requireApprovalFor ?? []);
+  // Server-side `evaluate_agent_version_policy` reads `approval_required`, `blocked_tools`,
+  // and `allowed_tools` (crates/mdn-agents-api/src/policy.rs).
+  const rawApproval = options.approvalPolicy;
+  const approvalRequiredTools = new Set<string>([
+    ...(rawApproval?.approvalRequired ?? []),
+    ...(rawApproval?.approval_required ?? []),
+    ...(rawApproval?.requireApprovalFor ?? []),
+    ...(rawApproval?.require_approval_for ?? []),
+  ]);
   for (const tool of toolMap.values()) {
     if (tool.requiresApproval) {
       approvalRequiredTools.add(tool.name);
@@ -566,11 +581,53 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
     }
   }
 
+  const blockedTools = [
+    ...new Set<string>([
+      ...(rawApproval?.blockedTools ?? []),
+      ...(rawApproval?.blocked_tools ?? []),
+    ]),
+  ].sort();
+
+  const allowedToolsList = [
+    ...new Set<string>([
+      ...(rawApproval?.allowedTools ?? []),
+      ...(rawApproval?.allowed_tools ?? []),
+    ]),
+  ].sort();
+
+  const passthroughApproval: JsonObject = {};
+  const camelCaseApprovalKeys = new Set([
+    "approvalRequired",
+    "requireApprovalFor",
+    "require_approval_for",
+    "blockedTools",
+    "allowedTools",
+    "requireFourEyes",
+    "maxAutoApproveRisk",
+    "__proto__",
+    "constructor",
+    "prototype",
+  ]);
+  if (rawApproval) {
+    for (const [key, val] of Object.entries(rawApproval)) {
+      if (!camelCaseApprovalKeys.has(key) && val !== undefined) {
+        passthroughApproval[key] = val as JsonValue;
+      }
+    }
+  }
+
   const normalizedApprovalPolicy: JsonObject = {
-    ...(options.approvalPolicy as unknown as JsonObject),
-    require_approval_for: [...approvalRequiredTools].sort(),
-    blocked_tools: [...(options.approvalPolicy?.blockedTools ?? [])],
-    require_four_eyes: options.approvalPolicy?.requireFourEyes ?? true,
+    ...passthroughApproval,
+    approval_required: [...approvalRequiredTools].sort(),
+    blocked_tools: blockedTools,
+    ...(allowedToolsList.length > 0 ? { allowed_tools: allowedToolsList } : {}),
+    require_four_eyes: rawApproval?.requireFourEyes ?? rawApproval?.require_four_eyes ?? true,
+    ...((rawApproval?.maxAutoApproveRisk ?? rawApproval?.max_auto_approve_risk) !== undefined
+      ? {
+          max_auto_approve_risk:
+            rawApproval?.maxAutoApproveRisk ?? rawApproval?.max_auto_approve_risk!,
+        }
+      : {}),
   };
 
   // Assemble runtime_config with Palantir-aligned Pro-Code metadata + session_interaction.

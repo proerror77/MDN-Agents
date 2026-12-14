@@ -8,6 +8,7 @@ import {
   defineContextItem,
   defineEffect,
   defineTool,
+  validateJsonSchema,
 } from "../src/index.ts";
 
 describe("Pro-Code authoring primitives", () => {
@@ -98,11 +99,35 @@ describe("Pro-Code authoring primitives", () => {
     assert.equal(createPayload.model, "deepseek-flash");
     assert.deepEqual(createPayload.tools, ["crm.account.fetch"]);
     assert.deepEqual(createPayload.mcp_server_ids, ["44444444-4444-4444-8444-444444444444"]);
-    assert.ok(Array.isArray(createPayload.tool_policy?.["require_approval_for"]));
+    assert.ok(Array.isArray(createPayload.tool_policy?.["approval_required"]));
     assert.ok(
-      (createPayload.tool_policy?.["require_approval_for"] as string[]).includes(
+      (createPayload.tool_policy?.["approval_required"] as string[]).includes(
         "crm.quote.apply_discount",
       ),
+    );
+    assert.equal(createPayload.tool_policy?.["require_approval_for"], undefined);
+    assert.deepEqual(createPayload.tool_policy?.["blocked_tools"], ["shell.exec"]);
+
+    // Snake-case blocked_tools is preserved without being overwritten by absent camelCase blockedTools.
+    const snakeAgent = defineAgent({
+      name: "snake-policy-agent",
+      role: "specialist",
+      model: "deepseek-flash",
+      systemPrompt: "Test snake_case policy preservation",
+      approvalPolicy: {
+        blocked_tools: ["shell.exec"],
+        approval_required: ["crm.update"],
+      },
+    });
+    const snakePayload = snakeAgent.toCreateAgentPayload();
+    assert.deepEqual(snakePayload.tool_policy?.["blocked_tools"], ["shell.exec"]);
+    assert.deepEqual(snakePayload.tool_policy?.["approval_required"], ["crm.update"]);
+    assert.equal(snakePayload.tool_policy?.["blockedTools"], undefined);
+
+    // JSON Schema validator rejects inherited prototype keys and additionalProperties without properties.
+    assert.ok(validateJsonSchema({ type: "object", required: ["toString"] }, {}).length > 0);
+    assert.ok(
+      validateJsonSchema({ type: "object", additionalProperties: false }, { extra: 1 }).length > 0,
     );
 
     const versionPayload = agent.toCreateVersionPayload();
