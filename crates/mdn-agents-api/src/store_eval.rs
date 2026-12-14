@@ -1144,6 +1144,12 @@ impl AppState {
             .to_string();
         let (est_judge_in, est_judge_out) =
             crate::budget_ledger_runtime::estimate_eval_judge_tokens(&request);
+        let est_judge_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+            None,
+            &judge_model,
+            est_judge_in,
+            est_judge_out,
+        );
         let mut budget_res = match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
             self,
             format!("agents:eval-judge-case:{}:{}", case.id, Uuid::new_v4()),
@@ -1160,7 +1166,7 @@ impl AppState {
             Some("eval.judge".to_string()),
             est_judge_in,
             est_judge_out,
-            0,
+            est_judge_cost,
         )
         .await
         {

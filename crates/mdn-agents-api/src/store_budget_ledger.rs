@@ -476,6 +476,31 @@ fn validate_dispatch_caller_authority(
     Ok(())
 }
 
+fn ensure_reconcile_caller_authority(
+    caller: &BudgetCaller,
+    record: &BudgetReservationRecord,
+    outcome: BudgetReconcileOutcome,
+    is_settled_replay: bool,
+) -> Result<(), BudgetLedgerError> {
+    if caller.can_trusted_settle {
+        return Ok(());
+    }
+    let owner_user = record.created_by_principal_kind == "user"
+        && record.created_by_subject == caller.subject_id;
+    let allowed_unsent = outcome == BudgetReconcileOutcome::Unsent
+        && record.dispatched_at.is_none()
+        && (record.status == "reserved"
+            || (is_settled_replay && record.settled_outcome.as_deref() == Some("unsent")));
+    if !owner_user || !allowed_unsent {
+        return Err(BudgetLedgerError::forbidden(
+            "SETTLEMENT_FORBIDDEN",
+            "trusted_settlement_required",
+            "only owner-initiated unsent release of an undispatched user reservation is permitted without trusted settlement authority",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_reconcile_authority_and_evidence(
     caller: &BudgetCaller,
@@ -487,18 +512,7 @@ fn validate_reconcile_authority_and_evidence(
     effective_error_code: Option<&str>,
     proof: Option<&BudgetSettlementProof>,
 ) -> Result<(), BudgetLedgerError> {
-    if !caller.can_trusted_settle
-        && (record.created_by_principal_kind != "user"
-            || record.created_by_subject != caller.subject_id
-            || record.status != "reserved"
-            || record.dispatched_at.is_some())
-    {
-        return Err(BudgetLedgerError::forbidden(
-            "SETTLEMENT_FORBIDDEN",
-            "trusted_settlement_required",
-            "first-time post-dispatch or service reservation settlement requires dedicated trusted settlement authority",
-        ));
-    }
+    ensure_reconcile_caller_authority(caller, record, outcome, false)?;
 
     let post_dispatch = record.status != "reserved" || record.dispatched_at.is_some();
     if outcome == BudgetReconcileOutcome::FailedUnbilled && post_dispatch {
@@ -616,12 +630,16 @@ fn validate_reconcile_request(
             )
         })?;
 
-    if outcome.is_explicit_unbilled_release()
+    if (outcome.is_explicit_unbilled_release() || outcome == BudgetReconcileOutcome::OutcomeUnknown)
         && (total_tokens != 0 || req.actual.actual_cost_microusd != 0)
     {
         return Err(BudgetLedgerError::bad_request(
             "INVALID_REQUEST",
-            "unbilled_release_requires_zero_actuals",
+            if outcome == BudgetReconcileOutcome::OutcomeUnknown {
+                "outcome_unknown_requires_zero_actuals"
+            } else {
+                "unbilled_release_requires_zero_actuals"
+            },
             format!(
                 "outcome '{}' requires zero actual tokens and zero actual_cost_microusd",
                 outcome.as_str()
@@ -776,6 +794,7 @@ fn check_policies_and_build_limits(
     reserved_tokens: i64,
     reserved_cost_microusd: i64,
     now: DateTime<Utc>,
+    include_global_metrics: bool,
 ) -> Result<(HashMap<String, RefreshedWindow>, Value), BudgetLedgerError> {
     let mut windows = HashMap::with_capacity(specs.len());
     let mut min_tokens: Option<i64> = None;
@@ -791,111 +810,225 @@ fn check_policies_and_build_limits(
         let window = refresh_rate_window(bucket, now);
         windows.insert(spec.bucket_key.clone(), window);
 
-        if let Some(policy) = policies.get(&spec.bucket_key).filter(|p| p.enabled) {
-            let current_tokens = bucket
-                .settled_tokens
-                .checked_add(bucket.reserved_tokens)
-                .ok_or_else(|| BudgetLedgerError::internal("bucket token total overflow"))?;
-            let projected_tokens =
-                current_tokens.checked_add(reserved_tokens).ok_or_else(|| {
+        let policy = policies.get(&spec.bucket_key).filter(|p| p.enabled);
+        let redact_global = spec.level == BudgetScopeLevel::Global && !include_global_metrics;
+
+        // Unconditionally guard against i64 overflow across all 5 buckets (even when no policy is attached).
+        let next_reserved_tokens = bucket
+            .reserved_tokens
+            .checked_add(reserved_tokens)
+            .ok_or_else(|| {
+                BudgetLedgerError::bad_request(
+                    "INVALID_REQUEST",
+                    "bucket_counter_overflow",
+                    format!(
+                        "{} reserved token counter would overflow",
+                        spec.level.as_str()
+                    ),
+                )
+            })?;
+        let current_tokens = bucket
+            .settled_tokens
+            .checked_add(bucket.reserved_tokens)
+            .ok_or_else(|| BudgetLedgerError::internal("bucket token total overflow"))?;
+        let projected_tokens = current_tokens.checked_add(reserved_tokens).ok_or_else(|| {
+            if policy.and_then(|p| p.max_tokens).is_some() {
+                BudgetLedgerError::budget_exceeded(
+                    spec.level.as_str(),
+                    format!("{} token budget overflowed limit", spec.level.as_str()),
+                )
+            } else {
+                BudgetLedgerError::bad_request(
+                    "INVALID_REQUEST",
+                    "bucket_counter_overflow",
+                    format!("{} token total counter would overflow", spec.level.as_str()),
+                )
+            }
+        })?;
+
+        let next_reserved_cost = bucket
+            .reserved_cost_microusd
+            .checked_add(reserved_cost_microusd)
+            .ok_or_else(|| {
+                BudgetLedgerError::bad_request(
+                    "INVALID_REQUEST",
+                    "bucket_counter_overflow",
+                    format!(
+                        "{} reserved cost counter would overflow",
+                        spec.level.as_str()
+                    ),
+                )
+            })?;
+        let current_cost = bucket
+            .settled_cost_microusd
+            .checked_add(bucket.reserved_cost_microusd)
+            .ok_or_else(|| BudgetLedgerError::internal("bucket cost total overflow"))?;
+        let projected_cost = current_cost
+            .checked_add(reserved_cost_microusd)
+            .ok_or_else(|| {
+                if policy.and_then(|p| p.max_cost_microusd).is_some() {
                     BudgetLedgerError::budget_exceeded(
                         spec.level.as_str(),
-                        format!("{} token budget overflowed limit", spec.level.as_str()),
+                        format!("{} cost budget overflowed limit", spec.level.as_str()),
                     )
-                })?;
+                } else {
+                    BudgetLedgerError::bad_request(
+                        "INVALID_REQUEST",
+                        "bucket_counter_overflow",
+                        format!("{} cost total counter would overflow", spec.level.as_str()),
+                    )
+                }
+            })?;
+
+        let next_window_requests = window.requests.checked_add(1).ok_or_else(|| {
+            if policy.and_then(|p| p.max_rpm).is_some() {
+                BudgetLedgerError::rate_limited(
+                    "rpm_limit_exceeded",
+                    spec.level.as_str(),
+                    window.retry_after_seconds,
+                    format!("{} RPM limit exceeded", spec.level.as_str()),
+                )
+            } else {
+                BudgetLedgerError::bad_request(
+                    "INVALID_REQUEST",
+                    "bucket_counter_overflow",
+                    format!(
+                        "{} window request counter would overflow",
+                        spec.level.as_str()
+                    ),
+                )
+            }
+        })?;
+        let next_window_tokens = window.tokens.checked_add(reserved_tokens).ok_or_else(|| {
+            if policy.and_then(|p| p.max_tpm).is_some() {
+                BudgetLedgerError::rate_limited(
+                    "tpm_limit_exceeded",
+                    spec.level.as_str(),
+                    window.retry_after_seconds,
+                    format!("{} TPM limit exceeded", spec.level.as_str()),
+                )
+            } else {
+                BudgetLedgerError::bad_request(
+                    "INVALID_REQUEST",
+                    "bucket_counter_overflow",
+                    format!(
+                        "{} window token counter would overflow",
+                        spec.level.as_str()
+                    ),
+                )
+            }
+        })?;
+
+        if let Some(policy) = policy {
             if let Some(max_tokens) = policy.max_tokens {
                 min_tokens = Some(min_tokens.map_or(max_tokens, |cur| cur.min(max_tokens)));
                 if projected_tokens > max_tokens {
-                    return Err(BudgetLedgerError::budget_exceeded(
-                        spec.level.as_str(),
+                    let msg = if redact_global {
+                        "global token budget exhausted".to_string()
+                    } else {
                         format!(
                             "{} token budget exhausted (used+reserved={}, requested={}, limit={})",
                             spec.level.as_str(),
                             current_tokens,
                             reserved_tokens,
                             max_tokens
-                        ),
-                    ));
+                        )
+                    };
+                    return Err(BudgetLedgerError::budget_exceeded(spec.level.as_str(), msg));
                 }
             }
 
-            let current_cost = bucket
-                .settled_cost_microusd
-                .checked_add(bucket.reserved_cost_microusd)
-                .ok_or_else(|| BudgetLedgerError::internal("bucket cost total overflow"))?;
-            let projected_cost = current_cost
-                .checked_add(reserved_cost_microusd)
-                .ok_or_else(|| {
-                    BudgetLedgerError::budget_exceeded(
-                        spec.level.as_str(),
-                        format!("{} cost budget overflowed limit", spec.level.as_str()),
-                    )
-                })?;
             if let Some(max_cost) = policy.max_cost_microusd {
                 min_cost = Some(min_cost.map_or(max_cost, |cur| cur.min(max_cost)));
                 if projected_cost > max_cost {
-                    return Err(BudgetLedgerError::budget_exceeded(
-                        spec.level.as_str(),
+                    let msg = if redact_global {
+                        "global cost budget exhausted".to_string()
+                    } else {
                         format!(
                             "{} cost budget exhausted (used+reserved={} microusd, requested={} microusd, limit={} microusd)",
                             spec.level.as_str(),
                             current_cost,
                             reserved_cost_microusd,
                             max_cost
-                        ),
-                    ));
+                        )
+                    };
+                    return Err(BudgetLedgerError::budget_exceeded(spec.level.as_str(), msg));
                 }
             }
 
             if let Some(max_rpm) = policy.max_rpm {
                 min_rpm = Some(min_rpm.map_or(max_rpm, |cur| cur.min(max_rpm)));
-                if window.requests.saturating_add(1) > max_rpm {
-                    return Err(BudgetLedgerError::rate_limited(
-                        "rpm_limit_exceeded",
-                        spec.level.as_str(),
-                        window.retry_after_seconds,
+                if next_window_requests > max_rpm {
+                    let msg = if redact_global {
+                        "global RPM limit exceeded".to_string()
+                    } else {
                         format!(
                             "{} RPM limit exceeded ({} + 1 > {})",
                             spec.level.as_str(),
                             window.requests,
                             max_rpm
-                        ),
+                        )
+                    };
+                    return Err(BudgetLedgerError::rate_limited(
+                        "rpm_limit_exceeded",
+                        spec.level.as_str(),
+                        window.retry_after_seconds,
+                        msg,
                     ));
                 }
             }
 
             if let Some(max_tpm) = policy.max_tpm {
                 min_tpm = Some(min_tpm.map_or(max_tpm, |cur| cur.min(max_tpm)));
-                if window.tokens.saturating_add(reserved_tokens) > max_tpm {
-                    return Err(BudgetLedgerError::rate_limited(
-                        "tpm_limit_exceeded",
-                        spec.level.as_str(),
-                        window.retry_after_seconds,
+                if next_window_tokens > max_tpm {
+                    let msg = if redact_global {
+                        "global TPM limit exceeded".to_string()
+                    } else {
                         format!(
                             "{} TPM limit exceeded ({} + {} > {})",
                             spec.level.as_str(),
                             window.tokens,
                             reserved_tokens,
                             max_tpm
-                        ),
+                        )
+                    };
+                    return Err(BudgetLedgerError::rate_limited(
+                        "tpm_limit_exceeded",
+                        spec.level.as_str(),
+                        window.retry_after_seconds,
+                        msg,
                     ));
                 }
             }
 
-            by_scope.insert(
-                spec.level.as_str().to_string(),
-                json!({
-                    "scope_key": spec.scope_key,
-                    "max_tokens": policy.max_tokens,
-                    "max_cost_microusd": policy.max_cost_microusd,
-                    "max_rpm": policy.max_rpm,
-                    "max_tpm": policy.max_tpm,
-                    "reserved_tokens": bucket.reserved_tokens + reserved_tokens,
-                    "settled_tokens": bucket.settled_tokens,
-                    "reserved_cost_microusd": bucket.reserved_cost_microusd + reserved_cost_microusd,
-                    "settled_cost_microusd": bucket.settled_cost_microusd,
-                }),
-            );
+            if redact_global {
+                by_scope.insert(
+                    spec.level.as_str().to_string(),
+                    json!({
+                        "scope_key": spec.scope_key,
+                        "max_tokens": policy.max_tokens,
+                        "max_cost_microusd": policy.max_cost_microusd,
+                        "max_rpm": policy.max_rpm,
+                        "max_tpm": policy.max_tpm,
+                        "redacted": true,
+                    }),
+                );
+            } else {
+                by_scope.insert(
+                    spec.level.as_str().to_string(),
+                    json!({
+                        "scope_key": spec.scope_key,
+                        "max_tokens": policy.max_tokens,
+                        "max_cost_microusd": policy.max_cost_microusd,
+                        "max_rpm": policy.max_rpm,
+                        "max_tpm": policy.max_tpm,
+                        "reserved_tokens": next_reserved_tokens,
+                        "settled_tokens": bucket.settled_tokens,
+                        "reserved_cost_microusd": next_reserved_cost,
+                        "settled_cost_microusd": bucket.settled_cost_microusd,
+                    }),
+                );
+            }
         }
     }
 
@@ -1129,22 +1262,20 @@ fn validate_kill_switch_request(
                     "kill switch tenant_id does not match authenticated tenant",
                 ));
             }
-            let target = provider
-                .clone()
-                .or_else(|| {
-                    req.scope_key
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .ok_or_else(|| {
-                    BudgetLedgerError::bad_request(
-                        "INVALID_REQUEST",
-                        "missing_provider",
-                        "provider or scope_key is required for provider kill switch",
-                    )
-                })?;
+            let target = match provider.clone() {
+                Some(p) => p,
+                None => {
+                    let raw = req.scope_key.as_deref().ok_or_else(|| {
+                        BudgetLedgerError::bad_request(
+                            "INVALID_REQUEST",
+                            "missing_provider",
+                            "provider or scope_key is required for provider kill switch",
+                        )
+                    })?;
+                    normalize_required_str(raw, "provider")?
+                }
+            }
+            .to_ascii_lowercase();
             provider = Some(target.clone());
             (Some(auth_tenant_id), target)
         }
@@ -1158,22 +1289,20 @@ fn validate_kill_switch_request(
                     "kill switch tenant_id does not match authenticated tenant",
                 ));
             }
-            let target = model
-                .clone()
-                .or_else(|| {
-                    req.scope_key
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .ok_or_else(|| {
-                    BudgetLedgerError::bad_request(
-                        "INVALID_REQUEST",
-                        "missing_model",
-                        "model or scope_key is required for model kill switch",
-                    )
-                })?;
+            let target = match model.clone() {
+                Some(m) => m,
+                None => {
+                    let raw = req.scope_key.as_deref().ok_or_else(|| {
+                        BudgetLedgerError::bad_request(
+                            "INVALID_REQUEST",
+                            "missing_model",
+                            "model or scope_key is required for model kill switch",
+                        )
+                    })?;
+                    normalize_required_str(raw, "model")?
+                }
+            }
+            .to_ascii_lowercase();
             model = Some(target.clone());
             (Some(auth_tenant_id), target)
         }
@@ -1420,6 +1549,7 @@ async fn lock_buckets_in_order_pg(
 
 /// Conservative lease reaper: transitions expired `reserved`/`dispatched` leases to
 /// `expired_held_unknown` while retaining 100% of held tokens and microusd in all buckets.
+/// Uses deterministic `ORDER BY id FOR UPDATE SKIP LOCKED` to avoid deadlocks and read stalls.
 async fn reap_expired_reservations_conservative_pg(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
@@ -1431,14 +1561,36 @@ async fn reap_expired_reservations_conservative_pg(
              expired_at = COALESCE(expired_at, $2),
              retryable = FALSE,
              updated_at = $2
-         WHERE tenant_id = $1
-           AND status IN ('reserved', 'dispatched')
-           AND expires_at <= $2",
+         WHERE id IN (
+             SELECT id
+             FROM budget_reservations
+             WHERE tenant_id = $1
+               AND status IN ('reserved', 'dispatched')
+               AND expires_at <= $2
+             ORDER BY id
+             FOR UPDATE SKIP LOCKED
+         )",
     )
     .bind(tenant_id)
     .bind(now)
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// Runs conservative lease reaping in an isolated short transaction outside the global bucket lock
+/// so expiry transitions persist even when a subsequent reserve is denied and rolled back.
+async fn reap_expired_reservations_standalone_pg(
+    pool: &PgPool,
+    tenant_id: Uuid,
+) -> Result<(), BudgetLedgerError> {
+    let mut reap_tx = pool.begin().await?;
+    bind_tx_tenant_context_pg(&mut reap_tx, tenant_id, false).await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *reap_tx)
+        .await?;
+    reap_expired_reservations_conservative_pg(&mut reap_tx, tenant_id, now).await?;
+    reap_tx.commit().await?;
     Ok(())
 }
 
@@ -1595,7 +1747,17 @@ impl AppState {
                     return Ok((reserve_response_from_record(existing, true), false));
                 }
 
-                let buckets = ensure_memory_buckets(ledger, &specs, now);
+                if ledger
+                    .ledger_by_key
+                    .contains_key(&(input.tenant_id, input.idempotency_key.clone()))
+                {
+                    return Err(BudgetLedgerError::conflict(
+                        "IDEMPOTENCY_CONFLICT",
+                        "idempotency_key_used_by_direct_ledger_entry",
+                        "idempotency_key is already used by a direct ledger entry",
+                    ));
+                }
+
                 let switches: Vec<BudgetKillSwitchRecord> = ledger
                     .kill_switches
                     .values()
@@ -1621,6 +1783,7 @@ impl AppState {
                     ));
                 }
 
+                let buckets = ensure_memory_buckets(ledger, &specs, now);
                 let (windows, effective_limits) = check_policies_and_build_limits(
                     &specs,
                     &buckets,
@@ -1628,6 +1791,7 @@ impl AppState {
                     input.reserved_tokens,
                     input.reserved_cost_microusd,
                     now,
+                    caller.is_platform_admin,
                 )?;
 
                 let reservation_id = Uuid::new_v4();
@@ -1710,6 +1874,10 @@ impl AppState {
         input: &ValidatedReserveInput,
         specs: &[BucketSpec],
     ) -> Result<(ReserveBudgetResponse, bool), BudgetLedgerError> {
+        // Reap expired leases in an isolated non-blocking SKIP LOCKED tx BEFORE acquiring the
+        // global bucket lock so denied requests can roll back without leaving bloated bucket rows.
+        reap_expired_reservations_standalone_pg(pool, input.tenant_id).await?;
+
         let mut tx = pool.begin().await?;
         bind_tx_tenant_context_pg(&mut tx, input.tenant_id, false).await?;
         acquire_kill_switch_read_locks_pg(&mut tx, input.tenant_id).await?;
@@ -1721,7 +1889,6 @@ impl AppState {
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
-        reap_expired_reservations_conservative_pg(&mut tx, input.tenant_id, now).await?;
 
         if let Some(existing_row) = sqlx::query(
             "SELECT * FROM budget_reservations
@@ -1745,6 +1912,23 @@ impl AppState {
             return Ok((reserve_response_from_record(&existing, true), false));
         }
 
+        if sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM budget_ledger_entries
+             WHERE tenant_id = $1 AND idempotency_key = $2",
+        )
+        .bind(input.tenant_id)
+        .bind(&input.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some()
+        {
+            return Err(BudgetLedgerError::conflict(
+                "IDEMPOTENCY_CONFLICT",
+                "idempotency_key_used_by_direct_ledger_entry",
+                "idempotency_key is already used by a direct ledger entry",
+            ));
+        }
+
         let switch_rows = sqlx::query(
             "SELECT switch_key, tenant_id, scope_rank, scope_level, scope_key,
                     provider_filter, model_filter, enabled, reason, updated_by,
@@ -1765,7 +1949,6 @@ impl AppState {
             &input.context.provider,
             &input.context.model,
         ) {
-            tx.commit().await?;
             return Err(BudgetLedgerError::kill_switch_active(
                 scope_level,
                 format!(
@@ -1792,21 +1975,15 @@ impl AppState {
             policies.insert(record.bucket_key.clone(), record);
         }
 
-        let (windows, effective_limits) = match check_policies_and_build_limits(
+        let (windows, effective_limits) = check_policies_and_build_limits(
             specs,
             &buckets,
             &policies,
             input.reserved_tokens,
             input.reserved_cost_microusd,
             now,
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                // Commit conservative expiry transitions even if the new reservation is denied.
-                tx.commit().await?;
-                return Err(err);
-            }
-        };
+            caller.is_platform_admin,
+        )?;
 
         let reservation_id = Uuid::new_v4();
         let expires_at = now + ChronoDuration::seconds(i64::from(input.lease_ttl_seconds));
@@ -2364,6 +2541,7 @@ impl AppState {
                     .ok_or_else(|| BudgetLedgerError::not_found("budget reservation not found"))?;
 
                 if existing.status == "settled" {
+                    ensure_reconcile_caller_authority(caller, &existing, outcome, true)?;
                     if settled_replay_matches(
                         &existing,
                         outcome,
@@ -2401,12 +2579,19 @@ impl AppState {
                 )?;
 
                 if outcome == BudgetReconcileOutcome::OutcomeUnknown {
-                    let replayed = existing.status == "held_unknown";
+                    let next_status = if existing.status == "expired_held_unknown" {
+                        "expired_held_unknown"
+                    } else {
+                        "held_unknown"
+                    };
+                    let replayed = existing.status == "held_unknown"
+                        || (existing.status == "expired_held_unknown"
+                            && existing.settled_outcome.as_deref() == Some("outcome_unknown"));
                     let rec = ledger
                         .reservations
                         .get_mut(&reservation_id)
                         .expect("reservation checked above");
-                    rec.status = "held_unknown".to_string();
+                    rec.status = next_status.to_string();
                     rec.settled_outcome = Some("outcome_unknown".to_string());
                     rec.retryable = false;
                     if should_bind_pid {
@@ -2443,29 +2628,99 @@ impl AppState {
                 let released_cost =
                     (existing.reserved_cost_microusd - actual.actual_cost_microusd).max(0);
 
+                // Validate arithmetic bounds across all 5 buckets before mutating any bucket.
+                let mut computed_updates = Vec::with_capacity(specs.len());
                 for spec in &specs {
                     let bucket = ledger
                         .buckets
-                        .get_mut(&spec.bucket_key)
+                        .get(&spec.bucket_key)
                         .expect("bucket ensured");
-                    bucket.reserved_tokens =
+                    let new_reserved_tokens =
                         (bucket.reserved_tokens - existing.reserved_tokens).max(0);
-                    bucket.reserved_cost_microusd =
+                    let new_reserved_cost =
                         (bucket.reserved_cost_microusd - existing.reserved_cost_microusd).max(0);
-                    bucket.settled_tokens += actual_total_tokens;
-                    bucket.settled_cost_microusd += actual.actual_cost_microusd;
-                    if existing.created_at >= bucket.rate_window_started_at {
+                    let new_settled_tokens = bucket
+                        .settled_tokens
+                        .checked_add(actual_total_tokens)
+                        .ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} settled token counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    let new_settled_cost = bucket
+                        .settled_cost_microusd
+                        .checked_add(actual.actual_cost_microusd)
+                        .ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} settled cost counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    let (new_window_requests, new_window_tokens) = if existing.created_at
+                        >= bucket.rate_window_started_at
+                    {
                         if outcome.is_explicit_unbilled_release() {
-                            bucket.window_requests = (bucket.window_requests - 1).max(0);
-                            bucket.window_tokens =
-                                (bucket.window_tokens - existing.reserved_tokens).max(0);
+                            (
+                                (bucket.window_requests - 1).max(0),
+                                (bucket.window_tokens - existing.reserved_tokens).max(0),
+                            )
                         } else {
-                            bucket.window_tokens = (bucket.window_tokens
-                                - existing.reserved_tokens
-                                + actual_total_tokens)
-                                .max(0);
+                            let adjusted = (i128::from(bucket.window_tokens)
+                                - i128::from(existing.reserved_tokens)
+                                + i128::from(actual_total_tokens))
+                            .max(0);
+                            let checked_window_tokens = i64::try_from(adjusted).map_err(|_| {
+                                BudgetLedgerError::bad_request(
+                                    "INVALID_REQUEST",
+                                    "bucket_counter_overflow",
+                                    format!(
+                                        "{} window token counter would overflow",
+                                        spec.level.as_str()
+                                    ),
+                                )
+                            })?;
+                            (bucket.window_requests, checked_window_tokens)
                         }
-                    }
+                    } else {
+                        (bucket.window_requests, bucket.window_tokens)
+                    };
+                    computed_updates.push((
+                        spec.bucket_key.clone(),
+                        new_reserved_tokens,
+                        new_reserved_cost,
+                        new_settled_tokens,
+                        new_settled_cost,
+                        new_window_requests,
+                        new_window_tokens,
+                    ));
+                }
+
+                for (
+                    bucket_key,
+                    new_reserved_tokens,
+                    new_reserved_cost,
+                    new_settled_tokens,
+                    new_settled_cost,
+                    new_window_requests,
+                    new_window_tokens,
+                ) in computed_updates
+                {
+                    let bucket = ledger.buckets.get_mut(&bucket_key).expect("bucket ensured");
+                    bucket.reserved_tokens = new_reserved_tokens;
+                    bucket.reserved_cost_microusd = new_reserved_cost;
+                    bucket.settled_tokens = new_settled_tokens;
+                    bucket.settled_cost_microusd = new_settled_cost;
+                    bucket.window_requests = new_window_requests;
+                    bucket.window_tokens = new_window_tokens;
                     bucket.updated_at = now;
                 }
 
@@ -2632,6 +2887,7 @@ impl AppState {
 
         if record.status == "settled" {
             tx.commit().await?;
+            ensure_reconcile_caller_authority(caller, &record, outcome, true)?;
             if settled_replay_matches(&record, outcome, actual, provider_request_id.as_deref()) {
                 return Ok(reconcile_response_from_settled(&record, true));
             }
@@ -2674,10 +2930,17 @@ impl AppState {
         };
 
         if outcome == BudgetReconcileOutcome::OutcomeUnknown {
-            let replayed = record.status == "held_unknown";
+            let next_status = if record.status == "expired_held_unknown" {
+                "expired_held_unknown"
+            } else {
+                "held_unknown"
+            };
+            let replayed = record.status == "held_unknown"
+                || (record.status == "expired_held_unknown"
+                    && record.settled_outcome.as_deref() == Some("outcome_unknown"));
             sqlx::query(
                 "UPDATE budget_reservations
-                 SET status = 'held_unknown',
+                 SET status = $5,
                      settled_outcome = 'outcome_unknown',
                      retryable = FALSE,
                      provider_request_id = CASE
@@ -2697,10 +2960,11 @@ impl AppState {
             .bind(&provider_request_id)
             .bind(&error_code)
             .bind(now)
+            .bind(next_status)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            record.status = "held_unknown".to_string();
+            record.status = next_status.to_string();
             record.settled_outcome = Some("outcome_unknown".to_string());
             record.retryable = false;
             return Ok(reconcile_response_held_unknown(&record, replayed));
@@ -2722,11 +2986,43 @@ impl AppState {
         let released_tokens = (record.reserved_tokens - actual_total_tokens).max(0);
         let released_cost = (record.reserved_cost_microusd - actual.actual_cost_microusd).max(0);
 
+        let mut pg_bucket_updates = Vec::with_capacity(specs.len());
         for spec in &specs {
             let bucket = &buckets[&spec.bucket_key];
             let new_reserved_tokens = (bucket.reserved_tokens - record.reserved_tokens).max(0);
             let new_reserved_cost =
                 (bucket.reserved_cost_microusd - record.reserved_cost_microusd).max(0);
+            let new_settled_tokens = match bucket.settled_tokens.checked_add(actual_total_tokens) {
+                Some(v) => v,
+                None => {
+                    tx.commit().await?;
+                    return Err(BudgetLedgerError::bad_request(
+                        "INVALID_REQUEST",
+                        "bucket_counter_overflow",
+                        format!(
+                            "{} settled token counter would overflow",
+                            spec.level.as_str()
+                        ),
+                    ));
+                }
+            };
+            let new_settled_cost = match bucket
+                .settled_cost_microusd
+                .checked_add(actual.actual_cost_microusd)
+            {
+                Some(v) => v,
+                None => {
+                    tx.commit().await?;
+                    return Err(BudgetLedgerError::bad_request(
+                        "INVALID_REQUEST",
+                        "bucket_counter_overflow",
+                        format!(
+                            "{} settled cost counter would overflow",
+                            spec.level.as_str()
+                        ),
+                    ));
+                }
+            };
             let (new_window_requests, new_window_tokens) =
                 if record.created_at >= bucket.rate_window_started_at {
                     if outcome.is_explicit_unbilled_release() {
@@ -2735,32 +3031,66 @@ impl AppState {
                             (bucket.window_tokens - record.reserved_tokens).max(0),
                         )
                     } else {
-                        (
-                            bucket.window_requests,
-                            (bucket.window_tokens - record.reserved_tokens + actual_total_tokens)
-                                .max(0),
-                        )
+                        let adjusted = (i128::from(bucket.window_tokens)
+                            - i128::from(record.reserved_tokens)
+                            + i128::from(actual_total_tokens))
+                        .max(0);
+                        let checked_window_tokens = match i64::try_from(adjusted) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                tx.commit().await?;
+                                return Err(BudgetLedgerError::bad_request(
+                                    "INVALID_REQUEST",
+                                    "bucket_counter_overflow",
+                                    format!(
+                                        "{} window token counter would overflow",
+                                        spec.level.as_str()
+                                    ),
+                                ));
+                            }
+                        };
+                        (bucket.window_requests, checked_window_tokens)
                     }
                 } else {
                     (bucket.window_requests, bucket.window_tokens)
                 };
+            pg_bucket_updates.push((
+                &spec.bucket_key,
+                new_reserved_tokens,
+                new_reserved_cost,
+                new_settled_tokens,
+                new_settled_cost,
+                new_window_requests,
+                new_window_tokens,
+            ));
+        }
 
+        for (
+            bucket_key,
+            new_reserved_tokens,
+            new_reserved_cost,
+            new_settled_tokens,
+            new_settled_cost,
+            new_window_requests,
+            new_window_tokens,
+        ) in pg_bucket_updates
+        {
             sqlx::query(
                 "UPDATE budget_buckets
                  SET reserved_tokens = $2,
                      reserved_cost_microusd = $3,
-                     settled_tokens = settled_tokens + $4,
-                     settled_cost_microusd = settled_cost_microusd + $5,
+                     settled_tokens = $4,
+                     settled_cost_microusd = $5,
                      window_requests = $6,
                      window_tokens = $7,
                      updated_at = $8
                  WHERE bucket_key = $1",
             )
-            .bind(&spec.bucket_key)
+            .bind(bucket_key)
             .bind(new_reserved_tokens)
             .bind(new_reserved_cost)
-            .bind(actual_total_tokens)
-            .bind(actual.actual_cost_microusd)
+            .bind(new_settled_tokens)
+            .bind(new_settled_cost)
             .bind(new_window_requests)
             .bind(new_window_tokens)
             .bind(now)
@@ -3423,6 +3753,7 @@ impl AppState {
     pub(crate) async fn get_budget_summary(
         &self,
         auth_tenant_id: Uuid,
+        include_global_metrics: bool,
         query: &BudgetSummaryQuery,
     ) -> Result<BudgetSummaryResponse, BudgetLedgerError> {
         let agent_filter = query
@@ -3636,6 +3967,9 @@ impl AppState {
         let mut tenant_actual_settled = BudgetReservedAmounts::default();
 
         for bucket in buckets {
+            if bucket.scope_level == "global" && !include_global_metrics {
+                continue;
+            }
             let matches_scope_filter = match bucket.scope_level.as_str() {
                 "global" | "tenant" => true,
                 "agent" => agent_filter.is_none_or(|a| bucket.scope_key == a),
@@ -3679,8 +4013,10 @@ impl AppState {
                     cost_microusd: bucket.settled_cost_microusd,
                 },
                 total_consumed: BudgetReservedAmounts {
-                    tokens: bucket.reserved_tokens + bucket.settled_tokens,
-                    cost_microusd: bucket.reserved_cost_microusd + bucket.settled_cost_microusd,
+                    tokens: bucket.reserved_tokens.saturating_add(bucket.settled_tokens),
+                    cost_microusd: bucket
+                        .reserved_cost_microusd
+                        .saturating_add(bucket.settled_cost_microusd),
                 },
                 window_requests: refreshed.requests,
                 window_tokens: refreshed.tokens,
@@ -3949,10 +4285,10 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 bind_tx_tenant_context_pg(&mut tx, input.tenant_id, false).await?;
-                let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+                let buckets = lock_buckets_in_order_pg(&mut tx, &specs).await?;
+                let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
                     .fetch_one(&mut *tx)
                     .await?;
-                let buckets = lock_buckets_in_order_pg(&mut tx, &specs).await?;
 
                 if let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
                     "SELECT id FROM budget_ledger_entries
@@ -3967,25 +4303,92 @@ impl AppState {
                     return Ok((existing_id, false));
                 }
 
+                let mut pg_updates = Vec::with_capacity(specs.len());
                 for spec in &specs {
                     let bucket = &buckets[&spec.bucket_key];
                     let window = refresh_rate_window(bucket, now);
+                    let new_settled_tokens = bucket
+                        .settled_tokens
+                        .checked_add(total_tokens)
+                        .ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} settled token counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    let new_settled_cost = bucket
+                        .settled_cost_microusd
+                        .checked_add(actual_cost)
+                        .ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} settled cost counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    let new_window_requests = window.requests.checked_add(1).ok_or_else(|| {
+                        BudgetLedgerError::bad_request(
+                            "INVALID_REQUEST",
+                            "bucket_counter_overflow",
+                            format!(
+                                "{} window request counter would overflow",
+                                spec.level.as_str()
+                            ),
+                        )
+                    })?;
+                    let new_window_tokens =
+                        window.tokens.checked_add(total_tokens).ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} window token counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    pg_updates.push((
+                        &spec.bucket_key,
+                        new_settled_tokens,
+                        new_settled_cost,
+                        window.started_at,
+                        new_window_requests,
+                        new_window_tokens,
+                    ));
+                }
+
+                for (
+                    bucket_key,
+                    new_settled_tokens,
+                    new_settled_cost,
+                    window_started_at,
+                    new_window_requests,
+                    new_window_tokens,
+                ) in pg_updates
+                {
                     sqlx::query(
                         "UPDATE budget_buckets
-                         SET settled_tokens = settled_tokens + $2,
-                             settled_cost_microusd = settled_cost_microusd + $3,
+                         SET settled_tokens = $2,
+                             settled_cost_microusd = $3,
                              rate_window_started_at = $4,
                              window_requests = $5,
                              window_tokens = $6,
                              updated_at = $7
                          WHERE bucket_key = $1",
                     )
-                    .bind(&spec.bucket_key)
-                    .bind(total_tokens)
-                    .bind(actual_cost)
-                    .bind(window.started_at)
-                    .bind(window.requests + 1)
-                    .bind(window.tokens + total_tokens)
+                    .bind(bucket_key)
+                    .bind(new_settled_tokens)
+                    .bind(new_settled_cost)
+                    .bind(window_started_at)
+                    .bind(new_window_requests)
+                    .bind(new_window_tokens)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
@@ -4050,17 +4453,84 @@ impl AppState {
                     return Ok((existing_id, false));
                 }
                 let snapshots = ensure_memory_buckets(ledger, &specs, now);
+                let mut mem_updates = Vec::with_capacity(specs.len());
                 for spec in &specs {
-                    let window = refresh_rate_window(&snapshots[&spec.bucket_key], now);
+                    let snapshot = &snapshots[&spec.bucket_key];
+                    let window = refresh_rate_window(snapshot, now);
+                    let new_settled_tokens = snapshot
+                        .settled_tokens
+                        .checked_add(total_tokens)
+                        .ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} settled token counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    let new_settled_cost = snapshot
+                        .settled_cost_microusd
+                        .checked_add(actual_cost)
+                        .ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} settled cost counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    let new_window_requests = window.requests.checked_add(1).ok_or_else(|| {
+                        BudgetLedgerError::bad_request(
+                            "INVALID_REQUEST",
+                            "bucket_counter_overflow",
+                            format!(
+                                "{} window request counter would overflow",
+                                spec.level.as_str()
+                            ),
+                        )
+                    })?;
+                    let new_window_tokens =
+                        window.tokens.checked_add(total_tokens).ok_or_else(|| {
+                            BudgetLedgerError::bad_request(
+                                "INVALID_REQUEST",
+                                "bucket_counter_overflow",
+                                format!(
+                                    "{} window token counter would overflow",
+                                    spec.level.as_str()
+                                ),
+                            )
+                        })?;
+                    mem_updates.push((
+                        spec.bucket_key.clone(),
+                        new_settled_tokens,
+                        new_settled_cost,
+                        window.started_at,
+                        new_window_requests,
+                        new_window_tokens,
+                    ));
+                }
+                for (
+                    bucket_key,
+                    new_settled_tokens,
+                    new_settled_cost,
+                    window_started_at,
+                    new_window_requests,
+                    new_window_tokens,
+                ) in mem_updates
+                {
                     let bucket = ledger
                         .buckets
-                        .get_mut(&spec.bucket_key)
+                        .get_mut(&bucket_key)
                         .expect("memory bucket ensured");
-                    bucket.settled_tokens += total_tokens;
-                    bucket.settled_cost_microusd += actual_cost;
-                    bucket.rate_window_started_at = window.started_at;
-                    bucket.window_requests = window.requests + 1;
-                    bucket.window_tokens = window.tokens + total_tokens;
+                    bucket.settled_tokens = new_settled_tokens;
+                    bucket.settled_cost_microusd = new_settled_cost;
+                    bucket.rate_window_started_at = window_started_at;
+                    bucket.window_requests = new_window_requests;
+                    bucket.window_tokens = new_window_tokens;
                     bucket.updated_at = now;
                 }
                 let ledger_entry_id = Uuid::new_v4();

@@ -1635,8 +1635,10 @@ async fn run_provider_harness_with_pricing(
 
     let span_id = Uuid::new_v4();
     let (budget_scope, budget_workflow_id, session_model_hint) =
-        crate::budget_ledger_runtime::resolve_session_budget_scope(state, session_id).await;
-    let budget_model = session_model_hint.unwrap_or_else(|| provider.name().to_string());
+        crate::budget_ledger_runtime::resolve_session_budget_scope(state, session_id).await?;
+    let budget_model = session_model_hint
+        .or_else(|| provider.model().map(str::to_string))
+        .unwrap_or_else(|| provider.name().to_string());
     let actor_kind = match state.get_session(session_id).await {
         Ok(session) => state
             .get_agent(session.agent_id)
@@ -1678,16 +1680,32 @@ async fn run_provider_harness_with_pricing(
     };
     if let Some(Some(rem_tokens)) = headroom.get("remaining_tokens") {
         let avail_output = (*rem_tokens - est_input_tokens).max(0);
+        if est_max_output_tokens > 0 && avail_output == 0 {
+            let budget_error = crate::types::budget_ledger::BudgetLedgerError::budget_exceeded(
+                "effective",
+                format!(
+                    "token headroom exhausted before output generation (remaining_tokens={rem_tokens}, est_input_tokens={est_input_tokens})"
+                ),
+            );
+            crate::budget_ledger_runtime::record_budget_denial_audit(
+                state,
+                Some(session_id),
+                "agent",
+                &budget_error,
+                provider_label,
+                &budget_model,
+            )
+            .await;
+            return Err(budget_error.into_app_error());
+        }
         if avail_output < est_max_output_tokens {
             est_max_output_tokens = avail_output;
-            if avail_output > 0 {
-                let clamped = u32::try_from(avail_output).unwrap_or(u32::MAX);
-                context.max_output_tokens = Some(
-                    context
-                        .max_output_tokens
-                        .map_or(clamped, |limit| limit.min(clamped)),
-                );
-            }
+            let clamped = u32::try_from(avail_output).unwrap_or(u32::MAX);
+            context.max_output_tokens = Some(
+                context
+                    .max_output_tokens
+                    .map_or(clamped, |limit| limit.min(clamped)),
+            );
         }
     }
     let est_cost_microusd = match pricing {
@@ -1721,15 +1739,32 @@ async fn run_provider_harness_with_pricing(
                     let avail_micros = (*rem_cost - input_only_cost) as f64;
                     let affordable_output =
                         ((avail_micros / (comp_cents_per_1k * 10.0)).floor() as i64).max(0);
-                    est_max_output_tokens = est_max_output_tokens.min(affordable_output);
-                    if est_max_output_tokens > 0 {
-                        let clamped = u32::try_from(est_max_output_tokens).unwrap_or(u32::MAX);
-                        context.max_output_tokens = Some(
-                            context
-                                .max_output_tokens
-                                .map_or(clamped, |limit| limit.min(clamped)),
-                        );
+                    if affordable_output == 0 {
+                        let budget_error =
+                            crate::types::budget_ledger::BudgetLedgerError::budget_exceeded(
+                                "effective",
+                                format!(
+                                    "cost headroom exhausted before output generation (remaining_cost_microusd={rem_cost}, input_only_cost={input_only_cost})"
+                                ),
+                            );
+                        crate::budget_ledger_runtime::record_budget_denial_audit(
+                            state,
+                            Some(session_id),
+                            "agent",
+                            &budget_error,
+                            provider_label,
+                            &budget_model,
+                        )
+                        .await;
+                        return Err(budget_error.into_app_error());
                     }
+                    est_max_output_tokens = est_max_output_tokens.min(affordable_output);
+                    let clamped = u32::try_from(est_max_output_tokens).unwrap_or(u32::MAX);
+                    context.max_output_tokens = Some(
+                        context
+                            .max_output_tokens
+                            .map_or(clamped, |limit| limit.min(clamped)),
+                    );
                     cost = provider_cost_usd_micros(
                         price,
                         Some(&crate::provider::ProviderTokenUsage {
@@ -1745,6 +1780,13 @@ async fn run_provider_harness_with_pricing(
         }
         None => 0,
     };
+    if let Ok(clamped) = u32::try_from(est_max_output_tokens) {
+        context.max_output_tokens = Some(
+            context
+                .max_output_tokens
+                .map_or(clamped, |limit| limit.min(clamped)),
+        );
+    }
 
     let mut budget_reservation =
         match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
@@ -1779,7 +1821,7 @@ async fn run_provider_harness_with_pricing(
         };
     let budget_reservation_id = budget_reservation.reservation_id;
 
-    state
+    if let Err(err) = state
         .append_event(
             "agent",
             Some(span_id),
@@ -1793,8 +1835,14 @@ async fn run_provider_harness_with_pricing(
                 "context": context
             }),
         )
-        .await?;
-    state
+        .await
+    {
+        let _ = budget_reservation
+            .settle_error(state, true, Some("pre_dispatch_event_error".to_string()))
+            .await;
+        return Err(err);
+    }
+    if let Err(err) = state
         .append_event(
             "agent",
             Some(span_id),
@@ -1809,7 +1857,13 @@ async fn run_provider_harness_with_pricing(
                 "context": context
             }),
         )
-        .await?;
+        .await
+    {
+        let _ = budget_reservation
+            .settle_error(state, true, Some("pre_dispatch_event_error".to_string()))
+            .await;
+        return Err(err);
+    }
     let interaction_revision = context.interaction.as_ref().map(|i| i.revision);
     let requested_output = context.step_output.clone();
 
@@ -1896,10 +1950,22 @@ async fn run_provider_harness_with_pricing(
             .as_ref()
             .map(|u| (u.prompt_tokens.max(0), u.completion_tokens.max(0)))
             .unwrap_or((0, 0));
-        let actual_cost = pricing
+        let actual_cost = match pricing
             .map(|price| provider_cost_usd_micros(price, response.usage.as_ref()))
-            .transpose()?
-            .unwrap_or(0);
+            .transpose()
+        {
+            Ok(cost) => cost.unwrap_or(0),
+            Err(err) => {
+                let _ = budget_reservation
+                    .settle_error(
+                        state,
+                        false,
+                        Some("post_response_pricing_error".to_string()),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
         if response.usage.is_none() || (actual_in == 0 && actual_out == 0 && actual_cost == 0) {
             // Provider returned no measured usage telemetry: retain hold conservatively as held_unknown.
             let _ = budget_reservation

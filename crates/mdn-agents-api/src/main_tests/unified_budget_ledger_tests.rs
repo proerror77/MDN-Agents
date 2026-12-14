@@ -6437,3 +6437,292 @@ async fn check_reservation_snapshots(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn budget_ledger_p0_p1_security_overflow_redaction_and_case_switch_regressions() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _svc_tok = EnvVarGuard::set("MDN_AGENTS_BUDGET_SERVICE_TOKEN", "svc-sec-test-token-123");
+    let _settle_tok = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SETTLEMENT_TOKEN",
+        "settle-sec-test-token-456",
+    );
+    let _plat_tok = EnvVarGuard::set("MDN_AGENTS_PLATFORM_ADMIN_TOKEN", "plat-sec-test-token-789");
+
+    // P0-2: Forbidden platform secret env keys include all budget/platform tokens.
+    assert!(crate::execution::is_forbidden_platform_secret_env_key(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN"
+    ));
+    assert!(crate::execution::is_forbidden_platform_secret_env_key(
+        "MDN_AGENTS_BUDGET_SETTLEMENT_TOKEN"
+    ));
+    assert!(crate::execution::is_forbidden_platform_secret_env_key(
+        "MDN_AGENTS_PLATFORM_ADMIN_TOKEN"
+    ));
+    assert!(crate::execution::is_forbidden_platform_secret_env_key(
+        "MDN_AGENTS_PLATFORM_ADMIN_SUBJECTS"
+    ));
+
+    // P2-14: Structured upstream status matching (no body substring spoofing).
+    assert!(
+        crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&AppError::bad_request(
+            "provider request failed with status 401 Unauthorized: invalid key"
+        ))
+    );
+    assert!(
+        crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&AppError::bad_request(
+            "eval judge failed with status 422 Unprocessable Entity"
+        ))
+    );
+    assert!(
+        !crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(
+            &AppError::bad_request(
+                "provider request failed with status 500 Internal Server Error: provider returned 400"
+            )
+        )
+    );
+
+    let state = AppState::in_memory();
+    let tenant_id = state.configured_tenant_id().to_string();
+    let app = build_router(state.clone());
+    let op_headers = [
+        ("x-mdn-agents-tenant-id", tenant_id.as_str()),
+        ("x-mdn-agents-subject", "op-alice"),
+        ("x-mdn-agents-roles", "operator"),
+    ];
+    let other_op_headers = [
+        ("x-mdn-agents-tenant-id", tenant_id.as_str()),
+        ("x-mdn-agents-subject", "op-bob"),
+        ("x-mdn-agents-roles", "operator"),
+    ];
+    let viewer_headers = [
+        ("x-mdn-agents-tenant-id", tenant_id.as_str()),
+        ("x-mdn-agents-subject", "viewer-carol"),
+        ("x-mdn-agents-roles", "viewer"),
+    ];
+    let settle_headers = [
+        ("x-mdn-agents-tenant-id", tenant_id.as_str()),
+        ("authorization", "Bearer settle-sec-test-token-456"),
+    ];
+    let svc_headers = [
+        ("x-mdn-agents-tenant-id", tenant_id.as_str()),
+        ("authorization", "Bearer svc-sec-test-token-123"),
+    ];
+    let plat_headers = [
+        ("x-mdn-agents-tenant-id", tenant_id.as_str()),
+        ("authorization", "Bearer plat-sec-test-token-789"),
+    ];
+
+    // P0-3: Budget bearer tokens must NEVER authenticate on non-budget API routes.
+    let (st, _, _) = send_json_request(&app, Method::GET, "/api/agents", &svc_headers, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) =
+        send_json_request(&app, Method::GET, "/api/agents", &settle_headers, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = send_json_request(&app, Method::GET, "/api/agents", &plat_headers, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // P0-1: Non-admin user reserves 1 token without dispatching, then tries to forge succeeded i64::MAX -> 403!
+    let (st, _, res1) = send_json_request(
+        &app,
+        Method::POST,
+        "/v1/budgets/reservations",
+        &op_headers,
+        Some(json!({
+            "idempotency_key": "p0-forged-settle-1",
+            "tenant_id": tenant_id,
+            "scope": {},
+            "context": { "source_service": "mdn-agents", "provider": "openai", "model": "gpt-4o" },
+            "estimate": { "input_tokens": 1, "max_output_tokens": 0, "estimated_cost_microusd": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{res1}");
+    let res1_id = res1["reservation_id"].as_str().unwrap().to_string();
+
+    let (st, _, forge_err) = send_json_request(
+        &app,
+        Method::POST,
+        &format!("/v1/budgets/reservations/{res1_id}/reconcile"),
+        &op_headers,
+        Some(json!({
+            "outcome": "succeeded",
+            "actual": { "input_tokens": i64::MAX, "output_tokens": 0, "actual_cost_microusd": i64::MAX }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{forge_err}");
+    assert_eq!(forge_err["error"]["code"], "SETTLEMENT_FORBIDDEN");
+
+    // P1-9: Settlement token and Viewer can both read GET /v1/budgets/reservations/{id}.
+    let (st, _, snap_settle) = send_json_request(
+        &app,
+        Method::GET,
+        &format!("/v1/budgets/reservations/{res1_id}"),
+        &settle_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{snap_settle}");
+    let (st, _, snap_viewer) = send_json_request(
+        &app,
+        Method::GET,
+        &format!("/v1/budgets/reservations/{res1_id}"),
+        &viewer_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{snap_viewer}");
+
+    // Owner user CAN release their own undispatched reservation as `unsent`.
+    let (st, _, unsent_ok) = send_json_request(
+        &app,
+        Method::POST,
+        &format!("/v1/budgets/reservations/{res1_id}/reconcile"),
+        &op_headers,
+        Some(json!({ "outcome": "unsent" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unsent_ok}");
+
+    // P1-8: Another unauthorized user calling reconcile on the already-settled reservation gets 403 (no oracle/receipt leak!).
+    let (st, _, oracle_err) = send_json_request(
+        &app,
+        Method::POST,
+        &format!("/v1/budgets/reservations/{res1_id}/reconcile"),
+        &other_op_headers,
+        Some(json!({ "outcome": "unsent" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{oracle_err}");
+    assert_eq!(oracle_err["error"]["code"], "SETTLEMENT_FORBIDDEN");
+
+    // P0-1b: Arithmetic overflow on unpolicied bucket returns clean 400 (never panics/wraps).
+    let (st, _, res2) = send_json_request(
+        &app,
+        Method::POST,
+        "/v1/budgets/reservations",
+        &svc_headers,
+        Some(json!({
+            "idempotency_key": "p0-overflow-seed",
+            "tenant_id": tenant_id,
+            "scope": {},
+            "context": { "source_service": "mdn-agents", "provider": "openai", "model": "gpt-4o" },
+            "estimate": { "input_tokens": 100, "max_output_tokens": 0, "estimated_cost_microusd": 100 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{res2}");
+    let res2_id = res2["reservation_id"].as_str().unwrap().to_string();
+
+    let (st, _, ovf_reserve) = send_json_request(
+        &app,
+        Method::POST,
+        "/v1/budgets/reservations",
+        &svc_headers,
+        Some(json!({
+            "idempotency_key": "p0-overflow-reserve",
+            "tenant_id": tenant_id,
+            "scope": {},
+            "context": { "source_service": "mdn-agents", "provider": "openai", "model": "gpt-4o" },
+            "estimate": { "input_tokens": i64::MAX, "max_output_tokens": 0, "estimated_cost_microusd": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{ovf_reserve}");
+    assert_eq!(ovf_reserve["error"]["reason"], "bucket_counter_overflow");
+
+    // P2-16: outcome_unknown rejects non-zero actual values.
+    let (st, _, unk_err) = send_json_request(
+        &app,
+        Method::POST,
+        &format!("/v1/budgets/reservations/{res2_id}/reconcile"),
+        &settle_headers,
+        Some(json!({
+            "outcome": "outcome_unknown",
+            "actual": { "input_tokens": 10, "output_tokens": 0, "actual_cost_microusd": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{unk_err}");
+    assert_eq!(
+        unk_err["error"]["reason"],
+        "outcome_unknown_requires_zero_actuals"
+    );
+
+    // P1-7: Non-platform-admin summary omits `global` bucket; platform admin sees it.
+    let (st, _, op_sum) =
+        send_json_request(&app, Method::GET, "/v1/budgets/summary", &op_headers, None).await;
+    assert_eq!(st, StatusCode::OK, "{op_sum}");
+    assert!(
+        op_sum["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["scope_level"] != "global"),
+        "non-platform-admin must not see global bucket counters: {op_sum}"
+    );
+    let (st, _, plat_sum) = send_json_request(
+        &app,
+        Method::GET,
+        "/v1/budgets/summary",
+        &plat_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{plat_sum}");
+    assert!(
+        plat_sum["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["scope_level"] == "global"),
+        "platform admin should see global bucket: {plat_sum}"
+    );
+
+    // P1-11: Enabling provider kill switch "OpenAI" and disabling "openai" updates the same canonical row.
+    let (st, _, sw_on) = send_json_request(
+        &app,
+        Method::PUT,
+        "/v1/budgets/kill-switches",
+        &plat_headers,
+        Some(json!({
+            "scope_level": "provider",
+            "provider": "OpenAI",
+            "enabled": true,
+            "reason": "mixed-case-on"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sw_on}");
+    let (st, _, sw_off) = send_json_request(
+        &app,
+        Method::PUT,
+        "/v1/budgets/kill-switches",
+        &plat_headers,
+        Some(json!({
+            "scope_level": "provider",
+            "provider": "openai",
+            "enabled": false,
+            "reason": "lowercase-off"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sw_off}");
+    assert_eq!(sw_on["switch_key"], sw_off["switch_key"]);
+    let (st, _, res_after_off) = send_json_request(
+        &app,
+        Method::POST,
+        "/v1/budgets/reservations",
+        &svc_headers,
+        Some(json!({
+            "idempotency_key": "p1-11-after-case-toggle",
+            "tenant_id": tenant_id,
+            "scope": {},
+            "context": { "source_service": "mdn-agents", "provider": "OpenAI", "model": "gpt-4o" },
+            "estimate": { "input_tokens": 10, "max_output_tokens": 10, "estimated_cost_microusd": 10 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{res_after_off}");
+}

@@ -4440,6 +4440,13 @@ async fn run_codex(
             match run_codex_app_server(state, session_id, request, commit).await {
                 Ok(result) => Ok(result),
                 Err(error) if !commit.is_started() => {
+                    crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+                        state,
+                        session_id,
+                        "codex_cli",
+                        None,
+                    )
+                    .await?;
                     state
                         .append_event(
                             "tool",
@@ -5184,6 +5191,9 @@ pub(crate) fn is_forbidden_platform_secret_env_key(key: &str) -> bool {
             | "MDN_AGENTS_TRUSTED_INGRESS_TOKEN"
             | "MDN_AGENTS_DEV_ADMIN_TOKEN"
             | "MDN_AGENTS_BUDGET_SERVICE_TOKEN"
+            | "MDN_AGENTS_BUDGET_SETTLEMENT_TOKEN"
+            | "MDN_AGENTS_PLATFORM_ADMIN_TOKEN"
+            | "MDN_AGENTS_PLATFORM_ADMIN_SUBJECTS"
             | "DATABASE_URL"
             | "MDN_AGENTS_MASTER_KEY"
             | "MDN_AGENTS_SECRET_KEY"

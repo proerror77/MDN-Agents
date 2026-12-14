@@ -15,7 +15,7 @@ use crate::{
         budget_settlement_token_authenticated, is_platform_admin_caller, platform_admin_subject,
         platform_admin_token_authenticated,
     },
-    new_audit_log, resolve_request_tenant_id,
+    new_audit_log, resolve_budget_request_tenant_id,
     types::budget_ledger::{
         BudgetCaller, BudgetKillSwitchListQuery, BudgetKillSwitchListResponse,
         BudgetKillSwitchRecord, BudgetLedgerError, BudgetLedgerListQuery, BudgetLedgerResponse,
@@ -105,7 +105,7 @@ async fn authenticate_budget_caller(
     allow_settlement_token: bool,
 ) -> Result<BudgetCaller, BudgetApiError> {
     if allow_service_token && budget_service_token_authenticated(headers) {
-        let tenant_id = resolve_request_tenant_id(state, headers)?;
+        let tenant_id = resolve_budget_request_tenant_id(state, headers)?;
         return Ok(BudgetCaller {
             tenant_id,
             subject_id: budget_service_subject(),
@@ -115,7 +115,7 @@ async fn authenticate_budget_caller(
         });
     }
     if allow_settlement_token && budget_settlement_token_authenticated(headers) {
-        let tenant_id = resolve_request_tenant_id(state, headers)?;
+        let tenant_id = resolve_budget_request_tenant_id(state, headers)?;
         return Ok(BudgetCaller {
             tenant_id,
             subject_id: budget_settlement_subject(),
@@ -125,7 +125,7 @@ async fn authenticate_budget_caller(
         });
     }
     if platform_admin_token_authenticated(headers) {
-        let tenant_id = resolve_request_tenant_id(state, headers)?;
+        let tenant_id = resolve_budget_request_tenant_id(state, headers)?;
         return Ok(BudgetCaller {
             tenant_id,
             subject_id: platform_admin_subject(headers),
@@ -136,7 +136,9 @@ async fn authenticate_budget_caller(
     }
     let principal = authorize_collection_request(state, headers, permission, resource_type).await?;
     let is_platform_admin = is_platform_admin_caller(state, headers, &principal);
-    let can_trusted_settle = is_platform_admin || principal.roles.contains(&Role::Admin);
+    let can_trusted_settle = is_platform_admin
+        || (state.tenant_runtime_mode == crate::TenantRuntimeMode::SingleRuntimeTenant
+            && principal.roles.contains(&Role::Admin));
     Ok(BudgetCaller {
         tenant_id: principal.tenant_id,
         subject_id: principal.subject_id,
@@ -178,10 +180,10 @@ async fn get_budget_reservation(
     let caller = authenticate_budget_caller(
         &state,
         &headers,
-        Permission::SessionsRun,
+        Permission::AuditRead,
         "budget_reservations",
         true,
-        false,
+        true,
     )
     .await?;
     if query.tenant_id.is_some_and(|id| id != caller.tenant_id) {
@@ -391,6 +393,8 @@ async fn get_budget_summary(
         true,
     )
     .await?;
-    let summary = state.get_budget_summary(caller.tenant_id, &query).await?;
+    let summary = state
+        .get_budget_summary(caller.tenant_id, caller.is_platform_admin, &query)
+        .await?;
     Ok(Json(summary))
 }

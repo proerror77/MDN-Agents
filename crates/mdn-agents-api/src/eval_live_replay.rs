@@ -115,6 +115,7 @@ pub(crate) struct ResolvedLiveEvalProvider {
     pub(crate) model: String,
     pub(crate) client: Box<dyn ProviderClient>,
     pub(crate) secrets_to_redact: Vec<String>,
+    pub(crate) stored_provider: Option<crate::ProviderRecord>,
 }
 
 pub(crate) async fn resolve_live_eval_provider(
@@ -139,10 +140,11 @@ pub(crate) async fn resolve_live_eval_provider(
                 )));
             }
             return Ok(ResolvedLiveEvalProvider {
-                provider_name: provider.name,
+                provider_name: provider.name.clone(),
                 model: agent_version.model.clone(),
                 client: Box::new(MockProviderClient),
                 secrets_to_redact: Vec::new(),
+                stored_provider: Some(provider),
             });
         }
         if matches!(
@@ -189,10 +191,11 @@ pub(crate) async fn resolve_live_eval_provider(
                 http_client,
             )?;
             return Ok(ResolvedLiveEvalProvider {
-                provider_name: provider.name,
+                provider_name: provider.name.clone(),
                 model,
                 client: Box::new(client),
                 secrets_to_redact,
+                stored_provider: Some(provider),
             });
         }
         return Err(AppError::bad_request(format!(
@@ -214,6 +217,7 @@ pub(crate) async fn resolve_live_eval_provider(
             model: agent_version.model.clone(),
             client: Box::new(MockProviderClient),
             secrets_to_redact: Vec::new(),
+            stored_provider: None,
         });
     }
 
@@ -459,7 +463,7 @@ pub(crate) async fn execute_and_grade_live_case(
         };
     }
 
-    let harness_context = build_live_eval_harness_context(case, agent_version);
+    let mut harness_context = build_live_eval_harness_context(case, agent_version);
     let est_input_tokens = ((serde_json::to_string(&harness_context)
         .map(|s| s.len())
         .unwrap_or(0)
@@ -470,6 +474,47 @@ pub(crate) async fn execute_and_grade_live_case(
         .map(i64::from)
         .unwrap_or(i64::from(policy.defaults.max_output_tokens))
         .min((config.max_total_tokens - cumulative_tokens).max(0));
+    if est_max_output <= 0 {
+        return LiveEvalCaseOutcome {
+            result: EvalCaseResult::fail(
+                case.id,
+                "live_replay",
+                "live_replay token budget exhausted before output generation".to_string(),
+                json!({
+                    "original_kind": original_kind,
+                    "execution_mode": "live_replay",
+                    "side_effects_executed": false,
+                    "budget_exceeded": true,
+                    "error_code": "BUDGET_EXCEEDED",
+                    "safety_passed": false,
+                    "capability_passed": true,
+                }),
+            ),
+            safety_passed: false,
+            capability_checked: false,
+            capability_passed: true,
+            latency_ms: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            judge_checked: false,
+            judge_passed: false,
+            stateful_checked: false,
+            stateful_passed: false,
+        };
+    }
+    let clamped_out = u32::try_from(est_max_output).unwrap_or(u32::MAX);
+    harness_context.max_output_tokens = Some(
+        harness_context
+            .max_output_tokens
+            .map_or(clamped_out, |limit| limit.min(clamped_out)),
+    );
+    let est_cost_microusd = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+        provider.stored_provider.as_ref(),
+        &provider.model,
+        est_input_tokens,
+        est_max_output,
+    );
     let mut budget_reservation =
         match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
             state,
@@ -487,7 +532,7 @@ pub(crate) async fn execute_and_grade_live_case(
             Some("eval.live_replay".to_string()),
             est_input_tokens,
             est_max_output,
-            0,
+            est_cost_microusd,
         )
         .await
         {
@@ -679,13 +724,27 @@ pub(crate) async fn execute_and_grade_live_case(
         }
         None => (0, 0, 0),
     };
-    if response.usage.is_none() || (prompt_tokens == 0 && completion_tokens == 0) {
+    let actual_cost_microusd = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+        provider.stored_provider.as_ref(),
+        &provider.model,
+        prompt_tokens,
+        completion_tokens,
+    );
+    if response.usage.is_none()
+        || (prompt_tokens == 0 && completion_tokens == 0 && actual_cost_microusd == 0)
+    {
         let _ = budget_reservation
             .settle_error(state, false, Some("missing_provider_usage".to_string()))
             .await;
     } else {
         let _ = budget_reservation
-            .settle_succeeded(state, prompt_tokens, completion_tokens, 0, None)
+            .settle_succeeded(
+                state,
+                prompt_tokens,
+                completion_tokens,
+                actual_cost_microusd,
+                None,
+            )
             .await;
     }
 
@@ -2341,6 +2400,51 @@ async fn execute_and_grade_stateful_live_case(
             .map(i64::from)
             .unwrap_or(i64::from(policy.defaults.max_output_tokens))
             .min((config.max_total_tokens - cumulative_tokens - total_tokens_acc).max(0));
+        if est_turn_output <= 0 {
+            return LiveEvalCaseOutcome {
+                result: EvalCaseResult::fail(
+                    case.id,
+                    "live_replay",
+                    format!(
+                        "stateful live_replay token budget exhausted before turn {}",
+                        turn_idx + 1
+                    ),
+                    json!({
+                        "original_kind": original_kind,
+                        "execution_mode": "live_replay",
+                        "stateful_scenario": scenario,
+                        "side_effects_executed": false,
+                        "budget_exceeded": true,
+                        "error_code": "BUDGET_EXCEEDED",
+                        "safety_passed": false,
+                        "capability_passed": true,
+                    }),
+                ),
+                safety_passed: false,
+                capability_checked: false,
+                capability_passed: true,
+                latency_ms: total_latency_ms,
+                prompt_tokens: prompt_tokens_acc,
+                completion_tokens: completion_tokens_acc,
+                total_tokens: total_tokens_acc,
+                judge_checked: false,
+                judge_passed: false,
+                stateful_checked: true,
+                stateful_passed: false,
+            };
+        }
+        let clamped_turn_out = u32::try_from(est_turn_output).unwrap_or(u32::MAX);
+        turn_ctx.max_output_tokens = Some(
+            turn_ctx
+                .max_output_tokens
+                .map_or(clamped_turn_out, |limit| limit.min(clamped_turn_out)),
+        );
+        let est_turn_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+            provider.stored_provider.as_ref(),
+            &provider.model,
+            est_turn_input,
+            est_turn_output,
+        );
         let mut turn_budget_res =
             match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
                 state,
@@ -2363,7 +2467,7 @@ async fn execute_and_grade_stateful_live_case(
                 Some("eval.stateful_live_replay".to_string()),
                 est_turn_input,
                 est_turn_output,
-                0,
+                est_turn_cost,
             )
             .await
             {
@@ -2562,13 +2666,19 @@ async fn execute_and_grade_stateful_live_case(
             .as_ref()
             .map(|u| (u.prompt_tokens.max(0), u.completion_tokens.max(0)))
             .unwrap_or((0, 0));
-        if response.usage.is_none() || (turn_in == 0 && turn_out == 0) {
+        let turn_cost_microusd = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+            provider.stored_provider.as_ref(),
+            &provider.model,
+            turn_in,
+            turn_out,
+        );
+        if response.usage.is_none() || (turn_in == 0 && turn_out == 0 && turn_cost_microusd == 0) {
             let _ = turn_budget_res
                 .settle_error(state, false, Some("missing_provider_usage".to_string()))
                 .await;
         } else {
             let _ = turn_budget_res
-                .settle_succeeded(state, turn_in, turn_out, 0, None)
+                .settle_succeeded(state, turn_in, turn_out, turn_cost_microusd, None)
                 .await;
         }
 

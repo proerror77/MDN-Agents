@@ -143,20 +143,25 @@ pub(crate) fn platform_admin_subject(headers: &HeaderMap) -> String {
 
 /// Resolves `(agent_id, run_id, model_hint)` for a session when accounting internal or
 /// external delegated runtime usage against all five budget levels.
+/// Fails closed on database/store errors so active `agent`, `run`, and `model` policies or
+/// kill switches can never be bypassed silently.
 pub(crate) async fn resolve_session_budget_scope(
     state: &AppState,
     session_id: Uuid,
-) -> (BudgetReservationScope, Option<String>, Option<String>) {
-    let session = state.get_session(session_id).await.ok();
+) -> Result<(BudgetReservationScope, Option<String>, Option<String>), AppError> {
+    let session = match state.get_session(session_id).await {
+        Ok(session) => Some(session),
+        Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => None,
+        Err(err) => return Err(err),
+    };
     let agent_id = session.as_ref().map(|s| s.agent_id.to_string());
     let model_hint = match state.agent_version_for_session(session_id).await {
         Ok(version) if !version.model.trim().is_empty() => Some(version.model),
-        _ => None,
+        Ok(_) => None,
+        Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => None,
+        Err(err) => return Err(err),
     };
-    let active_grant = crate::active_task_grant_for_session(state, session_id)
-        .await
-        .ok()
-        .flatten();
+    let active_grant = crate::active_task_grant_for_session(state, session_id).await?;
     let run_id = active_grant.as_ref().map(|(run, _)| run.id.to_string());
     let workflow_id = active_grant
         .as_ref()
@@ -166,7 +171,7 @@ pub(crate) async fn resolve_session_budget_scope(
         session_id: Some(session_id.to_string()),
         run_id,
     };
-    (scope, workflow_id, model_hint)
+    Ok((scope, workflow_id, model_hint))
 }
 
 /// Pre-launch gate for external delegated runtimes (`codex_cli`, `claude_code`, `pi`,
@@ -181,7 +186,7 @@ pub(crate) async fn enforce_external_runtime_budget_gate(
 ) -> Result<(), AppError> {
     let tenant_id = state.current_tenant_id();
     let (scope, _workflow_id, session_model) =
-        resolve_session_budget_scope(state, session_id).await;
+        resolve_session_budget_scope(state, session_id).await?;
     let effective_model = model
         .map(str::trim)
         .filter(|m| !m.is_empty())
@@ -261,7 +266,8 @@ pub(crate) async fn record_external_runtime_usage_in_ledger(
     usage: &Value,
 ) -> Result<(Uuid, bool), AppError> {
     let tenant_id = state.current_tenant_id();
-    let (scope, workflow_id, session_model) = resolve_session_budget_scope(state, session_id).await;
+    let (scope, workflow_id, session_model) =
+        resolve_session_budget_scope(state, session_id).await?;
     let (input_tokens, output_tokens, total_tokens, actual_cost_microusd) =
         parse_external_usage_amounts(usage);
     let model = usage
@@ -650,23 +656,123 @@ impl InternalBudgetReservation {
     }
 }
 
+/// Computes conservative or stored-provider microusd cost for internal LLM calls
+/// (`eval_live_replay`, `eval_judge`, `evolve_synthesizer`). Never returns 0 for
+/// non-mock billed providers with non-zero tokens so `max_cost_microusd`-only policies
+/// are always enforced.
+pub(crate) fn estimate_provider_cost_microusd(
+    provider: Option<&crate::ProviderRecord>,
+    model: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> i64 {
+    const FALLBACK_PROMPT_CENTS_PER_1K: f64 = 0.1;
+    const FALLBACK_COMPLETION_CENTS_PER_1K: f64 = 0.3;
+
+    let prompt = prompt_tokens.max(0);
+    let completion = completion_tokens.max(0);
+    if let Some(rec) = provider {
+        let ptype = rec.provider_type.trim().to_ascii_lowercase();
+        if matches!(ptype.as_str(), "mock" | "mock_openai_compatible") {
+            return 0;
+        }
+    }
+
+    let mut per_request_cents = 0.0_f64;
+    let mut prompt_cents_per_1k: Option<f64> = None;
+    let mut completion_cents_per_1k: Option<f64> = None;
+
+    if let Some(pricing_val) = provider.and_then(|p| p.config.get("pricing")) {
+        let extract_f64 = |obj: &Value, key: &str| {
+            obj.get(key)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        if let Some(v) = extract_f64(pricing_val, "per_request_cents") {
+            per_request_cents = v;
+        }
+        prompt_cents_per_1k = extract_f64(pricing_val, "per_1k_prompt_tokens_cents");
+        completion_cents_per_1k = extract_f64(pricing_val, "per_1k_completion_tokens_cents");
+        if let Some(models_map) = pricing_val.get("models").and_then(Value::as_object) {
+            let trimmed_model = model.trim();
+            if let Some(model_pricing) = models_map.get(trimmed_model).or_else(|| {
+                models_map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_model))
+                    .map(|(_, v)| v)
+            }) {
+                if let Some(v) = extract_f64(model_pricing, "per_request_cents") {
+                    per_request_cents = v;
+                }
+                if let Some(v) = extract_f64(model_pricing, "per_1k_prompt_tokens_cents") {
+                    prompt_cents_per_1k = Some(v);
+                }
+                if let Some(v) = extract_f64(model_pricing, "per_1k_completion_tokens_cents") {
+                    completion_cents_per_1k = Some(v);
+                }
+            }
+        }
+    }
+
+    let prompt_rate = prompt_cents_per_1k
+        .filter(|r| *r > 0.0)
+        .unwrap_or(FALLBACK_PROMPT_CENTS_PER_1K);
+    let completion_rate = completion_cents_per_1k
+        .filter(|r| *r > 0.0)
+        .unwrap_or(FALLBACK_COMPLETION_CENTS_PER_1K);
+    let cents = per_request_cents
+        + (prompt as f64 / 1000.0) * prompt_rate
+        + (completion as f64 / 1000.0) * completion_rate;
+    if !cents.is_finite() || cents <= 0.0 {
+        return 0;
+    }
+    let micros = (cents * 10_000.0).ceil();
+    if !micros.is_finite() || micros >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        micros as i64
+    }
+}
+
+fn extract_structured_upstream_status(msg: &str) -> Option<u16> {
+    for prefix in [
+        "provider request failed with status ",
+        "eval judge failed with status ",
+        "evolve synthesizer failed with status ",
+        "provider returned ",
+    ] {
+        if let Some(rest) = msg.strip_prefix(prefix) {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            if digits.len() == 3
+                && let Ok(code) = digits.parse::<u16>()
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
 /// Classifies whether an internal provider error is a confirmed non-billing pre-execution
 /// rejection vs an unknown/post-send transport or server failure.
 pub(crate) fn provider_error_is_confirmed_unbilled(error: &AppError) -> bool {
-    let msg = error.message.to_ascii_lowercase();
+    let msg = error.message.trim().to_ascii_lowercase();
     // Prompt byte-budget rejection happens locally inside OpenAiCompatibleProviderClient before HTTP send.
     if msg.contains("prompt context exceeded byte budget")
         || msg.contains("requires base_url, api key, and model")
     {
         return true;
     }
-    // Provider pre-execution auth/validation rejections (HTTP 400/401/403/404/422).
-    if msg.contains("provider returned 400")
-        || msg.contains("provider returned 401")
-        || msg.contains("provider returned 403")
-        || msg.contains("provider returned 404")
-        || msg.contains("provider returned 422")
-    {
+    // Provider pre-execution auth/validation rejections (HTTP 400/401/403/404/422),
+    // matched strictly against the structured error prefix (never arbitrary upstream body text).
+    if matches!(
+        extract_structured_upstream_status(&msg),
+        Some(400 | 401 | 403 | 404 | 422)
+    ) {
         return true;
     }
     // Transport errors, timeouts, stream aborts, 429, 5xx -> conservative outcome_unknown!

@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     actual_cost_microusd BIGINT NULL CHECK (actual_cost_microusd IS NULL OR actual_cost_microusd >= 0),
     released_tokens BIGINT NULL CHECK (released_tokens IS NULL OR released_tokens >= 0),
     released_cost_microusd BIGINT NULL CHECK (released_cost_microusd IS NULL OR released_cost_microusd >= 0),
-    provider_request_id TEXT NULL,
+    provider_request_id TEXT NULL CHECK (provider_request_id IS NULL OR btrim(provider_request_id) <> ''),
     provider_request_id_bound BOOLEAN NOT NULL DEFAULT FALSE,
     error_code TEXT NULL,
     settlement_proof JSONB NULL,
@@ -140,6 +140,20 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT chk_budget_reservations_provider_request_id_bound CHECK (
         provider_request_id IS NULL OR provider_request_id_bound = TRUE
+    ),
+    CONSTRAINT chk_budget_reservations_settled_complete CHECK (
+        status <> 'settled'
+        OR (
+            settled_at IS NOT NULL
+            AND settled_outcome IS NOT NULL
+            AND ledger_entry_id IS NOT NULL
+            AND actual_input_tokens IS NOT NULL
+            AND actual_output_tokens IS NOT NULL
+            AND actual_total_tokens IS NOT NULL
+            AND actual_cost_microusd IS NOT NULL
+            AND released_tokens IS NOT NULL
+            AND released_cost_microusd IS NOT NULL
+        )
     ),
     CONSTRAINT uq_budget_reservations_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
 );
@@ -249,9 +263,26 @@ CREATE POLICY tenant_isolation_budget_policies_delete ON budget_policies
 ALTER TABLE budget_buckets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budget_buckets FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_budget_buckets ON budget_buckets;
-CREATE POLICY tenant_isolation_budget_buckets ON budget_buckets
+DROP POLICY IF EXISTS tenant_isolation_budget_buckets_select ON budget_buckets;
+DROP POLICY IF EXISTS tenant_isolation_budget_buckets_insert ON budget_buckets;
+DROP POLICY IF EXISTS tenant_isolation_budget_buckets_update ON budget_buckets;
+DROP POLICY IF EXISTS tenant_isolation_budget_buckets_delete ON budget_buckets;
+CREATE POLICY tenant_isolation_budget_buckets_select ON budget_buckets
+    FOR SELECT
+    USING ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id());
+CREATE POLICY tenant_isolation_budget_buckets_insert ON budget_buckets
+    FOR INSERT
+    WITH CHECK ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id());
+CREATE POLICY tenant_isolation_budget_buckets_update ON budget_buckets
+    FOR UPDATE
     USING ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id())
     WITH CHECK ((scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = mandoforge_current_tenant_id());
+CREATE POLICY tenant_isolation_budget_buckets_delete ON budget_buckets
+    FOR DELETE
+    USING (
+        (scope_level = 'global' AND tenant_id IS NULL AND mandoforge_is_platform_admin())
+        OR tenant_id = mandoforge_current_tenant_id()
+    );
 
 ALTER TABLE budget_kill_switches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budget_kill_switches FORCE ROW LEVEL SECURITY;
@@ -296,6 +327,15 @@ CREATE POLICY tenant_isolation_budget_reservations ON budget_reservations
 ALTER TABLE budget_ledger_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budget_ledger_entries FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_budget_ledger_entries ON budget_ledger_entries;
-CREATE POLICY tenant_isolation_budget_ledger_entries ON budget_ledger_entries
-    USING (tenant_id = mandoforge_current_tenant_id())
+DROP POLICY IF EXISTS tenant_isolation_budget_ledger_entries_select ON budget_ledger_entries;
+DROP POLICY IF EXISTS tenant_isolation_budget_ledger_entries_insert ON budget_ledger_entries;
+DROP POLICY IF EXISTS tenant_isolation_budget_ledger_entries_delete ON budget_ledger_entries;
+CREATE POLICY tenant_isolation_budget_ledger_entries_select ON budget_ledger_entries
+    FOR SELECT
+    USING (tenant_id = mandoforge_current_tenant_id());
+CREATE POLICY tenant_isolation_budget_ledger_entries_insert ON budget_ledger_entries
+    FOR INSERT
     WITH CHECK (tenant_id = mandoforge_current_tenant_id());
+CREATE POLICY tenant_isolation_budget_ledger_entries_delete ON budget_ledger_entries
+    FOR DELETE
+    USING (mandoforge_is_platform_admin());

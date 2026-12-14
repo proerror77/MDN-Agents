@@ -1672,7 +1672,72 @@ STRICT RULES:\n\
             "response_format": { "type": "json_object" },
         });
 
-        let mut response = tokio::time::timeout(
+        let est_input_tokens =
+            (((system_instruction.len() + user_payload.len()) / 4) as i64).max(1);
+        let est_max_output_tokens = ctx.remaining_token_budget.clamp(1, 4096);
+        let est_cost_microusd = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+            Some(&provider),
+            &model,
+            est_input_tokens,
+            est_max_output_tokens,
+        );
+        let mut budget_reservation =
+            match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+                state,
+                format!(
+                    "agents:evolve-synth:{}:round:{}:{}",
+                    ctx.job_id,
+                    ctx.round_number,
+                    Uuid::new_v4()
+                ),
+                crate::BudgetReservationScope {
+                    agent_id: None,
+                    session_id: None,
+                    run_id: Some(ctx.job_id.to_string()),
+                },
+                provider.name.clone(),
+                model.clone(),
+                Some("evolve_synthesizer".to_string()),
+                None,
+                None,
+                Some("evolve.synthesize".to_string()),
+                est_input_tokens,
+                est_max_output_tokens,
+                est_cost_microusd,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(budget_err) => {
+                    crate::budget_ledger_runtime::record_budget_denial_audit(
+                        state,
+                        None,
+                        "evolve_synthesizer",
+                        &budget_err,
+                        &provider.name,
+                        &model,
+                    )
+                    .await;
+                    return Err(budget_err.into_app_error());
+                }
+            };
+        if let Err(dispatch_err) = budget_reservation.mark_dispatched(state).await {
+            let _ = budget_reservation
+                .settle_error(state, true, Some(dispatch_err.code.to_string()))
+                .await;
+            crate::budget_ledger_runtime::record_budget_denial_audit(
+                state,
+                None,
+                "evolve_synthesizer",
+                &dispatch_err,
+                &provider.name,
+                &model,
+            )
+            .await;
+            return Err(dispatch_err.into_app_error());
+        }
+
+        let send_result = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
             http_client
                 .post(&endpoint)
@@ -1680,20 +1745,33 @@ STRICT RULES:\n\
                 .json(&body)
                 .send(),
         )
-        .await
-        .map_err(|_| AppError::bad_request("evolve synthesizer LLM call timed out"))?
-        .map_err(|error| {
-            AppError::bad_request(format!(
-                "evolve synthesizer HTTP error: {}",
-                redact_eval_secret_text(&error.to_string(), &secrets_to_redact, 512)
-            ))
-        })?;
+        .await;
+        let mut response = match send_result {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(error)) => {
+                let _ = budget_reservation
+                    .settle_error(state, false, Some("http_transport_error".to_string()))
+                    .await;
+                return Err(AppError::bad_request(format!(
+                    "evolve synthesizer HTTP error: {}",
+                    redact_eval_secret_text(&error.to_string(), &secrets_to_redact, 512)
+                )));
+            }
+            Err(_) => {
+                let _ = budget_reservation
+                    .settle_error(state, false, Some("timeout".to_string()))
+                    .await;
+                return Err(AppError::bad_request(
+                    "evolve synthesizer LLM call timed out",
+                ));
+            }
+        };
 
         if response.status() == reqwest::StatusCode::BAD_REQUEST {
             if let Some(map) = body.as_object_mut() {
                 map.remove("response_format");
             }
-            response = tokio::time::timeout(
+            let retry_result = tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
                 http_client
                     .post(&endpoint)
@@ -1701,40 +1779,115 @@ STRICT RULES:\n\
                     .json(&body)
                     .send(),
             )
-            .await
-            .map_err(|_| AppError::bad_request("evolve synthesizer LLM retry timed out"))?
-            .map_err(|error| {
-                AppError::bad_request(format!(
-                    "evolve synthesizer HTTP retry error: {}",
-                    redact_eval_secret_text(&error.to_string(), &secrets_to_redact, 512)
-                ))
-            })?;
+            .await;
+            response = match retry_result {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(error)) => {
+                    let _ = budget_reservation
+                        .settle_error(state, false, Some("http_retry_transport_error".to_string()))
+                        .await;
+                    return Err(AppError::bad_request(format!(
+                        "evolve synthesizer HTTP retry error: {}",
+                        redact_eval_secret_text(&error.to_string(), &secrets_to_redact, 512)
+                    )));
+                }
+                Err(_) => {
+                    let _ = budget_reservation
+                        .settle_error(state, false, Some("retry_timeout".to_string()))
+                        .await;
+                    return Err(AppError::bad_request(
+                        "evolve synthesizer LLM retry timed out",
+                    ));
+                }
+            };
         }
 
         let status = response.status();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_SYNTHESIS_RESPONSE_BYTES {
-                return Err(AppError::bad_request(
-                    "evolve synthesizer response exceeded 2 MiB limit",
-                ));
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_SYNTHESIS_RESPONSE_BYTES {
+                        let _ = budget_reservation
+                            .settle_error(state, false, Some("response_too_large".to_string()))
+                            .await;
+                        return Err(AppError::bad_request(
+                            "evolve synthesizer response exceeded 2 MiB limit",
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = budget_reservation
+                        .settle_error(state, false, Some("response_stream_error".to_string()))
+                        .await;
+                    return Err(error.into());
+                }
             }
-            bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes);
-            return Err(AppError::bad_request(format!(
+            let app_err = AppError::bad_request(format!(
                 "evolve synthesizer failed with status {status}: {}",
                 redact_eval_secret_text(&text, &secrets_to_redact, 512)
-            )));
+            ));
+            let unbilled =
+                crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&app_err);
+            let _ = budget_reservation
+                .settle_error(state, unbilled, Some(status.as_u16().to_string()))
+                .await;
+            return Err(app_err);
         }
 
-        let envelope: Value = serde_json::from_slice(&bytes).map_err(|error| {
-            AppError::bad_request(format!(
-                "evolve synthesizer HTTP response was not valid JSON: {}",
-                redact_eval_secret_text(&error.to_string(), &secrets_to_redact, 512)
-            ))
-        })?;
+        let envelope: Value = match serde_json::from_slice(&bytes) {
+            Ok(val) => val,
+            Err(error) => {
+                let _ = budget_reservation
+                    .settle_error(state, false, Some("invalid_json".to_string()))
+                    .await;
+                return Err(AppError::bad_request(format!(
+                    "evolve synthesizer HTTP response was not valid JSON: {}",
+                    redact_eval_secret_text(&error.to_string(), &secrets_to_redact, 512)
+                )));
+            }
+        };
+        let prompt_tokens = envelope
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let completion_tokens = envelope
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let tokens_used = envelope
+            .pointer("/usage/total_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens))
+            .max(prompt_tokens.saturating_add(completion_tokens));
+        let (settled_in, settled_out) =
+            if prompt_tokens == 0 && completion_tokens == 0 && tokens_used > 0 {
+                (tokens_used, 0)
+            } else {
+                (prompt_tokens, completion_tokens)
+            };
+        let actual_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+            Some(&provider),
+            &model,
+            settled_in,
+            settled_out,
+        );
+        if settled_in == 0 && settled_out == 0 && actual_cost == 0 {
+            let _ = budget_reservation
+                .settle_error(state, false, Some("missing_provider_usage".to_string()))
+                .await;
+        } else {
+            let _ = budget_reservation
+                .settle_succeeded(state, settled_in, settled_out, actual_cost, None)
+                .await;
+        }
         let content = envelope
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
@@ -1743,20 +1896,6 @@ STRICT RULES:\n\
                     "evolve synthesizer response missing choices[0].message.content",
                 )
             })?;
-        let tokens_used = envelope
-            .pointer("/usage/total_tokens")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(|| {
-                let prompt = envelope
-                    .pointer("/usage/prompt_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let completion = envelope
-                    .pointer("/usage/completion_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                prompt.saturating_add(completion)
-            });
 
         parse_provider_evolve_json_response(content, tokens_used, &secrets_to_redact)
     }

@@ -84,6 +84,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             });
         }
         let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+            state,
+            ctx.session_id,
+            "codex_app_server",
+            None,
+        )
+        .await?;
         let config = codex_app_server_config(state)?;
         let metadata = json!({
             "source": "mdn_agents_delegated_runtime",
@@ -384,6 +391,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         };
 
         let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+            state,
+            ctx.session_id,
+            "codex_app_server",
+            None,
+        )
+        .await?;
         let config = codex_app_server_config(state)?;
         let resume_message = req
             .rehydrate_prompt
