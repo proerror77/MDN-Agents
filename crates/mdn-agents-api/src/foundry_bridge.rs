@@ -38,6 +38,8 @@ pub(crate) const FOUNDRY_TOOL_COMPARE_SAMPLE_BUILDS: &str = "ontology_compare_sa
 pub(crate) const FOUNDRY_TOOL_QUERY_ONTOLOGY: &str = "query_ontology";
 pub(crate) const FOUNDRY_TOOL_CHECK_MODEL_CLEARANCE: &str = "ontology_check_model_clearance";
 pub(crate) const FOUNDRY_TOOL_TRIAL_WORKFLOW_STEP: &str = "ontology_trial_workflow_step";
+pub(crate) const FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT: &str =
+    "ontology_get_trial_workflow_receipt";
 pub(crate) const FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS: &str =
     "ontology_inspect_workflow_revisions";
 pub(crate) const FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION: &str =
@@ -4652,6 +4654,14 @@ pub(crate) struct RecordFdeProposalApplyReceiptRequest {
     pub(crate) result: Option<Value>,
     #[serde(default)]
     pub(crate) error: Option<String>,
+    #[serde(default, alias = "verifyImmediately")]
+    pub(crate) verify_immediately: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct VerifyFdeProposalApplyRequest {
+    #[serde(default, alias = "expectedArtifactDigest")]
+    pub(crate) expected_artifact_digest: Option<String>,
 }
 
 fn constant_time_digest_eq(presented: &str, expected: &str) -> bool {
@@ -5412,6 +5422,13 @@ pub(crate) async fn continue_fde_proposal(
         .map(|s| validate_foundry_bounded_text(s, "note", 1000))
         .transpose()?;
     let proposal = state.get_fde_proposal(id).await?;
+    if extract_json_nonempty_str(proposal.artifact.as_ref(), &["kind"]).as_deref()
+        == Some("workflow_revision")
+    {
+        return Err(AppError::conflict(
+            "workflow_revision proposals cannot use generic /continue; use POST /api/fde/proposals/{id}/apply-receipt and POST /api/fde/proposals/{id}/verify-apply for server-verified publication readback",
+        ));
+    }
     if proposal.status != "approved" {
         return Err(AppError::conflict(format!(
             "FDE proposal in status '{}' cannot continue; status must be 'approved'",
@@ -6123,6 +6140,15 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
 
     let now = Utc::now();
     let applied_by_owned = applied_by.to_string();
+    let verification_status = if is_workflow_revision && outcome == "applied" {
+        "awaiting_verification"
+    } else if outcome == "applied" {
+        "verified"
+    } else if is_stale_base {
+        "stale_base"
+    } else {
+        "failed"
+    };
     let execution_receipt = json!({
         "outcome": outcome,
         "artifact_digest": proposal.artifact_digest,
@@ -6146,6 +6172,12 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         "sandbox_tests_passed": sandbox_tests_passed,
         "target_ontology": target_ontology,
         "artifact_kind": artifact_kind,
+        "verification_status": verification_status,
+        "verified_by_readback": !is_workflow_revision && outcome == "applied",
+        "verified_published_revision": Value::Null,
+        "verified_published_digest": Value::Null,
+        "verified_at": Value::Null,
+        "verified_by": Value::Null,
         "created_by": proposal.created_by,
         "approved_by": approver,
         "approved_at": proposal.approved_at,
@@ -6154,6 +6186,62 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         "result": input.result,
         "error": validated_error,
     });
+
+    // CRITICAL CLOSED-LOOP INVARIANT (Finding #9):
+    // workflow_revision proposals MUST NOT blindly trust caller-reported outcome == "applied".
+    // Persist 'awaiting_verification' first (without marking evolve_fleet_run 'applied'), then
+    // verify Foundry publication readback via ontology_inspect_workflow_revisions before promoting
+    // to 'applied'.
+    if is_workflow_revision && outcome == "applied" {
+        let awaiting = state
+            .transition_fde_proposal_with_evolve_sync(
+                id,
+                &["approved"],
+                FdeProposalTransitionUpdate {
+                    new_status: "awaiting_verification".to_string(),
+                    applied_by: Some(applied_by_owned.clone()),
+                    applied_at: Some(now),
+                    execution_receipt: Some(execution_receipt.clone()),
+                    updated_at: now,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+
+        state
+            .append_audit_log(new_audit_log(
+                None,
+                "user",
+                None,
+                "fde.proposal_apply_reported",
+                "fde_proposal",
+                Some(awaiting.id),
+                json!({
+                    "proposal_id": awaiting.id,
+                    "outcome": outcome,
+                    "verification_status": "awaiting_verification",
+                    "workflow_id": workflow_id,
+                    "base_revision": base_revision,
+                    "candidate_revision": candidate_revision,
+                    "reported_published_revision": published_revision,
+                    "applied_by": applied_by_owned,
+                }),
+            ))
+            .await?;
+
+        if input.verify_immediately == Some(false) {
+            return Ok(awaiting);
+        }
+        return verify_workflow_revision_apply_readback(
+            state,
+            principal,
+            awaiting,
+            presented_digest,
+            false,
+        )
+        .await;
+    }
 
     let (next_run_status, run_stop_reason) =
         crate::store_evolve_fleet::compute_evolve_fleet_apply_sync_fields(
@@ -6219,5 +6307,471 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
             }),
         ))
         .await?;
+    Ok(updated)
+}
+
+pub(crate) async fn verify_fde_proposal_apply(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    input: VerifyFdeProposalApplyRequest,
+) -> Result<FdeProposalRecord, AppError> {
+    let verifier = principal.subject_id.trim();
+    if verifier.is_empty() {
+        return Err(AppError::forbidden(
+            "verify-apply requires a non-empty authenticated subject",
+        ));
+    }
+    let proposal = state.get_fde_proposal(id).await?;
+    if extract_json_nonempty_str(proposal.artifact.as_ref(), &["kind"]).as_deref()
+        != Some("workflow_revision")
+    {
+        return Err(AppError::conflict(
+            "POST /api/fde/proposals/{id}/verify-apply is only supported for workflow_revision proposals",
+        ));
+    }
+    if !matches!(
+        proposal.status.as_str(),
+        "awaiting_verification" | "approved"
+    ) {
+        return Err(AppError::conflict(format!(
+            "FDE proposal in status '{}' cannot run verify-apply; status must be 'awaiting_verification' or 'approved'",
+            proposal.status
+        )));
+    }
+    let creator = proposal.created_by.trim();
+    let Some(approver) = proposal
+        .approved_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(AppError::forbidden(
+            "four-eyes policy violation: FDE proposal is missing recorded independent approver",
+        ));
+    };
+    if creator.is_empty() || approver.eq_ignore_ascii_case(creator) {
+        return Err(AppError::forbidden(
+            "four-eyes policy violation: FDE proposal cannot be verified when creator matches approver",
+        ));
+    }
+    let presented_digest = input
+        .expected_artifact_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(stored_digest), Some(expected)) = (
+        proposal
+            .artifact_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        presented_digest,
+    ) && !constant_time_digest_eq(expected, stored_digest)
+    {
+        return Err(AppError::conflict(
+            "artifact_digest_mismatch: expected_artifact_digest does not match canonical proposal artifact_digest",
+        ));
+    }
+    if let (Some(stored_digest), Some(artifact)) = (
+        proposal
+            .artifact_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        proposal.artifact.as_ref(),
+    ) && !crate::stored_artifact_digest_matches(artifact, stored_digest)
+    {
+        return Err(AppError::conflict(
+            "artifact_digest_mismatch: stored proposal artifact no longer matches canonical artifact_digest",
+        ));
+    }
+    verify_workflow_revision_apply_readback(state, principal, proposal, presented_digest, true)
+        .await
+}
+
+async fn verify_workflow_revision_apply_readback(
+    state: &AppState,
+    principal: &Principal,
+    proposal: FdeProposalRecord,
+    presented_digest: Option<&str>,
+    fail_with_conflict_on_mismatch: bool,
+) -> Result<FdeProposalRecord, AppError> {
+    let verifier = principal.subject_id.trim().to_string();
+    let workflow_id =
+        extract_artifact_nonempty_str(proposal.artifact.as_ref(), &["workflow_id", "workflowId"])
+            .ok_or_else(|| {
+            AppError::conflict("workflow_revision proposal artifact is missing workflowId")
+        })?;
+    let base_revision = extract_artifact_revision_str(
+        proposal.artifact.as_ref(),
+        &["base_revision", "baseRevision"],
+    );
+    let candidate_revision = extract_artifact_revision_str(
+        proposal.artifact.as_ref(),
+        &["candidate_revision", "candidateRevision"],
+    )
+    .ok_or_else(|| {
+        AppError::conflict("workflow_revision proposal artifact is missing candidateRevision")
+    })?;
+    let expected_body_digest = extract_artifact_nonempty_str(
+        proposal.artifact.as_ref(),
+        &[
+            "candidateBodyDigest",
+            "candidate_body_digest",
+            "bodyDigest",
+            "body_digest",
+        ],
+    )
+    .or_else(|| {
+        extract_json_nonempty_str(
+            proposal.evolve_result.as_ref(),
+            &["candidate_body_digest", "candidateBodyDigest"],
+        )
+    })
+    .and_then(|s| crate::strip_sha256_prefix(&s));
+    let expected_config_digest = extract_artifact_nonempty_str(
+        proposal.artifact.as_ref(),
+        &[
+            "candidateConfigurationDigest",
+            "candidate_configuration_digest",
+            "candidateConfigDigest",
+            "candidate_config_digest",
+            "expectedConfigDigest",
+            "expected_config_digest",
+            "configurationDigest",
+            "configuration_digest",
+            "configDigest",
+            "config_digest",
+        ],
+    )
+    .or_else(|| {
+        extract_json_nonempty_str(
+            proposal.evolve_result.as_ref(),
+            &[
+                "candidate_configuration_digest",
+                "candidateConfigurationDigest",
+                "candidate_config_digest",
+                "candidateConfigDigest",
+                "config_digest",
+                "configDigest",
+            ],
+        )
+    })
+    .and_then(|s| crate::strip_sha256_prefix(&s));
+
+    let server = state.get_mcp_server_by_id(proposal.mcp_server_id).await?;
+    let inspect_tool = if server
+        .tool_allowlist
+        .iter()
+        .any(|t| t == FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS)
+    {
+        FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS
+    } else if server
+        .tool_allowlist
+        .iter()
+        .any(|t| t == "inspect_workflow_revisions")
+    {
+        "inspect_workflow_revisions"
+    } else {
+        return Err(AppError::forbidden(format!(
+            "cannot verify workflow_revision apply readback: MCP server '{}' tool_allowlist does not permit '{}'",
+            server.name, FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS
+        )));
+    };
+    let cfg = validate_governed_foundry_server(&server, inspect_tool)?;
+    let secrets = resolve_mcp_runtime_secrets(state, &server).await?;
+    let bearer_token = secrets
+        .bearer_token
+        .as_ref()
+        .map(SecretValue::expose_for_provider_use);
+    let trace = StreamableHttpMcpTraceContext {
+        tenant_id: Some(state.current_tenant_id()),
+        session_id: None,
+        tool_call_id: None,
+    };
+    let inspect_resp = call_streamable_http_mcp_tool(
+        cfg,
+        inspect_tool,
+        &json!({ "workflowId": workflow_id }),
+        bearer_token,
+        &trace,
+    )
+    .await?;
+
+    let live_published_revision = extract_json_revision_str(
+        Some(&inspect_resp.result),
+        &["publishedRevision", "published_revision"],
+    );
+    let live_published_body_digest = inspect_resp
+        .result
+        .get("publishedBodyDigest")
+        .or_else(|| inspect_resp.result.get("published_body_digest"))
+        .or_else(|| inspect_resp.result.pointer("/snapshot/bodyDigest"))
+        .or_else(|| inspect_resp.result.pointer("/snapshot/body_digest"))
+        .or_else(|| inspect_resp.result.get("bodyDigest"))
+        .and_then(Value::as_str)
+        .and_then(crate::strip_sha256_prefix);
+    let live_published_config_digest = inspect_resp
+        .result
+        .get("publishedConfigurationDigest")
+        .or_else(|| inspect_resp.result.get("published_configuration_digest"))
+        .or_else(|| inspect_resp.result.get("publishedConfigDigest"))
+        .or_else(|| inspect_resp.result.get("published_config_digest"))
+        .or_else(|| inspect_resp.result.pointer("/snapshot/configurationDigest"))
+        .or_else(|| {
+            inspect_resp
+                .result
+                .pointer("/snapshot/configuration_digest")
+        })
+        .or_else(|| inspect_resp.result.pointer("/snapshot/configDigest"))
+        .or_else(|| inspect_resp.result.pointer("/snapshot/config_digest"))
+        .or_else(|| inspect_resp.result.get("configurationDigest"))
+        .or_else(|| inspect_resp.result.get("configDigest"))
+        .and_then(Value::as_str)
+        .and_then(crate::strip_sha256_prefix);
+    let verified_digest_for_receipt = live_published_body_digest
+        .clone()
+        .or_else(|| live_published_config_digest.clone());
+
+    let rev_matches = live_published_revision.as_deref() == Some(candidate_revision.as_str());
+    let has_expected_digest = expected_body_digest.is_some() || expected_config_digest.is_some();
+    let body_digest_matches = match (
+        expected_body_digest.as_deref(),
+        live_published_body_digest.as_deref(),
+    ) {
+        (Some(exp), Some(got)) => Some(constant_time_digest_eq(got, exp)),
+        (Some(_), None) => Some(false),
+        _ => None,
+    };
+    let config_digest_matches = match (
+        expected_config_digest.as_deref(),
+        live_published_config_digest.as_deref(),
+    ) {
+        (Some(exp), Some(got)) => Some(constant_time_digest_eq(got, exp)),
+        (Some(_), None) => None,
+        _ => None,
+    };
+    let digest_conflict = if !has_expected_digest {
+        false
+    } else {
+        let explicit_mismatch =
+            body_digest_matches == Some(false) || config_digest_matches == Some(false);
+        let any_positive_match =
+            body_digest_matches == Some(true) || config_digest_matches == Some(true);
+        explicit_mismatch || !any_positive_match
+    };
+    let is_stale_base = !rev_matches
+        && live_published_revision.is_some()
+        && base_revision.as_deref().is_some()
+        && live_published_revision.as_deref() != base_revision.as_deref();
+
+    let now = Utc::now();
+    let mut receipt_map = proposal
+        .execution_receipt
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut m = serde_json::Map::new();
+            m.insert("outcome".to_string(), json!("applied"));
+            m.insert(
+                "artifact_digest".to_string(),
+                json!(proposal.artifact_digest),
+            );
+            m.insert(
+                "expected_artifact_digest".to_string(),
+                json!(presented_digest.or(proposal.artifact_digest.as_deref())),
+            );
+            m.insert(
+                "digest_verified".to_string(),
+                json!(proposal.artifact_digest.is_some()),
+            );
+            m.insert("workflow_id".to_string(), json!(workflow_id));
+            m.insert("base_revision".to_string(), json!(base_revision));
+            m.insert("candidate_revision".to_string(), json!(candidate_revision));
+            m.insert("artifact_kind".to_string(), json!("workflow_revision"));
+            m.insert("created_by".to_string(), json!(proposal.created_by));
+            m.insert("approved_by".to_string(), json!(proposal.approved_by));
+            m.insert("approved_at".to_string(), json!(proposal.approved_at));
+            m.insert(
+                "applied_by".to_string(),
+                json!(proposal.applied_by.as_deref().unwrap_or(&verifier)),
+            );
+            m.insert(
+                "applied_at".to_string(),
+                json!(proposal.applied_at.unwrap_or(now)),
+            );
+            m
+        });
+
+    receipt_map.insert(
+        "verified_published_revision".to_string(),
+        json!(live_published_revision),
+    );
+    receipt_map.insert(
+        "verified_published_digest".to_string(),
+        json!(verified_digest_for_receipt),
+    );
+    receipt_map.insert("verified_at".to_string(), json!(now));
+    receipt_map.insert("verified_by".to_string(), json!(verifier));
+
+    if rev_matches && !digest_conflict {
+        receipt_map.insert("outcome".to_string(), json!("applied"));
+        receipt_map.insert("published_revision".to_string(), json!(candidate_revision));
+        receipt_map.insert("verification_status".to_string(), json!("verified"));
+        receipt_map.insert("verified_by_readback".to_string(), json!(true));
+        receipt_map.insert("failure_reason".to_string(), Value::Null);
+        receipt_map.insert("stale_base".to_string(), json!(false));
+        receipt_map.insert("rebase_recommended".to_string(), json!(false));
+
+        let (next_run_status, run_stop_reason) =
+            crate::store_evolve_fleet::compute_evolve_fleet_apply_sync_fields(
+                "applied",
+                false,
+                Some(&candidate_revision),
+                None,
+            );
+        let updated = state
+            .transition_fde_proposal_with_evolve_sync(
+                proposal.id,
+                &["awaiting_verification", "approved"],
+                FdeProposalTransitionUpdate {
+                    new_status: "applied".to_string(),
+                    applied_by: Some(proposal.applied_by.unwrap_or_else(|| verifier.clone())),
+                    applied_at: Some(proposal.applied_at.unwrap_or(now)),
+                    execution_receipt: Some(Value::Object(receipt_map)),
+                    updated_at: now,
+                    ..Default::default()
+                },
+                Some((next_run_status, &run_stop_reason)),
+            )
+            .await?;
+
+        state
+            .append_audit_log(new_audit_log(
+                None,
+                "user",
+                None,
+                "fde.proposal_applied",
+                "fde_proposal",
+                Some(updated.id),
+                json!({
+                    "proposal_id": updated.id,
+                    "outcome": "applied",
+                    "verification_status": "verified",
+                    "verified_by_readback": true,
+                    "workflow_id": workflow_id,
+                    "base_revision": base_revision,
+                    "candidate_revision": candidate_revision,
+                    "published_revision": live_published_revision,
+                    "verified_published_digest": verified_digest_for_receipt,
+                    "verified_by": verifier,
+                }),
+            ))
+            .await?;
+        return Ok(updated);
+    }
+
+    let (next_status, v_status, failure_reason, err_msg, evolve_sync_pair) = if is_stale_base {
+        let msg = format!(
+            "stale_base: Foundry publishedRevision is '{}' (expected candidateRevision '{}' on base '{}')",
+            live_published_revision.as_deref().unwrap_or("unknown"),
+            candidate_revision,
+            base_revision.as_deref().unwrap_or("unknown")
+        );
+        let (rs, sr) = crate::store_evolve_fleet::compute_evolve_fleet_apply_sync_fields(
+            "execution_failed",
+            true,
+            live_published_revision.as_deref(),
+            Some("stale_base"),
+        );
+        (
+            "execution_failed",
+            "stale_base",
+            "stale_base",
+            msg,
+            Some((rs, sr)),
+        )
+    } else if digest_conflict {
+        let msg = format!(
+            "verification_mismatch: Foundry published revision '{}' digest disagrees with approved candidate revision '{}'",
+            live_published_revision.as_deref().unwrap_or("unknown"),
+            candidate_revision
+        );
+        (
+            "awaiting_verification",
+            "verification_mismatch",
+            "published_digest_mismatch",
+            msg,
+            None,
+        )
+    } else {
+        let msg = format!(
+            "verification_mismatch: Foundry publishedRevision is '{}' (candidateRevision '{}' is not published yet)",
+            live_published_revision.as_deref().unwrap_or("none"),
+            candidate_revision
+        );
+        (
+            "awaiting_verification",
+            "verification_mismatch",
+            "published_revision_not_active",
+            msg,
+            None,
+        )
+    };
+
+    receipt_map.insert("verification_status".to_string(), json!(v_status));
+    receipt_map.insert("verified_by_readback".to_string(), json!(false));
+    receipt_map.insert("failure_reason".to_string(), json!(failure_reason));
+    receipt_map.insert("stale_base".to_string(), json!(is_stale_base));
+    receipt_map.insert("rebase_recommended".to_string(), json!(is_stale_base));
+    receipt_map.insert("error".to_string(), json!(err_msg));
+    if next_status == "execution_failed" {
+        receipt_map.insert("outcome".to_string(), json!("execution_failed"));
+    }
+
+    let updated = state
+        .transition_fde_proposal_with_evolve_sync(
+            proposal.id,
+            &["awaiting_verification", "approved"],
+            FdeProposalTransitionUpdate {
+                new_status: next_status.to_string(),
+                applied_by: Some(proposal.applied_by.unwrap_or_else(|| verifier.clone())),
+                applied_at: Some(proposal.applied_at.unwrap_or(now)),
+                execution_receipt: Some(Value::Object(receipt_map)),
+                updated_at: now,
+                ..Default::default()
+            },
+            evolve_sync_pair.as_ref().map(|(st, sr)| (*st, sr.as_str())),
+        )
+        .await?;
+
+    state
+        .append_audit_log(new_audit_log(
+            None,
+            "user",
+            None,
+            "fde.proposal_apply_verification_failed",
+            "fde_proposal",
+            Some(updated.id),
+            json!({
+                "proposal_id": updated.id,
+                "status": updated.status,
+                "verification_status": v_status,
+                "failure_reason": failure_reason,
+                "stale_base": is_stale_base,
+                "workflow_id": workflow_id,
+                "candidate_revision": candidate_revision,
+                "verified_published_revision": live_published_revision,
+                "verified_published_digest": verified_digest_for_receipt,
+                "error": err_msg,
+            }),
+        ))
+        .await?;
+
+    if fail_with_conflict_on_mismatch {
+        return Err(AppError::conflict(err_msg));
+    }
     Ok(updated)
 }

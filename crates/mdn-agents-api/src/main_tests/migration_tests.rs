@@ -103,6 +103,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0103_aip_eval_platform.sql"));
     assert!(names.contains(&"0104_aip_evolve_fleet.sql"));
     assert!(names.contains(&"0105_runtime_turns_projection.sql"));
+    assert!(names.contains(&"0106_evolve_fleet_closed_loop.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1693,6 +1694,37 @@ fn migration_0104_aip_evolve_fleet_enforces_rls_constraints_and_canonical_fde_mo
             "CREATE POLICY tenant_isolation_{table} ON {table}"
         )));
     }
+    assert!(!migration.contains("DROP TABLE"));
+    assert!(!migration.contains("DROP COLUMN"));
+}
+
+#[test]
+fn migration_0106_evolve_fleet_closed_loop_adds_cas_checkpoint_and_verification_state() {
+    let migration = include_str!("../../../../db/migrations/0106_evolve_fleet_closed_loop.sql");
+    for col in [
+        "ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1",
+        "ADD COLUMN IF NOT EXISTS execution_lease_id TEXT NULL",
+        "ADD COLUMN IF NOT EXISTS checkpoint_json JSONB NULL",
+        "ADD COLUMN IF NOT EXISTS baseline_eval_run_id UUID NULL REFERENCES eval_runs(id)",
+        "ADD COLUMN IF NOT EXISTS candidate_eval_run_id UUID NULL REFERENCES eval_runs(id)",
+        "ADD COLUMN IF NOT EXISTS candidate_stage_status TEXT NOT NULL DEFAULT 'none'",
+        "ADD COLUMN IF NOT EXISTS dataset_snapshot_digest TEXT NULL",
+        "ADD COLUMN IF NOT EXISTS foundry_receipt_id TEXT NULL",
+        "ADD COLUMN IF NOT EXISTS foundry_receipt_digest TEXT NULL",
+    ] {
+        assert!(
+            migration.contains(col),
+            "migration 0106 must declare `{col}`"
+        );
+    }
+    for stage_status in EVOLVE_CANDIDATE_STAGE_STATUSES {
+        assert!(
+            migration.contains(&format!("'{stage_status}'")),
+            "migration 0106 must allow candidate_stage_status '{stage_status}'"
+        );
+    }
+    assert!(migration.contains("'awaiting_verification'"));
+    assert!(migration.contains("fde_proposals_status_check"));
     assert!(!migration.contains("DROP TABLE"));
     assert!(!migration.contains("DROP COLUMN"));
 }

@@ -9,6 +9,8 @@ struct MockEvolveFoundryState {
     clearance_allowed: Arc<std::sync::atomic::AtomicBool>,
     trial_mode: Arc<tokio::sync::Mutex<String>>,
     calls: Arc<tokio::sync::Mutex<Vec<(String, Value)>>>,
+    receipts: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    staged_revisions: Arc<tokio::sync::Mutex<std::collections::HashMap<u64, (String, String)>>>,
 }
 
 async fn mock_evolve_foundry_mcp(
@@ -60,17 +62,40 @@ async fn mock_evolve_foundry_mcp(
             let payload = match tool_name.as_str() {
                 "ontology_inspect_workflow_revisions" => {
                     let pub_rev = *state.published_revision.lock().await;
+                    let req_rev = args
+                        .get("revision")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(pub_rev);
+                    let mode = state.trial_mode.lock().await.clone();
+                    let staged_map = state.staged_revisions.lock().await;
+                    let (pub_body_digest, pub_cfg_digest) = staged_map
+                        .get(&pub_rev)
+                        .cloned()
+                        .unwrap_or_else(|| ("1".repeat(64), "a".repeat(64)));
+                    let (mut snap_body_digest, snap_cfg_digest) = staged_map
+                        .get(&req_rev)
+                        .cloned()
+                        .unwrap_or_else(|| (pub_body_digest.clone(), pub_cfg_digest.clone()));
+                    if mode == "stage_readback_mismatch" && req_rev > pub_rev {
+                        snap_body_digest = "0".repeat(64);
+                    }
                     json!({
                         "workflowId": args["workflowId"],
                         "ontology": "MDNCompany",
                         "release": "rel-company-v20",
                         "name": "OutreachFollowUpProposalWorkflow",
-                        "draftRevision": pub_rev,
+                        "draftRevision": pub_rev.max(req_rev),
                         "publishedRevision": pub_rev,
+                        "publishedBodyDigest": pub_body_digest,
+                        "publishedConfigDigest": pub_cfg_digest,
+                        "publishedConfigurationDigest": pub_cfg_digest,
                         "publishedRelease": "rel-company-v20",
                         "publishedTarget": { "targetType": "CustomerLead" },
                         "snapshot": {
-                            "revision": pub_rev,
+                            "revision": req_rev,
+                            "bodyDigest": snap_body_digest,
+                            "configDigest": snap_cfg_digest,
+                            "configurationDigest": snap_cfg_digest,
                             "body": {
                                 "proposal": {
                                     "name": "outreach_proposal",
@@ -148,6 +173,23 @@ async fn mock_evolve_foundry_mcp(
                 "ontology_trial_workflow_step" => {
                     let mode = state.trial_mode.lock().await.clone();
                     let variants = args["variants"].as_array().cloned().unwrap_or_default();
+                    // Enforce MDN-Foundry abafb83 z.strictObject on variants[] items!
+                    for v in &variants {
+                        if let Some(vobj) = v.as_object() {
+                            let allowed_v_keys = ["name", "candidateRevision", "llm", "goal"];
+                            if vobj.keys().any(|k| !allowed_v_keys.contains(&k.as_str())) {
+                                return Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "isError": true,
+                                        "content": [{ "type": "text", "text": "strict schema validation failed: unrecognized key in variants[]" }]
+                                    }
+                                }))
+                                .into_response();
+                            }
+                        }
+                    }
                     let cases = args["cases"].as_array().cloned().unwrap_or_default();
                     let mut variant_summaries = Vec::new();
                     let mut results = Vec::new();
@@ -163,6 +205,16 @@ async fn mock_evolve_foundry_mcp(
                             v.pointer("/llm/model").cloned().unwrap_or_else(
                                 || json!({ "provider": "deepseek", "name": "deepseek-flash" }),
                             )
+                        };
+                        let var_cfg_digest = if is_base {
+                            "a".repeat(64)
+                        } else {
+                            "b".repeat(64)
+                        };
+                        let var_body_digest = if is_base {
+                            "1".repeat(64)
+                        } else {
+                            "f".repeat(64)
                         };
 
                         let (case_cost, case_lat, val_pass, blocked_this) =
@@ -189,6 +241,9 @@ async fn mock_evolve_foundry_mcp(
                                     "blockedReason": "egress_denied",
                                     "blockedMessage": "ModelEgress blocked trial case",
                                     "effectiveModel": eff_model,
+                                    "configDigest": var_cfg_digest,
+                                    "configurationDigest": var_cfg_digest,
+                                    "bodyDigest": var_body_digest,
                                     "latencyMs": case_lat,
                                     "costUsd": 0.0,
                                     "tokens": { "total": 0 }
@@ -203,7 +258,9 @@ async fn mock_evolve_foundry_mcp(
                                     "status": "completed",
                                     "trialScenarioId": format!("scn-{vname}-{ci}"),
                                     "effectiveModel": eff_model,
-                                    "configurationDigest": format!("{:064x}", ci + if is_base { 1 } else { 100 }),
+                                    "configDigest": var_cfg_digest,
+                                    "configurationDigest": var_cfg_digest,
+                                    "bodyDigest": var_body_digest,
                                     "finalOutput": format!("Proposal output for {cname} ({vname})"),
                                     "scenarioDiff": { "modified": 1 },
                                     "validation": { "passed": val_pass },
@@ -220,7 +277,9 @@ async fn mock_evolve_foundry_mcp(
                             "name": vname,
                             "isBaseline": is_base,
                             "effectiveModel": eff_model,
-                            "configurationDigest": if is_base { "a".repeat(64) } else { "b".repeat(64) },
+                            "configDigest": var_cfg_digest,
+                            "configurationDigest": var_cfg_digest,
+                            "bodyDigest": var_body_digest,
                             "totalCases": cases.len(),
                             "completedCases": completed,
                             "failedCases": 0,
@@ -234,14 +293,27 @@ async fn mock_evolve_foundry_mcp(
                         }));
                     }
 
-                    json!({
+                    let receipt_id = format!("rcpt-{}", Uuid::new_v4());
+                    let receipt = json!({
                         "version": "mdn-workflow-trial-receipt-v1",
-                        "receiptId": format!("rcpt-{}", Uuid::new_v4()),
+                        "receiptId": receipt_id,
                         "ontology": "MDNCompany",
                         "release": "rel-company-v20",
                         "workflowId": args["workflowId"],
                         "workflowName": "OutreachFollowUpProposalWorkflow",
                         "baseRevision": args["baseRevision"],
+                        "candidateRevision": Value::Null,
+                        "baseBodyDigest": "1".repeat(64),
+                        "baseConfigDigest": "a".repeat(64),
+                        "candidateConfigDigest": "b".repeat(64),
+                        "configDigest": "b".repeat(64),
+                        "datasetSnapshot": {
+                            "objectSetId": args.pointer("/datasetSnapshot/objectSetId").cloned().unwrap_or(Value::Null),
+                            "release": "rel-company-v20",
+                            "caseCount": cases.len(),
+                            "caseObjectVersions": [],
+                            "digest": args.pointer("/datasetSnapshot/snapshotDigest").cloned().unwrap_or_else(|| json!("7".repeat(64)))
+                        },
                         "targetType": "CustomerLead",
                         "stepName": "proposal",
                         "status": if blocked_total > 0 { "partial_blocked" } else { "completed" },
@@ -267,7 +339,43 @@ async fn mock_evolve_foundry_mcp(
                         },
                         "variants": variant_summaries,
                         "results": results
-                    })
+                    });
+                    state
+                        .receipts
+                        .lock()
+                        .await
+                        .insert(receipt_id, receipt.clone());
+                    receipt
+                }
+                "ontology_get_trial_workflow_receipt" => {
+                    let mode = state.trial_mode.lock().await.clone();
+                    let rid = args["receiptId"].as_str().unwrap_or_default();
+                    if mode == "missing_receipt_readback" {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": format!("trial receipt {rid} not found") }]
+                            }
+                        }))
+                        .into_response();
+                    }
+                    let Some(mut receipt) = state.receipts.lock().await.get(rid).cloned() else {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": format!("trial receipt {rid} not found") }]
+                            }
+                        }))
+                        .into_response();
+                    };
+                    if mode == "tamper_receipt_readback" {
+                        receipt["resultDigest"] = json!("0".repeat(64));
+                    }
+                    receipt
                 }
                 "ontology_create_workflow_candidate_revision" => {
                     let pub_rev = *state.published_revision.lock().await;
@@ -284,12 +392,25 @@ async fn mock_evolve_foundry_mcp(
                         }))
                         .into_response();
                     }
+                    let cand_rev = req_base + 1;
+                    let body_digest = "f".repeat(64);
+                    let cfg_digest = if mode == "stage_digest_mismatch" {
+                        "9".repeat(64)
+                    } else {
+                        "b".repeat(64)
+                    };
+                    state
+                        .staged_revisions
+                        .lock()
+                        .await
+                        .insert(cand_rev, (body_digest.clone(), cfg_digest.clone()));
                     json!({
                         "workflowId": args["workflowId"],
                         "baseRevision": req_base,
-                        "candidateRevision": req_base + 1,
-                        "bodyDigest": "f".repeat(64),
-                        "configurationDigest": "9".repeat(64),
+                        "candidateRevision": cand_rev,
+                        "bodyDigest": body_digest,
+                        "configDigest": cfg_digest,
+                        "configurationDigest": cfg_digest,
                         "targetType": "CustomerLead",
                         "release": "rel-company-v20",
                         "source": "evolve_candidate"
@@ -344,6 +465,8 @@ async fn spawn_mock_evolve_foundry(
         clearance_allowed: Arc::new(std::sync::atomic::AtomicBool::new(clearance_allowed)),
         trial_mode: Arc::new(tokio::sync::Mutex::new(trial_mode.to_string())),
         calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        receipts: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        staged_revisions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     };
     let app = Router::new()
         .route("/mcp", post(mock_evolve_foundry_mcp))
@@ -449,6 +572,7 @@ async fn create_evolve_test_team_and_mcp(
                     "ontology_evaluation_cases_from_set",
                     "ontology_check_model_clearance",
                     "ontology_trial_workflow_step",
+                    "ontology_get_trial_workflow_receipt",
                     "ontology_create_workflow_candidate_revision"
                 ],
                 "status": "active"
@@ -638,7 +762,16 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
         );
         assert!(tool_names.contains(&"ontology_inspect_workflow_revisions"));
         assert!(tool_names.contains(&"ontology_evaluation_cases_from_set"));
+        assert!(tool_names.contains(&"ontology_get_trial_workflow_receipt"));
         assert!(tool_names.contains(&"ontology_create_workflow_candidate_revision"));
+        let receipt_readback_pos = tool_names
+            .iter()
+            .position(|t| *t == "ontology_get_trial_workflow_receipt")
+            .expect("trial receipt readback called");
+        assert!(
+            trial_pos < receipt_readback_pos,
+            "ontology_get_trial_workflow_receipt must verify receipt right after ontology_trial_workflow_step"
+        );
         // Verify Foundry trialBudgetSchema maxCostUsd <= 100 clamp & maxCalls >= 1
         let trial_args = &calls[trial_pos].1;
         let sent_max_cost = trial_args
@@ -695,6 +828,88 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     assert!(graph["edges"].as_array().unwrap().len() >= 6);
     assert!(!graph["insights"].as_array().unwrap().is_empty());
     assert!(!graph["artifacts"].as_array().unwrap().is_empty());
+
+    // Closed-loop Findings #1 & #3: Every specialist node has a real managed child Session (origin=handoff),
+    // persisted session_events, child+parent Artifacts, and atomic handoff completion!
+    for node in nodes {
+        let role = node["role"].as_str().unwrap();
+        if role == "orchestrator" {
+            continue;
+        }
+        let child_sid = Uuid::parse_str(
+            node["specialist_session_id"]
+                .as_str()
+                .expect("specialist node must carry specialist_session_id"),
+        )
+        .unwrap();
+        assert_ne!(child_sid, session_id);
+        let child_sess = state
+            .get_session(child_sid)
+            .await
+            .expect("child session persisted");
+        assert_eq!(
+            child_sess.origin,
+            crate::types::session::SessionOriginKind::Handoff
+        );
+        assert_eq!(
+            child_sess.origin_ref.as_deref(),
+            Some(session_id.to_string().as_str())
+        );
+        assert!(child_sess.agent_version_id.is_some());
+        assert_eq!(child_sess.status, SessionStatus::Terminated);
+        let child_events = state.list_events(child_sid).await.unwrap();
+        assert!(
+            child_events
+                .iter()
+                .any(|e| e.event_type == "evolve_fleet.specialist_turn_started")
+        );
+        assert!(
+            child_events
+                .iter()
+                .any(|e| e.event_type == "evolve_fleet.specialist_turn_completed")
+        );
+        assert!(!child_events.iter().any(|e| e.event_type == "user.message"));
+        let hid = Uuid::parse_str(node["handoff_event_id"].as_str().unwrap()).unwrap();
+        let handoff = state.get_agent_handoff_event(hid).await.unwrap();
+        assert_eq!(handoff.status, "completed");
+        let completion = handoff
+            .completion
+            .expect("handoff completion committed atomically");
+        assert_eq!(completion.specialist_session_id, Some(child_sid));
+        assert_eq!(completion.artifacts.len(), 1);
+    }
+
+    // Closed-loop Findings #6, #7, #8: Unified FleetRun -> DatasetSnapshot -> EvalRun -> CaseTrial -> FoundryReceipt -> CandidateRevision chain!
+    assert_eq!(detail["run"]["candidate_stage_status"], json!("verified"));
+    let ds_digest = detail["run"]["dataset_snapshot_digest"].as_str().unwrap();
+    assert_eq!(ds_digest.len(), 64);
+    let base_eval_id =
+        Uuid::parse_str(detail["run"]["baseline_eval_run_id"].as_str().unwrap()).unwrap();
+    let cand_eval_id =
+        Uuid::parse_str(detail["run"]["candidate_eval_run_id"].as_str().unwrap()).unwrap();
+    assert_ne!(base_eval_id, cand_eval_id);
+    let base_eval = state
+        .get_eval_run(base_eval_id)
+        .await
+        .expect("baseline eval_run persisted");
+    let cand_eval = state
+        .get_eval_run(cand_eval_id)
+        .await
+        .expect("candidate eval_run persisted");
+    assert_eq!(base_eval.target_kind, "foundry_workflow_revision");
+    assert_eq!(cand_eval.target_kind, "foundry_workflow_revision");
+    let base_trials = state.list_eval_run_case_trials(base_eval_id).await.unwrap();
+    let cand_trials = state.list_eval_run_case_trials(cand_eval_id).await.unwrap();
+    assert_eq!(base_trials.len(), 3);
+    assert_eq!(cand_trials.len(), 3);
+    assert_eq!(
+        base_trials[0].foundry_receipt_id.as_deref(),
+        detail["run"]["foundry_receipt_id"].as_str()
+    );
+    assert_eq!(
+        cand_trials[0].foundry_receipt_digest.as_deref(),
+        detail["run"]["foundry_receipt_digest"].as_str()
+    );
 
     // 6. Verify emitted workflow_revision FDE proposal & four-eyes governance
     let proposal = &detail["proposal"];
@@ -770,8 +985,22 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     .await;
     assert_eq!(bad_dig_st, StatusCode::CONFLICT, "{bad_dig_body}");
 
-    // Valid apply-receipt transitions proposal AND linked evolve_fleet_run to applied
-    let (apply_st, applied) = request_value(
+    // Closed-loop Finding #9: generic /continue is forbidden (409) for workflow_revision proposals!
+    let (cont_st, cont_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/continue"),
+            json!({ "expected_artifact_digest": prop_digest }),
+            &requester_headers,
+        ),
+    )
+    .await;
+    assert_eq!(cont_st, StatusCode::CONFLICT, "{cont_body}");
+
+    // Closed-loop Finding #9: apply-receipt BEFORE Foundry actually publishes candidateRevision=4
+    // MUST NOT blindly mark 'applied' — stays 'awaiting_verification' with verified_by_readback=false!
+    let (unverified_st, unverified_prop) = request_value(
         app.clone(),
         json_request_with_headers(
             "POST",
@@ -788,8 +1017,47 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
         ),
     )
     .await;
-    assert_eq!(apply_st, StatusCode::OK, "{applied}");
+    assert_eq!(unverified_st, StatusCode::OK, "{unverified_prop}");
+    assert_eq!(unverified_prop["status"], json!("awaiting_verification"));
+    assert_eq!(
+        unverified_prop["execution_receipt"]["verified_by_readback"],
+        json!(false)
+    );
+    assert_eq!(
+        unverified_prop["execution_receipt"]["verification_status"],
+        json!("verification_mismatch")
+    );
+    // Linked run MUST NOT be marked applied yet!
+    let run_unverified = state.get_evolve_fleet_run(run_id).await.unwrap();
+    assert_eq!(run_unverified.status, "proposal_ready");
+
+    // Now Foundry actually publishes revision 4 -> POST /api/fde/proposals/{id}/verify-apply verifies
+    // live readback and promotes BOTH proposal AND linked evolve_fleet_run to 'applied'!
+    *foundry_state.published_revision.lock().await = 4;
+    let (verify_st, applied) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/verify-apply"),
+            json!({ "expected_artifact_digest": prop_digest }),
+            &requester_headers,
+        ),
+    )
+    .await;
+    assert_eq!(verify_st, StatusCode::OK, "{applied}");
     assert_eq!(applied["status"], json!("applied"));
+    assert_eq!(
+        applied["execution_receipt"]["verified_by_readback"],
+        json!(true)
+    );
+    assert_eq!(
+        applied["execution_receipt"]["verification_status"],
+        json!("verified")
+    );
+    assert_eq!(
+        applied["execution_receipt"]["verified_published_revision"],
+        json!("4")
+    );
     assert_eq!(
         applied["execution_receipt"]["published_revision"],
         json!("4")
@@ -1886,7 +2154,8 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
                 "tool_allowlist": [
                     "ontology_inspect_workflow_revisions",
                     "ontology_check_model_clearance",
-                    "ontology_trial_workflow_step"
+                    "ontology_trial_workflow_step",
+                    "ontology_get_trial_workflow_receipt"
                 ],
                 "status": "active"
             }),
@@ -1922,6 +2191,17 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
     .await;
     assert_eq!(ns_st, StatusCode::OK, "{ns_detail}");
     assert_eq!(ns_detail["run"]["status"], json!("failed"));
+    assert_eq!(
+        ns_detail["run"]["candidate_stage_status"],
+        json!("staging_failed")
+    );
+    assert!(
+        ns_detail["run"]["evidence_summary"]["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("staging_tool_not_allowlisted"))
+    );
     assert!(ns_detail["run"]["fde_proposal_id"].is_null());
     assert!(ns_detail["proposal"].is_null());
 
@@ -1977,6 +2257,293 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
 }
 
 #[tokio::test]
+async fn evolve_fleet_closed_loop_pack_binding_receipt_tamper_staging_mismatch_and_cas_cancel() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    // 1. Pack-bound specialist & orchestrator agent resolution (Finding #1):
+    // Install + stage packs/aip-evolve, execute a run, and verify every specialist binds to the
+    // materialized pack agent + pinned agent_version_id!
+    let (foundry_addr, _foundry_state, foundry_handle) =
+        spawn_mock_evolve_foundry(3, true, "normal").await;
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+
+    let pack_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/aip-evolve");
+    let manifest_path = std::fs::canonicalize(pack_dir.join("package.yaml"))
+        .expect("canonicalize aip-evolve package.yaml")
+        .display()
+        .to_string();
+    let installed: WorkflowPackInstallation = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-packs/install",
+            json!({ "manifest_path": manifest_path }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let staged: WorkflowPackInstallation = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-packs/installations/{}/stage", installed.id),
+            json!({ "reason": "bind aip-evolve agents for closed-loop test" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(staged.status, "staged");
+    let pack_bindings = state
+        .list_workflow_pack_bindings(installed.id)
+        .await
+        .expect("list pack bindings");
+
+    let (_team, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
+    let alice_headers = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "alice-pack-requester"),
+    ];
+    let created_pack_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": {
+                    "mcp_server_id": server.id,
+                    "workflow_id": "OutreachFollowUpProposalWorkflow",
+                    "base_revision": 3
+                },
+                "goal": { "kind": "reduce_cost", "text": "Use pack-bound specialists" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": {
+                    "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }],
+                    "allowed_prompt_fields": ["systemPrompt"],
+                    "max_iterations": 1,
+                    "max_cases": 5,
+                    "max_spend_usd": 5.0
+                }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    let pack_run_id = Uuid::parse_str(created_pack_run["id"].as_str().unwrap()).unwrap();
+    let pack_detail: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{pack_run_id}/execute"),
+            json!({}),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(pack_detail["run"]["status"], json!("proposal_ready"));
+    let pack_nodes = pack_detail["nodes"].as_array().unwrap();
+    for node in pack_nodes {
+        let role = node["role"].as_str().unwrap();
+        if role == "orchestrator" {
+            continue;
+        }
+        assert_eq!(
+            node["metrics"]["from_workflow_pack"],
+            json!(true),
+            "specialist '{role}' must bind from installed aip-evolve pack: {node}"
+        );
+        assert_eq!(
+            node["metrics"]["pack_installation_id"],
+            json!(installed.id.to_string())
+        );
+        let binding_key = role.replace('_', "-");
+        let expected_binding = pack_bindings
+            .iter()
+            .find(|b| b.binding_type == "agent" && b.binding_key == binding_key)
+            .expect("pack binding for role");
+        assert_eq!(
+            node["metrics"]["agent_version_id"],
+            json!(expected_binding.target_id.unwrap().to_string()),
+            "specialist '{role}' must pin exact pack AgentVersion"
+        );
+    }
+    foundry_handle.abort();
+
+    // 2. Fail-closed tampered trial receipt readback (Finding #7):
+    let (tamper_addr, _tamper_state, tamper_handle) =
+        spawn_mock_evolve_foundry(3, true, "tamper_receipt_readback").await;
+    let (_t2, tamper_server) = create_evolve_test_team_and_mcp(app.clone(), tamper_addr).await;
+    let tamper_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": { "mcp_server_id": tamper_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "Tampered receipt check" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    let tamper_run_id = Uuid::parse_str(tamper_run["id"].as_str().unwrap()).unwrap();
+    let (tamper_exec_st, tamper_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{tamper_run_id}/execute"),
+            json!({}),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(tamper_exec_st, StatusCode::BAD_GATEWAY, "{tamper_err}");
+    let tamper_after = state.get_evolve_fleet_run(tamper_run_id).await.unwrap();
+    assert_eq!(tamper_after.status, "failed");
+    assert!(tamper_after.fde_proposal_id.is_none());
+    assert!(tamper_after.execution_lease_id.is_none());
+    let tamper_insights = state
+        .list_evolve_fleet_insights(tamper_run_id)
+        .await
+        .unwrap();
+    assert!(
+        tamper_insights
+            .iter()
+            .any(|i| i.category == "trial_receipt_verification_failed"),
+        "tampered receipt readback must record trial_receipt_verification_failed insight"
+    );
+    tamper_handle.abort();
+
+    // 3. Fail-closed candidate staging digest mismatch (Finding #8):
+    let (mismatch_addr, _mismatch_state, mismatch_handle) =
+        spawn_mock_evolve_foundry(3, true, "stage_digest_mismatch").await;
+    let (_t3, mismatch_server) = create_evolve_test_team_and_mcp(app.clone(), mismatch_addr).await;
+    let mismatch_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": { "mcp_server_id": mismatch_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "Stage mismatch check" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    let mismatch_run_id = mismatch_run["id"].as_str().unwrap();
+    let (mis_st, mis_detail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{mismatch_run_id}/execute"),
+            json!({}),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(mis_st, StatusCode::OK, "{mis_detail}");
+    assert_eq!(mis_detail["run"]["status"], json!("failed"));
+    assert_eq!(
+        mis_detail["run"]["candidate_stage_status"],
+        json!("staging_failed")
+    );
+    assert!(mis_detail["run"]["fde_proposal_id"].is_null());
+    assert!(mis_detail["proposal"].is_null());
+    assert!(
+        mis_detail["run"]["evidence_summary"]["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("staged_configuration_digest_mismatch"))
+    );
+    mismatch_handle.abort();
+
+    // 4. CAS concurrent execute 409 + cancel-while-running protection (Finding #10):
+    let (cas_addr, _cas_state, cas_handle) = spawn_mock_evolve_foundry(3, true, "normal").await;
+    let (_t4, cas_server) = create_evolve_test_team_and_mcp(app.clone(), cas_addr).await;
+    let cas_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": { "mcp_server_id": cas_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "CAS concurrency check" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    let cas_run_id = Uuid::parse_str(cas_run["id"].as_str().unwrap()).unwrap();
+    let lease_a = Uuid::new_v4().to_string();
+    let claimed = state
+        .claim_evolve_fleet_run_for_execution(cas_run_id, &lease_a)
+        .await
+        .expect("claim run");
+    assert_eq!(claimed.status, "running");
+    assert_eq!(
+        claimed.execution_lease_id.as_deref(),
+        Some(lease_a.as_str())
+    );
+    assert_eq!(claimed.version, 2);
+
+    // Concurrent /execute while already running MUST return 409 Conflict (run_already_running)!
+    let (dup_exec_st, dup_exec_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{cas_run_id}/execute"),
+            json!({}),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(dup_exec_st, StatusCode::CONFLICT, "{dup_exec_body}");
+
+    // Cancel while running MUST succeed, bump version, and clear execution_lease_id!
+    let (cancel_running_st, cancelled_running) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{cas_run_id}/cancel"),
+            json!({ "reason": "operator aborted running fleet" }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(cancel_running_st, StatusCode::OK, "{cancelled_running}");
+    assert_eq!(cancelled_running["status"], json!("cancelled"));
+    assert!(cancelled_running["execution_lease_id"].is_null());
+    assert_eq!(cancelled_running["version"], json!(3));
+
+    // Late in-flight executor attempting a CAS write with its old lease/version MUST fail closed
+    // and MUST NEVER overwrite 'cancelled'!
+    let mut stale_writer = claimed.clone();
+    stale_writer.status = "proposal_ready".to_string();
+    let late_write = state
+        .update_evolve_fleet_run_cas(stale_writer, claimed.version, Some(&lease_a))
+        .await;
+    assert!(
+        late_write.is_err(),
+        "stale lease CAS write must fail closed after cancel"
+    );
+    let after_late_write = state.get_evolve_fleet_run(cas_run_id).await.unwrap();
+    assert_eq!(after_late_write.status, "cancelled");
+    assert_eq!(after_late_write.version, 3);
+    cas_handle.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
     use sqlx::Executor;
@@ -1998,6 +2565,8 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
         "evolve_fleet_nodes",
         "evolve_fleet_insights",
         "evolve_fleet_artifacts",
+        "eval_runs",
+        "eval_run_case_trials",
     ] {
         let (rls_enabled, rls_forced): (bool, bool) = sqlx::query_as(
             "SELECT relrowsecurity, relforcerowsecurity
@@ -2079,7 +2648,7 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
         .await
         .expect("connect NOBYPASSRLS pool");
 
-    let (foundry_addr, _foundry_state, foundry_handle) =
+    let (foundry_addr, foundry_state, foundry_handle) =
         spawn_mock_evolve_foundry(3, true, "normal").await;
 
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
@@ -2170,6 +2739,7 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
                     "ontology_inspect_workflow_revisions",
                     "ontology_check_model_clearance",
                     "ontology_trial_workflow_step",
+                    "ontology_get_trial_workflow_receipt",
                     "ontology_create_workflow_candidate_revision"
                 ],
                 "status": "active"
@@ -2226,11 +2796,148 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
     )
     .await;
     assert_eq!(detail_a["run"]["status"], json!("proposal_ready"));
+    assert_eq!(detail_a["run"]["candidate_stage_status"], json!("verified"));
+    assert!(
+        detail_a["run"]["dataset_snapshot_digest"]
+            .as_str()
+            .is_some()
+    );
+    assert!(detail_a["run"]["baseline_eval_run_id"].as_str().is_some());
+    assert!(detail_a["run"]["candidate_eval_run_id"].as_str().is_some());
+    assert!(detail_a["run"]["foundry_receipt_id"].as_str().is_some());
+    assert!(detail_a["run"]["foundry_receipt_digest"].as_str().is_some());
+    assert!(detail_a["run"]["version"].as_i64().unwrap() >= 2);
+    assert!(detail_a["run"]["checkpoint"].is_object());
     assert!(!detail_a["nodes"].as_array().unwrap().is_empty());
     assert!(!detail_a["insights"].as_array().unwrap().is_empty());
     assert!(!detail_a["artifacts"].as_array().unwrap().is_empty());
 
-    // Cross-tenant isolation: Tenant B CANNOT see Tenant A's run, nodes, insights, or artifacts
+    // Provision Tenant B and execute a real fleet run inside Tenant B to prove bidirectional
+    // forced RLS isolation across BOTH tenants under NOBYPASSRLS!
+    let org_b: Organization = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/organizations",
+            tenant_b,
+            "admin",
+            "admin-b",
+            json!({ "name": "Org B", "slug": format!("org-b-{}", &Uuid::new_v4().to_string()[..8]) }),
+        ),
+    )
+    .await;
+    let team_b: Team = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/organizations/{}/teams", org_b.id),
+            tenant_b,
+            "admin",
+            "admin-b",
+            json!({ "name": "Team B", "slug": format!("team-b-{}", &Uuid::new_v4().to_string()[..8]) }),
+        ),
+    )
+    .await;
+    let (grant_b_st, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/teams/{}/provider-access", team_b.id),
+            tenant_b,
+            "admin",
+            "admin-b",
+            json!({ "provider_name": "deepseek", "model_allowlist": ["deepseek-chat", "deepseek-flash"] }),
+        ),
+    )
+    .await;
+    assert_eq!(grant_b_st, StatusCode::OK);
+    let server_b: McpServerRecord = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_b.id),
+            tenant_b,
+            "admin",
+            "admin-b",
+            json!({
+                "name": "foundry-b",
+                "transport": "streamable_http",
+                "config": { "endpoint": format!("http://{foundry_addr}/mcp"), "pinned_ontology": "MDNCompany" },
+                "tool_allowlist": [
+                    "ontology_inspect_workflow_revisions",
+                    "ontology_check_model_clearance",
+                    "ontology_trial_workflow_step",
+                    "ontology_get_trial_workflow_receipt",
+                    "ontology_create_workflow_candidate_revision"
+                ],
+                "status": "active"
+            }),
+        ),
+    )
+    .await;
+    let run_b: Value = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/evolve/runs",
+            tenant_b,
+            "admin",
+            "bob-b",
+            json!({
+                "target": { "mcp_server_id": server_b.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "Cut cost on PG Tenant B" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+            }),
+        ),
+    )
+    .await;
+    let run_b_id = Uuid::parse_str(run_b["id"].as_str().unwrap()).unwrap();
+
+    // CAS concurrency + cancel-while-running verification on real PG17 (Tenant B):
+    let lease_b = Uuid::new_v4().to_string();
+    let mut state_b = state.clone();
+    state_b.tenant_id = tenant_b;
+    let claimed_b = scope_request_tenant_id(tenant_b, async {
+        state_b
+            .claim_evolve_fleet_run_for_execution(run_b_id, &lease_b)
+            .await
+    })
+    .await
+    .expect("PG17 claim run_b");
+    let dup_claim_b = scope_request_tenant_id(tenant_b, async {
+        state_b
+            .claim_evolve_fleet_run_for_execution(run_b_id, "second-lease")
+            .await
+    })
+    .await;
+    assert!(
+        dup_claim_b.is_err(),
+        "PG17 concurrent claim while running must fail with 409"
+    );
+    let mut wrong_ver = claimed_b.clone();
+    wrong_ver.stop_reason = Some("stale".to_string());
+    let wrong_ver_res = scope_request_tenant_id(tenant_b, async {
+        state_b
+            .update_evolve_fleet_run_cas(wrong_ver, claimed_b.version - 1, Some(&lease_b))
+            .await
+    })
+    .await;
+    assert!(
+        wrong_ver_res.is_err(),
+        "PG17 stale CAS version update must fail closed"
+    );
+    let cancelled_b = scope_request_tenant_id(tenant_b, async {
+        state_b
+            .cancel_evolve_fleet_run_cas(run_b_id, "pg17 cancel while running".to_string())
+            .await
+    })
+    .await
+    .expect("PG17 cancel while running");
+    assert_eq!(cancelled_b.status, "cancelled");
+    assert!(cancelled_b.execution_lease_id.is_none());
+
+    // Cross-tenant isolation (both directions): Tenant B CANNOT see Tenant A's run, and Tenant A CANNOT see Tenant B's run!
     let (get_b_st, _) = request_value(
         app.clone(),
         Request::builder()
@@ -2244,8 +2951,21 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
     )
     .await;
     assert_eq!(get_b_st, StatusCode::NOT_FOUND);
+    let (get_a_sees_b_st, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/evolve/runs/{run_b_id}"))
+            .header("x-mdn-agents-tenant-id", tenant_a.to_string())
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "admin-a")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(get_a_sees_b_st, StatusCode::NOT_FOUND);
 
-    // Direct SQL under NOBYPASSRLS role scoped to tenant_b sees 0 rows in all 4 tables
+    // Direct SQL under NOBYPASSRLS role scoped to tenant_b sees 0 of tenant_a's rows across all 6 tables!
     let mut conn_b = pool.acquire().await.unwrap();
     conn_b
         .execute(format!("SET mandoforge.tenant_id = '{tenant_b}'").as_str())
@@ -2256,18 +2976,44 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
         "evolve_fleet_nodes",
         "evolve_fleet_insights",
         "evolve_fleet_artifacts",
+        "eval_runs",
+        "eval_run_case_trials",
     ] {
-        let visible_count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(&mut *conn_b)
-            .await
-            .unwrap();
+        let leaked_a_count: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE tenant_id = $1"
+        ))
+        .bind(tenant_a)
+        .fetch_one(&mut *conn_b)
+        .await
+        .unwrap();
         assert_eq!(
-            visible_count, 0,
-            "NOBYPASSRLS tenant_b must see 0 rows in {table}"
+            leaked_a_count, 0,
+            "NOBYPASSRLS tenant_b must see 0 tenant_a rows in {table}"
         );
     }
 
-    // Approve + apply-receipt atomically updates both fde_proposals and evolve_fleet_runs
+    // Fresh AppState restart reload proof on real PG17: all closed-loop fields + child sessions survive restart!
+    let mut reloaded_state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    reloaded_state.store = StoreBackend::Postgres(pool.clone());
+    reloaded_state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_a);
+    reloaded_state.tenant_id = tenant_a;
+    reloaded_state.tenant_runtime_mode = TenantRuntimeMode::TenantRouted;
+    reloaded_state.mcp_gateway_config = None;
+    let reloaded_run = scope_request_tenant_id(tenant_a, async {
+        reloaded_state.get_evolve_fleet_run(run_a_id).await
+    })
+    .await
+    .expect("reload run_a across fresh AppState");
+    assert_eq!(reloaded_run.status, "proposal_ready");
+    assert_eq!(reloaded_run.candidate_stage_status, "verified");
+    assert!(reloaded_run.dataset_snapshot_digest.is_some());
+    assert!(reloaded_run.baseline_eval_run_id.is_some());
+    assert!(reloaded_run.candidate_eval_run_id.is_some());
+    assert!(reloaded_run.foundry_receipt_id.is_some());
+    assert!(reloaded_run.foundry_receipt_digest.is_some());
+    assert!(reloaded_run.checkpoint.is_some());
+
+    // Approve + fail-closed apply-receipt (unverified -> awaiting_verification) -> publish -> verify-apply!
     let prop_id = detail_a["proposal"]["id"].as_str().unwrap();
     let prop_digest = detail_a["proposal"]["artifact_digest"].as_str().unwrap();
     let (ap_st, _) = request_value(
@@ -2283,7 +3029,7 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
     )
     .await;
     assert_eq!(ap_st, StatusCode::OK);
-    let (apply_st, _) = request_value(
+    let (apply_unv_st, apply_unv_body) = request_value(
         app.clone(),
         tenant_req(
             "POST",
@@ -2299,7 +3045,33 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
         ),
     )
     .await;
-    assert_eq!(apply_st, StatusCode::OK);
+    assert_eq!(apply_unv_st, StatusCode::OK, "{apply_unv_body}");
+    assert_eq!(apply_unv_body["status"], json!("awaiting_verification"));
+    assert_eq!(
+        apply_unv_body["execution_receipt"]["verified_by_readback"],
+        json!(false)
+    );
+
+    *foundry_state.published_revision.lock().await = 4;
+    let (verify_st, verified_body) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/verify-apply"),
+            tenant_a,
+            "admin",
+            "alice-a",
+            json!({ "expected_artifact_digest": prop_digest }),
+        ),
+    )
+    .await;
+    assert_eq!(verify_st, StatusCode::OK, "{verified_body}");
+    assert_eq!(verified_body["status"], json!("applied"));
+    assert_eq!(
+        verified_body["execution_receipt"]["verified_by_readback"],
+        json!(true)
+    );
+
     let run_after: Value = request_json(
         app.clone(),
         Request::builder()

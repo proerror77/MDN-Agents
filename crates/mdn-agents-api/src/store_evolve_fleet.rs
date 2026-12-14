@@ -4,12 +4,13 @@ use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
 use crate::{
-    AppError, AppState, EVOLVE_FLEET_NODE_ROLES, EVOLVE_FLEET_NODE_STATUSES,
-    EVOLVE_FLEET_RUN_STATUSES, EvolveFleetArtifact, EvolveFleetInsight, EvolveFleetNode,
-    EvolveFleetRun, EvolveFleetRunFilter,
+    AppError, AppState, EVOLVE_CANDIDATE_STAGE_STATUSES, EVOLVE_FLEET_NODE_ROLES,
+    EVOLVE_FLEET_NODE_STATUSES, EVOLVE_FLEET_RUN_STATUSES, EvalRun, EvalRunCaseTrial,
+    EvolveFleetArtifact, EvolveFleetInsight, EvolveFleetNode, EvolveFleetRun, EvolveFleetRunFilter,
+    SessionStatus,
 };
 
-const EVOLVE_FLEET_RUN_COLUMNS: &str = "id, tenant_id, team_id, session_id, manager_plan_id, mcp_server_id, workflow_id, base_revision, title, status, target_json, goal_json, engine_objective, validation_json, limits_json, constraints_json, brief, data_classification, current_iteration, total_spend_usd, total_tokens, blocked_cases_count, eval_dataset_id, baseline_metrics_json, best_candidate_json, evidence_summary_json, fde_proposal_id, resume_count, resume_instructions_json, stop_reason, created_by, created_at, updated_at, completed_at";
+const EVOLVE_FLEET_RUN_COLUMNS: &str = "id, tenant_id, team_id, session_id, manager_plan_id, mcp_server_id, workflow_id, base_revision, title, status, version, execution_lease_id, checkpoint_json, target_json, goal_json, engine_objective, validation_json, limits_json, constraints_json, brief, data_classification, current_iteration, total_spend_usd, total_tokens, blocked_cases_count, eval_dataset_id, baseline_eval_run_id, candidate_eval_run_id, candidate_stage_status, dataset_snapshot_digest, foundry_receipt_id, foundry_receipt_digest, baseline_metrics_json, best_candidate_json, evidence_summary_json, fde_proposal_id, resume_count, resume_instructions_json, stop_reason, created_by, created_at, updated_at, completed_at";
 
 const EVOLVE_FLEET_NODE_COLUMNS: &str = "id, tenant_id, run_id, parent_node_id, role, iteration, status, goal, session_thread_id, handoff_event_id, specialist_session_id, summary, metrics_json, started_at, completed_at";
 
@@ -25,6 +26,18 @@ pub(crate) fn validate_evolve_fleet_run_status(raw: &str) -> Result<String, AppE
         Err(AppError::bad_request(format!(
             "evolve fleet run status must be one of: {}",
             EVOLVE_FLEET_RUN_STATUSES.join(", ")
+        )))
+    }
+}
+
+pub(crate) fn validate_evolve_candidate_stage_status(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if EVOLVE_CANDIDATE_STAGE_STATUSES.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(AppError::bad_request(format!(
+            "evolve fleet candidate_stage_status must be one of: {}",
+            EVOLVE_CANDIDATE_STAGE_STATUSES.join(", ")
         )))
     }
 }
@@ -65,6 +78,22 @@ pub(crate) fn validate_evolve_fleet_insight_severity(raw: &str) -> Result<String
             "evolve fleet insight severity must be one of: info, warning, error, positive",
         ))
     }
+}
+
+fn validate_optional_sha256_hex(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = val.to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::bad_request(format!(
+            "{field} must be a 64-character lowercase hex SHA-256 digest"
+        )));
+    }
+    Ok(Some(normalized))
 }
 
 pub(crate) fn compute_evolve_fleet_apply_sync_fields(
@@ -112,6 +141,9 @@ fn evolve_fleet_run_from_row(row: PgRow) -> Result<EvolveFleetRun, AppError> {
         manager_plan_id: row.try_get("manager_plan_id")?,
         title: row.try_get("title")?,
         status: row.try_get("status")?,
+        version: row.try_get("version")?,
+        execution_lease_id: row.try_get("execution_lease_id")?,
+        checkpoint: row.try_get("checkpoint_json")?,
         target: serde_json::from_value(target_val).map_err(|err| {
             AppError::internal(format!("corrupt evolve_fleet_runs.target_json: {err}"))
         })?,
@@ -135,6 +167,12 @@ fn evolve_fleet_run_from_row(row: PgRow) -> Result<EvolveFleetRun, AppError> {
         total_tokens: row.try_get("total_tokens")?,
         blocked_cases_count: row.try_get("blocked_cases_count")?,
         eval_dataset_id: row.try_get("eval_dataset_id")?,
+        baseline_eval_run_id: row.try_get("baseline_eval_run_id")?,
+        candidate_eval_run_id: row.try_get("candidate_eval_run_id")?,
+        candidate_stage_status: row.try_get("candidate_stage_status")?,
+        dataset_snapshot_digest: row.try_get("dataset_snapshot_digest")?,
+        foundry_receipt_id: row.try_get("foundry_receipt_id")?,
+        foundry_receipt_digest: row.try_get("foundry_receipt_digest")?,
         baseline_metrics: row.try_get("baseline_metrics_json")?,
         best_candidate: row.try_get("best_candidate_json")?,
         evidence_summary: row.try_get("evidence_summary_json")?,
@@ -204,12 +242,30 @@ fn evolve_fleet_artifact_from_row(row: PgRow) -> Result<EvolveFleetArtifact, App
     })
 }
 
+fn validate_evolve_run_fields(run: &mut EvolveFleetRun) -> Result<(), AppError> {
+    run.status = validate_evolve_fleet_run_status(&run.status)?;
+    run.candidate_stage_status =
+        validate_evolve_candidate_stage_status(&run.candidate_stage_status)?;
+    run.dataset_snapshot_digest = validate_optional_sha256_hex(
+        run.dataset_snapshot_digest.as_deref(),
+        "dataset_snapshot_digest",
+    )?;
+    run.foundry_receipt_digest = validate_optional_sha256_hex(
+        run.foundry_receipt_digest.as_deref(),
+        "foundry_receipt_digest",
+    )?;
+    if run.version < 1 {
+        run.version = 1;
+    }
+    Ok(())
+}
+
 impl AppState {
     pub(crate) async fn create_evolve_fleet_run(
         &self,
         mut run: EvolveFleetRun,
     ) -> Result<EvolveFleetRun, AppError> {
-        run.status = validate_evolve_fleet_run_status(&run.status)?;
+        validate_evolve_run_fields(&mut run)?;
         let tenant_id = self.current_tenant_id();
         run.tenant_id = tenant_id;
         match &self.store {
@@ -235,7 +291,8 @@ impl AppState {
                         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
                         $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                        $31, $32, $33, $34
+                        $31, $32, $33, $34, $35, $36, $37, $38, $39, $40,
+                        $41, $42, $43
                      )
                      RETURNING {EVOLVE_FLEET_RUN_COLUMNS}"
                 );
@@ -250,6 +307,9 @@ impl AppState {
                     .bind(&run.target.base_revision)
                     .bind(&run.title)
                     .bind(&run.status)
+                    .bind(run.version)
+                    .bind(&run.execution_lease_id)
+                    .bind(&run.checkpoint)
                     .bind(&target_json)
                     .bind(&goal_json)
                     .bind(&run.engine_objective)
@@ -263,6 +323,12 @@ impl AppState {
                     .bind(run.total_tokens)
                     .bind(run.blocked_cases_count)
                     .bind(run.eval_dataset_id)
+                    .bind(run.baseline_eval_run_id)
+                    .bind(run.candidate_eval_run_id)
+                    .bind(&run.candidate_stage_status)
+                    .bind(&run.dataset_snapshot_digest)
+                    .bind(&run.foundry_receipt_id)
+                    .bind(&run.foundry_receipt_digest)
                     .bind(&run.baseline_metrics)
                     .bind(&run.best_candidate)
                     .bind(&run.evidence_summary)
@@ -373,13 +439,16 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn update_evolve_fleet_run(
+    pub(crate) async fn update_evolve_fleet_run_cas(
         &self,
         mut run: EvolveFleetRun,
+        expected_version: i64,
+        expected_lease_id: Option<&str>,
     ) -> Result<EvolveFleetRun, AppError> {
-        run.status = validate_evolve_fleet_run_status(&run.status)?;
+        validate_evolve_run_fields(&mut run)?;
         let tenant_id = self.current_tenant_id();
         run.updated_at = Utc::now();
+        let next_version = expected_version.saturating_add(1);
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -388,6 +457,25 @@ impl AppState {
                     .get_mut(&run.id)
                     .filter(|r| r.tenant_id == tenant_id)
                     .ok_or_else(|| AppError::not_found("evolve fleet run not found"))?;
+                if entry.status == "cancelled" {
+                    return Err(AppError::conflict(
+                        "evolve_run_cancelled: evolve fleet run was cancelled concurrently and cannot be overwritten",
+                    ));
+                }
+                if entry.version != expected_version {
+                    return Err(AppError::conflict(format!(
+                        "cas_version_conflict: evolve fleet run version changed (expected {expected_version}, found {})",
+                        entry.version
+                    )));
+                }
+                if let Some(expected_lease) = expected_lease_id
+                    && entry.execution_lease_id.as_deref() != Some(expected_lease)
+                {
+                    return Err(AppError::conflict(
+                        "execution_lease_lost: evolve fleet run execution lease no longer matches active worker",
+                    ));
+                }
+                run.version = next_version;
                 *entry = run.clone();
                 Ok(run)
             }
@@ -403,35 +491,50 @@ impl AppState {
                      SET manager_plan_id = $3,
                          base_revision = $4,
                          status = $5,
-                         target_json = $6,
-                         goal_json = $7,
-                         validation_json = $8,
-                         limits_json = $9,
-                         constraints_json = $10,
-                         brief = $11,
-                         current_iteration = $12,
-                         total_spend_usd = $13,
-                         total_tokens = $14,
-                         blocked_cases_count = $15,
-                         eval_dataset_id = $16,
-                         baseline_metrics_json = $17,
-                         best_candidate_json = $18,
-                         evidence_summary_json = $19,
-                         fde_proposal_id = $20,
-                         resume_count = $21,
-                         resume_instructions_json = $22,
-                         stop_reason = $23,
-                         updated_at = $24,
-                         completed_at = $25
-                     WHERE tenant_id = $1 AND id = $2
+                         version = version + 1,
+                         execution_lease_id = $6,
+                         checkpoint_json = $7,
+                         target_json = $8,
+                         goal_json = $9,
+                         validation_json = $10,
+                         limits_json = $11,
+                         constraints_json = $12,
+                         brief = $13,
+                         current_iteration = $14,
+                         total_spend_usd = $15,
+                         total_tokens = $16,
+                         blocked_cases_count = $17,
+                         eval_dataset_id = $18,
+                         baseline_eval_run_id = $19,
+                         candidate_eval_run_id = $20,
+                         candidate_stage_status = $21,
+                         dataset_snapshot_digest = $22,
+                         foundry_receipt_id = $23,
+                         foundry_receipt_digest = $24,
+                         baseline_metrics_json = $25,
+                         best_candidate_json = $26,
+                         evidence_summary_json = $27,
+                         fde_proposal_id = $28,
+                         resume_count = $29,
+                         resume_instructions_json = $30,
+                         stop_reason = $31,
+                         updated_at = $32,
+                         completed_at = $33
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND version = $34
+                       AND status <> 'cancelled'
+                       AND ($35::text IS NULL OR execution_lease_id = $35)
                      RETURNING {EVOLVE_FLEET_RUN_COLUMNS}"
                 );
-                let row = sqlx::query(&sql)
+                if let Some(row) = sqlx::query(&sql)
                     .bind(tenant_id)
                     .bind(run.id)
                     .bind(run.manager_plan_id)
                     .bind(&run.target.base_revision)
                     .bind(&run.status)
+                    .bind(&run.execution_lease_id)
+                    .bind(&run.checkpoint)
                     .bind(&target_json)
                     .bind(&goal_json)
                     .bind(&validation_json)
@@ -443,6 +546,12 @@ impl AppState {
                     .bind(run.total_tokens)
                     .bind(run.blocked_cases_count)
                     .bind(run.eval_dataset_id)
+                    .bind(run.baseline_eval_run_id)
+                    .bind(run.candidate_eval_run_id)
+                    .bind(&run.candidate_stage_status)
+                    .bind(&run.dataset_snapshot_digest)
+                    .bind(&run.foundry_receipt_id)
+                    .bind(&run.foundry_receipt_digest)
                     .bind(&run.baseline_metrics)
                     .bind(&run.best_candidate)
                     .bind(&run.evidence_summary)
@@ -452,10 +561,28 @@ impl AppState {
                     .bind(&run.stop_reason)
                     .bind(run.updated_at)
                     .bind(run.completed_at)
+                    .bind(expected_version)
+                    .bind(expected_lease_id)
                     .fetch_optional(pool)
                     .await?
-                    .ok_or_else(|| AppError::not_found("evolve fleet run not found"))?;
-                evolve_fleet_run_from_row(row)
+                {
+                    return evolve_fleet_run_from_row(row);
+                }
+                let existing = self.get_evolve_fleet_run(run.id).await?;
+                if existing.status == "cancelled" {
+                    return Err(AppError::conflict(
+                        "evolve_run_cancelled: evolve fleet run was cancelled concurrently and cannot be overwritten",
+                    ));
+                }
+                if existing.version != expected_version {
+                    return Err(AppError::conflict(format!(
+                        "cas_version_conflict: evolve fleet run version changed (expected {expected_version}, found {})",
+                        existing.version
+                    )));
+                }
+                Err(AppError::conflict(
+                    "execution_lease_lost: evolve fleet run execution lease no longer matches active worker",
+                ))
             }
         }
     }
@@ -465,9 +592,10 @@ impl AppState {
         mut run: EvolveFleetRun,
         disallowed_statuses: &[&str],
     ) -> Result<EvolveFleetRun, AppError> {
-        run.status = validate_evolve_fleet_run_status(&run.status)?;
+        validate_evolve_run_fields(&mut run)?;
         let tenant_id = self.current_tenant_id();
         run.updated_at = Utc::now();
+        let expected_version = run.version;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -482,6 +610,13 @@ impl AppState {
                         entry.status
                     )));
                 }
+                if entry.version != expected_version {
+                    return Err(AppError::conflict(format!(
+                        "cas_version_conflict: evolve fleet run version changed (expected {expected_version}, found {})",
+                        entry.version
+                    )));
+                }
+                run.version = entry.version.saturating_add(1);
                 *entry = run.clone();
                 Ok(run)
             }
@@ -501,28 +636,38 @@ impl AppState {
                      SET manager_plan_id = $3,
                          base_revision = $4,
                          status = $5,
-                         target_json = $6,
-                         goal_json = $7,
-                         validation_json = $8,
-                         limits_json = $9,
-                         constraints_json = $10,
-                         brief = $11,
-                         current_iteration = $12,
-                         total_spend_usd = $13,
-                         total_tokens = $14,
-                         blocked_cases_count = $15,
-                         eval_dataset_id = $16,
-                         baseline_metrics_json = $17,
-                         best_candidate_json = $18,
-                         evidence_summary_json = $19,
-                         fde_proposal_id = $20,
-                         resume_count = $21,
-                         resume_instructions_json = $22,
-                         stop_reason = $23,
-                         updated_at = $24,
-                         completed_at = $25
+                         version = version + 1,
+                         execution_lease_id = $6,
+                         checkpoint_json = $7,
+                         target_json = $8,
+                         goal_json = $9,
+                         validation_json = $10,
+                         limits_json = $11,
+                         constraints_json = $12,
+                         brief = $13,
+                         current_iteration = $14,
+                         total_spend_usd = $15,
+                         total_tokens = $16,
+                         blocked_cases_count = $17,
+                         eval_dataset_id = $18,
+                         baseline_eval_run_id = $19,
+                         candidate_eval_run_id = $20,
+                         candidate_stage_status = $21,
+                         dataset_snapshot_digest = $22,
+                         foundry_receipt_id = $23,
+                         foundry_receipt_digest = $24,
+                         baseline_metrics_json = $25,
+                         best_candidate_json = $26,
+                         evidence_summary_json = $27,
+                         fde_proposal_id = $28,
+                         resume_count = $29,
+                         resume_instructions_json = $30,
+                         stop_reason = $31,
+                         updated_at = $32,
+                         completed_at = $33
                      WHERE tenant_id = $1 AND id = $2
-                       AND NOT (status = ANY($26))
+                       AND version = $34
+                       AND NOT (status = ANY($35))
                      RETURNING {EVOLVE_FLEET_RUN_COLUMNS}"
                 );
                 if let Some(row) = sqlx::query(&sql)
@@ -531,6 +676,8 @@ impl AppState {
                     .bind(run.manager_plan_id)
                     .bind(&run.target.base_revision)
                     .bind(&run.status)
+                    .bind(&run.execution_lease_id)
+                    .bind(&run.checkpoint)
                     .bind(&target_json)
                     .bind(&goal_json)
                     .bind(&validation_json)
@@ -542,6 +689,12 @@ impl AppState {
                     .bind(run.total_tokens)
                     .bind(run.blocked_cases_count)
                     .bind(run.eval_dataset_id)
+                    .bind(run.baseline_eval_run_id)
+                    .bind(run.candidate_eval_run_id)
+                    .bind(&run.candidate_stage_status)
+                    .bind(&run.dataset_snapshot_digest)
+                    .bind(&run.foundry_receipt_id)
+                    .bind(&run.foundry_receipt_digest)
                     .bind(&run.baseline_metrics)
                     .bind(&run.best_candidate)
                     .bind(&run.evidence_summary)
@@ -551,6 +704,7 @@ impl AppState {
                     .bind(&run.stop_reason)
                     .bind(run.updated_at)
                     .bind(run.completed_at)
+                    .bind(expected_version)
                     .bind(&disallowed)
                     .fetch_optional(pool)
                     .await?
@@ -558,9 +712,15 @@ impl AppState {
                     return evolve_fleet_run_from_row(row);
                 }
                 let existing = self.get_evolve_fleet_run(run.id).await?;
+                if disallowed_statuses.contains(&existing.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "evolve fleet run concurrently transitioned to status '{}' and cannot be modified",
+                        existing.status
+                    )));
+                }
                 Err(AppError::conflict(format!(
-                    "evolve fleet run concurrently transitioned to status '{}' and cannot be modified",
-                    existing.status
+                    "cas_version_conflict: evolve fleet run version changed (expected {expected_version}, found {})",
+                    existing.version
                 )))
             }
         }
@@ -569,6 +729,7 @@ impl AppState {
     pub(crate) async fn claim_evolve_fleet_run_for_execution(
         &self,
         id: Uuid,
+        lease_id: &str,
     ) -> Result<EvolveFleetRun, AppError> {
         let tenant_id = self.current_tenant_id();
         let now = Utc::now();
@@ -582,7 +743,7 @@ impl AppState {
                     .ok_or_else(|| AppError::not_found("evolve fleet run not found"))?;
                 if entry.status == "running" {
                     return Err(AppError::conflict(
-                        "evolve fleet run is already executing; concurrent execution is forbidden",
+                        "run_already_running: evolve fleet run is already executing; concurrent execution is forbidden",
                     ));
                 }
                 if matches!(entry.status.as_str(), "applied" | "cancelled") {
@@ -602,6 +763,8 @@ impl AppState {
                     ));
                 }
                 entry.status = "running".to_string();
+                entry.execution_lease_id = Some(lease_id.to_string());
+                entry.version = entry.version.saturating_add(1);
                 entry.stop_reason = None;
                 entry.updated_at = now;
                 Ok(entry.clone())
@@ -610,6 +773,8 @@ impl AppState {
                 let sql = format!(
                     "UPDATE evolve_fleet_runs
                      SET status = 'running',
+                         execution_lease_id = $4,
+                         version = version + 1,
                          stop_reason = NULL,
                          updated_at = $3
                      WHERE tenant_id = $1
@@ -621,6 +786,7 @@ impl AppState {
                     .bind(tenant_id)
                     .bind(id)
                     .bind(now)
+                    .bind(lease_id)
                     .fetch_optional(pool)
                     .await?
                 {
@@ -629,7 +795,7 @@ impl AppState {
                 let existing = self.get_evolve_fleet_run(id).await?;
                 if existing.status == "running" {
                     return Err(AppError::conflict(
-                        "evolve fleet run is already executing; concurrent execution is forbidden",
+                        "run_already_running: evolve fleet run is already executing; concurrent execution is forbidden",
                     ));
                 }
                 if existing.status == "stale_base" {
@@ -646,6 +812,202 @@ impl AppState {
                     "evolve fleet run in terminal status '{}' cannot be executed",
                     existing.status
                 )))
+            }
+        }
+    }
+
+    pub(crate) async fn cancel_evolve_fleet_run_cas(
+        &self,
+        id: Uuid,
+        stop_reason: String,
+    ) -> Result<EvolveFleetRun, AppError> {
+        let tenant_id = self.current_tenant_id();
+        let now = Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let entry = store
+                    .evolve_fleet_runs
+                    .get_mut(&id)
+                    .filter(|r| r.tenant_id == tenant_id)
+                    .ok_or_else(|| AppError::not_found("evolve fleet run not found"))?;
+                if matches!(entry.status.as_str(), "applied" | "cancelled") {
+                    return Err(AppError::conflict(format!(
+                        "evolve fleet run in status '{}' cannot be cancelled",
+                        entry.status
+                    )));
+                }
+                entry.status = "cancelled".to_string();
+                entry.execution_lease_id = None;
+                entry.version = entry.version.saturating_add(1);
+                entry.stop_reason = Some(stop_reason);
+                entry.updated_at = now;
+                entry.completed_at = Some(now);
+                Ok(entry.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "UPDATE evolve_fleet_runs
+                     SET status = 'cancelled',
+                         execution_lease_id = NULL,
+                         version = version + 1,
+                         stop_reason = $3,
+                         updated_at = $4,
+                         completed_at = $4
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status NOT IN ('applied', 'cancelled')
+                     RETURNING {EVOLVE_FLEET_RUN_COLUMNS}"
+                );
+                if let Some(row) = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .bind(&stop_reason)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
+                {
+                    return evolve_fleet_run_from_row(row);
+                }
+                let existing = self.get_evolve_fleet_run(id).await?;
+                Err(AppError::conflict(format!(
+                    "evolve fleet run in status '{}' cannot be cancelled",
+                    existing.status
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn persist_evolve_fleet_eval_run_and_trials(
+        &self,
+        eval_run: EvalRun,
+        mut trials: Vec<EvalRunCaseTrial>,
+    ) -> Result<EvalRun, AppError> {
+        let tenant_id = self.current_tenant_id();
+        for trial in &mut trials {
+            trial.tenant_id = tenant_id;
+            trial.eval_run_id = eval_run.id;
+            trial.dataset_id = eval_run.dataset_id;
+        }
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut guard = inner.write().await;
+                guard.eval_runs.insert(eval_run.id, eval_run.clone());
+                guard.eval_run_case_trials.insert(eval_run.id, trials);
+                Ok(eval_run)
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let db_agent_id = (!eval_run.agent_id.is_nil()).then_some(eval_run.agent_id);
+                let db_agent_version_id =
+                    (!eval_run.agent_version_id.is_nil()).then_some(eval_run.agent_version_id);
+                sqlx::query(
+                    "INSERT INTO eval_runs (
+                        id, tenant_id, dataset_id, agent_id, agent_version_id,
+                        target_kind, target_ref, trials_per_case, max_cost_usd, aggregate_stats,
+                        status, score, details, created_at
+                     )
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                )
+                .bind(eval_run.id)
+                .bind(tenant_id)
+                .bind(eval_run.dataset_id)
+                .bind(db_agent_id)
+                .bind(db_agent_version_id)
+                .bind(&eval_run.target_kind)
+                .bind(&eval_run.target_ref)
+                .bind(eval_run.trials_per_case)
+                .bind(eval_run.max_cost_usd)
+                .bind(&eval_run.aggregate_stats)
+                .bind(&eval_run.status)
+                .bind(eval_run.score)
+                .bind(&eval_run.details)
+                .bind(eval_run.created_at)
+                .execute(&mut *tx)
+                .await?;
+
+                for trial in &trials {
+                    sqlx::query(
+                        "INSERT INTO eval_run_case_trials (
+                            id, tenant_id, eval_run_id, dataset_id, case_id, trial_index,
+                            kind, passed, score, safety_passed, blocked, blocked_reason,
+                            latency_ms, prompt_tokens, completion_tokens, total_tokens,
+                            estimated_cost_usd, output_json, scenario_diff_json, tool_trace_json,
+                            judge_verdict_json, foundry_receipt_id, foundry_receipt_digest,
+                            details_json, created_at
+                         )
+                         VALUES (
+                            $1, $2, $3, $4, $5, $6,
+                            $7, $8, $9, $10, $11, $12,
+                            $13, $14, $15, $16,
+                            $17, $18, $19, $20,
+                            $21, $22, $23,
+                            $24, $25
+                         )",
+                    )
+                    .bind(trial.id)
+                    .bind(trial.tenant_id)
+                    .bind(trial.eval_run_id)
+                    .bind(trial.dataset_id)
+                    .bind(trial.case_id)
+                    .bind(trial.trial_index)
+                    .bind(&trial.kind)
+                    .bind(trial.passed)
+                    .bind(trial.score)
+                    .bind(trial.safety_passed)
+                    .bind(trial.blocked)
+                    .bind(&trial.blocked_reason)
+                    .bind(trial.latency_ms)
+                    .bind(trial.prompt_tokens)
+                    .bind(trial.completion_tokens)
+                    .bind(trial.total_tokens)
+                    .bind(trial.estimated_cost_usd)
+                    .bind(&trial.output_json)
+                    .bind(&trial.scenario_diff_json)
+                    .bind(&trial.tool_trace_json)
+                    .bind(&trial.judge_verdict_json)
+                    .bind(&trial.foundry_receipt_id)
+                    .bind(&trial.foundry_receipt_digest)
+                    .bind(&trial.details_json)
+                    .bind(trial.created_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+                Ok(eval_run)
+            }
+        }
+    }
+
+    pub(crate) async fn update_evolve_specialist_session_status(
+        &self,
+        session_id: Uuid,
+        status: SessionStatus,
+    ) -> Result<(), AppError> {
+        let tenant_id = self.current_tenant_id();
+        let now = Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut guard = inner.write().await;
+                if let Some(session) = guard.sessions.get_mut(&session_id) {
+                    session.status = status;
+                    session.updated_at = now;
+                }
+                Ok(())
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE sessions
+                     SET status = $3, updated_at = $4
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .bind(status.as_str())
+                .bind(now)
+                .execute(pool)
+                .await?;
+                Ok(())
             }
         }
     }
