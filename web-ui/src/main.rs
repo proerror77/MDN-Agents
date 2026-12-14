@@ -1,3 +1,4 @@
+mod agent_manager_model;
 mod api;
 mod components;
 mod desktop_bridge;
@@ -12,8 +13,8 @@ use notifications::*;
 use serde_json::{Value, json};
 use state::*;
 use views::{
-    AgentsView, DeployView, OverviewView, PacksView, SemanticView, SettingsView, WizardView,
-    WorkflowsView,
+    AgentManagerView, AgentsView, DeployView, OverviewView, PacksView, SemanticView, SettingsView,
+    WizardView, WorkflowsView,
 };
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -158,7 +159,10 @@ fn polling_schedule_for_view(current_view: View, document_visible: bool) -> Cons
     let on_system_ops = matches!(current_view, View::Deploy);
 
     ConsolePollingSchedule {
-        agents: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_agent_setup_or_runs)),
+        agents: PollSlot::active(
+            POLL_VIEW_DETAIL_MS,
+            gate(on_agent_setup_or_runs || current_view == View::AgentManager),
+        ),
         environments: PollSlot::active(POLL_CATALOG_READINESS_MS, gate(on_agent_setup_or_runs)),
         sessions: PollSlot::active(rail_interval_ms, gate(true)),
         approvals: PollSlot::active(rail_interval_ms, gate(true)),
@@ -861,6 +865,9 @@ fn App() -> Html {
                                 on_start_task={start_task.clone()}
                             />
                         },
+                        View::AgentManager => html! {
+                            <AgentManagerView agents={data.agents.clone()} lang={*ui_lang} />
+                        },
                         View::Board | View::Workflows => html! {
                             <WorkflowsView
                                 data={data.clone()}
@@ -908,6 +915,7 @@ fn view_nav_glyph(view: View) -> &'static str {
     match view {
         View::Overview => "⌂",
         View::Agents => "◎",
+        View::AgentManager => "◷",
         View::Workflows => "↔",
         View::Semantic => "◌",
         View::Packs => "□",
@@ -920,6 +928,7 @@ fn view_nav_hint(view: View, lang: UiLang) -> &'static str {
     match view {
         View::Overview => lang.text("health and attention", "健康与注意项"),
         View::Agents => lang.text("fleet and approvals", "队列与审批"),
+        View::AgentManager => lang.text("sessions and replay", "会话与回放"),
         View::Workflows => lang.text("runs, plans, board", "运行、计划、任务板"),
         View::Semantic => lang.text("context and memory", "上下文与记忆"),
         View::Packs => lang.text("packs and connectors", "包与连接器"),

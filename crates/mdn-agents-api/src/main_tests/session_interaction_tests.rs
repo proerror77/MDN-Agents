@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "session_origin_tests.rs"]
+mod session_origin_tests;
+
 const ADMIN: &[(&str, &str)] = &[
     ("x-mdn-agents-subject", "reviewer"),
     ("x-mdn-agents-roles", "admin"),
@@ -146,6 +149,7 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
     )
     .await;
     assert!(code.is_success());
+    let events_before_replay = state.list_events(session.id).await.unwrap();
     let (_, past) = request(
         app.clone(),
         "GET",
@@ -157,6 +161,16 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
     assert_eq!(past["revision"], 1);
     assert_eq!(past["state"], "review");
     assert_eq!(past["allowed_events"], json!([]));
+    assert_eq!(past["items"].as_array().unwrap().len(), 1);
+    assert_eq!(past["items"][0]["seq"], seq);
+    assert_eq!(past["items"][0]["value"]["reason"], "updated volume");
+    let (_, current) = request(app.clone(), "GET", &view, Value::Null, ADMIN).await;
+    assert_eq!(current["revision"], 2);
+    assert_eq!(current["items"][1]["value"]["reason"], "reviewed");
+    assert_eq!(
+        serde_json::to_value(state.list_events(session.id).await.unwrap()).unwrap(),
+        serde_json::to_value(events_before_replay).unwrap()
+    );
     // A provider turn that saw only revision one cannot close over revision two.
     let deferred = apply_provider_completion_with_step(
         &state,
