@@ -779,7 +779,12 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
                     "timeout_seconds": 10,
                     "discovery_mode": "all"
                 },
-                "tool_allowlist": ["query_ontology", "apply_ontology_action"]
+                "tool_allowlist": [
+                    "query_ontology",
+                    "execute_ontology",
+                    "apply_ontology_action",
+                    "complete_with_action"
+                ]
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
@@ -918,16 +923,18 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
     assert_eq!(ok_st, StatusCode::OK, "{ok_body}");
     assert_eq!(mock_foundry.write_calls.load(Ordering::SeqCst), 1);
 
-    // 7. Fresh `execute_ontology` in Session B allows `complete_with_action` on `opp-202`!
+    // 7. Fresh `execute_ontology` on unpinned server allows `complete_with_action` on `opp-202`!
+    //    (Note: `execute_ontology` is intentionally disallowed on `pinned_ontology` servers by
+    //    `mcp_gateway.rs` because it does not accept wire-level `_ontology` enforcement.)
     let (exec_read_st, exec_read_body) = request_value(
         app.clone(),
         json_request_with_headers(
             "POST",
             "/api/tools/mcp.call/execute",
             json!({
-                "session_id": session_b.id,
+                "session_id": unpinned_session.id,
                 "args": {
-                    "server": "foundry-guard-crm",
+                    "server": "foundry-unpinned-multi",
                     "tool": "execute_ontology",
                     "args": { "objectId": "opp-202" }
                 }
@@ -943,11 +950,12 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
             "POST",
             "/api/tools/mcp.call/execute",
             json!({
-                "session_id": session_b.id,
+                "session_id": unpinned_session.id,
                 "args": {
-                    "server": "foundry-guard-crm",
+                    "server": "foundry-unpinned-multi",
                     "tool": "complete_with_action",
                     "args": {
+                        "_ontology": "OperationForge",
                         "action": "CloseFollowUp",
                         "requestId": "req-cwa-ok",
                         "input": { "opportunity": { "type": "Opportunity", "id": "opp-202" } }
@@ -961,12 +969,12 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
     assert_eq!(cwa_ok_st, StatusCode::OK, "{cwa_ok_body}");
     assert_eq!(mock_foundry.write_calls.load(Ordering::SeqCst), 2);
 
-    // 8. Stale read check: age Session B's read beyond max_age_secs -> 403 `ontology_read_stale`!
+    // 8. Stale read check: age `unpinned_session`'s `execute_ontology` read beyond max_age_secs -> 403 `ontology_read_stale`!
     if let StoreBackend::Memory(inner) = &state.store {
         let mut guard = inner.write().await;
         let stale_ts = Utc::now() - ChronoDuration::seconds(600);
         for tc in guard.tool_calls.values_mut() {
-            if tc.session_id == session_b.id && tc.args["tool"] == "execute_ontology" {
+            if tc.session_id == unpinned_session.id && tc.args["tool"] == "execute_ontology" {
                 tc.created_at = stale_ts;
                 tc.completed_at = Some(stale_ts);
             }
@@ -978,11 +986,12 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
             "POST",
             "/api/tools/mcp.call/execute",
             json!({
-                "session_id": session_b.id,
+                "session_id": unpinned_session.id,
                 "args": {
-                    "server": "foundry-guard-crm",
+                    "server": "foundry-unpinned-multi",
                     "tool": "complete_with_action",
                     "args": {
+                        "_ontology": "OperationForge",
                         "action": "CloseFollowUp",
                         "requestId": "req-cwa-stale",
                         "input": { "opportunity": { "type": "Opportunity", "id": "opp-202" } }
@@ -1038,7 +1047,7 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
             "/api/semantic-objects",
             json!({
                 "source_id": source.id,
-                "object_type": "Opportunity",
+                "object_type": "business_object",
                 "object_key": "Opportunity:opp-303",
                 "title": "Acme Deal opp-303",
                 "summary": "Live opportunity from OperationForge",
@@ -1050,8 +1059,8 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
                     "object_id": "opp-303",
                     "valid_until": (Utc::now() + ChronoDuration::seconds(600)).to_rfc3339()
                 },
-                "trust_level": "verified",
-                "freshness": "fresh"
+                "trust_level": "system_verified",
+                "freshness": "current"
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
@@ -1093,9 +1102,66 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
     assert_eq!(pkt_ok_st, StatusCode::OK, "{pkt_ok_body}");
     assert_eq!(mock_foundry.write_calls.load(Ordering::SeqCst), 3);
 
-    // Expire semantic object `valid_until` -> ContextPacket provenance becomes stale -> BLOCKED!
+    // 9a. Age ContextPacket `created_at` past freshness window (while semantic object stays
+    //     fresh) -> HTTP execution reaches ontology_read_guard and fails closed with
+    //     `context_packet_stale`!
+    let mut original_pkt_created_at = None;
     if let StoreBackend::Memory(inner) = &state.store {
         let mut guard = inner.write().await;
+        for pkt in guard
+            .context_packets
+            .values_mut()
+            .filter(|pkt| pkt.session_id == session_c.id)
+        {
+            original_pkt_created_at = Some(pkt.created_at);
+            pkt.created_at = Utc::now() - ChronoDuration::seconds(3600);
+        }
+    }
+    let (pkt_aged_st, pkt_aged_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/tools/mcp.call/execute",
+            json!({
+                "session_id": session_c.id,
+                "args": {
+                    "server": "foundry-guard-crm",
+                    "tool": "apply_ontology_action",
+                    "args": {
+                        "action": "AdvanceStage",
+                        "requestId": "req-pkt-aged",
+                        "input": { "opportunityId": "opp-303", "stage": "proposal" }
+                    }
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(pkt_aged_st, StatusCode::FORBIDDEN, "{pkt_aged_body}");
+    assert!(
+        pkt_aged_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("context_packet_stale"),
+        "expected context_packet_stale for aged ContextPacket: {pkt_aged_body}"
+    );
+    assert_eq!(mock_foundry.write_calls.load(Ordering::SeqCst), 3);
+
+    // 9b. Restore ContextPacket `created_at` and expire semantic object `valid_until`:
+    //     HTTP layer fails closed via semantic-context gate (`freshness_ttl_expired`), AND
+    //     direct `ontology_read_guard` evaluation independently rejects with `context_packet_stale`.
+    if let StoreBackend::Memory(inner) = &state.store {
+        let mut guard = inner.write().await;
+        if let Some(created_at) = original_pkt_created_at {
+            for pkt in guard
+                .context_packets
+                .values_mut()
+                .filter(|pkt| pkt.session_id == session_c.id)
+            {
+                pkt.created_at = created_at;
+            }
+        }
         if let Some(obj) = guard.semantic_objects.get_mut(&sem_obj.id) {
             obj.provenance["valid_until"] =
                 json!((Utc::now() - ChronoDuration::seconds(10)).to_rfc3339());
@@ -1127,8 +1193,42 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
         pkt_stale_body["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("context_packet_stale"),
-        "expected context_packet_stale: {pkt_stale_body}"
+            .contains("freshness_ttl_expired"),
+        "expected freshness_ttl_expired at HTTP semantic-context gate: {pkt_stale_body}"
+    );
+    let direct_stale_receipt =
+        crate::ontology_read_guard::evaluate_ontology_read_before_action_guard(
+            &state,
+            session_c.id,
+            &agent,
+            None,
+            None,
+            None,
+            Some(&mcp_server),
+            &McpCallRequest {
+                server: "foundry-guard-crm".to_string(),
+                tool: "apply_ontology_action".to_string(),
+                args: json!({
+                    "action": "AdvanceStage",
+                    "requestId": "req-pkt-stale-direct",
+                    "input": { "opportunityId": "opp-303", "stage": "proposal" }
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("direct ontology read guard eval")
+        .expect("write action must produce guard receipt");
+    assert!(
+        direct_stale_receipt.is_blocked(),
+        "expected expired valid_until to block in ontology_read_guard: {direct_stale_receipt:?}"
+    );
+    assert!(
+        direct_stale_receipt
+            .blocker_codes
+            .iter()
+            .any(|code| code == "context_packet_stale"),
+        "expected context_packet_stale blocker code: {direct_stale_receipt:?}"
     );
     assert_eq!(mock_foundry.write_calls.load(Ordering::SeqCst), 3);
 
@@ -1170,6 +1270,20 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
                     }
                 },
                 "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let _: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/organizations/{}/memberships", team.organization_id),
+            json!({
+                "user_id": "requester-alice",
+                "role": "operator",
+                "team_id": team.id
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
@@ -1971,7 +2085,7 @@ async fn grok_cli_delegated_workflow_step_normalizes_streaming_messages_json_and
         format!(
             r#"#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\n' "$@" > '{}'
+printf '%s\0' "$@" > '{}'
 printf '{{"type":"init","session_id":"grok-delegated-sess-9"}}\n'
 printf '{{"role":"assistant","content":"Inspecting order","tool_calls":[{{"id":"call_g1","type":"function","function":{{"name":"forge_tool_read","arguments":"{{\\"id\\":\\"ord-1\\"}}"}}}}]}}\n'
 printf '{{"role":"assistant","content":"Grok delegated workflow step complete.","finish_reason":"stop","duration_ms":275,"usage":{{"prompt_tokens":95,"completion_tokens":40,"total_tokens":135}}}}\n'
@@ -2087,18 +2201,25 @@ printf '{{"role":"assistant","content":"Grok delegated workflow step complete.",
     );
 
     // Verify shim received `--output-format streaming-messages-json -p <task>` in order!
-    let captured_args: Vec<String> = fs::read_to_string(&args_capture)
-        .expect("read captured args")
-        .lines()
-        .map(ToString::to_string)
+    let raw_captured = fs::read(&args_capture).expect("read captured args");
+    let captured_args: Vec<String> = raw_captured
+        .split(|b| *b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
         .collect();
-    assert!(
-        captured_args.len() >= 4,
-        "expected >=4 args, got {captured_args:?}"
+    assert_eq!(
+        captured_args.len(),
+        4,
+        "expected exact 4 argv entries, got {captured_args:?}"
     );
     assert_eq!(captured_args[0], "--output-format");
     assert_eq!(captured_args[1], "streaming-messages-json");
-    assert_eq!(captured_args[captured_args.len() - 2], "-p");
+    assert_eq!(captured_args[2], "-p");
+    assert!(
+        captured_args[3].contains("Summarize order ord-1"),
+        "expected task prompt right after -p, got {:?}",
+        captured_args[3]
+    );
 
     // Verify normalized session events (`runtime.turn.started`, `runtime.tool_call`, `runtime.final`, `runtime.turn.completed`).
     let events = state
