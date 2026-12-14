@@ -1820,6 +1820,11 @@ pub(crate) async fn finish_specialist_handoff_from_outputs(
         Some(worker_id),
     )
     .await?;
+    // Ensure Remote Computer leases on the specialist session are always released even if
+    // commit_completed_handoff took an already-completed early return or recovered a parent
+    // completion without a result payload.
+    cleanup_remote_computer_session_runtimes(state, job.session_id, "specialist handoff completed")
+        .await?;
     Ok(HandoffSettlement::Handled(step.map(Box::new)))
 }
 
@@ -1978,7 +1983,7 @@ async fn commit_completed_handoff(
         // Rows completed before result delivery retain their original history.
         return Ok((handoff, None));
     };
-    if let (Some((ref updated_step, ref run)), Some(ref prev_status)) =
+    if let (Some((updated_step, run)), Some(prev_status)) =
         (&committed_step_and_run, &step_previous_status)
     {
         record_workflow_step_run_updated(state, run, updated_step, prev_status).await?;
@@ -2059,16 +2064,23 @@ async fn finalize_completed_handoff_projections(
                 "specialist handoff completed",
             )
             .await?;
-        } else if (completion.result.is_some() || handoff.result_schema.is_some())
-            && session_accepts_worker_execution(state, session_id).await?
-        {
-            set_managed_session_status(
-                state,
-                session_id,
-                SessionStatus::Terminated,
-                "handoff completed by parent",
-            )
-            .await?;
+        } else if completion.result.is_some() || handoff.result_schema.is_some() {
+            if session_accepts_worker_execution(state, session_id).await? {
+                set_managed_session_status(
+                    state,
+                    session_id,
+                    SessionStatus::Terminated,
+                    "handoff completed by parent",
+                )
+                .await?;
+            } else {
+                cleanup_remote_computer_session_runtimes(
+                    state,
+                    session_id,
+                    "handoff completed by parent",
+                )
+                .await?;
+            }
         }
     }
     close_handoff_thread(state, handoff, "terminated", true).await?;
@@ -2413,7 +2425,14 @@ pub(crate) async fn transition_agent_handoff_event(
         }
         close_handoff_thread(&state, &updated, "failed", false).await?;
     }
-    Ok(Json(updated))
+    Ok(Json(handoff_readback(updated)))
+}
+
+pub(crate) fn handoff_readback(mut event: AgentHandoffEvent) -> AgentHandoffEvent {
+    if event.status != "completed" {
+        event.completion = None;
+    }
+    event
 }
 
 async fn close_handoff_thread(

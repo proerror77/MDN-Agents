@@ -17,7 +17,7 @@ use crate::{
     CreateAgentHandoffEvent, EscalateAgentHandoffEvent, Permission, TransitionAgentHandoffEvent,
     active_task_grant_for_session, authorize_collection_request, authorize_request,
     create_agent_handoff_event_for_session, create_handoff_session_thread,
-    default_handoff_assignment_message, ensure_primary_session_thread,
+    default_handoff_assignment_message, ensure_primary_session_thread, handoff_readback,
     materialize_handoff_artifacts, materialize_workflow_handoff_assignment,
     normalize_handoff_human_escalation_status, normalize_optional_text,
     record_agent_handoff_assignment_audit_and_events,
@@ -108,13 +108,6 @@ async fn get_agent_handoff_event(
     let event = state.get_agent_handoff_event(id).await?;
     authorize_handoff_read(&state, &headers, &event).await?;
     Ok(Json(handoff_readback(event)))
-}
-
-fn handoff_readback(mut event: AgentHandoffEvent) -> AgentHandoffEvent {
-    if event.status != "completed" {
-        event.completion = None;
-    }
-    event
 }
 
 async fn authorize_handoff_read(
@@ -899,7 +892,7 @@ async fn escalate_agent_handoff_event(
     let updated = state
         .link_agent_handoff_event_audit(updated.id, &updated.status, audit.id)
         .await?;
-    Ok(Json(updated))
+    Ok(Json(handoff_readback(updated)))
 }
 
 async fn list_agent_handoff_assignments(

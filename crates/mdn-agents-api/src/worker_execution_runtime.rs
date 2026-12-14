@@ -147,7 +147,7 @@ pub(crate) async fn settle_session_loop_attempt(
     let updated_step = match handoff_settlement {
         HandoffSettlement::Handled(step) => step
             .map(|step| *step)
-            .or_else(|| workflow_step.map(|attempt| attempt.step)),
+            .or_else(|| workflow_step.map(|attempt| attempt.step.clone())),
         HandoffSettlement::NotHandoff => {
             if let Some(attempt) = workflow_step {
                 let refs = diff_session_runtime_refs(

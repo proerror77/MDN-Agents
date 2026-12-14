@@ -275,6 +275,26 @@ impl AppState {
                 if existing_handoff.status != "accepted" {
                     return Err(AppError::conflict("handoff status changed"));
                 }
+                if expected_step.is_none()
+                    && store
+                        .workflow_step_runs
+                        .values()
+                        .any(|step| step.handoff_id == Some(id))
+                {
+                    return Err(AppError::conflict(
+                        "workflow step materialized concurrently for agent handoff",
+                    ));
+                }
+                if completion.assignment_id.is_none()
+                    && store
+                        .agent_handoff_assignments
+                        .values()
+                        .any(|assignment| assignment.agent_handoff_event_id == id)
+                {
+                    return Err(AppError::conflict(
+                        "agent handoff assignment materialized concurrently",
+                    ));
+                }
                 let mut committed_step_and_run = None;
                 let mut previous_step_status = None;
                 if let (Some(exp), Some(mut next)) = (expected_step, next_step) {
@@ -318,6 +338,7 @@ impl AppState {
                         .updated_at
                         .max(exp.updated_at + chrono::Duration::microseconds(1));
                     if let Some(grant_id) = next.task_grant_id
+                        && run.root_task_grant_id != Some(grant_id)
                         && let Some(grant) = store.task_grants.get_mut(&grant_id)
                         && grant.status == "active"
                     {
@@ -356,7 +377,7 @@ impl AppState {
                     None
                 };
                 let handoff_row = sqlx::query(
-                    "SELECT *, (assignment_init_lock_token IS NOT NULL AND assignment_init_lock_expires_at > NOW()) AS init_locked
+                    "SELECT *, COALESCE(assignment_init_lock_token IS NOT NULL AND assignment_init_lock_expires_at > NOW(), FALSE) AS init_locked
                      FROM agent_handoff_events
                      WHERE tenant_id = $1 AND id = $2
                      FOR UPDATE",
@@ -398,6 +419,34 @@ impl AppState {
                 }
                 if current_handoff.status != "accepted" {
                     return Err(AppError::conflict("handoff status changed"));
+                }
+                if expected_step.is_none() {
+                    let has_step: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM workflow_step_runs WHERE tenant_id = $1 AND handoff_id = $2)",
+                    )
+                    .bind(tenant_id)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if has_step {
+                        return Err(AppError::conflict(
+                            "workflow step materialized concurrently for agent handoff",
+                        ));
+                    }
+                }
+                if completion.assignment_id.is_none() {
+                    let has_assignment: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM agent_handoff_assignments WHERE tenant_id = $1 AND agent_handoff_event_id = $2)",
+                    )
+                    .bind(tenant_id)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if has_assignment {
+                        return Err(AppError::conflict(
+                            "agent handoff assignment materialized concurrently",
+                        ));
+                    }
                 }
                 let mut committed_step_and_run = None;
                 let mut previous_step_status = None;
@@ -467,7 +516,9 @@ impl AppState {
                     .await?
                     .ok_or_else(|| AppError::conflict("workflow step changed since it was read"))?;
                     let updated_step = workflow_step_run_from_row(step_row)?;
-                    if let Some(grant_id) = updated_step.task_grant_id {
+                    if let Some(grant_id) = updated_step.task_grant_id
+                        && run.root_task_grant_id != Some(grant_id)
+                    {
                         sqlx::query(
                             "UPDATE task_grants
                              SET status = 'completed', updated_at = $3
