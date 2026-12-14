@@ -2256,6 +2256,7 @@ pub(crate) fn grade_foundry_eval_functions(
 
     let has_requested_eval_functions = grading_policy
         .get("eval_functions")
+        .or_else(|| grading_policy.get("evalFunctions"))
         .and_then(Value::as_array)
         .is_some_and(|arr| !arr.is_empty());
     let require_eval_functions = grading_policy.get("kind").and_then(Value::as_str)

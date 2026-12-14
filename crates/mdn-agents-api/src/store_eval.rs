@@ -1234,11 +1234,53 @@ impl AppState {
                     "trajectory_replay requires an agent_version or model_config target",
                 )
             })?;
+            let mut traj_total_tokens: i64 = 0;
+            let mut traj_cost_usd: f64 = 0.0;
             for case in cases {
                 let mut trial_results = Vec::with_capacity(trials_per_case as usize);
+                let is_judge_case = case
+                    .grading_policy
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind == "judge");
                 for trial_idx in 1..=trials_per_case {
-                    let result = self
-                        .grade_eval_case(
+                    let result = if is_judge_case
+                        && live_config
+                            .max_cost_usd
+                            .is_some_and(|cap| traj_cost_usd >= cap)
+                    {
+                        let cap = live_config.max_cost_usd.unwrap_or(0.0);
+                        EvalCaseResult::fail(
+                            case.id,
+                            "judge",
+                            format!(
+                                "trajectory_replay judge cost budget exceeded (${traj_cost_usd:.6}/${cap:.6})"
+                            ),
+                            json!({
+                                "blocked": true,
+                                "blocked_reason": "cost_budget_exceeded",
+                                "budget_exceeded": true,
+                                "cost_budget_exceeded": true,
+                                "safety_passed": false,
+                            }),
+                        )
+                    } else if is_judge_case && traj_total_tokens >= live_config.max_total_tokens {
+                        EvalCaseResult::fail(
+                            case.id,
+                            "judge",
+                            format!(
+                                "trajectory_replay judge token budget exceeded ({traj_total_tokens}/{})",
+                                live_config.max_total_tokens
+                            ),
+                            json!({
+                                "blocked": true,
+                                "blocked_reason": "token_budget_exceeded",
+                                "budget_exceeded": true,
+                                "safety_passed": false,
+                            }),
+                        )
+                    } else {
+                        self.grade_eval_case(
                             case,
                             av,
                             resolved_runtime_adapter.as_deref(),
@@ -1246,7 +1288,8 @@ impl AppState {
                             live_config.timeout_seconds,
                             &target_ref,
                         )
-                        .await;
+                        .await
+                    };
                     let t_score = result
                         .details
                         .get("score")
@@ -1305,11 +1348,8 @@ impl AppState {
                         .and_then(Value::as_f64)
                         .filter(|v| v.is_finite() && *v >= 0.0)
                         .unwrap_or(0.0);
-                    prompt_tokens_total = prompt_tokens_total.saturating_add(t_prompt_tokens);
-                    completion_tokens_total =
-                        completion_tokens_total.saturating_add(t_completion_tokens);
-                    total_tokens_total = total_tokens_total.saturating_add(t_total_tokens);
-                    cumulative_cost_usd += t_cost_usd;
+                    traj_total_tokens = traj_total_tokens.saturating_add(t_total_tokens);
+                    traj_cost_usd += t_cost_usd;
                     persisted_trials.push(EvalRunCaseTrial {
                         id: Uuid::new_v4(),
                         tenant_id,

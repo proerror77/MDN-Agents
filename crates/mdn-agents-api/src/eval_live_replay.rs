@@ -1480,6 +1480,10 @@ pub(crate) async fn execute_and_grade_live_case(
             cumulative_cost_usd + case_cost_usd
         ));
     }
+    if budget_exceeded && !blocked {
+        blocked = true;
+        blocked_reason = Some("token_budget_exceeded".to_string());
+    }
     if run_judge && !blocked {
         judge_checked = true;
         let live_output_payload = json!({
@@ -3664,6 +3668,10 @@ async fn execute_and_grade_stateful_live_case(
     let mut judge_passed = false;
     let mut judge_score: Option<f64> = None;
     let mut judge_verdict = Value::Null;
+    if budget_exceeded && !blocked {
+        blocked = true;
+        blocked_reason = Some("token_budget_exceeded".to_string());
+    }
     if run_judge && !blocked {
         judge_checked = true;
         let judge_req = EvalJudgeRequest {
@@ -5319,6 +5327,10 @@ async fn execute_and_grade_multi_turn_sandbox_case(
     let mut judge_passed = false;
     let mut judge_score: Option<f64> = None;
     let mut judge_verdict = Value::Null;
+    if budget_exceeded && !blocked {
+        blocked = true;
+        blocked_reason = Some("token_budget_exceeded".to_string());
+    }
     if run_judge && !blocked {
         judge_checked = true;
         let judge_req = EvalJudgeRequest {
