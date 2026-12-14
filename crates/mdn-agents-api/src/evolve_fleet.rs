@@ -1471,7 +1471,8 @@ pub(crate) fn score_foundry_trial_receipt_tool(
         .and_then(Value::as_i64)
         .unwrap_or_else(|| {
             baseline_summary.blocked_cases + candidates.iter().map(|c| c.blocked_cases).sum::<i64>()
-        });
+        })
+        .max(0);
 
     let sample_size = base_total.max(per_case_comparison.len() as i64);
     let blocked_ratio = if sample_size > 0 {
@@ -3307,33 +3308,49 @@ async fn execute_evolve_fleet_run_body(
         )
         .await?;
 
-        let candidate_variants: Vec<EvolveCandidateVariantSpec> =
-            if !input.candidate_overrides.is_empty() && step_idx == 0 {
-                let mut validated_overrides = Vec::new();
-                for ov in &input.candidate_overrides {
-                    if let Some(ref ov_model) = ov.model
-                        && !cleared_models
-                            .iter()
-                            .any(|cm| cm.canonical_key() == ov_model.canonical_key())
+        let candidate_variants: Vec<EvolveCandidateVariantSpec> = if !input
+            .candidate_overrides
+            .is_empty()
+            && step_idx == 0
+        {
+            let mut validated_overrides = Vec::new();
+            for ov in &input.candidate_overrides {
+                if let Some(ref ov_model) = ov.model {
+                    if !cleared_models
+                        .iter()
+                        .any(|cm| cm.canonical_key() == ov_model.canonical_key())
                     {
                         return Err(AppError::forbidden(format!(
                             "candidate_overrides model {}/{} failed Foundry check_model_clearance",
                             ov_model.provider, ov_model.name
                         )));
                     }
-                    validated_overrides.push(ov.clone());
+                } else if !run.limits.allowed_models.is_empty() {
+                    let baseline_allowed = snapshot.baseline_model.as_ref().is_some_and(|bm| {
+                        run.limits
+                            .allowed_models
+                            .iter()
+                            .any(|m| m.canonical_key() == bm.canonical_key())
+                    });
+                    if !baseline_allowed {
+                        return Err(AppError::bad_request(
+                            "candidate_overrides omitted model while limits.allowed_models excludes the baseline model; specify an allowed model explicitly",
+                        ));
+                    }
                 }
-                validated_overrides
-            } else {
-                synthesize_prompt_variants(
-                    run,
-                    &snapshot,
-                    &cleared_models,
-                    iteration,
-                    extra_instructions.as_deref(),
-                    &prior_diagnostics,
-                )
-            };
+                validated_overrides.push(ov.clone());
+            }
+            validated_overrides
+        } else {
+            synthesize_prompt_variants(
+                run,
+                &snapshot,
+                &cleared_models,
+                iteration,
+                extra_instructions.as_deref(),
+                &prior_diagnostics,
+            )
+        };
 
         record_artifact(
             state,
@@ -4379,25 +4396,17 @@ pub(crate) async fn resume_evolve_fleet_run(
     run.best_candidate = None;
     run.evidence_summary = None;
     if let Some(prev_proposal_id) = run.fde_proposal_id.take() {
-        let now = Utc::now();
-        let _ = state
-            .transition_fde_proposal(
-                prev_proposal_id,
-                &["awaiting_human_approval", "approved", "blocked_by_gate"],
-                crate::FdeProposalTransitionUpdate {
-                    new_status: "cancelled".to_string(),
-                    cancelled_by: Some(resumer.clone()),
-                    cancelled_at: Some(now),
-                    cancel_reason: Some(format!(
-                        "superseded by evolve fleet run {} resume #{}",
-                        run.id,
-                        run.resume_count + 1
-                    )),
-                    updated_at: now,
-                    ..Default::default()
-                },
-            )
-            .await;
+        cancel_linked_evolve_proposal_fail_closed(
+            state,
+            prev_proposal_id,
+            &resumer,
+            &format!(
+                "superseded by evolve fleet run {} resume #{}",
+                run.id,
+                run.resume_count + 1
+            ),
+        )
+        .await?;
     }
 
     if run.current_iteration >= run.limits.max_iterations {
@@ -4444,7 +4453,9 @@ pub(crate) async fn resume_evolve_fleet_run(
     run.status = "created".to_string();
     run.stop_reason = None;
     run.completed_at = None;
-    run = state.update_evolve_fleet_run(run).await?;
+    run = state
+        .update_evolve_fleet_run_if_status_not_in(run, &["running", "applied", "cancelled"])
+        .await?;
 
     // Emit a non-triggering event type so Postgres trigger 0077 does not enqueue a split-brain
     // session_loop_job concurrently with synchronous resume/execute.
@@ -4499,6 +4510,48 @@ pub(crate) async fn resume_evolve_fleet_run(
     }
 }
 
+async fn cancel_linked_evolve_proposal_fail_closed(
+    state: &AppState,
+    proposal_id: Uuid,
+    actor: &str,
+    reason: &str,
+) -> Result<(), AppError> {
+    let now = Utc::now();
+    match state
+        .transition_fde_proposal(
+            proposal_id,
+            &["awaiting_human_approval", "approved", "blocked_by_gate"],
+            crate::FdeProposalTransitionUpdate {
+                new_status: "cancelled".to_string(),
+                cancelled_by: Some(actor.to_string()),
+                cancelled_at: Some(now),
+                cancel_reason: Some(reason.to_string()),
+                updated_at: now,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => match state.get_fde_proposal(proposal_id).await {
+            Ok(existing)
+                if matches!(
+                    existing.status.as_str(),
+                    "cancelled" | "rejected" | "execution_failed"
+                ) =>
+            {
+                Ok(())
+            }
+            Ok(existing) => Err(AppError::conflict(format!(
+                "linked evolve proposal {proposal_id} is in status '{}' and cannot be cancelled/superseded",
+                existing.status
+            ))),
+            Err(lookup_err) if lookup_err.status == axum::http::StatusCode::NOT_FOUND => Ok(()),
+            Err(_) => Err(err),
+        },
+    }
+}
+
 pub(crate) async fn cancel_evolve_fleet_run(
     state: &AppState,
     principal: &Principal,
@@ -4519,29 +4572,20 @@ pub(crate) async fn cancel_evolve_fleet_run(
         .transpose()?
         .unwrap_or_else(|| "cancelled by operator".to_string());
     if let Some(active_proposal_id) = run.fde_proposal_id {
-        let now = Utc::now();
-        let _ = state
-            .transition_fde_proposal(
-                active_proposal_id,
-                &["awaiting_human_approval", "approved", "blocked_by_gate"],
-                crate::FdeProposalTransitionUpdate {
-                    new_status: "cancelled".to_string(),
-                    cancelled_by: Some(principal.subject_id.clone()),
-                    cancelled_at: Some(now),
-                    cancel_reason: Some(format!(
-                        "evolve fleet run {} cancelled: {}",
-                        run.id, cancel_reason
-                    )),
-                    updated_at: now,
-                    ..Default::default()
-                },
-            )
-            .await;
+        cancel_linked_evolve_proposal_fail_closed(
+            state,
+            active_proposal_id,
+            &principal.subject_id,
+            &format!("evolve fleet run {} cancelled: {}", run.id, cancel_reason),
+        )
+        .await?;
     }
     run.status = "cancelled".to_string();
     run.stop_reason = Some(cancel_reason.clone());
     run.completed_at = Some(Utc::now());
-    let updated = state.update_evolve_fleet_run(run).await?;
+    let updated = state
+        .update_evolve_fleet_run_if_status_not_in(run, &["running", "applied", "cancelled"])
+        .await?;
     state
         .append_audit_log(new_audit_log(
             Some(updated.session_id),

@@ -1419,6 +1419,7 @@ async fn workflow_pack_aip_evolve_stages_agents_and_materializes_pinned_skills()
     )
     .await;
 
+    let mut analysis_agent_id: Option<Uuid> = None;
     for (agent_key, expected_skill_id) in [
         ("analysis", "evolve-workflow-analysis"),
         ("test-creation", "evolve-fixture-test-creation"),
@@ -1431,16 +1432,29 @@ async fn workflow_pack_aip_evolve_stages_agents_and_materializes_pinned_skills()
             .iter()
             .find(|b| b["binding_type"] == json!("agent") && b["binding_key"] == json!(agent_key))
             .unwrap_or_else(|| panic!("missing staged agent binding for {agent_key}"));
-        let agent_id = Uuid::parse_str(
+        let expected_version_id = Uuid::parse_str(
             binding["target_id"]
                 .as_str()
-                .expect("staged agent target_id"),
+                .expect("staged agent target_id (agent_version_id)"),
         )
-        .expect("uuid");
+        .expect("version uuid");
+        let agent_id = Uuid::parse_str(
+            binding["materialized_payload"]["agent_id"]
+                .as_str()
+                .expect("staged agent materialized_payload.agent_id"),
+        )
+        .expect("agent uuid");
+        if agent_key == "analysis" {
+            analysis_agent_id = Some(agent_id);
+        }
         let version = state
             .current_agent_version(agent_id)
             .await
             .expect("materialized agent version");
+        assert_eq!(
+            version.id, expected_version_id,
+            "binding.target_id must match materialized AgentVersion id for {agent_key}"
+        );
         assert!(
             version.skill_ids.iter().any(|s| s == expected_skill_id),
             "AgentVersion for {agent_key} must pin skill {expected_skill_id}, got {:?}",
@@ -1462,6 +1476,27 @@ async fn workflow_pack_aip_evolve_stages_agents_and_materializes_pinned_skills()
             "runtime_config.workflow_pack.skills for {agent_key} must record {expected_skill_id}"
         );
     }
+
+    // Verify pinned skill instructions actually reach runtime harness context for a staged session.
+    let analysis_id = analysis_agent_id.expect("analysis agent id");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: analysis_id,
+            environment_id: None,
+            title: "aip-evolve pinned skill check".to_string(),
+            message: None,
+        })
+        .await
+        .expect("create staged analysis session");
+    let context = build_harness_context(&state, session.id, None, None)
+        .await
+        .expect("build harness context");
+    assert!(
+        context
+            .system_prompt
+            .contains("## Skill: evolve-workflow-analysis"),
+        "runtime harness system_prompt must include pinned aip-evolve skill instructions"
+    );
 }
 
 #[tokio::test]
@@ -1736,46 +1771,104 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
     .await;
     assert_eq!(same_base_st, StatusCode::CONFLICT);
 
-    // P1-1: Client-forged evolve_result on POST /api/fde/proposals with run_impact_evolve: false fails closed
-    // even when copying a real passing evolve_run_id + trial_receipt_digests with tampered candidateStepConfig.
-    let real_digests = detail2["run"]["evidence_summary"]["trial_receipt_digests"].clone();
-    let (forged_st, forged_prop) = request_value(
+    // P1-2 (R2): Direct /execute on a proposal_ready run must fail closed with 409 Conflict
+    // so live/approved proposals cannot be orphaned without going through /resume.
+    let (reexec_ready_st, _) = request_value(
         app.clone(),
         json_request_with_headers(
             "POST",
-            "/api/fde/proposals",
-            json!({
-                "mcp_server_id": server.id,
-                "title": "Forged workflow revision",
-                "goal": "Forge passing evolve_result",
-                "mode": "evolve",
-                "run_impact_evolve": false,
-                "changed_functions": ["OutreachFollowUpProposalWorkflow"],
-                "input_samples": {},
-                "generated_changes": {},
-                "artifact": {
-                    "kind": "workflow_revision",
-                    "workflowId": "OutreachFollowUpProposalWorkflow",
-                    "baseRevision": 3,
-                    "candidateRevision": 4,
-                    "candidateStepConfig": { "stepId": "proposal", "tampered": true }
-                },
-                "evolve_result": {
-                    "overall_passed": true,
-                    "evolve_run_id": run_id,
-                    "trial_receipt_digests": real_digests
-                }
-            }),
+            &format!("/api/evolve/runs/{run_id}/execute"),
+            json!({}),
             &alice_headers,
         ),
     )
     .await;
-    assert_eq!(forged_st, StatusCode::OK, "{forged_prop}");
-    assert_eq!(
-        forged_prop["status"],
-        json!("blocked_by_gate"),
-        "client-forged workflow_revision evolve_result or tampered candidateStepConfig must fail closed to blocked_by_gate"
-    );
+    assert_eq!(reexec_ready_st, StatusCode::CONFLICT);
+
+    // P0-1 & P1-3 (R2): Direct POST /api/fde/proposals for mode=evolve / workflow_revision MUST fail
+    // closed to blocked_by_gate with evolve_result=null regardless of run_impact_evolve (false, true, or omitted),
+    // even when copying a real passing evolve_run_id, trial_receipt_digests, or exact artifact.
+    let real_digests = detail2["run"]["evidence_summary"]["trial_receipt_digests"].clone();
+    let real_artifact = detail2["proposal"]["artifact"].clone();
+    for (label, extra_fields, artifact_payload) in [
+        (
+            "run_impact_evolve=false tampered artifact",
+            json!({
+                "run_impact_evolve": false,
+                "evolve_result": {
+                    "overall_passed": true,
+                    "evolve_run_id": run_id,
+                    "trial_receipt_digests": real_digests.clone()
+                }
+            }),
+            json!({
+                "kind": "workflow_revision",
+                "workflowId": "OutreachFollowUpProposalWorkflow",
+                "baseRevision": 3,
+                "candidateRevision": 4,
+                "candidateStepConfig": { "stepId": "proposal", "tampered": true }
+            }),
+        ),
+        (
+            "run_impact_evolve omitted (default true)",
+            json!({}),
+            json!({
+                "kind": "workflow_revision",
+                "workflowId": "OutreachFollowUpProposalWorkflow",
+                "baseRevision": 3,
+                "candidateRevision": 4,
+                "candidateStepConfig": { "stepId": "proposal", "tampered": true }
+            }),
+        ),
+        (
+            "run_impact_evolve=true",
+            json!({ "run_impact_evolve": true }),
+            real_artifact.clone(),
+        ),
+        (
+            "run_impact_evolve=false replaying exact approved artifact",
+            json!({
+                "run_impact_evolve": false,
+                "evolve_result": {
+                    "overall_passed": true,
+                    "evolve_run_id": run_id,
+                    "trial_receipt_digests": real_digests.clone()
+                }
+            }),
+            real_artifact,
+        ),
+    ] {
+        let mut req_body = json!({
+            "mcp_server_id": server.id,
+            "title": format!("Direct workflow revision ({label})"),
+            "goal": "Attempt direct workflow_revision synthesis",
+            "mode": "evolve",
+            "changed_functions": ["OutreachFollowUpProposalWorkflow"],
+            "input_samples": {},
+            "generated_changes": {},
+            "artifact": artifact_payload
+        });
+        if let (Some(dst), Some(src)) = (req_body.as_object_mut(), extra_fields.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let (forged_st, forged_prop) = request_value(
+            app.clone(),
+            json_request_with_headers("POST", "/api/fde/proposals", req_body, &alice_headers),
+        )
+        .await;
+        assert_eq!(forged_st, StatusCode::OK, "{label}: {forged_prop}");
+        assert_eq!(
+            forged_prop["status"],
+            json!("blocked_by_gate"),
+            "{label}: direct workflow_revision synthesis must fail closed to blocked_by_gate"
+        );
+        assert!(
+            forged_prop["evolve_result"].is_null(),
+            "{label}: blocked direct workflow_revision must not persist untrusted evolve_result: {forged_prop}"
+        );
+    }
 
     // P1-3: Missing create_workflow_candidate_revision allowlist fails closed (never fabricates candidateRevision)
     let restricted_server: McpServerRecord = request_json(

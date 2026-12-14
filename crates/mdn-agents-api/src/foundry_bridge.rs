@@ -5049,9 +5049,10 @@ pub(crate) async fn synthesize_fde_change_proposal(
         unified_bundle = Some(receipt);
     }
 
-    // 5. Optional Impact-Driven Evolve regression verification (reusing impact_plan to prevent TOCTOU drift)
+    // 5. Optional Impact-Driven Evolve regression verification (reusing impact_plan to prevent TOCTOU drift).
+    // Never allow impact-driven agent evals to satisfy or bypass fail-closed workflow_revision governance.
     let mut evolve_result = None;
-    if run_evolve {
+    if run_evolve && !is_evolve_workflow_proposal {
         let record_gate = unified_bundle.is_some() && input.policy.is_some();
         let eval_req = RunFoundryImpactEvolveRequest {
             query: input.query.clone(),
@@ -5086,116 +5087,21 @@ pub(crate) async fn synthesize_fde_change_proposal(
         Some(ref res) => Some(serde_json::to_value(res)?),
         None => {
             if is_evolve_workflow_proposal {
-                match input.evolve_result.as_ref() {
-                    Some(supplied) => {
-                        if !supplied.is_object() {
-                            return Err(AppError::bad_request(
-                                "evolve_result must be a JSON object",
-                            ));
-                        }
-                        let supplied_passed =
-                            supplied.get("overall_passed").and_then(Value::as_bool) == Some(true);
-                        let mut authoritative_evidence: Option<Value> = None;
-                        if !supplied_passed {
-                            blocking_reasons.push(
-                                "evolve workflow_revision evidence did not pass verification"
-                                    .to_string(),
-                            );
-                        } else {
-                            // Fail closed: require client-supplied workflow_revision evidence and artifact
-                            // to match an active proposal_ready server-side evolve_fleet_run (including exact
-                            // workflowId, baseRevision, candidateRevision, canonical artifact_digest, and
-                            // trial_receipt_digests). Never persist untrusted client metrics verbatim.
-                            let run_id_opt = supplied
-                                .get("evolve_run_id")
-                                .and_then(Value::as_str)
-                                .or_else(|| {
-                                    validated_artifact
-                                        .as_ref()
-                                        .and_then(|a| a.get("evolveRunId"))
-                                        .and_then(Value::as_str)
-                                })
-                                .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
-                            let artifact_is_workflow_revision = validated_artifact
-                                .as_ref()
-                                .and_then(|a| a.get("kind"))
-                                .and_then(Value::as_str)
-                                == Some("workflow_revision");
-                            let artifact_wf = extract_artifact_nonempty_str(
-                                validated_artifact.as_ref(),
-                                &["workflowId", "workflow_id"],
-                            );
-                            let artifact_base = extract_artifact_revision_str(
-                                validated_artifact.as_ref(),
-                                &["baseRevision", "base_revision"],
-                            );
-                            let artifact_candidate = extract_artifact_revision_str(
-                                validated_artifact.as_ref(),
-                                &["candidateRevision", "candidate_revision"],
-                            );
-                            if artifact_is_workflow_revision
-                                && let Some(run_id) = run_id_opt
-                                && let Some(wf) = artifact_wf.as_deref()
-                                && let Some(base_rev) = artifact_base.as_deref()
-                                && let Some(cand_rev) = artifact_candidate.as_deref()
-                                && let Some(req_digest) = artifact_digest.as_deref()
-                                && let Ok(fleet_run) = state.get_evolve_fleet_run(run_id).await
-                                && fleet_run.status == "proposal_ready"
-                                && fleet_run.team_id == server.team_id
-                                && fleet_run.target.mcp_server_id == server.id
-                                && wf == fleet_run.target.workflow_id
-                                && base_rev == fleet_run.target.base_revision
-                                && let Some(ref server_ev) = fleet_run.evidence_summary
-                                && server_ev.get("overall_passed").and_then(Value::as_bool)
-                                    == Some(true)
-                                && let Some(server_cand_rev) =
-                                    server_ev.get("candidate_revision").and_then(|v| match v {
-                                        Value::String(s) => Some(s.trim().to_string()),
-                                        Value::Number(n) => Some(n.to_string()),
-                                        _ => None,
-                                    })
-                                && server_cand_rev == cand_rev
-                                && let Some(recorded_proposal_id) = fleet_run.fde_proposal_id
-                                && let Ok(recorded_proposal) =
-                                    state.get_fde_proposal(recorded_proposal_id).await
-                                && recorded_proposal.artifact_digest.as_deref() == Some(req_digest)
-                            {
-                                let server_digests: Vec<&str> = server_ev
-                                    .get("trial_receipt_digests")
-                                    .and_then(Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
-                                let supplied_digests: Vec<&str> = supplied
-                                    .get("trial_receipt_digests")
-                                    .and_then(Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
-                                if !server_digests.is_empty() && supplied_digests == server_digests
-                                {
-                                    authoritative_evidence = Some(server_ev.clone());
-                                }
-                            }
-                            if authoritative_evidence.is_none() {
-                                blocking_reasons.push(
-                                    "workflow_revision evolve_result could not be verified against an active proposal_ready server-side evolve_fleet_run"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        authoritative_evidence.or_else(|| Some(supplied.clone()))
-                    }
-                    None => {
-                        blocking_reasons.push(
-                            "workflow_revision proposal requires verified evolve_result evidence"
-                                .to_string(),
-                        );
-                        None
-                    }
+                if let Some(supplied) = input.evolve_result.as_ref()
+                    && !supplied.is_object()
+                {
+                    return Err(AppError::bad_request("evolve_result must be a JSON object"));
                 }
+                // Fail closed: workflow_revision / evolve proposals must be emitted exclusively by
+                // POST /api/evolve/runs/{id}/execute so every approvable proposal stays bound 1:1
+                // to an active evolve_fleet_run (no forged evidence, no resurrection of rejected or
+                // cancelled proposals, and no detached duplicates). Never persist untrusted client
+                // metrics verbatim on blocked_by_gate records.
+                blocking_reasons.push(
+                    "evolve workflow_revision proposals must be emitted exclusively through POST /api/evolve/runs/{id}/execute; direct POST /api/fde/proposals cannot mint, resurrect, or duplicate workflow_revision proposals"
+                        .to_string(),
+                );
+                None
             } else if let Some(ref supplied) = input.evolve_result {
                 if !supplied.is_object() {
                     return Err(AppError::bad_request("evolve_result must be a JSON object"));
@@ -5361,7 +5267,11 @@ pub(crate) async fn synthesize_fde_change_proposal(
                 "impact_digest": impact_plan.impact_digest,
                 "sample_diff_digest": sample_diff_digest,
                 "bundle_digest": unified_bundle.as_ref().map(|b| b.bundle_digest.as_str()),
-                "evolve_passed": evolve_result.as_ref().map(|e| e.overall_passed),
+                "evolve_passed": persisted
+                    .evolve_result
+                    .as_ref()
+                    .and_then(|v| v.get("overall_passed"))
+                    .and_then(Value::as_bool),
             }),
         ))
         .await?;

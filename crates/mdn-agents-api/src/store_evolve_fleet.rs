@@ -460,6 +460,112 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn update_evolve_fleet_run_if_status_not_in(
+        &self,
+        mut run: EvolveFleetRun,
+        disallowed_statuses: &[&str],
+    ) -> Result<EvolveFleetRun, AppError> {
+        run.status = validate_evolve_fleet_run_status(&run.status)?;
+        let tenant_id = self.current_tenant_id();
+        run.updated_at = Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let entry = store
+                    .evolve_fleet_runs
+                    .get_mut(&run.id)
+                    .filter(|r| r.tenant_id == tenant_id)
+                    .ok_or_else(|| AppError::not_found("evolve fleet run not found"))?;
+                if disallowed_statuses.contains(&entry.status.as_str()) {
+                    return Err(AppError::conflict(format!(
+                        "evolve fleet run concurrently transitioned to status '{}' and cannot be modified",
+                        entry.status
+                    )));
+                }
+                *entry = run.clone();
+                Ok(run)
+            }
+            StoreBackend::Postgres(pool) => {
+                let target_json = serde_json::to_value(&run.target)?;
+                let goal_json = serde_json::to_value(&run.goal)?;
+                let validation_json = serde_json::to_value(&run.validation)?;
+                let limits_json = serde_json::to_value(&run.limits)?;
+                let constraints_json = serde_json::to_value(&run.constraints)?;
+                let resume_json = serde_json::to_value(&run.resume_instructions)?;
+                let disallowed: Vec<String> = disallowed_statuses
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let sql = format!(
+                    "UPDATE evolve_fleet_runs
+                     SET manager_plan_id = $3,
+                         base_revision = $4,
+                         status = $5,
+                         target_json = $6,
+                         goal_json = $7,
+                         validation_json = $8,
+                         limits_json = $9,
+                         constraints_json = $10,
+                         brief = $11,
+                         current_iteration = $12,
+                         total_spend_usd = $13,
+                         total_tokens = $14,
+                         blocked_cases_count = $15,
+                         eval_dataset_id = $16,
+                         baseline_metrics_json = $17,
+                         best_candidate_json = $18,
+                         evidence_summary_json = $19,
+                         fde_proposal_id = $20,
+                         resume_count = $21,
+                         resume_instructions_json = $22,
+                         stop_reason = $23,
+                         updated_at = $24,
+                         completed_at = $25
+                     WHERE tenant_id = $1 AND id = $2
+                       AND NOT (status = ANY($26))
+                     RETURNING {EVOLVE_FLEET_RUN_COLUMNS}"
+                );
+                if let Some(row) = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(run.id)
+                    .bind(run.manager_plan_id)
+                    .bind(&run.target.base_revision)
+                    .bind(&run.status)
+                    .bind(&target_json)
+                    .bind(&goal_json)
+                    .bind(&validation_json)
+                    .bind(&limits_json)
+                    .bind(&constraints_json)
+                    .bind(&run.brief)
+                    .bind(run.current_iteration)
+                    .bind(run.total_spend_usd)
+                    .bind(run.total_tokens)
+                    .bind(run.blocked_cases_count)
+                    .bind(run.eval_dataset_id)
+                    .bind(&run.baseline_metrics)
+                    .bind(&run.best_candidate)
+                    .bind(&run.evidence_summary)
+                    .bind(run.fde_proposal_id)
+                    .bind(run.resume_count)
+                    .bind(&resume_json)
+                    .bind(&run.stop_reason)
+                    .bind(run.updated_at)
+                    .bind(run.completed_at)
+                    .bind(&disallowed)
+                    .fetch_optional(pool)
+                    .await?
+                {
+                    return evolve_fleet_run_from_row(row);
+                }
+                let existing = self.get_evolve_fleet_run(run.id).await?;
+                Err(AppError::conflict(format!(
+                    "evolve fleet run concurrently transitioned to status '{}' and cannot be modified",
+                    existing.status
+                )))
+            }
+        }
+    }
+
     pub(crate) async fn claim_evolve_fleet_run_for_execution(
         &self,
         id: Uuid,
@@ -490,6 +596,11 @@ impl AppState {
                         "evolve fleet run is in 'stale_base' status; call POST /api/evolve/runs/{id}/resume with rebase_base_revision before re-executing",
                     ));
                 }
+                if entry.status == "proposal_ready" {
+                    return Err(AppError::conflict(
+                        "evolve fleet run already has an active proposal in 'proposal_ready' status; call POST /api/evolve/runs/{id}/resume to supersede the proposal before re-executing",
+                    ));
+                }
                 entry.status = "running".to_string();
                 entry.stop_reason = None;
                 entry.updated_at = now;
@@ -503,7 +614,7 @@ impl AppState {
                          updated_at = $3
                      WHERE tenant_id = $1
                        AND id = $2
-                       AND status NOT IN ('running', 'applied', 'cancelled', 'stale_base')
+                       AND status NOT IN ('running', 'applied', 'cancelled', 'stale_base', 'proposal_ready')
                      RETURNING {EVOLVE_FLEET_RUN_COLUMNS}"
                 );
                 if let Some(row) = sqlx::query(&sql)
@@ -524,6 +635,11 @@ impl AppState {
                 if existing.status == "stale_base" {
                     return Err(AppError::conflict(
                         "evolve fleet run is in 'stale_base' status; call POST /api/evolve/runs/{id}/resume with rebase_base_revision before re-executing",
+                    ));
+                }
+                if existing.status == "proposal_ready" {
+                    return Err(AppError::conflict(
+                        "evolve fleet run already has an active proposal in 'proposal_ready' status; call POST /api/evolve/runs/{id}/resume to supersede the proposal before re-executing",
                     ));
                 }
                 Err(AppError::conflict(format!(

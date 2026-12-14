@@ -186,6 +186,14 @@ async fn list_evolve_fleet_runs_handler(
         None,
     )
     .await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::SessionsRead,
+        "evolve_fleet_runs",
+        None,
+    )
+    .await?;
     if let Some(team_id) = filter.team_id {
         authorize_evolve_fleet_permission(
             &state,
