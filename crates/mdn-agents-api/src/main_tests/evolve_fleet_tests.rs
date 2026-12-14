@@ -295,6 +295,13 @@ async fn mock_evolve_foundry_mcp(
                         "source": "evolve_candidate"
                     })
                 }
+                "ontology_analyze_change_impact" => {
+                    json!({
+                        "changedResources": args.get("changedFunctions").cloned().unwrap_or_else(|| json!([])),
+                        "impactedResources": [],
+                        "summary": "mock impact analysis"
+                    })
+                }
                 other => {
                     return Json(json!({
                         "jsonrpc": "2.0",
@@ -437,6 +444,7 @@ async fn create_evolve_test_team_and_mcp(
                     "pinned_ontology": "MDNCompany"
                 },
                 "tool_allowlist": [
+                    "ontology_analyze_change_impact",
                     "ontology_inspect_workflow_revisions",
                     "ontology_evaluation_cases_from_set",
                     "ontology_check_model_clearance",
@@ -1324,6 +1332,7 @@ async fn evolve_fleet_rbac_cancel_and_aip_evolve_pack_manifest_validation() {
 async fn workflow_pack_aip_evolve_stages_agents_and_materializes_pinned_skills() {
     let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
     let app = build_router(state.clone());
 
     let pack_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/aip-evolve");
@@ -1728,6 +1737,8 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
     assert_eq!(same_base_st, StatusCode::CONFLICT);
 
     // P1-1: Client-forged evolve_result on POST /api/fde/proposals with run_impact_evolve: false fails closed
+    // even when copying a real passing evolve_run_id + trial_receipt_digests with tampered candidateStepConfig.
+    let real_digests = detail2["run"]["evidence_summary"]["trial_receipt_digests"].clone();
     let (forged_st, forged_prop) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -1739,7 +1750,7 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
                 "goal": "Forge passing evolve_result",
                 "mode": "evolve",
                 "run_impact_evolve": false,
-                "query": { "resource_rids": [] },
+                "changed_functions": ["OutreachFollowUpProposalWorkflow"],
                 "input_samples": {},
                 "generated_changes": {},
                 "artifact": {
@@ -1747,9 +1758,13 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
                     "workflowId": "OutreachFollowUpProposalWorkflow",
                     "baseRevision": 3,
                     "candidateRevision": 4,
-                    "candidateStepConfig": { "stepId": "proposal" }
+                    "candidateStepConfig": { "stepId": "proposal", "tampered": true }
                 },
-                "evolve_result": { "overall_passed": true }
+                "evolve_result": {
+                    "overall_passed": true,
+                    "evolve_run_id": run_id,
+                    "trial_receipt_digests": real_digests
+                }
             }),
             &alice_headers,
         ),
@@ -1759,7 +1774,7 @@ async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards()
     assert_eq!(
         forged_prop["status"],
         json!("blocked_by_gate"),
-        "client-forged workflow_revision evolve_result must fail closed to blocked_by_gate"
+        "client-forged workflow_revision evolve_result or tampered candidateStepConfig must fail closed to blocked_by_gate"
     );
 
     // P1-3: Missing create_workflow_candidate_revision allowlist fails closed (never fabricates candidateRevision)

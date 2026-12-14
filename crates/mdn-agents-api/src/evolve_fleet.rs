@@ -304,6 +304,7 @@ async fn resolve_or_create_fleet_agent(
     if let Some(found) = existing.iter().find(|a| {
         (a.name == name || a.name == scoped_name)
             && a.team_id == Some(team_id)
+            && a.project_id.is_none()
             && (a.mcp_server_ids.is_empty() || a.mcp_server_ids.contains(&mcp_server_id))
     }) {
         return Ok(found.clone());
@@ -1835,7 +1836,7 @@ async fn finish_specialist_node(
         _ => "failed",
     };
     let _ = state
-        .update_agent_handoff_event_status(handoff_id, handoff_status, None)
+        .update_agent_handoff_event_status(handoff_id, "accepted", handoff_status, None)
         .await;
     Ok(updated)
 }
@@ -2212,7 +2213,7 @@ async fn fail_open_running_evolve_run_cleanup(
                 }
                 if let Some(handoff_id) = hid {
                     let _ = state
-                        .update_agent_handoff_event_status(handoff_id, "failed", None)
+                        .update_agent_handoff_event_status(handoff_id, "accepted", "failed", None)
                         .await;
                 }
             }
@@ -2291,12 +2292,13 @@ pub(crate) async fn execute_evolve_fleet_run(
     let session = match state.get_session(run.session_id).await {
         Ok(s) => s,
         Err(err) => {
+            let manager_plan_id = run.manager_plan_id;
             fail_open_running_evolve_run_cleanup(
                 state,
                 &mut run,
                 None,
                 None,
-                run.manager_plan_id,
+                manager_plan_id,
                 &err.message,
             )
             .await;
@@ -2306,12 +2308,13 @@ pub(crate) async fn execute_evolve_fleet_run(
     let threads = match state.list_session_threads(Some(run.session_id)).await {
         Ok(t) => t,
         Err(err) => {
+            let manager_plan_id = run.manager_plan_id;
             fail_open_running_evolve_run_cleanup(
                 state,
                 &mut run,
                 None,
                 None,
-                run.manager_plan_id,
+                manager_plan_id,
                 &err.message,
             )
             .await;
@@ -2350,12 +2353,13 @@ pub(crate) async fn execute_evolve_fleet_run(
             {
                 Ok(primary) => Some(primary.id),
                 Err(err) => {
+                    let manager_plan_id = run.manager_plan_id;
                     fail_open_running_evolve_run_cleanup(
                         state,
                         &mut run,
                         None,
                         None,
-                        run.manager_plan_id,
+                        manager_plan_id,
                         &err.message,
                     )
                     .await;
@@ -2908,6 +2912,16 @@ async fn execute_evolve_fleet_run_body(
                             "Foundry evaluation_cases_from_set for object_set '{set_uuid}' returned 0 cases (fail-closed)"
                         )));
                     }
+                } else if let Some(raw_set) = run
+                    .validation
+                    .object_set
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Err(AppError::bad_request(format!(
+                        "validation.object_set '{raw_set}' must be a Foundry set UUID or JSON object {{\"set\": \"<uuid>\", \"parameter\": \"...\"}} (fail-closed)"
+                    )));
                 } else {
                     let fallback_count = desired_case_count.clamp(1, 3);
                     for idx in 0..fallback_count {
@@ -3001,28 +3015,22 @@ async fn execute_evolve_fleet_run_body(
             }),
         )
         .await?;
-        let suite_artifact_payload = if run.validation.kind == "suite" {
-            let case_names: Vec<String> = fixture_cases
-                .iter()
-                .filter_map(|c| {
-                    c.get("name")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .collect();
-            json!({
-                "eval_dataset_id": run.eval_dataset_id,
-                "case_count": fixture_cases.len(),
-                "case_names": case_names,
-                "redacted_admin_dataset": true,
+        let case_names: Vec<String> = fixture_cases
+            .iter()
+            .filter_map(|c| {
+                c.get("name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
             })
-        } else {
-            json!({
-                "eval_dataset_id": run.eval_dataset_id,
-                "case_count": fixture_cases.len(),
-                "cases": fixture_cases,
-            })
-        };
+            .collect();
+        let suite_artifact_payload = json!({
+            "eval_dataset_id": run.eval_dataset_id,
+            "validation_kind": run.validation.kind,
+            "case_count": fixture_cases.len(),
+            "case_names": case_names,
+            "seeded_from_foundry": seeded_from_foundry,
+            "redacted_cases": true,
+        });
         record_artifact(
             state,
             run.id,
@@ -4365,8 +4373,11 @@ pub(crate) async fn resume_evolve_fleet_run(
         ));
     }
 
-    // Always cancel/supersede any active prior proposal when resuming (both rebase and non-rebase)
-    // so orphaned approvable proposals cannot coexist with a resumed pass.
+    // Always reset stale winning candidate & evidence summary and cancel/supersede any active
+    // prior proposal when resuming (both rebase and non-rebase) so resumed passes can produce a
+    // fresh candidate/proposal and stale evidence cannot be replayed.
+    run.best_candidate = None;
+    run.evidence_summary = None;
     if let Some(prev_proposal_id) = run.fde_proposal_id.take() {
         let now = Utc::now();
         let _ = state
@@ -4422,10 +4433,11 @@ pub(crate) async fn resume_evolve_fleet_run(
     if appended_brief.len() <= MAX_EVOLVE_BRIEF_BYTES {
         run.brief = appended_brief;
     } else {
-        let mut truncated = appended_brief
-            .chars()
-            .take(MAX_EVOLVE_BRIEF_BYTES.saturating_sub(3))
-            .collect::<String>();
+        let mut end = MAX_EVOLVE_BRIEF_BYTES.saturating_sub(3);
+        while end > 0 && !appended_brief.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut truncated = appended_brief[..end].to_string();
         truncated.push_str("...");
         run.brief = truncated;
     }
@@ -4494,9 +4506,9 @@ pub(crate) async fn cancel_evolve_fleet_run(
     reason: Option<&str>,
 ) -> Result<EvolveFleetRun, AppError> {
     let mut run = state.get_evolve_fleet_run(run_id).await?;
-    if matches!(run.status.as_str(), "applied" | "cancelled") {
+    if matches!(run.status.as_str(), "running" | "applied" | "cancelled") {
         return Err(AppError::conflict(format!(
-            "evolve fleet run in terminal status '{}' cannot be cancelled",
+            "evolve fleet run in status '{}' cannot be cancelled",
             run.status
         )));
     }
@@ -4506,6 +4518,26 @@ pub(crate) async fn cancel_evolve_fleet_run(
         .map(|s| validate_bounded_fleet_token(s, "reason", 500))
         .transpose()?
         .unwrap_or_else(|| "cancelled by operator".to_string());
+    if let Some(active_proposal_id) = run.fde_proposal_id {
+        let now = Utc::now();
+        let _ = state
+            .transition_fde_proposal(
+                active_proposal_id,
+                &["awaiting_human_approval", "approved", "blocked_by_gate"],
+                crate::FdeProposalTransitionUpdate {
+                    new_status: "cancelled".to_string(),
+                    cancelled_by: Some(principal.subject_id.clone()),
+                    cancelled_at: Some(now),
+                    cancel_reason: Some(format!(
+                        "evolve fleet run {} cancelled: {}",
+                        run.id, cancel_reason
+                    )),
+                    updated_at: now,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
     run.status = "cancelled".to_string();
     run.stop_reason = Some(cancel_reason.clone());
     run.completed_at = Some(Utc::now());

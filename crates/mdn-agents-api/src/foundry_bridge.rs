@@ -4762,7 +4762,7 @@ pub(crate) async fn synthesize_fde_change_proposal(
         }
         None => (None, None),
     };
-    let is_evolve_workflow_proposal = validated_mode == Some("evolve")
+    let is_evolve_workflow_proposal = validated_mode.as_deref() == Some("evolve")
         || validated_artifact
             .as_ref()
             .and_then(|v| v.get("kind"))
@@ -5095,14 +5095,17 @@ pub(crate) async fn synthesize_fde_change_proposal(
                         }
                         let supplied_passed =
                             supplied.get("overall_passed").and_then(Value::as_bool) == Some(true);
+                        let mut authoritative_evidence: Option<Value> = None;
                         if !supplied_passed {
                             blocking_reasons.push(
                                 "evolve workflow_revision evidence did not pass verification"
                                     .to_string(),
                             );
                         } else {
-                            // Fail closed: require client-supplied workflow_revision evidence to match
-                            // an actual passing server-side evolve_fleet_run in the same tenant/team/server.
+                            // Fail closed: require client-supplied workflow_revision evidence and artifact
+                            // to match an active proposal_ready server-side evolve_fleet_run (including exact
+                            // workflowId, baseRevision, candidateRevision, canonical artifact_digest, and
+                            // trial_receipt_digests). Never persist untrusted client metrics verbatim.
                             let run_id_opt = supplied
                                 .get("evolve_run_id")
                                 .and_then(Value::as_str)
@@ -5113,6 +5116,11 @@ pub(crate) async fn synthesize_fde_change_proposal(
                                         .and_then(Value::as_str)
                                 })
                                 .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+                            let artifact_is_workflow_revision = validated_artifact
+                                .as_ref()
+                                .and_then(|a| a.get("kind"))
+                                .and_then(Value::as_str)
+                                == Some("workflow_revision");
                             let artifact_wf = extract_artifact_nonempty_str(
                                 validated_artifact.as_ref(),
                                 &["workflowId", "workflow_id"],
@@ -5121,20 +5129,36 @@ pub(crate) async fn synthesize_fde_change_proposal(
                                 validated_artifact.as_ref(),
                                 &["baseRevision", "base_revision"],
                             );
-                            let mut verified_server_run = false;
-                            if let Some(run_id) = run_id_opt
+                            let artifact_candidate = extract_artifact_revision_str(
+                                validated_artifact.as_ref(),
+                                &["candidateRevision", "candidate_revision"],
+                            );
+                            if artifact_is_workflow_revision
+                                && let Some(run_id) = run_id_opt
+                                && let Some(wf) = artifact_wf.as_deref()
+                                && let Some(base_rev) = artifact_base.as_deref()
+                                && let Some(cand_rev) = artifact_candidate.as_deref()
+                                && let Some(req_digest) = artifact_digest.as_deref()
                                 && let Ok(fleet_run) = state.get_evolve_fleet_run(run_id).await
+                                && fleet_run.status == "proposal_ready"
                                 && fleet_run.team_id == server.team_id
                                 && fleet_run.target.mcp_server_id == server.id
-                                && artifact_wf
-                                    .as_deref()
-                                    .is_none_or(|wf| wf == fleet_run.target.workflow_id)
-                                && artifact_base
-                                    .as_deref()
-                                    .is_none_or(|rev| rev == fleet_run.target.base_revision)
+                                && wf == fleet_run.target.workflow_id
+                                && base_rev == fleet_run.target.base_revision
                                 && let Some(ref server_ev) = fleet_run.evidence_summary
                                 && server_ev.get("overall_passed").and_then(Value::as_bool)
                                     == Some(true)
+                                && let Some(server_cand_rev) =
+                                    server_ev.get("candidate_revision").and_then(|v| match v {
+                                        Value::String(s) => Some(s.trim().to_string()),
+                                        Value::Number(n) => Some(n.to_string()),
+                                        _ => None,
+                                    })
+                                && server_cand_rev == cand_rev
+                                && let Some(recorded_proposal_id) = fleet_run.fde_proposal_id
+                                && let Ok(recorded_proposal) =
+                                    state.get_fde_proposal(recorded_proposal_id).await
+                                && recorded_proposal.artifact_digest.as_deref() == Some(req_digest)
                             {
                                 let server_digests: Vec<&str> = server_ev
                                     .get("trial_receipt_digests")
@@ -5152,17 +5176,17 @@ pub(crate) async fn synthesize_fde_change_proposal(
                                     .unwrap_or_default();
                                 if !server_digests.is_empty() && supplied_digests == server_digests
                                 {
-                                    verified_server_run = true;
+                                    authoritative_evidence = Some(server_ev.clone());
                                 }
                             }
-                            if !verified_server_run {
+                            if authoritative_evidence.is_none() {
                                 blocking_reasons.push(
-                                    "workflow_revision evolve_result could not be verified against a passing server-side evolve_fleet_run"
+                                    "workflow_revision evolve_result could not be verified against an active proposal_ready server-side evolve_fleet_run"
                                         .to_string(),
                                 );
                             }
                         }
-                        Some(supplied.clone())
+                        authoritative_evidence.or_else(|| Some(supplied.clone()))
                     }
                     None => {
                         blocking_reasons.push(

@@ -362,6 +362,11 @@ impl EvolveFleetValidationInput {
                 }
             }
             "representative_cases" => {
+                if self.dataset_id.is_some() {
+                    return Err(AppError::bad_request(
+                        "validation.dataset_id is only allowed when validation.kind is 'suite'",
+                    ));
+                }
                 let raw = self.count.unwrap_or(DEFAULT_EVOLVE_FLEET_MAX_CASES);
                 if !(1..=MAX_EVOLVE_FLEET_MAX_CASES).contains(&raw) {
                     return Err(AppError::bad_request(format!(
