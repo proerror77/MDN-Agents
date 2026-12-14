@@ -616,11 +616,14 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
     }
   }
 
+  const hasAllowedTools =
+    rawApproval?.allowedTools !== undefined || rawApproval?.allowed_tools !== undefined;
+
   const normalizedApprovalPolicy: JsonObject = {
     ...passthroughApproval,
     approval_required: [...approvalRequiredTools].sort(),
     blocked_tools: blockedTools,
-    ...(allowedToolsList.length > 0 ? { allowed_tools: allowedToolsList } : {}),
+    ...(hasAllowedTools ? { allowed_tools: allowedToolsList } : {}),
     require_four_eyes: rawApproval?.requireFourEyes ?? rawApproval?.require_four_eyes ?? true,
     ...((rawApproval?.maxAutoApproveRisk ?? rawApproval?.max_auto_approve_risk) !== undefined
       ? {

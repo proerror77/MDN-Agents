@@ -7,7 +7,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
-from .errors import MdnAgentError
+from .errors import MdnAgentError, MdnValidationError
 
 
 @dataclass(frozen=True)
@@ -103,7 +103,8 @@ def stream_sse_session_events(
         last_event_id if last_event_id is not None else (str(after_seq) if after_seq is not None else None)
     )
     attempts = 0
-    delay = reconnect_delay_sec
+    base_delay = reconnect_delay_sec
+    delay = base_delay
     parsed_base = urllib.parse.urlparse(base_url)
 
     while True:
@@ -165,7 +166,8 @@ def stream_sse_session_events(
 
             for frame in parse_sse_lines(_line_iter()):
                 if frame.retry_ms is not None:
-                    delay = frame.retry_ms / 1000.0
+                    base_delay = frame.retry_ms / 1000.0
+                    delay = base_delay
                 if frame.event_id is not None:
                     current_last_id = frame.event_id
                 try:
@@ -197,7 +199,7 @@ def stream_sse_session_events(
                 current_last_id = str(seq)
                 attempts = 0
                 if frame.retry_ms is None:
-                    delay = reconnect_delay_sec
+                    delay = base_delay
 
                 yield ev
 

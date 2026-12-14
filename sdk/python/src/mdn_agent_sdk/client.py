@@ -356,8 +356,11 @@ class MdnAgentClient:
         )
 
     def get_version(self, agent_id: str, version: int) -> dict[str, Any]:
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise MdnValidationError(f"Invalid version '{version}'")
         return self._request_json(
-            "GET", f"/api/agents/{_encode_path_segment(agent_id)}/versions/{version}"
+            "GET",
+            f"/api/agents/{_encode_path_segment(agent_id, 'agent_id')}/versions/{_encode_path_segment(str(version), 'version')}",
         )
 
     def list_releases(self, agent_id: str) -> list[dict[str, Any]]:
@@ -505,7 +508,10 @@ class MdnAgentClient:
         reconnect_delay_sec: float = 0.05,
         stop_when: Callable[[dict[str, Any]], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        if after_seq is not None and after_seq < 0:
+        _encode_path_segment(session_id, "session_id")
+        if after_seq is not None and (
+            isinstance(after_seq, bool) or not isinstance(after_seq, int) or after_seq < 0
+        ):
             raise MdnValidationError("after_seq must be a non-negative integer")
         return stream_sse_session_events(
             base_url=self.base_url,
@@ -527,9 +533,13 @@ class MdnAgentClient:
         at_seq: int | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
-        if at_seq is not None and at_seq < 0:
+        if at_seq is not None and (
+            isinstance(at_seq, bool) or not isinstance(at_seq, int) or at_seq < 0
+        ):
             raise MdnValidationError("at_seq must be non-negative")
-        if limit is not None and not (1 <= limit <= 200):
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200)
+        ):
             raise MdnValidationError("limit must be between 1 and 200")
         return self._request_json(
             "GET",
@@ -631,7 +641,7 @@ class MdnAgentClient:
         group_id: str | None = None,
         reason: str | None = None,
     ) -> dict[str, Any]:
-        encoded = urllib.parse.quote(approval_id, safe="")
+        encoded = _encode_path_segment(approval_id, "approval_id")
         if decision in ("approve", "reject", "expire"):
             return self._request_json("POST", f"/api/approvals/{encoded}/{decision}")
         if decision == "modify":
@@ -820,7 +830,9 @@ class MdnAgentClient:
         agent_id: str | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
-        if limit is not None and not (1 <= limit <= 200):
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200)
+        ):
             raise MdnValidationError("metrics-history limit must be between 1 and 200")
         return self._request_json(
             "GET",
@@ -1067,10 +1079,14 @@ class MdnAgentClient:
         extra_headers: dict[str, str] | None = None,
     ) -> str:
         url = self._build_url(path, query)
-        headers = self._build_headers(extra_headers)
+        effective_extra = (
+            _merge_headers_case_insensitive(extra_headers, {"Content-Type": "application/json"})
+            if body is not None
+            else extra_headers
+        )
+        headers = self._build_headers(effective_extra)
         data: bytes | None = None
         if body is not None:
-            headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -1123,6 +1139,11 @@ def _read_http_error_body(exc: urllib.error.HTTPError) -> Any:
         raw = exc.read().decode("utf-8", errors="replace").strip()
     except Exception:
         return None
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
     if not raw:
         return None
     try:

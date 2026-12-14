@@ -407,7 +407,8 @@ export class MdnAgentClient {
   ): AsyncGenerator<SessionEvent, void, void> {
     const reconnect = options.reconnect ?? true;
     const maxReconnects = options.maxReconnects ?? 5;
-    let reconnectDelayMs = options.reconnectDelayMs ?? 100;
+    let baseReconnectDelayMs = options.reconnectDelayMs ?? 100;
+    let reconnectDelayMs = baseReconnectDelayMs;
     let cursorSeq: number | undefined = options.afterSeq;
     let lastEventId: string | undefined =
       options.lastEventId ?? (options.afterSeq !== undefined ? String(options.afterSeq) : undefined);
@@ -436,6 +437,7 @@ export class MdnAgentClient {
         response = await this.fetchImpl(url, {
           method: "GET",
           headers,
+          redirect: "manual",
           signal: options.signal,
         });
       } catch (err) {
@@ -453,6 +455,18 @@ export class MdnAgentClient {
           retryable: true,
           cause: err,
         });
+      }
+
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        throw new MdnAgentError(
+          `SSE stream refused redirect response (HTTP ${response.status || 302})`,
+          {
+            status: response.status || 302,
+            code: `HTTP_${response.status || 302}`,
+            requestId: response.headers.get("x-request-id"),
+            retryable: false,
+          },
+        );
       }
 
       if (!response.ok) {
@@ -487,7 +501,8 @@ export class MdnAgentClient {
       try {
         for await (const frame of parseSseStream(response.body, options.signal)) {
           if (frame.retry !== undefined) {
-            reconnectDelayMs = frame.retry;
+            baseReconnectDelayMs = frame.retry;
+            reconnectDelayMs = baseReconnectDelayMs;
           }
           if (frame.id !== null) {
             lastEventId = frame.id;
@@ -500,7 +515,7 @@ export class MdnAgentClient {
           lastEventId = String(event.seq);
           reconnectAttempts = 0;
           if (frame.retry === undefined) {
-            reconnectDelayMs = options.reconnectDelayMs ?? 1_000;
+            reconnectDelayMs = baseReconnectDelayMs;
           }
 
           yield event;
@@ -1148,7 +1163,12 @@ export class MdnAgentClient {
 
   private async executeRaw(path: string, options: RequestOptions = {}): Promise<Response> {
     const url = this.buildUrl(path, options.query);
-    const headers = this.buildHeaders(options.headers, options.useBridgeAuth ?? false);
+    const headers = this.buildHeaders(
+      options.body !== undefined
+        ? mergeHeadersCaseInsensitive(options.headers, { "Content-Type": "application/json" })
+        : options.headers,
+      options.useBridgeAuth ?? false,
+    );
     const init: RequestInit = {
       method: options.method ?? "GET",
       headers,
@@ -1156,7 +1176,6 @@ export class MdnAgentClient {
     };
 
     if (options.body !== undefined) {
-      headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
 
@@ -1186,6 +1205,18 @@ export class MdnAgentClient {
 
     try {
       const response = await this.fetchImpl(url, init);
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        throw new MdnAgentError(
+          `Request refused redirect response (HTTP ${response.status || 302})`,
+          {
+            status: response.status || 302,
+            code: `HTTP_${response.status || 302}`,
+            requestId: response.headers.get("x-request-id"),
+            retryable: false,
+          },
+        );
+      }
+
       if (!response.ok) {
         const body = await readErrorBody(response);
         throw new MdnAgentError(
@@ -1441,6 +1472,18 @@ export class MdnRuntimeBridgeClient {
         redirect: "error",
         signal: controller.signal,
       });
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        throw new MdnAgentError(
+          `Runtime bridge refused redirect response (HTTP ${response.status || 302})`,
+          {
+            status: response.status || 302,
+            code: `HTTP_${response.status || 302}`,
+            requestId: response.headers.get("x-request-id"),
+            retryable: false,
+          },
+        );
+      }
+
       if (!response.ok) {
         const errBody = await readErrorBody(response);
         const msg = extractErrorMessage(errBody, `Runtime bridge HTTP ${response.status}`);

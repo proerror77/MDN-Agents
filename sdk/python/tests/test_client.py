@@ -311,6 +311,20 @@ class ClientEndToEndTestCase(unittest.TestCase):
             with self.assertRaises(MdnValidationError):
                 requester.get_session(".")
             with self.assertRaises(MdnValidationError):
+                list(requester.stream_session(".."))
+            with self.assertRaises(MdnValidationError):
+                requester.decide_approval("..", "approve")
+            with self.assertRaises(MdnValidationError):
+                requester.get_version(agent["id"], "..")  # type: ignore[arg-type]
+            with self.assertRaises(MdnValidationError):
+                requester.get_version(agent["id"], True)  # type: ignore[arg-type]
+            with self.assertRaises(MdnValidationError):
+                list(requester.stream_session(session["id"], after_seq=True))  # type: ignore[arg-type]
+            with self.assertRaises(MdnValidationError):
+                requester.get_interaction(session["id"], limit=True)  # type: ignore[arg-type]
+            with self.assertRaises(MdnValidationError):
+                requester.get_metrics_history(ds["id"], limit=True)  # type: ignore[arg-type]
+            with self.assertRaises(MdnValidationError):
                 requester.run_eval(ds["id"], {"trials_per_case": True})
             with self.assertRaises(MdnValidationError):
                 requester.run_eval(ds["id"], {"max_cost_usd": float("nan")})
@@ -345,7 +359,11 @@ class ClientEndToEndTestCase(unittest.TestCase):
                 with self.assertRaises(MdnAgentError) as ctx:
                     redir_client.list_agents()
                 self.assertEqual(ctx.exception.status, 302)
-                self.assertEqual(redirect_hits, ["/api/agents"])
+                with self.assertRaises(MdnAgentError) as sse_ctx:
+                    list(redir_client.stream_session("sess-1", reconnect=True))
+                self.assertEqual(sse_ctx.exception.status, 302)
+                self.assertFalse(sse_ctx.exception.retryable)
+                self.assertEqual(redirect_hits, ["/api/agents", "/api/sessions/sess-1/stream"])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

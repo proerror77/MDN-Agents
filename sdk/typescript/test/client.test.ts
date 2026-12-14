@@ -390,6 +390,45 @@ describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", ()
       await prefixedClient.listAgents();
       assert.equal(capturedUrl, "https://gw.example.com/mdn-agents/api/agents");
       assert.equal(capturedRedirect, "error");
+
+      // streamSession blocks 3xx redirects fail-closed (no following or retries) and POST deduplicates Content-Type.
+      let sseRedirectCalls = 0;
+      const sseRedirectClient = new MdnAgentClient({
+        baseUrl: "https://gw.example.com/mdn-agents",
+        apiToken: "tok-secret",
+        defaultHeaders: { "content-type": "text/plain" },
+        fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === "POST") {
+            const hdrs = init.headers as Record<string, string>;
+            assert.equal(
+              Object.keys(hdrs).filter((k) => k.toLowerCase() === "content-type").length,
+              1,
+            );
+            assert.equal(hdrs["Content-Type"], "application/json");
+            return new Response('{"id":"agent-ok"}', { status: 200 });
+          }
+          sseRedirectCalls += 1;
+          assert.equal(init?.redirect, "manual");
+          return new Response("", {
+            status: 302,
+            headers: { Location: "https://attacker.example/steal" },
+          });
+        }) as typeof fetch,
+      });
+      await sseRedirectClient.registerAgent({ name: "ct-test", model: "deepseek-flash" });
+      await assert.rejects(
+        async () => {
+          for await (const _ev of sseRedirectClient.streamSession("sess-1", { reconnect: true })) {
+            // unreachable
+          }
+        },
+        (err: unknown) =>
+          err instanceof MdnAgentError &&
+          err.status === 302 &&
+          err.code === "HTTP_302" &&
+          err.retryable === false,
+      );
+      assert.equal(sseRedirectCalls, 1);
       assert.equal(execDetail.artifacts[0]?.artifact_kind, "workflow_revision");
       assert.ok(execDetail.artifacts[0]?.node_id);
 

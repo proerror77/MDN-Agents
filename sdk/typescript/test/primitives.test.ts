@@ -124,6 +124,19 @@ describe("Pro-Code authoring primitives", () => {
     assert.deepEqual(snakePayload.tool_policy?.["approval_required"], ["crm.update"]);
     assert.equal(snakePayload.tool_policy?.["blockedTools"], undefined);
 
+    // Explicit empty camelCase allowedTools: [] must emit deny-all allowed_tools: [] (never fail open).
+    const denyAllAgent = defineAgent({
+      name: "deny-all-tools-agent",
+      role: "specialist",
+      model: "deepseek-flash",
+      systemPrompt: "Deny all tools",
+      approvalPolicy: {
+        allowedTools: [],
+      },
+    });
+    assert.deepEqual(denyAllAgent.toCreateVersionPayload().approval_policy?.["allowed_tools"], []);
+    assert.deepEqual(denyAllAgent.toCreateAgentPayload().tool_policy?.["allowed_tools"], []);
+
     // JSON Schema validator rejects inherited prototype keys and additionalProperties without properties.
     assert.ok(validateJsonSchema({ type: "object", required: ["toString"] }, {}).length > 0);
     assert.ok(
