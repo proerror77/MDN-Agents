@@ -612,10 +612,10 @@ fn is_valid_non_empty_ontology_read_result(res: &Value) -> bool {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                    if value_has_error_indicator(&parsed) || payload_is_empty_collection(&parsed) {
-                        return false;
-                    }
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                    && (value_has_error_indicator(&parsed) || payload_is_empty_collection(&parsed))
+                {
+                    return false;
                 }
                 any_non_empty_block = true;
             } else if !block.is_null() {

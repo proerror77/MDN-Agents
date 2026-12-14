@@ -248,6 +248,7 @@ async fn list_session_runtime_turns(
         Some(id),
     )
     .await?;
+    state.get_session(id).await?;
     Ok(Json(state.list_runtime_turns(id, &filter).await?))
 }
 
