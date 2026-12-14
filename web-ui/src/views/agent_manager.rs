@@ -200,11 +200,31 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
     };
 
     let sessions_data = sessions.as_deref().and_then(|result| result.as_ref().ok());
-    let selected =
-        sessions_data.and_then(|list| list.iter().find(|session| session.id == *session_id));
+    let filtered_sessions: Option<Vec<&Session>> = sessions_data.map(|raw_list| {
+        raw_list
+            .iter()
+            .filter(|session| {
+                (filters.agent_version_id.trim().is_empty()
+                    || session.agent_version_id.as_deref() == Some(filters.agent_version_id.trim()))
+                    && (filters.origin.trim().is_empty() || {
+                        let eff_origin = if session.origin.trim().is_empty() {
+                            "unknown"
+                        } else {
+                            session.origin.trim()
+                        };
+                        eff_origin == filters.origin.trim()
+                    })
+            })
+            .collect()
+    });
+    let selected = filtered_sessions.as_deref().and_then(|list| {
+        list.iter()
+            .copied()
+            .find(|session| session.id == *session_id)
+    });
 
-    let total_sessions = sessions_data.map_or(0, Vec::len);
-    let active_sessions = sessions_data.map_or(0, |list| {
+    let total_sessions = filtered_sessions.as_ref().map_or(0, Vec::len);
+    let active_sessions = filtered_sessions.as_ref().map_or(0, |list| {
         list.iter()
             .filter(|session| is_active_status(&session.status))
             .count()
@@ -411,23 +431,7 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                             None => html! { <p role="status">{ lang.text("Loading sessions…", "正在加载会话…") }</p> },
                             Some(Err(error)) => html! { <p role="alert" class="stack-alert">{ error }</p> },
                             Some(Ok(raw_list)) => {
-                                let list: Vec<&Session> = raw_list
-                                    .iter()
-                                    .filter(|session| {
-                                        (filters.agent_version_id.trim().is_empty()
-                                            || session.agent_version_id.as_deref()
-                                                == Some(filters.agent_version_id.trim()))
-                                            && (filters.origin.trim().is_empty()
-                                                || {
-                                                    let eff_origin = if session.origin.trim().is_empty() {
-                                                        "unknown"
-                                                    } else {
-                                                        session.origin.trim()
-                                                    };
-                                                    eff_origin == filters.origin.trim()
-                                                })
-                                    })
-                                    .collect();
+                                let list = filtered_sessions.as_deref().unwrap_or(&[]);
                                 if list.is_empty() {
                                     html! { <p class="empty">{ lang.text("No matching sessions.", "没有匹配的会话。") }</p> }
                                 } else {
@@ -437,7 +441,7 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                                             html! { <p class="stack-inline-note">{ lang.text("Showing the newest 200 matches.", "显示最新的 200 条匹配结果。") }</p> }
                                         } else { Html::default() } }
                                         <ul class="agent-manager-sessions">
-                                            { for list.into_iter().map(|session| {
+                                            { for list.iter().copied().map(|session| {
                                                 let id = session.id.clone();
                                                 let session_id = session_id.clone();
                                                 let at_seq = at_seq.clone();
@@ -504,7 +508,7 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                                     on_status={props.on_status.clone()}
                                 />
                             }
-                        } else if sessions_data.is_some_and(|list| !list.is_empty()) {
+                        } else if filtered_sessions.as_ref().is_some_and(|list| !list.is_empty()) {
                             html! {
                                 <p class="empty">
                                     { lang.text("Select a session on the left to inspect timeline replay, context packets, approvals, and live controls.", "请在左侧选择一个会话以查看时间线回放、上下文包、审批与实时操作。") }

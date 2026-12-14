@@ -145,6 +145,11 @@ impl BuilderDraft {
         extra_runtime_config.remove("context_variables");
         let remote_computer_profile = latest_version
             .map(|v| v.remote_computer_profile.clone())
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                (!agent.remote_computer_profile.is_null())
+                    .then(|| agent.remote_computer_profile.clone())
+            })
             .unwrap_or_else(|| json!({}));
         let mut extra_semantic_scopes = scopes.as_object().cloned().unwrap_or_default();
         for key in [
@@ -497,8 +502,11 @@ pub(crate) fn build_quick_eval_run_body(
     let mode = match execution_mode.trim() {
         "" | "trajectory_replay" => "trajectory_replay",
         "live_replay" => "live_replay",
-        "foundry_trial" => "foundry_trial",
-        other => return Err(format!("Unsupported execution_mode '{other}'.")),
+        other => {
+            return Err(format!(
+                "Unsupported quick-eval execution_mode '{other}' (use AIP Evals for foundry_trial with target_ref)."
+            ));
+        }
     };
     let trials = if trials_raw.trim().is_empty() {
         1_i32
@@ -635,84 +643,126 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
     let eval_notice = use_state(String::new);
     let eval_refresh = use_state(|| 0_u32);
 
-    // Initial catalog load
+    let read_error = use_state(String::new);
+
+    // Initial catalog load (cancelled on unmount, surfaces errors)
     {
         let runtime_profiles = runtime_profiles.clone();
         let tools_catalog = tools_catalog.clone();
         let semantic_sources = semantic_sources.clone();
         let organizations = organizations.clone();
         let eval_datasets = eval_datasets.clone();
+        let read_error = read_error.clone();
         use_effect_with((), move |_| {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            let active_task = active.clone();
             spawn_local(async move {
-                if let Ok(list) =
-                    api_get::<Vec<AgentRuntimeProfileInfo>>(RUNTIME_PROFILES_ROUTE).await
-                {
-                    runtime_profiles.set(list);
+                let mut errs = Vec::new();
+                match api_get::<Vec<AgentRuntimeProfileInfo>>(RUNTIME_PROFILES_ROUTE).await {
+                    Ok(list) if active_task.get() => runtime_profiles.set(list),
+                    Err(error) if active_task.get() => {
+                        errs.push(format!("Runtime profiles: {error}"))
+                    }
+                    _ => {}
                 }
-                if let Ok(list) = api_get::<Vec<ToolDescriptorInfo>>(TOOLS_ROUTE).await {
-                    tools_catalog.set(list);
+                match api_get::<Vec<ToolDescriptorInfo>>(TOOLS_ROUTE).await {
+                    Ok(list) if active_task.get() => tools_catalog.set(list),
+                    Err(error) if active_task.get() => errs.push(format!("Tools: {error}")),
+                    _ => {}
                 }
-                if let Ok(list) = api_get::<Vec<SemanticSourceInfo>>(SEMANTIC_SOURCES_ROUTE).await {
-                    semantic_sources.set(list);
+                match api_get::<Vec<SemanticSourceInfo>>(SEMANTIC_SOURCES_ROUTE).await {
+                    Ok(list) if active_task.get() => semantic_sources.set(list),
+                    Err(error) if active_task.get() => {
+                        errs.push(format!("Semantic sources: {error}"))
+                    }
+                    _ => {}
                 }
-                if let Ok(list) = api_get::<Vec<OrganizationInfo>>(ORGANIZATIONS_ROUTE).await {
-                    organizations.set(list);
+                match api_get::<Vec<OrganizationInfo>>(ORGANIZATIONS_ROUTE).await {
+                    Ok(list) if active_task.get() => organizations.set(list),
+                    Err(error) if active_task.get() => errs.push(format!("Organizations: {error}")),
+                    _ => {}
                 }
-                if let Ok(list) = api_get::<Vec<EvalDatasetInfo>>(EVAL_DATASETS_ROUTE).await {
-                    eval_datasets.set(list);
+                match api_get::<Vec<EvalDatasetInfo>>(EVAL_DATASETS_ROUTE).await {
+                    Ok(list) if active_task.get() => eval_datasets.set(list),
+                    Err(error) if active_task.get() => errs.push(format!("Eval datasets: {error}")),
+                    _ => {}
+                }
+                if active_task.get() && !errs.is_empty() {
+                    read_error.set(errs.join(" | "));
                 }
             });
-            || ()
+            move || active.set(false)
         });
     }
 
-    // Load teams when org selected
+    // Load teams when org selected (cancelled on org change, clears stale teams on switch/error)
     {
         let org_id = (*selected_org_id).clone();
         let teams = teams.clone();
         let selected_team_id = selected_team_id.clone();
         let mcp_servers = mcp_servers.clone();
+        let read_error = read_error.clone();
         use_effect_with(org_id, move |org_id| {
-            if org_id.is_empty() {
-                teams.set(Vec::new());
-                selected_team_id.set(String::new());
-                mcp_servers.set(Vec::new());
-            } else {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            teams.set(Vec::new());
+            selected_team_id.set(String::new());
+            mcp_servers.set(Vec::new());
+            if !org_id.is_empty() {
                 let path = ORG_TEAMS_ROUTE.replace("{id}", org_id);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    if let Ok(list) = api_get::<Vec<TeamInfo>>(&path).await {
-                        if let Some(first) = list.first() {
-                            selected_team_id.set(first.id.clone());
+                    match api_get::<Vec<TeamInfo>>(&path).await {
+                        Ok(list) if active_task.get() => {
+                            if let Some(first) = list.first() {
+                                selected_team_id.set(first.id.clone());
+                            }
+                            read_error.set(String::new());
+                            teams.set(list);
                         }
-                        teams.set(list);
+                        Err(error) if active_task.get() => {
+                            teams.set(Vec::new());
+                            selected_team_id.set(String::new());
+                            mcp_servers.set(Vec::new());
+                            read_error.set(format!("Teams readback failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
-    // Load MCP servers when team selected
+    // Load MCP servers when team selected (cancelled on team change, clears stale MCP servers)
     {
         let team_id = (*selected_team_id).clone();
         let mcp_servers = mcp_servers.clone();
+        let read_error = read_error.clone();
         use_effect_with(team_id, move |team_id| {
-            if team_id.is_empty() {
-                mcp_servers.set(Vec::new());
-            } else {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            mcp_servers.set(Vec::new());
+            if !team_id.is_empty() {
                 let path = TEAM_MCP_SERVERS_ROUTE.replace("{id}", team_id);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    if let Ok(list) = api_get::<Vec<McpServerInfo>>(&path).await {
-                        mcp_servers.set(list);
+                    match api_get::<Vec<McpServerInfo>>(&path).await {
+                        Ok(list) if active_task.get() => {
+                            read_error.set(String::new());
+                            mcp_servers.set(list);
+                        }
+                        Err(error) if active_task.get() => {
+                            mcp_servers.set(Vec::new());
+                            read_error.set(format!("MCP servers readback failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
     // Load versions whenever selected_agent_id changes (cancel stale in-flight fetches)
-    let read_error = use_state(String::new);
     {
         let agent_id = (*selected_agent_id).clone();
         let agents_snapshot = data.agents.data.clone();
@@ -781,11 +831,12 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                 let calls_path = SESSION_TOOL_CALLS_ROUTE.replace("{id}", sid);
                 let active_task = active.clone();
                 spawn_local(async move {
+                    let mut errs = Vec::new();
                     match api_get::<Vec<SessionEventInfo>>(&events_path).await {
                         Ok(ev) if active_task.get() => preview_events.set(ev),
                         Err(error) if active_task.get() => {
                             preview_events.set(Vec::new());
-                            read_error.set(format!("Preview events failed: {error}"));
+                            errs.push(format!("Preview events failed: {error}"));
                         }
                         _ => {}
                     }
@@ -793,7 +844,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                         Ok(pk) if active_task.get() => preview_packets.set(pk),
                         Err(error) if active_task.get() => {
                             preview_packets.set(Vec::new());
-                            read_error.set(format!("Preview context packets failed: {error}"));
+                            errs.push(format!("Preview context packets failed: {error}"));
                         }
                         _ => {}
                     }
@@ -801,9 +852,12 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                         Ok(tc) if active_task.get() => preview_tool_calls.set(tc),
                         Err(error) if active_task.get() => {
                             preview_tool_calls.set(Vec::new());
-                            read_error.set(format!("Preview tool calls failed: {error}"));
+                            errs.push(format!("Preview tool calls failed: {error}"));
                         }
                         _ => {}
+                    }
+                    if active_task.get() {
+                        read_error.set(errs.join(" | "));
                     }
                 });
             }
@@ -825,18 +879,28 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
     {
         let ds_id = effective_dataset_id.clone();
         let eval_runs = eval_runs.clone();
+        let read_error = read_error.clone();
         use_effect_with((ds_id, *eval_refresh), move |(ds_id, _)| {
-            if ds_id.is_empty() {
-                eval_runs.set(Vec::new());
-            } else {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            eval_runs.set(Vec::new());
+            if !ds_id.is_empty() {
                 let path = EVAL_DATASET_RUNS_ROUTE.replace("{id}", ds_id);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    if let Ok(list) = api_get::<Vec<EvalRunInfo>>(&path).await {
-                        eval_runs.set(list);
+                    match api_get::<Vec<EvalRunInfo>>(&path).await {
+                        Ok(list) if active_task.get() => {
+                            read_error.set(String::new());
+                            eval_runs.set(list);
+                        }
+                        Err(error) if active_task.get() => {
+                            eval_runs.set(Vec::new());
+                            read_error.set(format!("Quick eval runs readback failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -1403,7 +1467,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                         })
                                     }}
                                 >
-                                    { for ["specialist", "general", "manager", "reviewer", "foundry_fde"].into_iter().map(|role| html! {
+                                    { for ["specialist", "manager"].into_iter().map(|role| html! {
                                         <option value={role} selected={draft.agent_role == role}>{ role }</option>
                                     }) }
                                 </select>
@@ -1473,7 +1537,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                         })
                                     }}
                                 >
-                                    { for ["draft", "active", "archived"].into_iter().map(|st| html! {
+                                    { for ["draft", "staged", "active", "disabled"].into_iter().map(|st| html! {
                                         <option value={st} selected={draft.release_state == st}>{ st }</option>
                                     }) }
                                 </select>
@@ -2005,10 +2069,6 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                     </div>
                 </section>
 
-            if !read_error.is_empty() {
-                <p role="alert" class="stack-alert">{ (*read_error).clone() }</p>
-            }
-
                 // RIGHT PANE: Built-in Preview & Debug Sandbox + Embedded AIP Evals Sidebar
                 <aside class="panel builder-right-pane">
                     <div class="stack-segmented" role="tablist">
@@ -2206,7 +2266,6 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                     >
                                         <option value="trajectory_replay" selected={*eval_mode == "trajectory_replay"}>{ "trajectory_replay" }</option>
                                         <option value="live_replay" selected={*eval_mode == "live_replay"}>{ "live_replay" }</option>
-                                        <option value="foundry_trial" selected={*eval_mode == "foundry_trial"}>{ "foundry_trial" }</option>
                                     </select>
                                 </label>
                                 <label>
@@ -2337,8 +2396,9 @@ mod tests {
     fn quick_eval_builder_and_pass_summary_handle_bounds_and_failures() {
         assert!(build_quick_eval_run_body("", None, "live_replay", "1").is_err());
         assert!(build_quick_eval_run_body("a-1", None, "live_replay", "11").is_err());
-        let body = build_quick_eval_run_body("a-1", Some("v-2"), "foundry_trial", "3").unwrap();
-        assert_eq!(body["execution_mode"], "foundry_trial");
+        assert!(build_quick_eval_run_body("a-1", Some("v-2"), "foundry_trial", "3").is_err());
+        let body = build_quick_eval_run_body("a-1", Some("v-2"), "live_replay", "3").unwrap();
+        assert_eq!(body["execution_mode"], "live_replay");
         assert_eq!(body["trials_per_case"], 3);
         assert_eq!(body["agent_version_id"], "v-2");
 

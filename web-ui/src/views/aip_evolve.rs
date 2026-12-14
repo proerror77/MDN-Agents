@@ -484,6 +484,8 @@ pub(crate) fn build_native_evolve_job_body(
     training_compute_endpoint_id: &str,
     inference_compute_endpoint_id: &str,
     holdout_dataset_config_raw: &str,
+    allowed_mutation_fields_csv: &str,
+    parameter_bounds_raw: &str,
 ) -> Result<Value, String> {
     let target_kind = match target_kind.trim() {
         "" | "agent_behavior" => "agent_behavior",
@@ -539,8 +541,53 @@ pub(crate) fn build_native_evolve_job_body(
         }
         let holdout_cfg: Value = serde_json::from_str(holdout_dataset_config_raw.trim())
             .map_err(|error| format!("Invalid holdout_dataset_config JSON: {error}"))?;
-        if !holdout_cfg.is_object() {
+        let Some(holdout_obj) = holdout_cfg.as_object() else {
             return Err("holdout_dataset_config must be a JSON object.".to_string());
+        };
+        if holdout_obj
+            .get("holdout_snapshot_digest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(
+                "holdout_dataset_config.holdout_snapshot_digest is required for compute jobs."
+                    .to_string(),
+            );
+        }
+        if holdout_obj
+            .get("primary_metric")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(
+                "holdout_dataset_config.primary_metric is required for compute jobs.".to_string(),
+            );
+        }
+        let allowed_fields: Vec<String> = allowed_mutation_fields_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if allowed_fields.is_empty() {
+            return Err(
+                "allowed_mutation_fields (comma-separated) is required for compute_ml / compute_optimizer jobs."
+                    .to_string(),
+            );
+        }
+        let bounds_val: Value = serde_json::from_str(parameter_bounds_raw.trim())
+            .map_err(|error| format!("Invalid parameter_bounds JSON: {error}"))?;
+        let Some(bounds_obj) = bounds_val.as_object() else {
+            return Err("parameter_bounds must be a JSON object.".to_string());
+        };
+        for field in &allowed_fields {
+            if !bounds_obj.contains_key(field) {
+                return Err(format!(
+                    "parameter_bounds must define numeric/enum bounds for allowed_mutation_field '{field}'."
+                ));
+            }
         }
         body.insert(
             "foundry_mcp_server_id".to_string(),
@@ -555,6 +602,8 @@ pub(crate) fn build_native_evolve_job_body(
             json!(inference_compute_endpoint_id.trim()),
         );
         body.insert("holdout_dataset_config".to_string(), holdout_cfg);
+        body.insert("allowed_mutation_fields".to_string(), json!(allowed_fields));
+        body.insert("parameter_bounds".to_string(), bounds_val);
     }
     Ok(Value::Object(body))
 }
@@ -660,7 +709,14 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
     let nj_mcp_id = use_state(String::new);
     let nj_train_ep_id = use_state(String::new);
     let nj_infer_ep_id = use_state(String::new);
-    let nj_holdout_cfg = use_state(|| "{\n  \"dataset_rid\": \"\"\n}".to_string());
+    let nj_holdout_cfg = use_state(|| {
+        "{\n  \"holdout_snapshot_digest\": \"\",\n  \"primary_metric\": \"f1\"\n}".to_string()
+    });
+    let nj_allowed_fields = use_state(|| "learning_rate".to_string());
+    let nj_param_bounds = use_state(|| {
+        "{\n  \"learning_rate\": {\"kind\": \"float\", \"min\": 0.0001, \"max\": 0.1}\n}"
+            .to_string()
+    });
 
     // Observe-live form
     let obs_samples = use_state(|| "50".to_string());
@@ -711,6 +767,22 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         } else {
             fleet_runs.first().map(|r| r.id.clone()).unwrap_or_default()
         };
+
+    // Clear out-of-band proposal review/receipt inputs whenever selected Fleet Run changes.
+    {
+        let fid = effective_fleet_id.clone();
+        let review_comment = review_comment.clone();
+        let receipt_outcome = receipt_outcome.clone();
+        let receipt_published_rev = receipt_published_rev.clone();
+        let receipt_failure_reason = receipt_failure_reason.clone();
+        use_effect_with(fid, move |_| {
+            review_comment.set(String::new());
+            receipt_outcome.set("applied".to_string());
+            receipt_published_rev.set(String::new());
+            receipt_failure_reason.set(String::new());
+            || ()
+        });
+    }
 
     // Load Fleet Run detail + Agent Graph + linked FDE proposal
     {
@@ -1146,6 +1218,9 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
             let fleet_notice = fleet_notice.clone();
             let refresh = refresh.clone();
             let on_status = on_status.clone();
+            let review_comment_clear = review_comment.clone();
+            let receipt_pub_clear = receipt_published_rev.clone();
+            let receipt_fail_clear = receipt_failure_reason.clone();
             spawn_local(async move {
                 match api_post::<FdeChangeProposalReceiptInfo, _>(&path, &body).await {
                     Ok(updated) => {
@@ -1154,6 +1229,9 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                             short_id(updated.effective_id()),
                             updated.status
                         );
+                        review_comment_clear.set(String::new());
+                        receipt_pub_clear.set(String::new());
+                        receipt_fail_clear.set(String::new());
                         fleet_notice.set(msg.clone());
                         on_status.emit(msg);
                         refresh.set(refresh.wrapping_add(1));
@@ -1182,6 +1260,8 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         let nj_train_ep_id = nj_train_ep_id.clone();
         let nj_infer_ep_id = nj_infer_ep_id.clone();
         let nj_holdout_cfg = nj_holdout_cfg.clone();
+        let nj_allowed_fields = nj_allowed_fields.clone();
+        let nj_param_bounds = nj_param_bounds.clone();
         let native_busy = native_busy.clone();
         let native_notice = native_notice.clone();
         let selected_job_id = selected_job_id.clone();
@@ -1204,6 +1284,8 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                 &nj_train_ep_id,
                 &nj_infer_ep_id,
                 &nj_holdout_cfg,
+                &nj_allowed_fields,
+                &nj_param_bounds,
             ) {
                 Ok(b) => b,
                 Err(error) => {
@@ -1573,6 +1655,38 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             <option value="custom" selected={fleet_draft.goal_kind == "custom"}>{ "custom" }</option>
                                         </select>
                                     </label>
+                                    if fleet_draft.goal_kind == "migrate_model" {
+                                        <label>
+                                            <span>{ lang.text("Target Model Provider", "目标模型提供商") }</span>
+                                            <input
+                                                value={fleet_draft.target_model_provider.clone()}
+                                                placeholder="deepseek"
+                                                oninput={{
+                                                    let fleet_draft = fleet_draft.clone();
+                                                    Callback::from(move |e: InputEvent| {
+                                                        let mut next = (*fleet_draft).clone();
+                                                        next.target_model_provider = e.target_unchecked_into::<HtmlInputElement>().value();
+                                                        fleet_draft.set(next);
+                                                    })
+                                                }}
+                                            />
+                                        </label>
+                                        <label>
+                                            <span>{ lang.text("Target Model Name", "目标模型名称") }</span>
+                                            <input
+                                                value={fleet_draft.target_model_name.clone()}
+                                                placeholder="deepseek-flash"
+                                                oninput={{
+                                                    let fleet_draft = fleet_draft.clone();
+                                                    Callback::from(move |e: InputEvent| {
+                                                        let mut next = (*fleet_draft).clone();
+                                                        next.target_model_name = e.target_unchecked_into::<HtmlInputElement>().value();
+                                                        fleet_draft.set(next);
+                                                    })
+                                                }}
+                                            />
+                                        </label>
+                                    }
                                     <label>
                                         <span>{ lang.text("Target Ontology (optional)", "目标本体（可选）") }</span>
                                         <input
@@ -2282,13 +2396,35 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                     />
                                 </label>
                                 <label class="stack-span-full">
-                                    <span>{ lang.text("Holdout Dataset Config (JSON)", "留出数据集配置（JSON）") }</span>
+                                    <span>{ lang.text("Holdout Dataset Config (JSON: holdout_snapshot_digest, primary_metric)", "留出数据集配置（JSON：holdout_snapshot_digest, primary_metric）") }</span>
                                     <textarea
-                                        rows="2"
+                                        rows="3"
                                         value={(*nj_holdout_cfg).clone()}
                                         oninput={{
                                             let nj_holdout_cfg = nj_holdout_cfg.clone();
                                             Callback::from(move |e: InputEvent| nj_holdout_cfg.set(e.target_unchecked_into::<HtmlTextAreaElement>().value()))
+                                        }}
+                                    />
+                                </label>
+                                <label>
+                                    <span>{ lang.text("Allowed Mutation Fields (CSV)", "允许变更字段（CSV）") }</span>
+                                    <input
+                                        value={(*nj_allowed_fields).clone()}
+                                        placeholder="learning_rate, max_depth"
+                                        oninput={{
+                                            let nj_allowed_fields = nj_allowed_fields.clone();
+                                            Callback::from(move |e: InputEvent| nj_allowed_fields.set(e.target_unchecked_into::<HtmlInputElement>().value()))
+                                        }}
+                                    />
+                                </label>
+                                <label class="stack-span-full">
+                                    <span>{ lang.text("Parameter Bounds (JSON)", "参数边界配置（JSON）") }</span>
+                                    <textarea
+                                        rows="3"
+                                        value={(*nj_param_bounds).clone()}
+                                        oninput={{
+                                            let nj_param_bounds = nj_param_bounds.clone();
+                                            Callback::from(move |e: InputEvent| nj_param_bounds.set(e.target_unchecked_into::<HtmlTextAreaElement>().value()))
                                         }}
                                     />
                                 </label>
@@ -2651,6 +2787,8 @@ mod tests {
                 "",
                 "",
                 "",
+                "{}",
+                "",
                 "{}"
             )
             .is_err()
@@ -2665,6 +2803,8 @@ mod tests {
             "2",
             "",
             "",
+            "",
+            "{}",
             "",
             "{}",
         )
@@ -2684,7 +2824,28 @@ mod tests {
                 "mcp-1",
                 "",
                 "",
+                "{}",
+                "",
                 "{}"
+            )
+            .is_err()
+        );
+        // Rejects missing holdout_snapshot_digest / primary_metric or missing parameter_bounds
+        assert!(
+            build_native_evolve_job_body(
+                "compute_ml",
+                "agent-1",
+                "suite-1",
+                "",
+                "maximize_quality",
+                "3",
+                "1",
+                "mcp-1",
+                "train-ep",
+                "infer-ep",
+                r#"{"dataset_rid":"rid.mdn.foundry.main.dataset.holdout"}"#,
+                "learning_rate",
+                r#"{"learning_rate":{"kind":"float","min":0.001,"max":0.1}}"#,
             )
             .is_err()
         );
@@ -2699,13 +2860,21 @@ mod tests {
             "mcp-1",
             "train-ep",
             "infer-ep",
-            r#"{"dataset_rid":"rid.mdn.foundry.main.dataset.holdout"}"#,
+            r#"{"holdout_snapshot_digest":"sha256:abc123","primary_metric":"f1"}"#,
+            "learning_rate",
+            r#"{"learning_rate":{"kind":"float","min":0.0001,"max":0.1}}"#,
         )
         .unwrap();
         assert!(ml_job.get("agent_id").is_none());
         assert!(ml_job.get("eval_suite_id").is_none());
         assert_eq!(ml_job["training_compute_endpoint_id"], "train-ep");
         assert_eq!(ml_job["inference_compute_endpoint_id"], "infer-ep");
+        assert_eq!(
+            ml_job["holdout_dataset_config"]["holdout_snapshot_digest"],
+            "sha256:abc123"
+        );
+        assert_eq!(ml_job["allowed_mutation_fields"], json!(["learning_rate"]));
+        assert_eq!(ml_job["parameter_bounds"]["learning_rate"]["kind"], "float");
 
         assert!(build_observe_live_body("0", "0.9", "1.0", "100", "0.01", "").is_err());
         assert!(build_observe_live_body("10", "1.5", "1.0", "100", "0.01", "").is_err());

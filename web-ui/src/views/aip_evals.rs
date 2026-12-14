@@ -997,11 +997,63 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                     return;
                 }
             };
-            let min_score = min_score_input.trim().parse::<f64>().unwrap_or(0.85);
-            let cost = max_cost_usd.trim().parse::<f64>().ok();
-            let max_cases = max_live_cases.trim().parse::<usize>().ok();
-            let max_tokens = max_live_tokens.trim().parse::<i64>().ok();
-            let timeout = live_timeout.trim().parse::<u64>().ok();
+            let min_score = if min_score_input.trim().is_empty() {
+                0.85
+            } else {
+                match min_score_input.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+                    _ => {
+                        launch_notice.set("min_score must be a number in 0.0..=1.0".to_string());
+                        return;
+                    }
+                }
+            };
+            let cost = if max_cost_usd.trim().is_empty() {
+                None
+            } else {
+                match max_cost_usd.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+                    _ => {
+                        launch_notice.set("max_cost_usd must be a positive number".to_string());
+                        return;
+                    }
+                }
+            };
+            let max_cases = if max_live_cases.trim().is_empty() {
+                None
+            } else {
+                match max_live_cases.trim().parse::<usize>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        launch_notice.set("max_live_cases must be a positive integer".to_string());
+                        return;
+                    }
+                }
+            };
+            let max_tokens = if max_live_tokens.trim().is_empty() {
+                None
+            } else {
+                match max_live_tokens.trim().parse::<i64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        launch_notice
+                            .set("max_live_total_tokens must be a positive integer".to_string());
+                        return;
+                    }
+                }
+            };
+            let timeout = if live_timeout.trim().is_empty() {
+                None
+            } else {
+                match live_timeout.trim().parse::<u64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        launch_notice
+                            .set("live_timeout_seconds must be a positive integer".to_string());
+                        return;
+                    }
+                }
+            };
 
             let c1 = match build_candidate_run_payload(
                 &baseline_candidate,
@@ -1849,8 +1901,10 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                         let active_inspect_run_id = active_inspect_run_id.clone();
                                         let trace_run_id = trace_run_id.clone();
                                         let trace_case_id = trace_case_id.clone();
+                                        let trace_trial_index = trace_trial_index.clone();
                                         Callback::from(move |_| {
                                             trace_case_id.set(String::new());
+                                            trace_trial_index.set(None);
                                             trace_run_id.set(active_inspect_run_id.clone());
                                         })
                                     }}
