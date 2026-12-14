@@ -3391,6 +3391,24 @@ async fn postgres_budget_ledger_companion_state_machine_and_truthful_replay_inva
         anyhow::ensure!(rep_exp_c["replayed"] == true);
         anyhow::ensure!(rep_exp_c["status"] == "expired_held_unknown");
 
+        let (st, _, snapshot) = send_json_request(
+            &app,
+            Method::GET,
+            &format!("/v1/budgets/reservations/{id_c}"),
+            &headers,
+            None,
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::OK
+                && snapshot["status"] == "expired_held_unknown"
+                && snapshot["expired_at"].is_string()
+                && snapshot["provider_request_id"].is_null()
+                && snapshot["provider_request_id_bound"] == false
+                && snapshot["released"].is_null(),
+            "{st} {snapshot}"
+        );
+
         // Final check: both B (500/2000) and C (500/3000) retain 100% conservative hold (1000 tokens / 5000 microusd)!
         let (_, _, final_sum) =
             send_json_request(&app, Method::GET, "/v1/budgets/summary", &headers, None).await;
@@ -6139,4 +6157,283 @@ async fn postgres_budget_ledger_reservation_id_filter_offset_pagination_and_rls(
     .await?;
     admin_pool.close().await;
     outcome
+}
+
+#[tokio::test]
+async fn memory_budget_reservation_snapshot() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.tenant_runtime_mode = TenantRuntimeMode::TenantRouted;
+    let tenant_id = state.tenant_id;
+    let app = build_router(state);
+    check_reservation_snapshots(&app, &app, tenant_id, Uuid::new_v4()).await
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_reservation_snapshot_under_force_rls() -> Result<()> {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin = PgPoolOptions::new().connect(&database_url).await?;
+    run_migrations(&admin).await?;
+    reset_global_budget_state(&admin).await?;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    create_pg_tenant(&admin, tenant_a, "Snapshot A").await?;
+    create_pg_tenant(&admin, tenant_b, "Snapshot B").await?;
+
+    // Give the reader no write privileges and a different session tenant. The GET must
+    // bind the authenticated tenant inside its transaction, even on a reused connection.
+    let role = format!("snapshot_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+         GRANT USAGE ON SCHEMA public TO {role};
+         GRANT SELECT ON budget_reservations TO {role};"
+    ))
+    .execute(&admin)
+    .await?;
+    let setup = format!("SET ROLE {role}; SET mandoforge.tenant_id = '{tenant_b}'");
+    let reader = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let setup = setup.clone();
+            Box::pin(async move {
+                conn.execute(setup.as_str()).await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url)
+        .await?;
+    let outcome: Result<()> = async {
+        let forced: bool = sqlx::query_scalar(
+            "SELECT relforcerowsecurity AND row_security_active(oid)
+             FROM pg_class WHERE oid = 'budget_reservations'::regclass",
+        )
+        .fetch_one(&reader)
+        .await?;
+        anyhow::ensure!(forced);
+        let mode = TenantRuntimeMode::TenantRouted;
+        let writer_app = build_router(pg_test_state(admin.clone(), tenant_a, mode));
+        let reader_app = build_router(pg_test_state(reader.clone(), tenant_b, mode));
+        check_reservation_snapshots(&writer_app, &reader_app, tenant_a, tenant_b).await?;
+        let visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM budget_reservations")
+            .fetch_one(&reader)
+            .await?;
+        anyhow::ensure!(visible == 0, "tenant A leaked into the pooled session");
+        Ok(())
+    }
+    .await;
+
+    reader.close().await;
+    sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
+        .execute(&admin)
+        .await?;
+    cleanup_pg_tenant(&admin, tenant_a).await?;
+    cleanup_pg_tenant(&admin, tenant_b).await?;
+    reset_global_budget_state(&admin).await?;
+    admin.close().await;
+    outcome
+}
+
+async fn check_reservation_snapshots(
+    writer: &Router,
+    reader: &Router,
+    tenant_a: Uuid,
+    tenant_b: Uuid,
+) -> Result<()> {
+    let _dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let _token = EnvVarGuard::set(
+        "MDN_AGENTS_BUDGET_SERVICE_TOKEN",
+        "snapshot-service-token-0123456789",
+    );
+    let auth = ("authorization", "Bearer snapshot-service-token-0123456789");
+    let a = tenant_a.to_string();
+    let b = tenant_b.to_string();
+    let headers = [("x-mdn-agents-tenant-id", a.as_str()), auth];
+    let other = [("x-mdn-agents-tenant-id", b.as_str()), auth];
+
+    for (outcome, pid, error, input, output, cost) in [
+        ("succeeded", Some("X"), None, 11, 19, 77),
+        ("failed", Some("Y"), Some("provider_failure"), 17, 23, 88),
+        (
+            "failed_unbilled",
+            Some("Z"),
+            Some("invalid_request_error"),
+            0,
+            0,
+            0,
+        ),
+        ("unsent", None, None, 0, 0, 0),
+    ] {
+        let key = format!("snapshot-{outcome}");
+        let payload = sample_reserve_payload(
+            &key,
+            Some(tenant_a),
+            "mdn-foundry",
+            None,
+            None,
+            None,
+            "openai",
+            "gpt-5",
+            60,
+            40,
+            312,
+            None,
+        );
+        let (status, _, res) = send_json_request(
+            writer,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(payload),
+        )
+        .await;
+        anyhow::ensure!(status == StatusCode::CREATED, "{status} {res}");
+        let id = Uuid::parse_str(res["reservation_id"].as_str().unwrap())?;
+        let uri = format!("/v1/budgets/reservations/{id}");
+        let (status, _, reserved) =
+            send_json_request(reader, Method::GET, &uri, &headers, None).await;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {reserved}");
+        anyhow::ensure!(reserved["created_at"].is_string() && reserved["updated_at"].is_string());
+        anyhow::ensure!(
+            reserved
+                == json!({
+                    "reservation_id": id, "tenant_id": tenant_a, "idempotency_key": key,
+                    "status": "reserved", "retryable": false, "reserved": {"tokens": 100, "cost_microusd": 312},
+                    "settled_outcome": null, "actual_input_tokens": null, "actual_output_tokens": null,
+                    "actual_total_tokens": null, "actual_cost_microusd": null, "released": null,
+                    "provider_request_id": null, "provider_request_id_bound": false,
+                    "error_code": null, "ledger_entry_id": null, "expires_at": res["expires_at"],
+                    "dispatched_at": null, "expired_at": null, "settled_at": null,
+                    "created_at": reserved["created_at"], "updated_at": reserved["updated_at"]
+                }),
+            "{reserved}"
+        );
+
+        if outcome == "succeeded" {
+            let invalid = [headers[0], ("authorization", "Bearer invalid")];
+            for unauth in [&headers[..1], &invalid[..]] {
+                let (status, _, body) =
+                    send_json_request(reader, Method::GET, &uri, unauth, None).await;
+                anyhow::ensure!(status == StatusCode::UNAUTHORIZED, "{status} {body}");
+            }
+            let (status, _, body) = send_json_request(
+                reader,
+                Method::GET,
+                &format!("{uri}?tenant_id={tenant_b}"),
+                &headers,
+                None,
+            )
+            .await;
+            anyhow::ensure!(
+                status == StatusCode::FORBIDDEN && body["error"]["code"] == "TENANT_MISMATCH",
+                "{status} {body}"
+            );
+            let (status, _, cross) =
+                send_json_request(reader, Method::GET, &uri, &other, None).await;
+            anyhow::ensure!(
+                status == StatusCode::NOT_FOUND
+                    && cross["error"]["code"] == "RESERVATION_NOT_FOUND",
+                "{status} {cross}"
+            );
+            let missing = format!("/v1/budgets/reservations/{}", Uuid::new_v4());
+            let (status, _, body) =
+                send_json_request(reader, Method::GET, &missing, &headers, None).await;
+            anyhow::ensure!(
+                status == StatusCode::NOT_FOUND && body == cross,
+                "{status} {body}"
+            );
+        }
+
+        if outcome != "unsent" {
+            let (status, _, body) = send_json_request(
+                writer,
+                Method::POST,
+                &format!("{uri}/dispatch"),
+                &headers,
+                Some(json!({"provider_request_id": pid})),
+            )
+            .await;
+            anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+            let (status, _, dispatched) =
+                send_json_request(reader, Method::GET, &uri, &headers, None).await;
+            anyhow::ensure!(
+                status == StatusCode::OK
+                    && dispatched["status"] == "dispatched"
+                    && dispatched["dispatched_at"].is_string()
+                    && dispatched["provider_request_id"] == json!(pid)
+                    && dispatched["provider_request_id_bound"] == true,
+                "{dispatched}"
+            );
+        }
+        if outcome == "succeeded" {
+            let (status, _, body) = send_json_request(
+                writer,
+                Method::POST,
+                &format!("{uri}/reconcile"),
+                &headers,
+                Some(json!({"outcome": "outcome_unknown"})),
+            )
+            .await;
+            anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+            let (status, _, ledger) =
+                send_json_request(writer, Method::GET, "/v1/budgets/ledger", &headers, None).await;
+            anyhow::ensure!(
+                status == StatusCode::OK && ledger["entries"] == json!([]),
+                "{ledger}"
+            );
+            let (status, _, held) =
+                send_json_request(reader, Method::GET, &uri, &headers, None).await;
+            anyhow::ensure!(
+                status == StatusCode::OK
+                    && held["status"] == "held_unknown"
+                    && held["settled_outcome"] == "outcome_unknown"
+                    && held["provider_request_id"] == "X"
+                    && held["provider_request_id_bound"] == true
+                    && held["ledger_entry_id"].is_null()
+                    && held["actual_total_tokens"].is_null()
+                    && held["released"].is_null(),
+                "{held}"
+            );
+        }
+
+        let payload = json!({
+            "outcome": outcome, "error_code": error,
+            "actual": {"input_tokens": input, "output_tokens": output, "actual_cost_microusd": cost}
+        });
+        let (status, _, receipt) = send_json_request(
+            writer,
+            Method::POST,
+            &format!("{uri}/reconcile"),
+            &headers,
+            Some(payload),
+        )
+        .await;
+        anyhow::ensure!(
+            status == StatusCode::OK && receipt["ledger_entry_id"].is_string(),
+            "{status} {receipt}"
+        );
+        let (status, _, settled) =
+            send_json_request(reader, Method::GET, &uri, &headers, None).await;
+        anyhow::ensure!(
+            status == StatusCode::OK
+                && settled["status"] == "settled"
+                && settled["settled_outcome"] == outcome
+                && settled["settled_at"].is_string()
+                && settled["actual_input_tokens"] == input
+                && settled["actual_output_tokens"] == output
+                && settled["actual_total_tokens"] == input + output
+                && settled["actual_cost_microusd"] == cost
+                && settled["released"]
+                    == json!({"tokens": 100 - input - output, "cost_microusd": 312 - cost})
+                && settled["reserved"] == reserved["reserved"]
+                && settled["ledger_entry_id"] == receipt["ledger_entry_id"]
+                && settled["provider_request_id"] == json!(pid)
+                && settled["provider_request_id_bound"] == true
+                && settled["error_code"] == json!(error),
+            "{status} {settled}"
+        );
+    }
+    Ok(())
 }
