@@ -219,10 +219,10 @@ impl CliInputs {
                 _ => {}
             }
         }
-        if let Some(prompt_flag) = grok_trailing_prompt {
-            command.arg(prompt_flag);
-        }
         if !large && !framed {
+            if let Some(prompt_flag) = grok_trailing_prompt {
+                command.arg(prompt_flag);
+            }
             command
                 .arg(task)
                 .env_remove("MDN_AGENTS_AGENT_TASK_FILE")

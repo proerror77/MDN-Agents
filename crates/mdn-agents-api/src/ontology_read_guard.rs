@@ -453,9 +453,48 @@ fn is_non_target_id_key(key: &str) -> bool {
 
 pub(crate) fn extract_target_object_refs(args: &Value) -> Vec<String> {
     let mut refs = BTreeSet::new();
-    let root = args.get("input").unwrap_or(args);
-    collect_target_object_refs(root, 0, &mut refs);
+    // Walk the full args tree (both top-level keys and nested `input` / `targets` / `objects`)
+    // so top-level object IDs alongside an `input` payload cannot evade target verification.
+    collect_target_object_refs(args, 0, &mut refs);
     refs.into_iter().collect()
+}
+
+fn push_scalar_target_ref(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 {
+                out.insert(trimmed.to_string());
+            }
+        }
+        Value::Number(num) => {
+            let rendered = num.to_string();
+            if !rendered.is_empty() && rendered.len() <= 256 {
+                out.insert(rendered);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_target_id_key(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "id" | "primarykey" | "primary_key" | "objectkey" | "object_key" | "rid"
+    ) {
+        return true;
+    }
+    (lower.ends_with("id") || lower.ends_with("_id"))
+        && lower.len() > 2
+        && lower != "type_id"
+        && lower != "typeid"
+}
+
+fn is_target_id_array_key(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    matches!(lower.as_str(), "ids" | "rids" | "objectids" | "object_ids")
+        || ((lower.ends_with("ids") || lower.ends_with("_ids")) && lower.len() > 3)
 }
 
 fn collect_target_object_refs(value: &Value, depth: usize, out: &mut BTreeSet<String>) {
@@ -464,28 +503,22 @@ fn collect_target_object_refs(value: &Value, depth: usize, out: &mut BTreeSet<St
     }
     match value {
         Value::Object(map) => {
-            // Structured Foundry object reference: { "type": "Order", "id": "ord-1" }
-            if let (Some(obj_type), Some(obj_id)) = (
-                map.get("type").and_then(Value::as_str),
-                map.get("id").and_then(Value::as_str),
-            ) {
-                let obj_type = obj_type.trim();
-                let obj_id = obj_id.trim();
-                if !obj_type.is_empty() && !obj_id.is_empty() && obj_id.len() <= 256 {
-                    out.insert(obj_id.to_string());
-                }
-            }
             for (k, v) in map {
                 if is_non_target_id_key(k) {
                     continue;
                 }
-                let looks_like_object_id_key = (k.ends_with("Id") || k.ends_with("_id"))
-                    && k.len() > 2
-                    && !k.eq_ignore_ascii_case("type_id");
-                if looks_like_object_id_key && let Some(text) = v.as_str() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() && trimmed.len() <= 256 {
-                        out.insert(trimmed.to_string());
+                if is_target_id_key(k) {
+                    push_scalar_target_ref(v, out);
+                    continue;
+                }
+                if is_target_id_array_key(k)
+                    && let Some(items) = v.as_array()
+                {
+                    for item in items.iter().take(64) {
+                        push_scalar_target_ref(item, out);
+                        if item.is_object() || item.is_array() {
+                            collect_target_object_refs(item, depth + 1, out);
+                        }
                     }
                     continue;
                 }
@@ -519,6 +552,12 @@ fn collect_all_scalar_strings(value: &Value, depth: usize, out: &mut BTreeSet<St
                 collect_all_scalar_strings(&parsed, depth + 1, out);
             }
         }
+        Value::Number(num) => {
+            let rendered = num.to_string();
+            if !rendered.is_empty() && rendered.len() <= 512 {
+                out.insert(rendered);
+            }
+        }
         Value::Array(items) => {
             for item in items.iter().take(256) {
                 collect_all_scalar_strings(item, depth + 1, out);
@@ -537,10 +576,18 @@ fn value_has_error_indicator(value: &Value) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
     };
-    if obj.get("isError").and_then(Value::as_bool) == Some(true) {
+    if obj.get("isError").and_then(Value::as_bool) == Some(true)
+        || obj.get("is_error").and_then(Value::as_bool) == Some(true)
+        || obj.get("ok").and_then(Value::as_bool) == Some(false)
+        || obj.get("success").and_then(Value::as_bool) == Some(false)
+    {
         return true;
     }
-    if obj.get("error").is_some_and(|e| !e.is_null()) {
+    if let Some(err) = obj.get("error")
+        && !err.is_null()
+        && err != &Value::Bool(false)
+        && !err.as_str().is_some_and(|s| s.trim().is_empty())
+    {
         return true;
     }
     if obj.get("status").and_then(Value::as_str).is_some_and(|s| {
@@ -579,11 +626,13 @@ fn payload_is_empty_collection(payload: &Value) -> bool {
                         && !v.as_object().is_some_and(serde_json::Map::is_empty)
                 })
             });
-    let has_empty_collection_key = ["items", "rows", "objects", "results"].iter().any(|k| {
-        obj.get(*k)
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-    });
+    let has_empty_collection_key = ["items", "rows", "objects", "results", "records", "nodes"]
+        .iter()
+        .any(|k| {
+            obj.get(*k)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        });
     has_empty_collection_key && !has_non_empty_data
 }
 
@@ -618,8 +667,14 @@ fn is_valid_non_empty_ontology_read_result(res: &Value) -> bool {
                     return false;
                 }
                 any_non_empty_block = true;
-            } else if !block.is_null() {
-                any_non_empty_block = true;
+            } else if let Some(obj) = block.as_object() {
+                if !obj.is_empty()
+                    && (obj.get("data").is_some_and(|v| !v.is_null())
+                        || obj.get("resource").is_some_and(|v| !v.is_null())
+                        || obj.get("json").is_some_and(|v| !v.is_null()))
+                {
+                    any_non_empty_block = true;
+                }
             }
         }
         return any_non_empty_block;
@@ -667,10 +722,15 @@ async fn find_fresh_ontology_read_tool_call(
             continue;
         }
 
-        // Check ontology / server binding strictly; never allow an unpinned multi-ontology server
-        // read without explicit ontology provenance to satisfy a write targeting a specific ontology.
-        let read_ontology =
-            extract_explicit_ontology(res).or_else(|| extract_explicit_ontology(&read_req.args));
+        // Check ontology / server binding strictly:
+        // 1. The prior read MUST come from the exact same MCP server as the write.
+        // 2. Never trust untrusted caller-supplied `read_req.args` for ontology identity on
+        //    unpinned servers — rely only on verified server response provenance or server-pinned config.
+        if !read_req.server.eq_ignore_ascii_case(&write_request.server) {
+            blocker_codes.insert("ontology_read_ontology_mismatch".to_string());
+            continue;
+        }
+        let read_ontology = extract_explicit_ontology(res);
         match (target_ontology, read_ontology.as_deref()) {
             (Some(expected_ont), Some(actual_ont)) => {
                 if !expected_ont.eq_ignore_ascii_case(actual_ont) {
@@ -679,19 +739,12 @@ async fn find_fresh_ontology_read_tool_call(
                 }
             }
             (Some(_), None) => {
-                if !(server_pins_target_ontology
-                    && read_req.server.eq_ignore_ascii_case(&write_request.server))
-                {
+                if !server_pins_target_ontology {
                     blocker_codes.insert("ontology_read_ontology_mismatch".to_string());
                     continue;
                 }
             }
-            (None, _) => {
-                if !read_req.server.eq_ignore_ascii_case(&write_request.server) {
-                    blocker_codes.insert("ontology_read_ontology_mismatch".to_string());
-                    continue;
-                }
-            }
+            (None, _) => {}
         }
 
         // Check freshness bound.
@@ -784,66 +837,61 @@ async fn find_fresh_ontology_context_packet(
         }
 
         let mut any_fresh_object = false;
-        let mut ontology_matched = target_ontology.is_none();
+        let mut any_matching_ontology_object = target_ontology.is_none();
         let mut covered_packet_targets: BTreeSet<String> = BTreeSet::new();
 
-        if let Some(expected_ont) = target_ontology {
-            let needle = expected_ont.to_ascii_lowercase();
-            if pkt
-                .source_refs
-                .iter()
-                .any(|src| src.source_id.to_ascii_lowercase().contains(&needle))
-            {
-                ontology_matched = true;
-            }
-        }
-
         for retrieved in &pkt.retrieved_objects {
-            if retrieved.freshness.eq_ignore_ascii_case("stale")
-                || retrieved.freshness.eq_ignore_ascii_case("expired")
+            if !matches!(
+                retrieved.freshness.trim().to_ascii_lowercase().as_str(),
+                "current" | "fresh"
+            ) {
+                blocker_codes.insert("context_packet_stale".to_string());
+                continue;
+            }
+            let Ok(obj) = state.get_semantic_object(retrieved.id).await else {
+                blocker_codes.insert("context_packet_stale".to_string());
+                continue;
+            };
+            let valid_until_invalid_or_expired = match obj.provenance.get("valid_until") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(raw)) => DateTime::parse_from_rfc3339(raw.trim())
+                    .map(|vu| vu.with_timezone(&Utc) <= now)
+                    .unwrap_or(true),
+                Some(_) => true,
+            };
+            if obj.status != "active"
+                || !matches!(
+                    obj.freshness.trim().to_ascii_lowercase().as_str(),
+                    "current" | "fresh"
+                )
+                || valid_until_invalid_or_expired
             {
                 blocker_codes.insert("context_packet_stale".to_string());
                 continue;
             }
-            let mut semantic_obj_provenance: Option<Value> = None;
-            let mut semantic_obj_source_uri: Option<String> = None;
-            if let Ok(obj) = state.get_semantic_object(retrieved.id).await {
-                let valid_until_expired = obj
-                    .provenance
-                    .get("valid_until")
-                    .and_then(Value::as_str)
-                    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-                    .is_some_and(|vu| vu.with_timezone(&Utc) <= now);
-                if obj.status != "active"
-                    || obj.freshness.eq_ignore_ascii_case("stale")
-                    || valid_until_expired
-                {
-                    blocker_codes.insert("context_packet_stale".to_string());
-                    continue;
-                }
-                semantic_obj_provenance = Some(obj.provenance);
-                semantic_obj_source_uri = obj.source_uri;
-            }
             any_fresh_object = true;
 
-            if let Some(expected_ont) = target_ontology
-                && !ontology_matched
-            {
-                let needle = expected_ont.to_ascii_lowercase();
-                let uri_match = semantic_obj_source_uri
-                    .as_deref()
-                    .is_some_and(|uri| uri.to_ascii_lowercase().contains(&needle));
-                let prov_match = semantic_obj_provenance.as_ref().is_some_and(|prov| {
-                    prov.get("ontology")
-                        .or_else(|| prov.get("target_ontology"))
-                        .or_else(|| prov.get("pinned_ontology"))
+            let object_matches_ontology = match target_ontology {
+                None => true,
+                Some(expected_ont) => {
+                    let prov_match = obj
+                        .provenance
+                        .get("ontology")
+                        .or_else(|| obj.provenance.get("target_ontology"))
+                        .or_else(|| obj.provenance.get("pinned_ontology"))
                         .and_then(Value::as_str)
-                        .is_some_and(|o| o.eq_ignore_ascii_case(expected_ont))
-                });
-                if uri_match || prov_match {
-                    ontology_matched = true;
+                        .is_some_and(|o| o.trim().eq_ignore_ascii_case(expected_ont));
+                    let uri_segment_match = obj.source_uri.as_deref().is_some_and(|uri| {
+                        uri.split('/')
+                            .any(|seg| seg.trim().eq_ignore_ascii_case(expected_ont))
+                    });
+                    prov_match || uri_segment_match
                 }
+            };
+            if !object_matches_ontology {
+                continue;
             }
+            any_matching_ontology_object = true;
 
             if !target_object_refs.is_empty() {
                 let mut obj_tokens = BTreeSet::new();
@@ -853,9 +901,7 @@ async fn find_fresh_ontology_context_packet(
                 if let Some((_, suffix)) = retrieved.object_key.rsplit_once(':') {
                     obj_tokens.insert(suffix.to_string());
                 }
-                if let Some(ref prov) = semantic_obj_provenance {
-                    collect_all_scalar_strings(prov, 0, &mut obj_tokens);
-                }
+                collect_all_scalar_strings(&obj.provenance, 0, &mut obj_tokens);
                 for target_ref in target_object_refs {
                     if obj_tokens.contains(target_ref) {
                         covered_packet_targets.insert(target_ref.clone());
@@ -868,13 +914,13 @@ async fn find_fresh_ontology_context_packet(
             .iter()
             .all(|target_ref| covered_packet_targets.contains(target_ref));
 
-        if any_fresh_object && ontology_matched && target_matched {
+        if any_fresh_object && any_matching_ontology_object && target_matched {
             return Ok(Some((pkt.id, pkt.created_at)));
         }
-        if any_fresh_object && !ontology_matched {
+        if any_fresh_object && !any_matching_ontology_object {
             blocker_codes.insert("ontology_read_ontology_mismatch".to_string());
         }
-        if any_fresh_object && !target_matched {
+        if any_fresh_object && any_matching_ontology_object && !target_matched {
             blocker_codes.insert("ontology_read_target_mismatch".to_string());
         }
     }

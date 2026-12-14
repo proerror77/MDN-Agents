@@ -202,7 +202,7 @@
         "requires_four_eyes_approval": true,
         "allow_auto_apply": false
       },
-      "introduced_in": "0108_aip_evolve_fleet.sql"
+      "introduced_in": "0104_aip_evolve_fleet.sql"
     }
   ],
   "artifact_schemas": {

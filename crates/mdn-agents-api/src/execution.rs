@@ -6578,7 +6578,12 @@ fn build_runtime_adapter_turn_metadata(
         }
         if is_runtime_turn_completed_event_value(adapter_event_type, &event.event) {
             metadata.completed_event_index = Some(event.index);
-            metadata.status = runtime_adapter_status(adapter_event_type, &event.event);
+            let next_status = runtime_adapter_status(adapter_event_type, &event.event);
+            let is_generic_stream_end =
+                matches!(adapter_event_type, "message_stop" | "stream_end" | "done");
+            if !(is_generic_stream_end && metadata.status.as_deref() == Some("failed")) {
+                metadata.status = next_status;
+            }
         }
     }
 
@@ -6988,7 +6993,8 @@ fn streaming_messages_json_tool_calls(adapter_event_type: &str, event: &Value) -
                                 .as_str()
                                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                                 .unwrap_or_else(|| raw_args.clone());
-                            tool_call.insert("args".to_string(), parsed);
+                            tool_call
+                                .insert("args".to_string(), redact_runtime_adapter_event(&parsed));
                         }
                     } else {
                         if let Some(name) = item.get("name").or_else(|| item.get("tool")) {

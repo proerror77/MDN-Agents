@@ -1,4 +1,4 @@
--- 0109_runtime_turns_projection.sql
+-- 0105_runtime_turns_projection.sql
 -- Durable query projection table for normalized runtime adapter turns.
 -- `session_events` remains the append-only source of truth; `runtime_turns`
 -- provides indexed, tenant-scoped readback for UI, analytics, and audits

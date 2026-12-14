@@ -81,8 +81,12 @@ const MDN_FOUNDRY_ONTOLOGY_ARG_TOOLS: &[&str] = &[
     "discard_scenario",
 ];
 
-pub(crate) const ONTOLOGY_WRITE_ACTION_TOOLS: &[&str] =
-    &["apply_ontology_action", "complete_with_action"];
+pub(crate) const ONTOLOGY_WRITE_ACTION_TOOLS: &[&str] = &[
+    "apply_ontology_action",
+    "complete_with_action",
+    "execute_ontology_action",
+    "ontology_apply_action_batch",
+];
 
 pub(crate) const ONTOLOGY_READ_PROVENANCE_TOOLS: &[&str] = &[
     "query_ontology",

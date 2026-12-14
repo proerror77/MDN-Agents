@@ -93,6 +93,16 @@ pub(crate) fn validate_grok_cli_profile_contract(profile: &AgentRuntimeProfile) 
     validate_grok_cli_args(&profile.default_args, true)
 }
 
+fn is_bypass_permissions_mode(raw: &str) -> bool {
+    let normalized: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect();
+    normalized == "bypasspermissions"
+}
+
 /// Validates `grok_cli` arguments for forbidden permission bypass / partial-message flags
 /// and, when `require_contract_flags` is true, required governed output format and trailing prompt flag.
 pub(crate) fn validate_grok_cli_args(args: &[String], require_contract_flags: bool) -> Vec<String> {
@@ -120,18 +130,27 @@ pub(crate) fn validate_grok_cli_args(args: &[String], require_contract_flags: bo
                     .to_string(),
             );
         } else if lower == "--permission-mode" {
-            let next_val = args
-                .get(idx + 1)
-                .map(|v| v.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            if next_val == "bypasspermissions" || next_val == "bypass_permissions" {
-                violations.push(
-                    "grok_cli forbids --permission-mode bypassPermissions; business actions must remain on MandoForge approval governance".to_string(),
-                );
+            match args.get(idx + 1).map(|v| v.trim()) {
+                None | Some("") => {
+                    violations.push("grok_cli --permission-mode requires a value".to_string());
+                }
+                Some(next) if next.starts_with('-') => {
+                    violations.push(format!(
+                        "grok_cli --permission-mode cannot take flag-like value '{next}'"
+                    ));
+                    // Do NOT skip `idx + 1`; inspect it as a flag on the next iteration.
+                }
+                Some(next) => {
+                    if is_bypass_permissions_mode(next) {
+                        violations.push(
+                            "grok_cli forbids --permission-mode bypassPermissions; business actions must remain on MandoForge approval governance".to_string(),
+                        );
+                    }
+                    idx += 1;
+                }
             }
-            idx += 1;
         } else if let Some(mode_val) = lower.strip_prefix("--permission-mode=") {
-            if mode_val == "bypasspermissions" || mode_val == "bypass_permissions" {
+            if is_bypass_permissions_mode(mode_val) {
                 violations.push(
                     "grok_cli forbids --permission-mode=bypassPermissions; business actions must remain on MandoForge approval governance".to_string(),
                 );
@@ -143,17 +162,37 @@ pub(crate) fn validate_grok_cli_args(args: &[String], require_contract_flags: bo
                 "grok_cli forbids --include-partial-messages to keep streaming-messages-json turn normalization deterministic".to_string(),
             );
         } else if lower == "--output-format" {
-            if args
-                .get(idx + 1)
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("streaming-messages-json"))
-            {
-                has_streaming_messages_json = true;
+            match args.get(idx + 1).map(|v| v.trim()) {
+                None | Some("") => {
+                    violations.push(
+                        "grok_cli --output-format requires streaming-messages-json".to_string(),
+                    );
+                }
+                Some(next) if next.starts_with('-') => {
+                    violations.push(format!(
+                        "grok_cli --output-format cannot take flag-like value '{next}'"
+                    ));
+                    // Do NOT skip `idx + 1`; inspect it as a flag on the next iteration.
+                }
+                Some(next) => {
+                    if next.eq_ignore_ascii_case("streaming-messages-json") {
+                        has_streaming_messages_json = true;
+                    } else {
+                        violations.push(format!(
+                            "grok_cli forbids non-governed --output-format '{next}'; only streaming-messages-json is allowed"
+                        ));
+                    }
+                    idx += 1;
+                }
             }
-            idx += 1;
-        } else if let Some(fmt_val) = lower.strip_prefix("--output-format=")
-            && fmt_val == "streaming-messages-json"
-        {
-            has_streaming_messages_json = true;
+        } else if let Some(fmt_val) = lower.strip_prefix("--output-format=") {
+            if fmt_val == "streaming-messages-json" {
+                has_streaming_messages_json = true;
+            } else {
+                violations.push(format!(
+                    "grok_cli forbids non-governed --output-format='{fmt_val}'; only streaming-messages-json is allowed"
+                ));
+            }
         }
 
         idx += 1;
@@ -188,12 +227,6 @@ pub(crate) fn grok_cli_launch_args(
 ) -> Result<Vec<String>, AppError> {
     let mut violations = validate_grok_cli_args(default_args, false);
     violations.extend(validate_grok_cli_args(request_args, false));
-    if !violations.is_empty() {
-        return Err(AppError::bad_request(format!(
-            "grok_cli launch arguments rejected: {}",
-            violations.join("; ")
-        )));
-    }
 
     let mut composed = default_args.to_vec();
     let mut trailing_prompt_flag: Option<String> = None;
@@ -214,12 +247,30 @@ pub(crate) fn grok_cli_launch_args(
             trailing_prompt_flag = extra_flag;
         }
     }
+    if extra
+        .iter()
+        .any(|flag| matches!(flag.trim(), "-p" | "--single"))
+    {
+        violations.push(
+            "grok_cli request_args cannot contain mid-list -p or --single prompt flags".to_string(),
+        );
+    }
     composed.extend(extra);
 
     if let Some(flag) = trailing_prompt_flag {
         composed.push(flag);
     } else {
         composed.push("-p".to_string());
+    }
+
+    // Re-validate the final composed argument vector so split-token smuggling across
+    // default_args + request_args cannot slip through.
+    violations.extend(validate_grok_cli_args(&composed, false));
+    if !violations.is_empty() {
+        return Err(AppError::bad_request(format!(
+            "grok_cli launch arguments rejected: {}",
+            violations.join("; ")
+        )));
     }
     Ok(composed)
 }

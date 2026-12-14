@@ -3734,9 +3734,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
         if let Ok(mcp_req) = serde_json::from_value::<McpCallRequest>(input.args.clone()) {
             let scoped_server = state
                 .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
-                .await
-                .ok()
-                .flatten();
+                .await?;
             crate::ontology_read_guard::evaluate_ontology_read_before_action_guard(
                 state,
                 input.session_id,

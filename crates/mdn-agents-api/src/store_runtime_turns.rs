@@ -116,6 +116,12 @@ impl AppState {
                         existing.started_event_id.or(turn.started_event_id);
                     let preserved_started_at = existing.started_at.or(turn.started_at);
                     let preserved_created_at = existing.created_at;
+                    let preserved_session_id = existing.session_id;
+                    let preserved_profile = existing.profile.clone();
+                    let preserved_runtime_type = existing.runtime_type.clone();
+                    let preserved_turn_id =
+                        turn.turn_id.clone().or_else(|| existing.turn_id.clone());
+                    let preserved_duration_ms = turn.duration_ms.or(existing.duration_ms);
                     let preserved_resume = turn
                         .resume_handle
                         .clone()
@@ -135,6 +141,11 @@ impl AppState {
                         turn.completed_event_id.or(existing.completed_event_id);
                     let preserved_completed_at = turn.completed_at.or(existing.completed_at);
 
+                    turn.session_id = preserved_session_id;
+                    turn.profile = preserved_profile;
+                    turn.runtime_type = preserved_runtime_type;
+                    turn.turn_id = preserved_turn_id;
+                    turn.duration_ms = preserved_duration_ms;
                     turn.started_event_id = preserved_started_event;
                     turn.started_at = preserved_started_at;
                     turn.created_at = preserved_created_at;
