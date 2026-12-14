@@ -269,7 +269,7 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 )
                 .await?;
             if !delegated_runtime_status_is_nonterminal(status) {
-                if let Some(usage) = crate::runtime_adapter_usage(&polled.result) {
+                if let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result) {
                     let (ledger_entry_id, inserted_new) =
                         crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
                             state,
@@ -483,7 +483,7 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         };
         let status = polled.status.as_deref().unwrap_or("unknown");
         if !delegated_runtime_status_is_nonterminal(status)
-            && let Some(usage) = crate::runtime_adapter_usage(&polled.result)
+            && let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result)
         {
             let (ledger_entry_id, inserted_new) =
                 crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(

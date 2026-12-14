@@ -6647,7 +6647,7 @@ fn runtime_adapter_output_schema_validation(event: &Value) -> Option<Value> {
         .or_else(|| event.get("structured_output_validation").cloned())
 }
 
-fn runtime_adapter_usage(event: &Value) -> Option<Value> {
+pub(crate) fn runtime_adapter_usage(event: &Value) -> Option<Value> {
     if let Some(usage) = event.get("usage") {
         return Some(usage.clone());
     }
