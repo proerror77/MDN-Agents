@@ -2149,13 +2149,24 @@ fn fill_conservative_fallback_dimensions(mut rates: ProviderPricing) -> Provider
     rates
 }
 
-fn parse_env_non_negative_i64(var_name: &str) -> Result<Option<i64>, AppError> {
-    let Ok(raw) = std::env::var(var_name) else {
-        return Ok(None);
+pub(crate) fn parse_env_non_negative_i64(var_name: &str) -> Result<Option<i64>, AppError> {
+    let raw = match std::env::var(var_name) {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(AppError::bad_request(format!(
+                "{var_name} must be valid UTF-8"
+            )));
+        }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        return Err(AppError::bad_request(format!(
+            "{var_name} must be a non-negative integer"
+        )));
     }
     let number = trimmed
         .parse::<i64>()
@@ -2168,23 +2179,39 @@ fn parse_env_non_negative_i64(var_name: &str) -> Result<Option<i64>, AppError> {
     Ok(Some(number))
 }
 
-fn parse_env_pricing_number(var_name: &str) -> Result<Option<f64>, AppError> {
-    let Ok(raw) = std::env::var(var_name) else {
-        return Ok(None);
+pub(crate) fn parse_env_pricing_number(var_name: &str) -> Result<Option<f64>, AppError> {
+    let raw = match std::env::var(var_name) {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(AppError::bad_request(format!(
+                "{var_name} must be valid UTF-8"
+            )));
+        }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let number = trimmed.parse::<f64>().map_err(|_| {
-        AppError::bad_request(format!("{var_name} must be a non-negative finite number"))
-    })?;
-    if !number.is_finite() || number < 0.0 {
+    if trimmed.starts_with('-') {
         return Err(AppError::bad_request(format!(
             "{var_name} must be a non-negative finite number"
         )));
     }
-    if number > i64::MAX as f64 {
+    let number = trimmed.parse::<f64>().map_err(|_| {
+        AppError::bad_request(format!("{var_name} must be a non-negative finite number"))
+    })?;
+    if !number.is_finite() || number.is_sign_negative() || number < 0.0 {
+        return Err(AppError::bad_request(format!(
+            "{var_name} must be a non-negative finite number"
+        )));
+    }
+    let scaled_micros = number * USD_MICROS_PER_CENT;
+    if number >= i64::MAX as f64
+        || !scaled_micros.is_finite()
+        || scaled_micros >= i64::MAX as f64
+        || scaled_micros.ceil() >= i64::MAX as f64
+    {
         return Err(AppError::bad_request(format!(
             "{var_name} exceeds maximum supported cost precision"
         )));
@@ -2380,16 +2407,20 @@ pub(crate) fn provider_cost_usd_micros(
     pricing: ProviderPricing,
     usage: Option<&crate::provider::ProviderTokenUsage>,
 ) -> Result<i64, AppError> {
-    validate_provider_pricing(pricing)?;
-    let mut cost_cents = pricing.per_request_cents;
-    if let Some(usage) = usage {
-        cost_cents += token_cost_cents(usage.prompt_tokens, pricing.per_1k_prompt_tokens_cents);
-        cost_cents += token_cost_cents(
+    let request_micros = event_llm_request_cost_usd_micros(pricing)?;
+    let token_micros = match usage {
+        Some(usage) => event_llm_response_token_cost_usd_micros(
+            pricing,
+            usage.prompt_tokens,
             usage.completion_tokens,
-            pricing.per_1k_completion_tokens_cents,
-        );
-    }
-    cents_to_usd_micros(cost_cents)
+        )?,
+        None => 0,
+    };
+    let total_micros = request_micros
+        .checked_add(token_micros)
+        .ok_or_else(|| AppError::bad_request("provider pricing exceeds cost range"))?;
+    i64::try_from(total_micros)
+        .map_err(|_| AppError::bad_request("provider pricing exceeds cost range"))
 }
 
 async fn env_fallback_estimated_cost_usd_micros_since(

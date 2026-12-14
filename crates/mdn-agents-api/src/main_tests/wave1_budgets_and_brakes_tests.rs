@@ -4444,12 +4444,16 @@ async fn r3_p1_3_bridge_auth_and_subgrant_enforce_ancestor_lineage_and_child_bud
         ),
     )
     .await;
-    let child_id = Uuid::parse_str(
+    let claimed_grant_id = Uuid::parse_str(
         claimed["task_grant"]["id"]
             .as_str()
-            .expect("child grant id"),
+            .expect("claimed grant id"),
     )
     .unwrap();
+    assert_eq!(
+        claimed_grant_id, root_id,
+        "start step claim carries the root task grant"
+    );
     let context_packet_id =
         Uuid::parse_str(claimed["context_packet"]["id"].as_str().expect("packet id")).unwrap();
     let actual_owner = claimed["step"]["claimed_by_worker"]
@@ -4457,7 +4461,7 @@ async fn r3_p1_3_bridge_auth_and_subgrant_enforce_ancestor_lineage_and_child_bud
         .expect("claimed owner")
         .to_string();
     let child_session_id = step.session_id.unwrap_or(run.primary_session_id);
-    let child_grant = state.get_task_grant(child_id).await.unwrap();
+    let root_grant = state.get_task_grant(root_id).await.unwrap();
     let attempt_id = Uuid::new_v4();
     state
         .update_workflow_step_delegation_state(
@@ -4475,21 +4479,47 @@ async fn r3_p1_3_bridge_auth_and_subgrant_enforce_ancestor_lineage_and_child_bud
         .await
         .expect("mark delegation running");
 
-    // 1. Negative or zero child budgets on create_subgrant_for_bridge must fail with 400 Bad Request.
-    let mut bad_subgrant = child_grant.clone();
-    bad_subgrant.id = Uuid::new_v4();
-    bad_subgrant.parent_grant_id = Some(child_id);
-    bad_subgrant.max_cost_usd_micros = Some(-1);
-    bad_subgrant.turns_used = 0;
-    bad_subgrant.tool_calls_used = 0;
-    bad_subgrant.cost_usd_micros_used = 0;
-    let err = state
-        .create_subgrant_for_bridge(child_id, bad_subgrant)
+    // Mint a genuinely distinct child grant under root_id (lineage length 2: [child, root]).
+    let mut child_grant_input = root_grant.clone();
+    child_grant_input.id = Uuid::new_v4();
+    child_grant_input.parent_grant_id = Some(root_id);
+    child_grant_input.max_turns = Some(5);
+    child_grant_input.max_cost_usd_micros = Some(20_000);
+    child_grant_input.turns_used = 0;
+    child_grant_input.tool_calls_used = 0;
+    child_grant_input.cost_usd_micros_used = 0;
+    let child_grant = state
+        .create_subgrant_for_bridge(root_id, child_grant_input)
         .await
-        .expect_err("negative child cost budget must fail validation");
-    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        .expect("mint distinct child grant under root");
+    let child_id = child_grant.id;
+    assert_ne!(
+        child_id, root_id,
+        "child grant must be distinct from root grant"
+    );
+    assert_eq!(child_grant.parent_grant_id, Some(root_id));
+    let lineage = state.task_grant_lineage(child_id).await.unwrap();
+    assert_eq!(lineage.len(), 2);
+    assert_eq!(lineage[0].id, child_id);
+    assert_eq!(lineage[1].id, root_id);
 
-    // 2. Mint a bridge token for the child grant while root is active -> authenticates cleanly.
+    // 1. Negative or zero child budgets on create_subgrant_for_bridge must fail with 400 Bad Request.
+    for invalid_budget in [-1, 0] {
+        let mut bad_subgrant = child_grant.clone();
+        bad_subgrant.id = Uuid::new_v4();
+        bad_subgrant.parent_grant_id = Some(child_id);
+        bad_subgrant.max_cost_usd_micros = Some(invalid_budget);
+        bad_subgrant.turns_used = 0;
+        bad_subgrant.tool_calls_used = 0;
+        bad_subgrant.cost_usd_micros_used = 0;
+        let err = state
+            .create_subgrant_for_bridge(child_id, bad_subgrant)
+            .await
+            .expect_err("non-positive child cost budget must fail validation");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    // 2. Mint a bridge token for the distinct child grant while root & child are active -> authenticates cleanly.
     let (_token_rec, raw_token) = state
         .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
             workflow_run_id: run.id,
@@ -4499,48 +4529,1461 @@ async fn r3_p1_3_bridge_auth_and_subgrant_enforce_ancestor_lineage_and_child_bud
             context_packet_id,
             parent_bridge_token_id: None,
             attempt_id,
-            worker_id: actual_owner,
+            worker_id: actual_owner.clone(),
             adapter_name: "claude_code".into(),
             allowed_surface: "mcp_bridge".into(),
             ttl_seconds: 300,
         })
         .await
         .expect("issue child bridge token");
+    let authed = state
+        .authenticate_runtime_bridge_token(&raw_token, false)
+        .await
+        .expect("distinct child bridge token must authenticate while root is active");
+    assert_eq!(authed.task_grant.id, child_id);
+    assert_ne!(authed.task_grant.id, root_id);
+
+    // 3. Exhaust the ROOT grant's cost budget while distinct child_id still has full remaining budget (0 / 20_000):
+    // bridge auth and grandchild minting must all fail 403.
+    state
+        .add_task_grant_cost(root_id, 50_000)
+        .await
+        .expect("exhaust root grant cost budget");
+    assert_eq!(
+        state
+            .get_task_grant(child_id)
+            .await
+            .unwrap()
+            .cost_usd_micros_used,
+        0,
+        "child grant itself still has unused cost budget"
+    );
+    let budget_auth_err = state
+        .authenticate_runtime_bridge_token(&raw_token, false)
+        .await
+        .expect_err("child bridge token must be rejected when root ancestor budget is exhausted");
+    assert_eq!(budget_auth_err.status, StatusCode::FORBIDDEN);
+    assert!(budget_auth_err.message.contains("cost budget exhausted"));
+
+    let mut grandchild_exhausted = child_grant.clone();
+    grandchild_exhausted.id = Uuid::new_v4();
+    grandchild_exhausted.parent_grant_id = Some(child_id);
+    grandchild_exhausted.max_turns = Some(2);
+    grandchild_exhausted.max_cost_usd_micros = Some(5_000);
+    grandchild_exhausted.turns_used = 0;
+    grandchild_exhausted.tool_calls_used = 0;
+    grandchild_exhausted.cost_usd_micros_used = 0;
+    assert_eq!(
+        state
+            .create_subgrant_for_bridge(child_id, grandchild_exhausted.clone())
+            .await
+            .expect_err("create_subgrant_for_bridge must reject under exhausted root ancestor")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        state
+            .create_task_grant(grandchild_exhausted)
+            .await
+            .expect_err("create_task_grant must reject under exhausted root ancestor")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. On a second run with an active distinct (root_2, child_2) lineage, revoke ONLY root_2
+    // (child_2 remains status="active"): bridge auth AND all 3 grandchild minting paths must fail 403.
+    let run_2: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def.id}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let root_id_2 = run_2.root_task_grant_id.expect("root grant 2");
+    let step_2 = state
+        .list_workflow_step_runs(run_2.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let claimed_2: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{}/claim", step_2.id),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "test-worker-2",
+                "lease_seconds": 600
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let context_packet_id_2 = Uuid::parse_str(
+        claimed_2["context_packet"]["id"]
+            .as_str()
+            .expect("packet 2"),
+    )
+    .unwrap();
+    let owner_2 = claimed_2["step"]["claimed_by_worker"]
+        .as_str()
+        .expect("owner 2")
+        .to_string();
+    let child_session_id_2 = step_2.session_id.unwrap_or(run_2.primary_session_id);
+    let attempt_id_2 = Uuid::new_v4();
+    state
+        .update_workflow_step_delegation_state(
+            step_2.id,
+            &owner_2,
+            Some(attempt_id_2),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind attempt 2");
+    state
+        .update_workflow_run_delegation_state(run_2.id, Some("running".to_string()), None, None)
+        .await
+        .expect("mark run 2 running");
+
+    let root_grant_2 = state.get_task_grant(root_id_2).await.unwrap();
+    let mut child_input_2 = root_grant_2.clone();
+    child_input_2.id = Uuid::new_v4();
+    child_input_2.parent_grant_id = Some(root_id_2);
+    child_input_2.max_turns = Some(5);
+    child_input_2.max_cost_usd_micros = Some(20_000);
+    child_input_2.turns_used = 0;
+    child_input_2.tool_calls_used = 0;
+    child_input_2.cost_usd_micros_used = 0;
+    let child_grant_2 = state
+        .create_subgrant_for_bridge(root_id_2, child_input_2)
+        .await
+        .expect("mint distinct child grant 2");
+    let child_id_2 = child_grant_2.id;
+    assert_ne!(child_id_2, root_id_2);
+    assert_eq!(state.task_grant_lineage(child_id_2).await.unwrap().len(), 2);
+
+    let (_token_rec_2, raw_token_2) = state
+        .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
+            workflow_run_id: run_2.id,
+            workflow_step_run_id: step_2.id,
+            session_id: child_session_id_2,
+            task_grant_id: child_id_2,
+            context_packet_id: context_packet_id_2,
+            parent_bridge_token_id: None,
+            attempt_id: attempt_id_2,
+            worker_id: owner_2,
+            adapter_name: "claude_code".into(),
+            allowed_surface: "mcp_bridge".into(),
+            ttl_seconds: 300,
+        })
+        .await
+        .expect("issue child bridge token 2");
     assert!(
         state
-            .authenticate_runtime_bridge_token(&raw_token, false)
+            .authenticate_runtime_bridge_token(&raw_token_2, false)
             .await
             .is_ok()
     );
 
-    // 3. Revoke the ROOT grant (child remains status="active"): both bridge auth AND grandchild minting must fail 403.
     state
-        .update_task_grant_status(root_id, "revoked")
+        .update_task_grant_status(root_id_2, "revoked")
         .await
-        .expect("revoke root grant");
+        .expect("revoke root grant 2");
+    assert_eq!(
+        state.get_task_grant(child_id_2).await.unwrap().status,
+        "active",
+        "child grant remains active while root ancestor is revoked"
+    );
     let auth_err = state
-        .authenticate_runtime_bridge_token(&raw_token, false)
+        .authenticate_runtime_bridge_token(&raw_token_2, false)
         .await
         .expect_err("child bridge token must be rejected when root ancestor grant is revoked");
     assert_eq!(auth_err.status, StatusCode::FORBIDDEN);
+    assert!(auth_err.message.contains("task grant is not active"));
 
-    let mut grandchild = child_grant.clone();
+    let mut grandchild = child_grant_2.clone();
     grandchild.id = Uuid::new_v4();
-    grandchild.parent_grant_id = Some(child_id);
+    grandchild.parent_grant_id = Some(child_id_2);
     grandchild.max_turns = Some(2);
     grandchild.max_cost_usd_micros = Some(5_000);
     grandchild.turns_used = 0;
     grandchild.tool_calls_used = 0;
     grandchild.cost_usd_micros_used = 0;
     let sub_err = state
-        .create_subgrant_for_bridge(child_id, grandchild.clone())
+        .create_subgrant_for_bridge(child_id_2, grandchild.clone())
         .await
         .expect_err("create_subgrant_for_bridge must reject minting under a revoked root ancestor");
     assert_eq!(sub_err.status, StatusCode::FORBIDDEN);
 
     let grant_err = state
-        .create_task_grant(grandchild)
+        .create_task_grant(grandchild.clone())
         .await
         .expect_err("create_task_grant must reject minting under a revoked root ancestor");
     assert_eq!(grant_err.status, StatusCode::FORBIDDEN);
+
+    let mut grandchild_step = step_2.clone();
+    grandchild_step.id = Uuid::new_v4();
+    grandchild_step.step_key = "revoked-root-grandchild-step".into();
+    grandchild_step.task_grant_id = None;
+    grandchild_step.status = "queued".into();
+    let mut grandchild_for_step = grandchild;
+    grandchild_for_step.id = Uuid::new_v4();
+    grandchild_for_step.workflow_step_run_id = Some(grandchild_step.id);
+    let step_grant_err = state
+        .create_workflow_step_run_with_task_grant(grandchild_step, grandchild_for_step)
+        .await
+        .expect_err(
+            "create_workflow_step_run_with_task_grant must reject minting under a revoked root ancestor",
+        );
+    assert_eq!(step_grant_err.status, StatusCode::FORBIDDEN);
+}
+
+#[cfg(unix)]
+struct OsEnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+impl OsEnvVarGuard {
+    fn set_os(key: &'static str, value: &std::ffi::OsStr) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OsEnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.previous {
+                Some(prev) => std::env::set_var(self.key, prev),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn r4_p1_1_locked_ancestor_missing_policy_coverage_fails_closed_across_all_paths() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let agent = state.list_agents().await.unwrap().remove(0);
+
+    // 50% rollout: active (buckets 50..99) has cap 200 micros; staged (buckets 0..49) has cap 5_000_000 micros.
+    let mut active_policy = PolicyConfig::default();
+    active_policy.defaults.max_cost_usd_micros = 200;
+    let mut staged_policy = PolicyConfig::default();
+    staged_policy.defaults.max_cost_usd_micros = 5_000_000;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), active_policy.clone(), 100)
+        .await;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), staged_policy.clone(), 50)
+        .await;
+
+    let def: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "R4 P1-1 Fail-Closed Lineage",
+                "entrypoint": "r4-p1-1-fail-closed-lineage",
+                "default_agent_id": agent.id,
+                "step_graph": {"steps": [{"key": "s1", "type": "agent", "agent_id": agent.id, "start": true}]},
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // Pick a run whose primary session lands in the active cohort (bucket >= 50, cap=200).
+    let mut active_cohort_run = None;
+    for _ in 0..128 {
+        let run: WorkflowRun = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/workflow-runs",
+                json!({"workflow_definition_id": def.id}),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+        if state
+            .policy_for_session(run.primary_session_id)
+            .await
+            .unwrap()
+            .defaults
+            .max_cost_usd_micros
+            == 200
+        {
+            active_cohort_run = Some(run);
+            break;
+        }
+    }
+    let run = active_cohort_run.expect("run in active cohort (cap=200)");
+    let root_id = run.root_task_grant_id.expect("root grant");
+    let base_step = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+
+    // Pick a child session in the staged cohort (bucket < 50, cap=5_000_000).
+    let mut staged_session = None;
+    for _ in 0..128 {
+        let session = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: "staged cohort child".into(),
+                message: None,
+            })
+            .await
+            .unwrap();
+        if state
+            .policy_for_session(session.id)
+            .await
+            .unwrap()
+            .defaults
+            .max_cost_usd_micros
+            == 5_000_000
+        {
+            staged_session = Some(session);
+            break;
+        }
+    }
+    let child_session = staged_session.expect("child session in staged cohort (cap=5_000_000)");
+
+    // Set root grant stored cap to 5_000_000 and spend to 200 (exhausted under active policy cap 200).
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("expected memory store");
+        };
+        let mut store = inner.write().await;
+        let root_mut = store.task_grants.get_mut(&root_id).expect("root grant");
+        root_mut.max_cost_usd_micros = Some(5_000_000);
+        root_mut.cost_usd_micros_used = 200;
+    }
+
+    // 1. Direct locked-check unit test: empty lineage_defaults MUST fail closed (500), never fall back.
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("expected memory store");
+        };
+        let mut store = inner.write().await;
+        let err = crate::store_workflows::ensure_memory_parent_lineage_allows_subgrant(
+            &mut store,
+            root_id,
+            Utc::now(),
+            &HashMap::new(),
+        )
+        .expect_err("missing locked ancestor policy coverage must fail closed");
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // 2. All 3 grant creation paths reject under exhausted bucket>=50 parent and persist 0 grants / 0 steps.
+    let root_grant = state.get_task_grant(root_id).await.unwrap();
+    let make_child = |step_id: Option<Uuid>| {
+        let mut child = root_grant.clone();
+        child.id = Uuid::new_v4();
+        child.parent_grant_id = Some(root_id);
+        child.workflow_step_run_id = step_id;
+        child.session_id = Some(child_session.id);
+        child.grantee_session_id = Some(child_session.id);
+        child.max_cost_usd_micros = Some(5_000);
+        child.turns_used = 0;
+        child.tool_calls_used = 0;
+        child.cost_usd_micros_used = 0;
+        child
+    };
+
+    let c1 = make_child(None);
+    assert_eq!(
+        state
+            .create_task_grant(c1.clone())
+            .await
+            .expect_err("create_task_grant must reject exhausted parent")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(state.get_task_grant(c1.id).await.is_err());
+
+    let c2 = make_child(None);
+    assert_eq!(
+        state
+            .create_subgrant_for_bridge(root_id, c2.clone())
+            .await
+            .expect_err("create_subgrant_for_bridge must reject exhausted parent")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(state.get_task_grant(c2.id).await.is_err());
+
+    let mut step_3 = base_step.clone();
+    step_3.id = Uuid::new_v4();
+    step_3.step_key = "r4-p1-1-exhausted-parent-step".into();
+    step_3.session_id = Some(child_session.id);
+    step_3.task_grant_id = None;
+    step_3.status = "queued".into();
+    let c3 = make_child(Some(step_3.id));
+    assert_eq!(
+        state
+            .create_workflow_step_run_with_task_grant(step_3.clone(), c3.clone())
+            .await
+            .expect_err("create_workflow_step_run_with_task_grant must reject exhausted parent")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(state.get_task_grant(c3.id).await.is_err());
+    assert!(state.get_workflow_step_run(step_3.id).await.is_err());
+
+    // 3. Nonexistent parent_grant_id propagates lineage lookup error (404) across all 3 paths without creating rows.
+    let missing_parent_id = Uuid::new_v4();
+    let mut missing_c1 = make_child(None);
+    missing_c1.parent_grant_id = Some(missing_parent_id);
+    assert_eq!(
+        state
+            .create_task_grant(missing_c1.clone())
+            .await
+            .expect_err("missing parent must fail closed on create_task_grant")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(state.get_task_grant(missing_c1.id).await.is_err());
+
+    let mut missing_c2 = make_child(None);
+    missing_c2.parent_grant_id = Some(missing_parent_id);
+    assert_eq!(
+        state
+            .create_subgrant_for_bridge(missing_parent_id, missing_c2.clone())
+            .await
+            .expect_err("missing parent must fail closed on create_subgrant_for_bridge")
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(state.get_task_grant(missing_c2.id).await.is_err());
+
+    let mut missing_step = base_step.clone();
+    missing_step.id = Uuid::new_v4();
+    missing_step.step_key = "r4-p1-1-missing-parent-step".into();
+    missing_step.session_id = Some(child_session.id);
+    missing_step.task_grant_id = None;
+    missing_step.status = "queued".into();
+    let mut missing_c3 = make_child(Some(missing_step.id));
+    missing_c3.parent_grant_id = Some(missing_parent_id);
+    assert_eq!(
+        state
+            .create_workflow_step_run_with_task_grant(missing_step.clone(), missing_c3.clone())
+            .await
+            .expect_err(
+                "missing parent must fail closed on create_workflow_step_run_with_task_grant"
+            )
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(state.get_task_grant(missing_c3.id).await.is_err());
+    assert!(state.get_workflow_step_run(missing_step.id).await.is_err());
+
+    // 4. Multi-level partial lineage_defaults (parent present, root missing) fails closed without mutating parent.
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("expected memory store");
+        };
+        let mut store = inner.write().await;
+        // Temporarily lower root spend so we can insert an intermediate child grant, then re-exhaust root.
+        store
+            .task_grants
+            .get_mut(&root_id)
+            .expect("root")
+            .cost_usd_micros_used = 50;
+    }
+    let mut mid_child = make_child(None);
+    mid_child.max_cost_usd_micros = Some(100);
+    let mid_child = state
+        .create_task_grant(mid_child)
+        .await
+        .expect("healthy parent/child rollout creation succeeds");
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("expected memory store");
+        };
+        let mut store = inner.write().await;
+        store
+            .task_grants
+            .get_mut(&root_id)
+            .expect("root")
+            .cost_usd_micros_used = 200;
+        let mut partial_defaults = HashMap::new();
+        partial_defaults.insert(mid_child.id, staged_policy.defaults.clone());
+        let err = crate::store_workflows::ensure_memory_parent_lineage_allows_subgrant(
+            &mut store,
+            mid_child.id,
+            Utc::now(),
+            &partial_defaults,
+        )
+        .expect_err("partial lineage_defaults missing root ancestor must fail closed");
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn postgres_r4_p1_1_lock_timeout_and_missing_ancestor_policy_fail_closed_all_three_paths() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let admin_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&database_url)
+        .await
+        .expect("connect admin postgres");
+    run_migrations(&admin_pool).await.expect("run migrations");
+
+    // Caller pool enforces lock_timeout = 500ms on every connection (exact Round-4 repro).
+    let caller_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET lock_timeout = '500ms'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect caller postgres");
+
+    let mut admin_state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    seed_demo_tenant(&admin_pool, admin_state.tenant_id)
+        .await
+        .expect("seed tenant");
+    admin_state.store = StoreBackend::Postgres(admin_pool.clone());
+    admin_state.execution_queue =
+        ExecutionQueue::postgres(admin_pool.clone(), admin_state.tenant_id);
+    admin_state
+        .seed_demo_agent()
+        .await
+        .expect("seed demo agent");
+
+    let mut caller_state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    caller_state.tenant_id = admin_state.tenant_id;
+    caller_state.store = StoreBackend::Postgres(caller_pool.clone());
+    caller_state.execution_queue =
+        ExecutionQueue::postgres(caller_pool.clone(), caller_state.tenant_id);
+
+    let tenant_id = admin_state.tenant_id;
+    let agent = admin_state.list_agents().await.unwrap().remove(0);
+
+    // Configure single tenant with 50% rollout in Postgres:
+    // - active policy (buckets 50..99, including bucket 86): max_cost_usd_micros = 200
+    // - staged policy (buckets 0..49, including bucket 0): max_cost_usd_micros = 5_000_000
+    let mut active_policy = PolicyConfig::default();
+    active_policy.defaults.max_cost_usd_micros = 200;
+    let mut staged_policy = PolicyConfig::default();
+    staged_policy.defaults.max_cost_usd_micros = 5_000_000;
+
+    let active_rev = admin_state
+        .create_policy_revision(
+            CreatePolicyRevision {
+                name: format!("r4-active-{}", Uuid::new_v4()),
+                body: serde_json::to_value(&active_policy).unwrap(),
+            },
+            "r4-test".into(),
+        )
+        .await
+        .expect("create active policy revision");
+    let staged_rev = admin_state
+        .create_policy_revision(
+            CreatePolicyRevision {
+                name: format!("r4-staged-{}", Uuid::new_v4()),
+                body: serde_json::to_value(&staged_policy).unwrap(),
+            },
+            "r4-test".into(),
+        )
+        .await
+        .expect("create staged policy revision");
+    sqlx::query(
+        "INSERT INTO tenant_policy_runtime_state
+            (tenant_id, active_revision_id, staged_revision_id, staged_rollout_percent, updated_at)
+         VALUES ($1, $2, $3, 50, now())
+         ON CONFLICT (tenant_id) DO UPDATE
+         SET active_revision_id = EXCLUDED.active_revision_id,
+             staged_revision_id = EXCLUDED.staged_revision_id,
+             staged_rollout_percent = EXCLUDED.staged_rollout_percent,
+             updated_at = now()",
+    )
+    .bind(tenant_id)
+    .bind(active_rev.id)
+    .bind(staged_rev.id)
+    .execute(&admin_pool)
+    .await
+    .expect("persist 50% rollout state");
+
+    // Create deterministic bucket-86 parent session and bucket-0 child session.
+    let base_u128 = Uuid::new_v4().as_u128();
+    let aligned_base = base_u128 - (base_u128 % 100);
+    let parent_session_id = Uuid::from_u128(aligned_base + 86);
+    let child_session_id = Uuid::from_u128(aligned_base);
+    assert_eq!(parent_session_id.as_u128() % 100, 86);
+    assert_eq!(child_session_id.as_u128() % 100, 0);
+
+    for (session_id, title) in [
+        (parent_session_id, "r4 bucket-86 parent session"),
+        (child_session_id, "r4 bucket-0 child session"),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions (id, tenant_id, agent_id, title, status)
+             VALUES ($1, $2, $3, $4, 'idle')",
+        )
+        .bind(session_id)
+        .bind(tenant_id)
+        .bind(agent.id)
+        .bind(title)
+        .execute(&admin_pool)
+        .await
+        .expect("insert session");
+    }
+    assert_eq!(
+        caller_state
+            .policy_for_session(parent_session_id)
+            .await
+            .unwrap()
+            .defaults
+            .max_cost_usd_micros,
+        200
+    );
+    assert_eq!(
+        caller_state
+            .policy_for_session(child_session_id)
+            .await
+            .unwrap()
+            .defaults
+            .max_cost_usd_micros,
+        5_000_000
+    );
+
+    // Create workflow definition + running workflow run + active exhausted bucket-86 parent grant.
+    let now = Utc::now();
+    let def = admin_state
+        .create_workflow_definition(WorkflowDefinition {
+            id: Uuid::new_v4(),
+            pack_installation_id: None,
+            pack_id: None,
+            pack_version: None,
+            name: "R4 PG17 Lock Timeout Fail-Closed".into(),
+            entrypoint: format!("r4-pg17-{}", Uuid::new_v4()),
+            trigger_type: "manual".into(),
+            default_agent_id: agent.id,
+            default_environment_id: None,
+            input_schema_ref: None,
+            output_schema_ref: None,
+            execution_strategy: "managed_graph".into(),
+            runtime_adapter: None,
+            runtime_mode: None,
+            runtime_capability_contract: json!({}),
+            event_ingestion_policy: "strict".into(),
+            approval_policy_ref: None,
+            eval_gate_refs: Vec::new(),
+            step_graph: json!({"steps": [{"key": "start", "type": "agent", "start": true}]}),
+            handoff_rules: json!({}),
+            release_state: "released".into(),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("create workflow definition");
+    let run = admin_state
+        .create_workflow_run(WorkflowRun {
+            id: Uuid::new_v4(),
+            workflow_definition_id: def.id,
+            pack_installation_id: None,
+            source_event_id: None,
+            source_work_item_id: None,
+            source_schedule_id: None,
+            status: "running".into(),
+            primary_session_id: parent_session_id,
+            root_task_grant_id: None,
+            input_payload: json!({}),
+            input_digest: format!("r4-pg17-{}", Uuid::new_v4()),
+            execution_strategy: "managed_graph".into(),
+            runtime_adapter: None,
+            runtime_mode: None,
+            delegation_status: None,
+            external_run_ref: None,
+            runtime_event_cursor: None,
+            runtime_envelope: json!({}),
+            started_at: Some(now),
+            completed_at: None,
+            audit_trace_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create workflow run");
+
+    let parent_grant = admin_state
+        .create_task_grant(TaskGrant {
+            id: Uuid::new_v4(),
+            workflow_run_id: run.id,
+            workflow_step_run_id: None,
+            session_id: Some(parent_session_id),
+            parent_grant_id: None,
+            source_event_id: None,
+            source_handoff_id: None,
+            issuer_subject: "system".into(),
+            grantee_agent_id: Some(agent.id),
+            grantee_session_id: Some(parent_session_id),
+            agent_class: None,
+            objective: "exhausted bucket-86 parent".into(),
+            risk_level: "low".into(),
+            status: "active".into(),
+            expires_at: None,
+            max_turns: Some(10),
+            max_tool_calls: Some(10),
+            max_runtime_seconds: Some(600),
+            max_cost_usd_micros: Some(5_000_000),
+            turns_used: 0,
+            tool_calls_used: 0,
+            cost_usd_micros_used: 0,
+            semantic_scopes: json!({}),
+            memory_scope: json!({}),
+            tool_scope: json!({}),
+            connector_scope: json!({}),
+            approval_policy: json!({}),
+            external_effects: json!({}),
+            context_packet_id: None,
+            policy_revision_id: None,
+            immutable_args_hash: None,
+            audit_trace_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create bucket-86 parent grant");
+    admin_state
+        .update_workflow_run_root_task_grant(run.id, parent_grant.id)
+        .await
+        .expect("bind root task grant");
+    admin_state
+        .add_task_grant_cost(parent_grant.id, 200)
+        .await
+        .expect("record 200 micros spend exhausting bucket-86 policy cap");
+
+    let make_child_grant = |parent_id: Uuid, step_id: Option<Uuid>| TaskGrant {
+        id: Uuid::new_v4(),
+        workflow_run_id: run.id,
+        workflow_step_run_id: step_id,
+        session_id: Some(child_session_id),
+        parent_grant_id: Some(parent_id),
+        source_event_id: None,
+        source_handoff_id: None,
+        issuer_subject: "system".into(),
+        grantee_agent_id: Some(agent.id),
+        grantee_session_id: Some(child_session_id),
+        agent_class: None,
+        objective: "bucket-0 child requesting 5000 micros".into(),
+        risk_level: "low".into(),
+        status: "active".into(),
+        expires_at: None,
+        max_turns: Some(2),
+        max_tool_calls: Some(2),
+        max_runtime_seconds: Some(300),
+        max_cost_usd_micros: Some(5_000),
+        turns_used: 0,
+        tool_calls_used: 0,
+        cost_usd_micros_used: 0,
+        semantic_scopes: json!({}),
+        memory_scope: json!({}),
+        tool_scope: json!({}),
+        connector_scope: json!({}),
+        approval_policy: json!({}),
+        external_effects: json!({}),
+        context_packet_id: None,
+        policy_revision_id: None,
+        immutable_args_hash: None,
+        audit_trace_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let make_child_step = |step_key: &str| WorkflowStepRun {
+        id: Uuid::new_v4(),
+        workflow_run_id: run.id,
+        step_key: step_key.to_string(),
+        step_type: "agent".into(),
+        agent_id: Some(agent.id),
+        agent_version_id: None,
+        session_id: Some(child_session_id),
+        thread_id: None,
+        handoff_id: None,
+        task_grant_id: None,
+        environment_id: None,
+        status: "queued".into(),
+        input_payload: json!({}),
+        output_payload: json!({}),
+        artifact_ids: Vec::new(),
+        approval_ids: Vec::new(),
+        tool_call_ids: Vec::new(),
+        claimed_by_worker: None,
+        claim_owner_version: 0,
+        lease_expires_at: None,
+        context_packet_id: None,
+        external_run_ref: None,
+        runtime_event_cursor: None,
+        resume_after_event_seq: None,
+        active_attempt_id: None,
+        started_at: None,
+        completed_at: None,
+        scheduled_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    // Helper: hold ACCESS EXCLUSIVE lock on task_grants for 750ms while caller runs with 500ms lock_timeout.
+    let spawn_table_locker = |pool: sqlx::PgPool| {
+        let (tx_locked, rx_locked) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let mut lock_tx = pool.begin().await.expect("begin lock tx");
+            sqlx::query("LOCK TABLE task_grants IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *lock_tx)
+                .await
+                .expect("acquire exclusive lock on task_grants");
+            let _ = tx_locked.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            lock_tx.commit().await.expect("release lock tx");
+        });
+        (rx_locked, handle)
+    };
+
+    // Path 1: create_task_grant under 500ms lock_timeout + 750ms exclusive lock -> MUST FAIL CLOSED, 0 rows persisted.
+    let child_1 = make_child_grant(parent_grant.id, None);
+    let (rx_locked, lock_handle) = spawn_table_locker(admin_pool.clone());
+    rx_locked.await.expect("lock acquired");
+    let err_1 = caller_state
+        .create_task_grant(child_1.clone())
+        .await
+        .expect_err("create_task_grant must propagate lock timeout and fail closed");
+    assert_eq!(err_1.status, StatusCode::INTERNAL_SERVER_ERROR);
+    lock_handle.await.expect("locker completed");
+    let persisted_1: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM task_grants WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id)
+            .bind(child_1.id)
+            .fetch_one(&admin_pool)
+            .await
+            .expect("readback child 1");
+    assert_eq!(
+        persisted_1, 0,
+        "create_task_grant persisted zero child grants"
+    );
+
+    // Path 2: create_subgrant_for_bridge under 500ms lock_timeout + 750ms exclusive lock -> MUST FAIL CLOSED, 0 rows persisted.
+    let child_2 = make_child_grant(parent_grant.id, None);
+    let (rx_locked, lock_handle) = spawn_table_locker(admin_pool.clone());
+    rx_locked.await.expect("lock acquired");
+    let err_2 = caller_state
+        .create_subgrant_for_bridge(parent_grant.id, child_2.clone())
+        .await
+        .expect_err("create_subgrant_for_bridge must propagate lock timeout and fail closed");
+    assert_eq!(err_2.status, StatusCode::INTERNAL_SERVER_ERROR);
+    lock_handle.await.expect("locker completed");
+    let persisted_2: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM task_grants WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id)
+            .bind(child_2.id)
+            .fetch_one(&admin_pool)
+            .await
+            .expect("readback child 2");
+    assert_eq!(
+        persisted_2, 0,
+        "create_subgrant_for_bridge persisted zero child grants"
+    );
+
+    // Path 3: create_workflow_step_run_with_task_grant under 500ms lock_timeout + 750ms exclusive lock -> MUST FAIL CLOSED, 0 rows persisted.
+    let step_3 = make_child_step("r4-pg17-lock-timeout-step");
+    let child_3 = make_child_grant(parent_grant.id, Some(step_3.id));
+    let (rx_locked, lock_handle) = spawn_table_locker(admin_pool.clone());
+    rx_locked.await.expect("lock acquired");
+    let err_3 = caller_state
+        .create_workflow_step_run_with_task_grant(step_3.clone(), child_3.clone())
+        .await
+        .expect_err(
+            "create_workflow_step_run_with_task_grant must propagate lock timeout and fail closed",
+        );
+    assert_eq!(err_3.status, StatusCode::INTERNAL_SERVER_ERROR);
+    lock_handle.await.expect("locker completed");
+    let persisted_3_grants: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM task_grants WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id)
+            .bind(child_3.id)
+            .fetch_one(&admin_pool)
+            .await
+            .expect("readback child 3 grant");
+    let persisted_3_steps: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflow_step_runs WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(step_3.id)
+    .fetch_one(&admin_pool)
+    .await
+    .expect("readback child 3 step");
+    assert_eq!(persisted_3_grants, 0, "zero child grants persisted");
+    assert_eq!(persisted_3_steps, 0, "zero workflow steps persisted");
+
+    // Direct locked PG helper check: missing ancestor in lineage_defaults fails closed (500).
+    {
+        let mut tx = admin_pool.begin().await.expect("begin direct check tx");
+        let direct_err = crate::store_workflows::ensure_postgres_parent_lineage_allows_subgrant(
+            &mut tx,
+            tenant_id,
+            parent_grant.id,
+            Utc::now(),
+            &HashMap::new(),
+        )
+        .await
+        .expect_err("empty lineage_defaults must fail closed in Postgres locked check");
+        assert_eq!(direct_err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        tx.rollback().await.expect("rollback direct check tx");
+    }
+
+    // Healthy reads (no lock): exhausted bucket-86 parent STILL rejects all 3 paths with 403 and 0 persisted rows.
+    let healthy_deny_1 = make_child_grant(parent_grant.id, None);
+    assert_eq!(
+        caller_state
+            .create_task_grant(healthy_deny_1.clone())
+            .await
+            .expect_err("exhausted parent rejected on healthy read")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let healthy_deny_2 = make_child_grant(parent_grant.id, None);
+    assert_eq!(
+        caller_state
+            .create_subgrant_for_bridge(parent_grant.id, healthy_deny_2.clone())
+            .await
+            .expect_err("exhausted parent rejected on healthy bridge read")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let healthy_deny_step = make_child_step("r4-pg17-healthy-deny-step");
+    let healthy_deny_3 = make_child_grant(parent_grant.id, Some(healthy_deny_step.id));
+    assert_eq!(
+        caller_state
+            .create_workflow_step_run_with_task_grant(
+                healthy_deny_step.clone(),
+                healthy_deny_3.clone(),
+            )
+            .await
+            .expect_err("exhausted parent rejected on healthy step+grant read")
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let total_child_grants_under_exhausted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_grants WHERE tenant_id = $1 AND parent_grant_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(parent_grant.id)
+    .fetch_one(&admin_pool)
+    .await
+    .expect("readback child count under exhausted parent");
+    assert_eq!(total_child_grants_under_exhausted, 0);
+
+    // Healthy parent in bucket 0 (cap = 5_000_000, spend = 200): all 3 creation paths succeed accurately!
+    let run_ok = admin_state
+        .create_workflow_run(WorkflowRun {
+            id: Uuid::new_v4(),
+            workflow_definition_id: def.id,
+            pack_installation_id: None,
+            source_event_id: None,
+            source_work_item_id: None,
+            source_schedule_id: None,
+            status: "running".into(),
+            primary_session_id: child_session_id,
+            root_task_grant_id: None,
+            input_payload: json!({}),
+            input_digest: format!("r4-pg17-ok-{}", Uuid::new_v4()),
+            execution_strategy: "managed_graph".into(),
+            runtime_adapter: None,
+            runtime_mode: None,
+            delegation_status: None,
+            external_run_ref: None,
+            runtime_event_cursor: None,
+            runtime_envelope: json!({}),
+            started_at: Some(now),
+            completed_at: None,
+            audit_trace_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create healthy run");
+    let mut healthy_parent = parent_grant.clone();
+    healthy_parent.id = Uuid::new_v4();
+    healthy_parent.workflow_run_id = run_ok.id;
+    healthy_parent.session_id = Some(child_session_id);
+    healthy_parent.grantee_session_id = Some(child_session_id);
+    healthy_parent.cost_usd_micros_used = 0;
+    let healthy_parent = admin_state
+        .create_task_grant(healthy_parent)
+        .await
+        .expect("create healthy bucket-0 parent");
+    admin_state
+        .update_workflow_run_root_task_grant(run_ok.id, healthy_parent.id)
+        .await
+        .expect("bind healthy root grant");
+    admin_state
+        .add_task_grant_cost(healthy_parent.id, 200)
+        .await
+        .expect("record 200 micros spend within 5M bucket-0 cap");
+
+    let mut ok_c1 = make_child_grant(healthy_parent.id, None);
+    ok_c1.workflow_run_id = run_ok.id;
+    let created_c1 = caller_state
+        .create_task_grant(ok_c1)
+        .await
+        .expect("healthy create_task_grant succeeds");
+
+    let mut ok_c2 = make_child_grant(healthy_parent.id, None);
+    ok_c2.workflow_run_id = run_ok.id;
+    let created_c2 = caller_state
+        .create_subgrant_for_bridge(healthy_parent.id, ok_c2)
+        .await
+        .expect("healthy create_subgrant_for_bridge succeeds");
+
+    let mut ok_step = make_child_step("r4-pg17-healthy-ok-step");
+    ok_step.workflow_run_id = run_ok.id;
+    let mut ok_c3 = make_child_grant(healthy_parent.id, Some(ok_step.id));
+    ok_c3.workflow_run_id = run_ok.id;
+    let (created_step, created_c3) = caller_state
+        .create_workflow_step_run_with_task_grant(ok_step, ok_c3)
+        .await
+        .expect("healthy create_workflow_step_run_with_task_grant succeeds");
+
+    let persisted_ok: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_grants WHERE tenant_id = $1 AND id IN ($2, $3, $4)",
+    )
+    .bind(tenant_id)
+    .bind(created_c1.id)
+    .bind(created_c2.id)
+    .bind(created_c3.id)
+    .fetch_one(&admin_pool)
+    .await
+    .expect("readback healthy child grants");
+    let persisted_ok_step: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workflow_step_runs WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(created_step.id)
+    .fetch_one(&admin_pool)
+    .await
+    .expect("readback healthy step");
+    assert_eq!(persisted_ok, 3);
+    assert_eq!(persisted_ok_step, 1);
+}
+
+#[tokio::test]
+async fn r4_p2_1_env_parsing_rejects_non_utf8_negative_zero_and_i64_max_boundary() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    const INT_VAR: &str = "MDN_AGENTS_PROVIDER_DAILY_REQUEST_LIMIT";
+    const FLOAT_VAR: &str = "MDN_AGENTS_PROVIDER_DAILY_COST_LIMIT_CENTS";
+
+    // Unset -> Ok(None)
+    {
+        let _int = EnvVarGuard::remove(INT_VAR);
+        let _flt = EnvVarGuard::remove(FLOAT_VAR);
+        assert_eq!(
+            crate::session_loop_runtime::parse_env_non_negative_i64(INT_VAR).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::session_loop_runtime::parse_env_pricing_number(FLOAT_VAR).unwrap(),
+            None
+        );
+    }
+
+    // Empty and whitespace -> Ok(None)
+    for blank in ["", "   ", "\t\n "] {
+        let _int = EnvVarGuard::set(INT_VAR, blank);
+        let _flt = EnvVarGuard::set(FLOAT_VAR, blank);
+        assert_eq!(
+            crate::session_loop_runtime::parse_env_non_negative_i64(INT_VAR).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::session_loop_runtime::parse_env_pricing_number(FLOAT_VAR).unwrap(),
+            None
+        );
+    }
+
+    // Valid values with surrounding whitespace -> Ok(Some(...))
+    {
+        let _int = EnvVarGuard::set(INT_VAR, " 42 ");
+        let _flt = EnvVarGuard::set(FLOAT_VAR, " 0.00004 ");
+        assert_eq!(
+            crate::session_loop_runtime::parse_env_non_negative_i64(INT_VAR).unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            crate::session_loop_runtime::parse_env_pricing_number(FLOAT_VAR).unwrap(),
+            Some(0.00004)
+        );
+    }
+
+    // Non-UTF-8 byte 0xFF must fail closed (400), never silently drop a configured limit.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_utf8 = OsString::from_vec(vec![0xFF]);
+        let _int = OsEnvVarGuard::set_os(INT_VAR, &bad_utf8);
+        let int_err = crate::session_loop_runtime::parse_env_non_negative_i64(INT_VAR)
+            .expect_err("non-UTF-8 integer env var must fail closed");
+        assert_eq!(int_err.status, StatusCode::BAD_REQUEST);
+        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+        let budget_err = crate::session_loop_runtime::enforce_env_fallback_provider_budget(
+            &state,
+            "environment-fallback",
+        )
+        .await
+        .expect_err("non-UTF-8 daily request limit must not be silently dropped");
+        assert_eq!(budget_err.status, StatusCode::BAD_REQUEST);
+        drop(_int);
+
+        let _flt = OsEnvVarGuard::set_os(FLOAT_VAR, &bad_utf8);
+        let flt_err = crate::session_loop_runtime::parse_env_pricing_number(FLOAT_VAR)
+            .expect_err("non-UTF-8 pricing env var must fail closed");
+        assert_eq!(flt_err.status, StatusCode::BAD_REQUEST);
+        let cost_budget_err = crate::session_loop_runtime::enforce_env_fallback_provider_budget(
+            &state,
+            "environment-fallback",
+        )
+        .await
+        .expect_err("non-UTF-8 daily cost limit must not be silently dropped");
+        assert_eq!(cost_budget_err.status, StatusCode::BAD_REQUEST);
+    }
+
+    // Invalid pricing numbers: negative zero, underflowed negative zero, i64::MAX+1, non-finite, text.
+    for bad_float in [
+        "-0.0",
+        "-0",
+        "-1e-999",
+        " -1e-999 ",
+        "9223372036854775808",
+        "922337203685477.5808",
+        "abc",
+        "-1",
+        "NaN",
+        "+Inf",
+        "-Inf",
+        "1e309",
+    ] {
+        let _flt = EnvVarGuard::set(FLOAT_VAR, bad_float);
+        let err = crate::session_loop_runtime::parse_env_pricing_number(FLOAT_VAR)
+            .expect_err(&format!("pricing env value {bad_float:?} must be rejected"));
+        assert_eq!(
+            err.status,
+            StatusCode::BAD_REQUEST,
+            "pricing env value {bad_float:?} should return 400"
+        );
+    }
+
+    // Invalid integer limits: overflow, negative, negative zero, non-numeric, float strings.
+    for bad_int in [
+        "-0",
+        "-1",
+        "9223372036854775808",
+        "abc",
+        "NaN",
+        "+Inf",
+        "1e309",
+        "-1e-999",
+    ] {
+        let _int = EnvVarGuard::set(INT_VAR, bad_int);
+        let err = crate::session_loop_runtime::parse_env_non_negative_i64(INT_VAR)
+            .expect_err(&format!("integer env value {bad_int:?} must be rejected"));
+        assert_eq!(
+            err.status,
+            StatusCode::BAD_REQUEST,
+            "integer env value {bad_int:?} should return 400"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r4_p2_3_rounding_boundary_parity_across_grant_daily_budget_and_usage_summary() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _api_key = EnvVarGuard::set("MDN_AGENTS_TEST_R4_P2_3_KEY", "test-key");
+
+    // 1. Direct micro-USD parity check at 0.00004c/req + 0.00004c/1k prompt tokens (1k prompt tokens).
+    let pricing = crate::session_loop_runtime::ProviderPricing {
+        per_request_cents: 0.00004,
+        per_1k_prompt_tokens_cents: Some(0.00004),
+        per_1k_completion_tokens_cents: Some(0.0),
+    };
+    let usage = crate::provider::ProviderTokenUsage {
+        prompt_tokens: 1_000,
+        completion_tokens: 0,
+        total_tokens: 1_000,
+    };
+    let req_micros = crate::session_loop_runtime::event_llm_request_cost_usd_micros(pricing)
+        .expect("request micros");
+    let tok_micros =
+        crate::session_loop_runtime::event_llm_response_token_cost_usd_micros(pricing, 1_000, 0)
+            .expect("token micros");
+    let grant_cost_micros =
+        crate::session_loop_runtime::provider_cost_usd_micros(pricing, Some(&usage))
+            .expect("provider cost micros");
+    assert_eq!(req_micros, 1);
+    assert_eq!(tok_micros, 1);
+    assert_eq!(grant_cost_micros as u128, req_micros + tok_micros);
+    assert_eq!(grant_cost_micros, 2);
+
+    // 2. Full runtime turn parity across TaskGrant debit, daily budget estimator, and UsageSummary.
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_mock_openai_server(
+        captured,
+        calls.clone(),
+        json!({
+            "choices": [{
+                "message": {
+                    "content": "rounding parity check",
+                    "tool_calls": []
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 1_000,
+                "completion_tokens": 0,
+                "total_tokens": 1_000
+            }
+        }),
+    )
+    .await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let provider = state
+        .create_provider(CreateProviderRecord {
+            provider_type: "openai_compatible".to_string(),
+            name: "r4-rounding-parity-provider".to_string(),
+            base_url: Some(format!("http://{addr}")),
+            default_model: Some("gpt-5.5".to_string()),
+            config: json!({
+                "api_key_env": "MDN_AGENTS_TEST_R4_P2_3_KEY",
+                "budget": {"daily_cost_limit_cents": 1.0},
+                "pricing": {
+                    "per_request_cents": 0.00004,
+                    "per_1k_prompt_tokens_cents": 0.00004,
+                    "per_1k_completion_tokens_cents": 0.0
+                }
+            }),
+        })
+        .await
+        .expect("create provider");
+
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "R4 P2-3 parity agent",
+                "provider": provider.name,
+                "model": "gpt-5.5",
+                "tools": ["file.read"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "R4 P2-3 rounding parity",
+                "entrypoint": "r4-p2-3-rounding-parity",
+                "default_agent_id": agent.id,
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let root_grant_id = run.root_task_grant_id.expect("root grant");
+    let since = Utc::now() - chrono::Duration::minutes(5);
+    let job = enqueue_session_loop(&state, run.primary_session_id, None, "parity turn")
+        .await
+        .expect("enqueue");
+    run_session_loop(&state, &job)
+        .await
+        .expect("session loop succeeds");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let debited_grant_micros = state
+        .get_task_grant(root_grant_id)
+        .await
+        .unwrap()
+        .cost_usd_micros_used;
+    let daily_budget_micros =
+        crate::session_loop_runtime::provider_estimated_cost_usd_micros_since(
+            &state, &provider, since,
+        )
+        .await
+        .expect("daily budget estimate");
+    let summary = crate::usage_summary_runtime::build_usage_summary(&state)
+        .await
+        .expect("usage summary");
+    let provider_usage = &summary.by_provider[&provider.name];
+    let budget_status = summary
+        .provider_budgets
+        .iter()
+        .find(|b| b.provider_name == provider.name)
+        .expect("provider budget status");
+
+    assert_eq!(debited_grant_micros, 2);
+    assert_eq!(daily_budget_micros, 2);
+    assert_eq!(
+        debited_grant_micros as u128, daily_budget_micros,
+        "task grant debit must equal daily budget estimator in micro-USD"
+    );
+    let expected_cents = crate::session_loop_runtime::usd_micros_to_cents(daily_budget_micros);
+    assert_eq!(provider_usage.estimated_cost_cents, expected_cents);
+    assert_eq!(summary.estimated_provider_cost_cents, expected_cents);
+    assert_eq!(budget_status.estimated_cost_cents, expected_cents);
+    assert_eq!(
+        crate::session_loop_runtime::cents_to_usd_micros(provider_usage.estimated_cost_cents)
+            .unwrap(),
+        debited_grant_micros
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn r4_p2_4_add_task_grant_cost_overflow_leaves_in_memory_lineage_unmodified() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "R4 P2-4 atomic cost overflow",
+                "entrypoint": "r4-p2-4-atomic-cost-overflow",
+                "default_agent_id": agent.id,
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let root_id = run.root_task_grant_id.expect("root grant");
+    let root_grant = state.get_task_grant(root_id).await.unwrap();
+
+    let mut child_input = root_grant.clone();
+    child_input.id = Uuid::new_v4();
+    child_input.parent_grant_id = Some(root_id);
+    child_input.turns_used = 0;
+    child_input.tool_calls_used = 0;
+    child_input.cost_usd_micros_used = 0;
+    let child = state
+        .create_task_grant(child_input)
+        .await
+        .expect("create child grant");
+
+    let mut grandchild_input = child.clone();
+    grandchild_input.id = Uuid::new_v4();
+    grandchild_input.parent_grant_id = Some(child.id);
+    grandchild_input.turns_used = 0;
+    grandchild_input.tool_calls_used = 0;
+    grandchild_input.cost_usd_micros_used = 0;
+    let grandchild = state
+        .create_task_grant(grandchild_input)
+        .await
+        .expect("create grandchild grant");
+
+    // Seed root at i64::MAX and both descendants at 200.
+    let (root_ts, child_ts, grandchild_ts) = {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("expected memory store");
+        };
+        let mut store = inner.write().await;
+        store
+            .task_grants
+            .get_mut(&root_id)
+            .expect("root")
+            .cost_usd_micros_used = i64::MAX;
+        store
+            .task_grants
+            .get_mut(&child.id)
+            .expect("child")
+            .cost_usd_micros_used = 200;
+        store
+            .task_grants
+            .get_mut(&grandchild.id)
+            .expect("grandchild")
+            .cost_usd_micros_used = 200;
+        (
+            store.task_grants[&root_id].updated_at,
+            store.task_grants[&child.id].updated_at,
+            store.task_grants[&grandchild.id].updated_at,
+        )
+    };
+
+    let err = state
+        .add_task_grant_cost(grandchild.id, 1)
+        .await
+        .expect_err("root i64::MAX + 1 must fail with overflow");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("overflow"));
+
+    // Verify atomic no-mutation: neither descendant was incremented from 200 to 201.
+    let root_after = state.get_task_grant(root_id).await.unwrap();
+    let child_after = state.get_task_grant(child.id).await.unwrap();
+    let grandchild_after = state.get_task_grant(grandchild.id).await.unwrap();
+    assert_eq!(root_after.cost_usd_micros_used, i64::MAX);
+    assert_eq!(child_after.cost_usd_micros_used, 200);
+    assert_eq!(grandchild_after.cost_usd_micros_used, 200);
+    assert_eq!(root_after.updated_at, root_ts);
+    assert_eq!(child_after.updated_at, child_ts);
+    assert_eq!(grandchild_after.updated_at, grandchild_ts);
 }
