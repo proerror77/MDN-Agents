@@ -87,8 +87,9 @@ async fn mock_evolve_foundry_mcp(
                 }
                 "ontology_evaluation_cases_from_set" => {
                     // Enforce Foundry's strict schema: { set: uuid, parameter: name, limit: 1..=8 }
+                    // plus MCP gateway wire-level scope pins (_ontology / _organization) stripped by Foundry's MCP router.
                     let obj = args.as_object().expect("args object");
-                    let allowed_keys = ["set", "parameter", "limit"];
+                    let allowed_keys = ["set", "parameter", "limit", "_ontology", "_organization"];
                     if obj.keys().any(|k| !allowed_keys.contains(&k.as_str()))
                         || obj
                             .get("set")
@@ -382,6 +383,47 @@ async fn create_evolve_test_team_and_mcp(
         ),
     )
     .await;
+    let (grant_st, grant_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/provider-access", team.id),
+            json!({
+                "provider_name": "deepseek",
+                "model_allowlist": ["deepseek-chat", "deepseek-flash"]
+            }),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "platform-admin"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(grant_st, StatusCode::OK, "{grant_body}");
+    for (subject, role) in [
+        ("bob-approver", "approver"),
+        ("dave-approver", "approver"),
+        ("viewer-1", "viewer"),
+    ] {
+        let (mem_st, mem_body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/organizations/{}/memberships", org.id),
+                json!({
+                    "user_id": subject,
+                    "role": role,
+                    "team_id": team.id
+                }),
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "platform-admin"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(mem_st, StatusCode::OK, "{mem_body}");
+    }
     let server: McpServerRecord = request_json(
         app.clone(),
         json_request_with_headers(
@@ -831,7 +873,7 @@ async fn evolve_fleet_stale_base_apply_failure_and_resume_rebase_loop() {
         .unwrap()
         .to_string();
 
-    let (ap_st, _) = request_value(
+    let (ap_st, ap_body) = request_value(
         app.clone(),
         json_request_with_headers(
             "POST",
@@ -841,7 +883,7 @@ async fn evolve_fleet_stale_base_apply_failure_and_resume_rebase_loop() {
         ),
     )
     .await;
-    assert_eq!(ap_st, StatusCode::OK);
+    assert_eq!(ap_st, StatusCode::OK, "{ap_body}");
 
     // Record execution_failed with stale_base
     let (fail_st, failed_prop) = request_value(

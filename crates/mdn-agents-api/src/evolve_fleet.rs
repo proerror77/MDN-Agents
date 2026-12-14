@@ -248,26 +248,72 @@ pub(crate) fn preview_evolve_fleet_brief(
     })
 }
 
+async fn resolve_team_fleet_provider_model(
+    state: &AppState,
+    team_id: Uuid,
+    preferred_models: &[EvolveAllowedModel],
+) -> Result<(String, String), AppError> {
+    let access_entries = state.list_provider_access(team_id).await?;
+    let mut active_entries = Vec::new();
+    for entry in access_entries {
+        if entry.status != "active" || entry.model_allowlist.is_empty() {
+            continue;
+        }
+        if let Some(provider) = state.provider_by_name(&entry.provider_name).await?
+            && provider.status != "active"
+        {
+            continue;
+        }
+        active_entries.push(entry);
+    }
+
+    for pref in preferred_models {
+        if let Some(entry) = active_entries.iter().find(|entry| {
+            entry.provider_name == pref.provider
+                && entry
+                    .model_allowlist
+                    .iter()
+                    .any(|allowed| allowed == &pref.name)
+        }) {
+            return Ok((entry.provider_name.clone(), pref.name.clone()));
+        }
+    }
+
+    if let Some(entry) = active_entries.first()
+        && let Some(model) = entry.model_allowlist.first()
+    {
+        return Ok((entry.provider_name.clone(), model.clone()));
+    }
+
+    Err(AppError::forbidden(
+        "team has no active provider access configured for AIP Evolve fleet agents",
+    ))
+}
+
 async fn resolve_or_create_fleet_agent(
     state: &AppState,
     team_id: Uuid,
     mcp_server_id: Uuid,
+    preferred_models: &[EvolveAllowedModel],
     name: &str,
     agent_role: &str,
     system_prompt: &str,
 ) -> Result<crate::Agent, AppError> {
     let existing = state.list_agents().await?;
-    if let Some(found) = existing
-        .into_iter()
-        .find(|a| a.name == name && a.team_id == Some(team_id))
-    {
+    if let Some(found) = existing.into_iter().find(|a| {
+        a.name == name
+            && a.team_id == Some(team_id)
+            && (a.mcp_server_ids.is_empty() || a.mcp_server_ids.contains(&mcp_server_id))
+    }) {
         return Ok(found);
     }
+    let (provider, model) =
+        resolve_team_fleet_provider_model(state, team_id, preferred_models).await?;
     let mut create = CreateAgent {
         name: name.to_string(),
         kind: "managed".to_string(),
-        provider: "mock".to_string(),
-        model: "mock-evolve-specialist".to_string(),
+        provider,
+        model,
         team_id: Some(team_id),
         project_id: None,
         runtime_profile_id: None,
@@ -290,7 +336,11 @@ async fn resolve_or_create_fleet_agent(
         workflow_pack_ids: vec!["aip-evolve".to_string()],
         remote_computer_profile: json!({}),
         semantic_scopes: json!({}),
-        release_state: "published".to_string(),
+        release_state: if crate::agent_release_enforcement_required() {
+            "draft".to_string()
+        } else {
+            "active".to_string()
+        },
         fde_profile: Some(FOUNDRY_FDE_AGENT_PROFILE.to_string()),
     };
     crate::apply_fde_agent_profile(&mut create)?;
@@ -407,8 +457,9 @@ pub(crate) async fn create_evolve_fleet_run(
                 state,
                 team_id,
                 server.id,
+                &limits.allowed_models,
                 "aip-evolve-orchestrator",
-                "orchestrator",
+                "manager",
                 "You are the AIP Evolve Manager/Orchestrator Agent coordinating six Palantir specialist roles \
 (analysis, test_creation, model_swapping, prompt_engineering, evaluation, proposal_writing) via governed handoffs.",
             )
@@ -1616,13 +1667,9 @@ async fn dispatch_specialist_node(
         state,
         run.team_id,
         run.target.mcp_server_id,
+        &run.limits.allowed_models,
         &specialist_name,
-        match role {
-            "analysis" => "reader",
-            "proposal_writing" => "writer",
-            "evaluation" => "executor",
-            _ => "analyzer",
-        },
+        "specialist",
         &format!("AIP Evolve specialist agent for role '{role}'."),
     )
     .await?;
