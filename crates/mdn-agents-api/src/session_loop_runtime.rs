@@ -3269,8 +3269,15 @@ pub(crate) async fn run_session_loop(
     state.ensure_session_runnable(id).await?;
     let session = state.get_session(id).await?;
     let specialist_handoff = specialist_handoff_for_session(state, id).await?;
-    if specialist_handoff.is_none() && job.reason == "agent handoff started" {
-        return Ok(session);
+    if specialist_handoff.is_none() {
+        let bound_to_non_accepted_handoff = state
+            .list_agent_handoff_assignments(Some(id))
+            .await?
+            .into_iter()
+            .any(|assignment| assignment.specialist_session_id == id);
+        if bound_to_non_accepted_handoff || job.reason == "agent handoff started" {
+            return Ok(session);
+        }
     }
     if specialist_handoff
         .as_ref()

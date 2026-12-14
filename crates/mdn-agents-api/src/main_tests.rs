@@ -15910,18 +15910,32 @@ async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) 
             .list_session_loop_jobs_for_session(session_id)
             .await
             .unwrap();
-        assert_eq!(jobs.len(), 1);
+        assert!(
+            jobs.is_empty(),
+            "directly assigned workflow handoff must not create a competing session_loop_jobs row"
+        );
         let specialist_events = state.list_events(session_id).await.unwrap();
-        let input_events = specialist_events
+        let user_msg_events = specialist_events
             .iter()
             .filter(|event| event.event_type == "user.message")
             .collect::<Vec<_>>();
-        assert_eq!(input_events.len(), 1);
+        assert!(
+            user_msg_events.is_empty(),
+            "directly assigned workflow handoff must stage prompt without firing user.message trigger"
+        );
+        let staged_events = specialist_events
+            .iter()
+            .filter(|event| event.event_type == "agent_handoff.prompt_staged")
+            .collect::<Vec<_>>();
+        assert_eq!(staged_events.len(), 1);
         assert_eq!(
-            input_events[0].payload["message"],
+            staged_events[0].payload["message"],
             "Review synthetic intake"
         );
-        assert_eq!(jobs[0].trigger_event_id, Some(input_events[0].id));
+        assert_eq!(
+            current_step.input_payload["initial_message"],
+            "Review synthetic intake"
+        );
         let parent_events = state.list_events(manager_session_id).await.unwrap();
         assert_eq!(
             parent_events
@@ -16317,9 +16331,16 @@ async fn assert_worker_handoff_finalization_recovery(
         .list_session_loop_jobs_for_session(assignment.specialist_session_id)
         .await
         .unwrap();
-    assert_eq!(jobs.len(), 1);
+    assert!(
+        jobs.is_empty(),
+        "directly assigned workflow handoff must wait on workflow_step_runs instead of pre-enqueueing a competing session_loop_job"
+    );
+    let queued = state
+        .enqueue_session_loop_job(assignment.specialist_session_id, None, "workflow.step.run")
+        .await
+        .unwrap();
     let job = state
-        .start_session_loop_job(jobs[0].id, "original-worker")
+        .start_session_loop_job(queued.id, "original-worker")
         .await
         .unwrap();
     let output = json!({"disposition":"reviewed"});
@@ -16472,6 +16493,165 @@ async fn assert_worker_handoff_finalization_recovery(
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id, call.id);
     completed
+}
+
+#[tokio::test]
+async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let manager: Agent = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            "/api/agents",
+            json!({"name": "Guard Manager", "role": "manager", "provider": "mock"}),
+        ),
+    )
+    .await;
+    let specialist: Agent = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            "/api/agents",
+            json!({"name": "Guard Specialist", "role": "specialist", "provider": "mock"}),
+        ),
+    )
+    .await;
+
+    // P2-2: invalid result_schema definition (non-object type) must fail closed.
+    let err = crate::validate_handoff_result_schema_definition(&json!({"type": "string"}))
+        .expect_err("non-object result_schema must be rejected");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    let definition: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Handoff Guard Workflow",
+                "entrypoint": "handoff-guard",
+                "trigger_type": "manual",
+                "default_agent_id": manager.id,
+                "release_state": "released",
+                "step_graph": {"steps": [{"key": "intake", "type": "agent", "agent_id": manager.id, "start": true}]},
+                "handoff_rules": {
+                    "rules": [{
+                        "key": "review_contract",
+                        "target_agent_id": specialist.id,
+                        "approval_required": false,
+                        "result_schema": {
+                            "type": "object",
+                            "required": ["disposition"],
+                            "properties": {"disposition": {"type": "string"}}
+                        }
+                    }]
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": definition.id}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+    let manager_session_id = Uuid::parse_str(run["primary_session_id"].as_str().unwrap()).unwrap();
+
+    let handoff: AgentHandoffEvent = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            &format!("/api/sessions/{manager_session_id}/handoffs"),
+            json!({
+                "target_agent_id": specialist.id,
+                "handoff_key": "review_contract",
+                "reason": "guard check",
+                "payload": {"topic": "guard"}
+            }),
+        ),
+    )
+    .await;
+
+    // P0-1: Generic POST /api/workflow-runs/{run_id}/steps must forbid client-supplied handoff_id.
+    let (forge_status, forge_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-runs/{run_id}/steps"),
+            json!({
+                "step_key": "forged_step",
+                "step_type": "agent",
+                "handoff_id": handoff.id
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(forge_status, StatusCode::BAD_REQUEST, "{forge_err}");
+
+    // Assign handoff cleanly so a workflow step is materialized.
+    let _assignment: AgentHandoffAssignment = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            &format!("/api/agent-handoffs/{}/assignment", handoff.id),
+            json!({"assigned_by": "manager", "message": "Run guard review"}),
+        ),
+    )
+    .await;
+    let handoff_step = state
+        .workflow_step_for_handoff(handoff.id)
+        .await
+        .unwrap()
+        .expect("materialized handoff step");
+
+    // P0-1: PATCH /api/workflow-step-runs/{id} must forbid completing or mutating output_payload on a handoff step.
+    let (patch_status, patch_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!("/api/workflow-step-runs/{}", handoff_step.id),
+            json!({"status": "completed", "output_payload": {"disposition": "forged"}}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    assert_eq!(patch_status, StatusCode::BAD_REQUEST, "{patch_err}");
+
+    // Complete handoff properly through the governed endpoint.
+    let completed: AgentHandoffEvent = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            &format!("/api/agent-handoffs/{}/complete", handoff.id),
+            json!({"reason": "verified", "result": {"disposition": "reviewed"}}),
+        ),
+    )
+    .await;
+    assert_eq!(completed.status, "completed");
+
+    // P1-3: Escalating a completed handoff must fail 409 and leave audit_trace_id untouched.
+    let (esc_status, esc_err) = request_value(
+        app.clone(),
+        json_request(
+            "POST",
+            &format!("/api/agent-handoffs/{}/escalate", handoff.id),
+            json!({"reason": "late escalation"}),
+        ),
+    )
+    .await;
+    assert_eq!(esc_status, StatusCode::CONFLICT, "{esc_err}");
+    let after = state.get_agent_handoff_event(handoff.id).await.unwrap();
+    assert_eq!(after.audit_trace_id, completed.audit_trace_id);
+    assert_eq!(after.status, "completed");
 }
 
 #[tokio::test]

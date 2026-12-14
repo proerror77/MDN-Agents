@@ -751,6 +751,28 @@ pub(crate) fn validate_handoff_payload_schema(
     validate_handoff_json_schema("payload", payload, schema)
 }
 
+pub(crate) const MAX_HANDOFF_RESULT_SCHEMA_BYTES: usize = 64 * 1024;
+
+pub(crate) fn validate_handoff_result_schema_definition(schema: &Value) -> Result<(), AppError> {
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(AppError::bad_request(
+            "handoff result_schema must declare type object",
+        ));
+    }
+    let serialized_len = serde_json::to_string(schema)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if serialized_len > MAX_HANDOFF_RESULT_SCHEMA_BYTES {
+        return Err(AppError::bad_request(format!(
+            "handoff result_schema exceeds maximum size of {MAX_HANDOFF_RESULT_SCHEMA_BYTES} bytes"
+        )));
+    }
+    jsonschema::validator_for(schema).map_err(|error| {
+        AppError::bad_request(format!("invalid handoff result_schema: {error}"))
+    })?;
+    Ok(())
+}
+
 pub(crate) fn validate_handoff_result_schema(
     result: Option<&Value>,
     schema: Option<&Value>,
@@ -786,6 +808,16 @@ fn validate_handoff_json_schema(
         }
     }
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        let validator = jsonschema::validator_for(schema).map_err(|error| {
+            AppError::bad_request(format!("invalid handoff {subject}_schema: {error}"))
+        })?;
+        validator.validate(payload).map_err(|error| {
+            AppError::bad_request(format!(
+                "handoff {subject} at '{}' does not satisfy {subject}_schema at '{}'",
+                error.instance_path(),
+                error.schema_path(),
+            ))
+        })?;
         return Ok(());
     };
     for (key, property_schema) in properties {
@@ -826,6 +858,16 @@ fn validate_handoff_json_schema(
             )));
         }
     }
+    let validator = jsonschema::validator_for(schema).map_err(|error| {
+        AppError::bad_request(format!("invalid handoff {subject}_schema: {error}"))
+    })?;
+    validator.validate(payload).map_err(|error| {
+        AppError::bad_request(format!(
+            "handoff {subject} at '{}' does not satisfy {subject}_schema at '{}'",
+            error.instance_path(),
+            error.schema_path(),
+        ))
+    })?;
     Ok(())
 }
 

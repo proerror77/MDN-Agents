@@ -298,6 +298,13 @@ impl AppState {
                     .agent_handoff_events
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                if matches!(event.status.as_str(), "completed" | "rejected")
+                    || event.completion.is_some()
+                {
+                    return Err(AppError::conflict(
+                        "completed or rejected handoffs cannot be escalated",
+                    ));
+                }
                 event.human_escalation_status = human_escalation_status.to_string();
                 if human_escalation_status == "requested" {
                     event.review_status = "human_review_required".to_string();
@@ -316,7 +323,10 @@ impl AppState {
                          END,
                          audit_trace_id = $4,
                          updated_at = $5
-                     WHERE tenant_id = $1 AND id = $2
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status NOT IN ('completed', 'rejected')
+                       AND completion IS NULL
                      RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
@@ -325,11 +335,71 @@ impl AppState {
                 .bind(audit_trace_id)
                 .bind(updated_at)
                 .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
-                agent_handoff_event_from_row(row)
+                .await?;
+                match row {
+                    Some(row) => agent_handoff_event_from_row(row),
+                    None => {
+                        let _ = self.get_agent_handoff_event(id).await?;
+                        Err(AppError::conflict(
+                            "completed or rejected handoffs cannot be escalated",
+                        ))
+                    }
+                }
             }
         }
+    }
+
+    pub(crate) async fn try_acquire_handoff_assignment_init_lock_pg(
+        &self,
+        handoff_id: Uuid,
+        lock_token: Uuid,
+    ) -> Result<bool, AppError> {
+        let StoreBackend::Postgres(pool) = &self.store else {
+            return Ok(true);
+        };
+        let row = sqlx::query(
+            "UPDATE agent_handoff_events
+             SET assignment_init_lock_token = $3,
+                 assignment_init_lock_expires_at = NOW() + INTERVAL '60 seconds'
+             WHERE tenant_id = $1
+               AND id = $2
+               AND (
+                   assignment_init_lock_token IS NULL
+                   OR assignment_init_lock_expires_at IS NULL
+                   OR assignment_init_lock_expires_at <= NOW()
+               )
+             RETURNING id",
+        )
+        .bind(self.current_tenant_id())
+        .bind(handoff_id)
+        .bind(lock_token)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub(crate) async fn release_handoff_assignment_init_lock_pg(
+        &self,
+        handoff_id: Uuid,
+        lock_token: Uuid,
+    ) -> Result<(), AppError> {
+        let StoreBackend::Postgres(pool) = &self.store else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE agent_handoff_events
+             SET assignment_init_lock_token = NULL,
+                 assignment_init_lock_expires_at = NULL
+             WHERE tenant_id = $1
+               AND id = $2
+               AND assignment_init_lock_token = $3",
+        )
+        .bind(self.current_tenant_id())
+        .bind(handoff_id)
+        .bind(lock_token)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn list_agent_handoff_assignments(
@@ -451,6 +521,15 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                let handoff = store
+                    .agent_handoff_events
+                    .get(&assignment.agent_handoff_event_id)
+                    .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                if handoff.status != "accepted" || handoff.completion.is_some() {
+                    return Err(AppError::conflict(
+                        "agent handoff is no longer accepted and cannot be assigned",
+                    ));
+                }
                 if store.agent_handoff_assignments.values().any(|existing| {
                     existing.agent_handoff_event_id == assignment.agent_handoff_event_id
                 }) {
@@ -468,6 +547,25 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                let handoff_row = sqlx::query(
+                    "SELECT status, completion
+                     FROM agent_handoff_events
+                     WHERE tenant_id = $1 AND id = $2
+                     FOR UPDATE",
+                )
+                .bind(self.current_tenant_id())
+                .bind(assignment.agent_handoff_event_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                let handoff_status: String = handoff_row.try_get("status")?;
+                let handoff_completion: Option<serde_json::Value> =
+                    handoff_row.try_get("completion")?;
+                if handoff_status != "accepted" || handoff_completion.is_some() {
+                    return Err(AppError::conflict(
+                        "agent handoff is no longer accepted and cannot be assigned",
+                    ));
+                }
                 let duplicate = sqlx::query(
                     "SELECT id
                      FROM agent_handoff_assignments

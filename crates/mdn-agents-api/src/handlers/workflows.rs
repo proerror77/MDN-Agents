@@ -1425,8 +1425,10 @@ async fn create_workflow_step_run(
     if let Some(thread_id) = input.thread_id {
         state.get_session_thread(thread_id).await?;
     }
-    if let Some(handoff_id) = input.handoff_id {
-        state.get_agent_handoff_event(handoff_id).await?;
+    if input.handoff_id.is_some() {
+        return Err(AppError::forbidden(
+            "handoff-backed workflow steps are materialized by handoff assignment",
+        ));
     }
     let agent_version_id = match (input.agent_version_id, input.agent_id) {
         (Some(agent_version_id), Some(_)) => {
@@ -1546,14 +1548,21 @@ async fn update_workflow_step_run(
             "approval-gated workflow handoffs cannot be updated through the workflow step API",
         ));
     }
-
-    let previous_status = current.status.clone();
     let next_status = input
         .status
         .as_deref()
         .map(normalize_workflow_run_status)
         .transpose()?
         .unwrap_or_else(|| current.status.clone());
+    if current.handoff_id.is_some()
+        && (next_status == "completed" || input.output_payload.is_some())
+    {
+        return Err(AppError::forbidden(
+            "handoff-backed workflow steps must complete through the handoff completion contract",
+        ));
+    }
+
+    let previous_status = current.status.clone();
     if workflow_step_status_terminal(&previous_status) && previous_status != next_status {
         return Err(AppError::bad_request(
             "terminal workflow step runs cannot be transitioned",

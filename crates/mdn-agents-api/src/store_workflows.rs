@@ -1577,6 +1577,16 @@ impl AppState {
                 if !crate::workflow_run_status_allows_step_creation(&run.status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
+                if let Some(handoff_id) = step.handoff_id
+                    && store
+                        .workflow_step_runs
+                        .values()
+                        .any(|existing| existing.handoff_id == Some(handoff_id))
+                {
+                    return Err(AppError::conflict(
+                        "workflow step already exists for this agent handoff",
+                    ));
+                }
                 if store.workflow_step_runs.values().any(|existing| {
                     existing.workflow_run_id == step.workflow_run_id
                         && existing.step_key == step.step_key
@@ -1689,6 +1699,16 @@ impl AppState {
                     .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 if !crate::workflow_run_status_allows_step_creation(&run.status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
+                }
+                if let Some(handoff_id) = step.handoff_id
+                    && store
+                        .workflow_step_runs
+                        .values()
+                        .any(|existing| existing.handoff_id == Some(handoff_id))
+                {
+                    return Err(AppError::conflict(
+                        "workflow step already exists for this agent handoff",
+                    ));
                 }
                 if store.workflow_step_runs.contains_key(&step.id) {
                     return Err(AppError::bad_request("workflow step run already exists"));

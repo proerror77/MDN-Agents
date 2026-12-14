@@ -98,6 +98,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0098_evolve_compute_ml_loop.sql"));
     assert!(names.contains(&"0099_execution_jobs_retry_backoff.sql"));
     assert!(names.contains(&"0100_unified_budget_ledger.sql"));
+    assert!(names.contains(&"0101_agent_handoff_completion_and_assignment_digest.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"

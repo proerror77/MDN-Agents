@@ -5,7 +5,6 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-use sqlx::{ConnectOptions, PgConnection};
 use std::{
     collections::HashSet,
     sync::{LazyLock, Mutex},
@@ -22,10 +21,10 @@ use crate::{
     materialize_handoff_artifacts, materialize_workflow_handoff_assignment,
     normalize_handoff_human_escalation_status, normalize_optional_text,
     record_agent_handoff_assignment_audit_and_events,
-    record_agent_handoff_assignment_remote_computer_event, record_agent_handoff_audit_and_event,
-    require_active_task_grant_for_session, session_thread_event_payload,
-    start_assigned_handoff_work, task_grant_remaining_budgets, transition_agent_handoff_event,
-    visible_session_ids_for_principal,
+    record_agent_handoff_assignment_remote_computer_event,
+    record_agent_handoff_audit_and_event_with_id, require_active_task_grant_for_session,
+    session_thread_event_payload, start_assigned_handoff_work, task_grant_remaining_budgets,
+    transition_agent_handoff_event, visible_session_ids_for_principal,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -243,14 +242,18 @@ async fn get_agent_handoff_assignment_for_handoff(
     Ok(Json(assignment))
 }
 
-// Serialize initialization across processes. PostgreSQL releases the advisory lock
-// when this dedicated connection closes, including on cancellation or restart.
+// Serialize initialization across processes using a pooled lease column on
+// `agent_handoff_events` (zero unpooled connections; compatible with PgBouncer
+// transaction pooling; 60s TTL self-heals on crash).
 enum AssignmentInitialization {
     Memory {
         _guard: MemoryAssignmentInitialization,
     },
     Postgres {
-        _connection: PgConnection,
+        state: AppState,
+        handoff_id: Uuid,
+        lock_token: Uuid,
+        released: bool,
     },
 }
 
@@ -265,6 +268,30 @@ impl Drop for MemoryAssignmentInitialization {
             .lock()
             .expect("assignment initialization lock")
             .remove(&self.0);
+    }
+}
+
+impl Drop for AssignmentInitialization {
+    fn drop(&mut self) {
+        if let Self::Postgres {
+            state,
+            handoff_id,
+            lock_token,
+            released,
+        } = self
+            && !*released
+        {
+            let state = state.clone();
+            let handoff_id = *handoff_id;
+            let lock_token = *lock_token;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = state
+                        .release_handoff_assignment_init_lock_pg(handoff_id, lock_token)
+                        .await;
+                });
+            }
+        }
     }
 }
 
@@ -286,18 +313,37 @@ impl AssignmentInitialization {
                     _guard: MemoryAssignmentInitialization(key),
                 })
             }
-            crate::store_backend::StoreBackend::Postgres(pool) => {
-                let mut connection = pool.connect_options().connect().await?;
-                let locked: bool = sqlx::query_scalar(
-                    "SELECT pg_try_advisory_lock(hashtextextended('handoff-assignment:' || $1::uuid::text || ':' || $2::uuid::text, 0))",
-                ).bind(tenant_id).bind(handoff_id).fetch_one(&mut connection).await?;
-                if !locked {
+            crate::store_backend::StoreBackend::Postgres(_) => {
+                let lock_token = Uuid::new_v4();
+                if !state
+                    .try_acquire_handoff_assignment_init_lock_pg(handoff_id, lock_token)
+                    .await?
+                {
                     return Err(busy());
                 }
                 Ok(Self::Postgres {
-                    _connection: connection,
+                    state: state.clone(),
+                    handoff_id,
+                    lock_token,
+                    released: false,
                 })
             }
+        }
+    }
+
+    async fn release(mut self) {
+        if let Self::Postgres {
+            state,
+            handoff_id,
+            lock_token,
+            released,
+        } = &mut self
+            && !*released
+        {
+            *released = true;
+            let _ = state
+                .release_handoff_assignment_init_lock_pg(*handoff_id, *lock_token)
+                .await;
         }
     }
 }
@@ -317,9 +363,37 @@ async fn assign_agent_handoff_event(
         Some(handoff.source_session_id),
     )
     .await?;
-    let _initialization = AssignmentInitialization::acquire(&state, id).await?;
+    let initialization = AssignmentInitialization::acquire(&state, id).await?;
     let handoff = state.get_agent_handoff_event(id).await?;
+    let request_digest = crate::canonical_json_args_sha256(&serde_json::json!({
+        "subject_id": principal.subject_id,
+        "assignment": input,
+    }));
+    let existing = state
+        .get_agent_handoff_assignment_for_handoff(handoff.id)
+        .await?;
+    // Allow idempotent finalization of audit_trace_id if a fast worker already completed
+    // this exact assignment right before `update_agent_handoff_assignment_audit_trace` ran.
+    if let Some(existing_assignment) = existing.as_ref()
+        && existing_assignment.audit_trace_id.is_none()
+        && existing_assignment.request_digest.as_deref() == Some(request_digest.as_str())
+        && handoff.status == "completed"
+        && handoff
+            .completion
+            .as_ref()
+            .is_some_and(|c| c.assignment_id == Some(existing_assignment.id))
+    {
+        let audit =
+            record_agent_handoff_assignment_audit_and_events(&state, existing_assignment, &handoff)
+                .await?;
+        let finalized = state
+            .update_agent_handoff_assignment_audit_trace(existing_assignment.id, audit.id)
+            .await?;
+        initialization.release().await;
+        return Ok(Json(finalized));
+    }
     if handoff.status != "accepted" || handoff.completion.is_some() {
+        initialization.release().await;
         return Err(AppError::bad_request(
             "agent handoff must be accepted before assignment",
         ));
@@ -353,15 +427,8 @@ async fn assign_agent_handoff_event(
             "agent handoff assignment target must be a specialist agent",
         ));
     }
-    let request_digest = crate::canonical_json_args_sha256(&serde_json::json!({
-        "subject_id": principal.subject_id,
-        "assignment": input,
-    }));
     // A successful recovery returns the original assignment with HTTP 200.
     // A fully initialized or legacy row retains the duplicate-request error.
-    let existing = state
-        .get_agent_handoff_assignment_for_handoff(handoff.id)
-        .await?;
     if existing.as_ref().is_some_and(|assignment| {
         assignment.audit_trace_id.is_some()
             || assignment.request_digest.as_deref() != Some(request_digest.as_str())
@@ -623,9 +690,17 @@ async fn assign_agent_handoff_event(
             )
             .await?;
     }
+    // Re-verify handoff has not been failed/completed before materializing step & starting work.
+    let latest_handoff = state.get_agent_handoff_event(handoff.id).await?;
+    if latest_handoff.status != "accepted" || latest_handoff.completion.is_some() {
+        initialization.release().await;
+        return Err(AppError::conflict(
+            "agent handoff is no longer accepted and cannot materialize workflow work",
+        ));
+    }
     materialize_workflow_handoff_assignment(
         &state,
-        &handoff,
+        &latest_handoff,
         &assignment,
         &manager_plan,
         &target_agent,
@@ -638,6 +713,7 @@ async fn assign_agent_handoff_event(
     let assignment = state
         .update_agent_handoff_assignment_audit_trace(assignment.id, audit.id)
         .await?;
+    initialization.release().await;
     Ok(Json(assignment))
 }
 
@@ -689,6 +765,34 @@ async fn attach_agent_handoff_remote_computer_assignment(
         return Err(AppError::conflict("handoff is no longer accepted"));
     }
     if assignment.remote_computer_job_assignment_id == Some(remote_assignment.id) {
+        if let Some(thread) = state
+            .session_thread_for_handoff(assignment.agent_handoff_event_id)
+            .await?
+            && thread.status == "waiting_environment"
+        {
+            let thread = state
+                .update_session_thread_status(thread.id, "running")
+                .await?;
+            for session_id in [
+                assignment.source_session_id,
+                assignment.specialist_session_id,
+            ] {
+                state
+                    .append_event_once(
+                        crate::deterministic_record_id(
+                            assignment.id,
+                            "handoff-remote-thread-running",
+                            &[&remote_assignment.id.to_string(), &session_id.to_string()],
+                        ),
+                        "system",
+                        Some(thread.id),
+                        session_id,
+                        "thread.status_changed",
+                        session_thread_event_payload(&thread),
+                    )
+                    .await?;
+            }
+        }
         start_assigned_handoff_work(&state, &assignment, true).await?;
         return Ok(Json(assignment));
     }
@@ -751,6 +855,16 @@ async fn escalate_agent_handoff_event(
             "completed or rejected handoffs cannot be escalated",
         ));
     }
+    if let Some(assignment) = state
+        .get_agent_handoff_assignment_for_handoff(current.id)
+        .await?
+        && assignment.request_digest.is_some()
+        && assignment.audit_trace_id.is_none()
+    {
+        return Err(AppError::conflict(
+            "agent handoff assignment initialization in progress",
+        ));
+    }
     let next_status =
         normalize_handoff_human_escalation_status(input.status.as_deref().unwrap_or("requested"))?;
     if next_status == "none" {
@@ -758,16 +872,18 @@ async fn escalate_agent_handoff_event(
             "handoff escalation status must be required, requested, or resolved",
         ));
     }
-    let audit = record_agent_handoff_audit_and_event(
+    let pending_audit_id = Uuid::new_v4();
+    let updated = state
+        .update_agent_handoff_event_escalation(current.id, &next_status, Some(pending_audit_id))
+        .await?;
+    let _ = record_agent_handoff_audit_and_event_with_id(
         &state,
-        &current,
+        &updated,
         "agent_handoff.escalated",
         input.reason,
+        Some(pending_audit_id),
     )
     .await?;
-    let updated = state
-        .update_agent_handoff_event_escalation(current.id, &next_status, Some(audit.id))
-        .await?;
     Ok(Json(updated))
 }
 
