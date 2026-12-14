@@ -415,6 +415,7 @@ pub(crate) struct InternalBudgetReservation {
     pub(crate) tenant_id: Uuid,
     pub(crate) subject_id: String,
     pub(crate) reservation_id: Uuid,
+    pub(crate) model: String,
     pub(crate) dispatched: bool,
 }
 
@@ -455,7 +456,7 @@ impl InternalBudgetReservation {
                     step_id,
                     actor_id,
                     provider,
-                    model,
+                    model: model.clone(),
                     route,
                 },
                 estimate: BudgetEstimate {
@@ -470,6 +471,7 @@ impl InternalBudgetReservation {
                 tenant_id,
                 subject_id,
                 reservation_id: response.reservation_id,
+                model,
                 dispatched: false,
             })
         })
@@ -569,11 +571,23 @@ impl InternalBudgetReservation {
     ) -> Pin<Box<dyn Future<Output = Result<Option<Uuid>, BudgetLedgerError>> + Send + 'a>> {
         Box::pin(async move {
             if let Some(measured) = extract_eval_judge_usage(response) {
+                let settled_cost_microusd = if measured.actual_cost_microusd == 0
+                    && (measured.input_tokens > 0 || measured.output_tokens > 0)
+                {
+                    estimate_provider_cost_microusd(
+                        None,
+                        &self.model,
+                        measured.input_tokens,
+                        measured.output_tokens,
+                    )
+                } else {
+                    measured.actual_cost_microusd
+                };
                 self.settle_succeeded_with_proof(
                     state,
                     measured.input_tokens,
                     measured.output_tokens,
-                    measured.actual_cost_microusd,
+                    settled_cost_microusd,
                     measured.provider_request_id,
                     measured.proof,
                 )

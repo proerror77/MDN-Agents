@@ -1683,9 +1683,7 @@ async fn run_provider_harness_with_pricing(
         if est_max_output_tokens > 0 && avail_output == 0 {
             let budget_error = crate::types::budget_ledger::BudgetLedgerError::budget_exceeded(
                 "effective",
-                format!(
-                    "token headroom exhausted before output generation (remaining_tokens={rem_tokens}, est_input_tokens={est_input_tokens})"
-                ),
+                "token headroom exhausted before output generation".to_string(),
             );
             crate::budget_ledger_runtime::record_budget_denial_audit(
                 state,
@@ -1743,9 +1741,7 @@ async fn run_provider_harness_with_pricing(
                         let budget_error =
                             crate::types::budget_ledger::BudgetLedgerError::budget_exceeded(
                                 "effective",
-                                format!(
-                                    "cost headroom exhausted before output generation (remaining_cost_microusd={rem_cost}, input_only_cost={input_only_cost})"
-                                ),
+                                "cost headroom exhausted before output generation".to_string(),
                             );
                         crate::budget_ledger_runtime::record_budget_denial_audit(
                             state,

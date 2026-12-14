@@ -1335,7 +1335,12 @@ pub(crate) async fn execute_and_grade_live_case(
                         Some("eval.judge".to_string()),
                         est_judge_in,
                         est_judge_out,
-                        0,
+                        crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+                            None,
+                            &judge_model,
+                            est_judge_in,
+                            est_judge_out,
+                        ),
                     )
                     .await
                     {
@@ -3449,7 +3454,12 @@ async fn execute_and_grade_stateful_live_case(
                         Some("eval.stateful_judge".to_string()),
                         est_judge_in,
                         est_judge_out,
-                        0,
+                        crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+                            None,
+                            &judge_model,
+                            est_judge_in,
+                            est_judge_out,
+                        ),
                     )
                     .await
                     {

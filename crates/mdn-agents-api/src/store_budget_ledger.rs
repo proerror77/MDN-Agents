@@ -1696,7 +1696,7 @@ fn reconcile_response_held_unknown(
     ReconcileBudgetResponse {
         ledger_entry_id: None,
         reservation_id: record.id,
-        status: "held_unknown".to_string(),
+        status: record.status.clone(),
         outcome: "outcome_unknown".to_string(),
         replayed,
         retryable: false,
@@ -2642,6 +2642,7 @@ impl AppState {
                     let new_settled_tokens = bucket
                         .settled_tokens
                         .checked_add(actual_total_tokens)
+                        .filter(|v| v.checked_add(new_reserved_tokens).is_some())
                         .ok_or_else(|| {
                             BudgetLedgerError::bad_request(
                                 "INVALID_REQUEST",
@@ -2655,6 +2656,7 @@ impl AppState {
                     let new_settled_cost = bucket
                         .settled_cost_microusd
                         .checked_add(actual.actual_cost_microusd)
+                        .filter(|v| v.checked_add(new_reserved_cost).is_some())
                         .ok_or_else(|| {
                             BudgetLedgerError::bad_request(
                                 "INVALID_REQUEST",
@@ -2992,7 +2994,11 @@ impl AppState {
             let new_reserved_tokens = (bucket.reserved_tokens - record.reserved_tokens).max(0);
             let new_reserved_cost =
                 (bucket.reserved_cost_microusd - record.reserved_cost_microusd).max(0);
-            let new_settled_tokens = match bucket.settled_tokens.checked_add(actual_total_tokens) {
+            let new_settled_tokens = match bucket
+                .settled_tokens
+                .checked_add(actual_total_tokens)
+                .filter(|v| v.checked_add(new_reserved_tokens).is_some())
+            {
                 Some(v) => v,
                 None => {
                     tx.commit().await?;
@@ -3009,6 +3015,7 @@ impl AppState {
             let new_settled_cost = match bucket
                 .settled_cost_microusd
                 .checked_add(actual.actual_cost_microusd)
+                .filter(|v| v.checked_add(new_reserved_cost).is_some())
             {
                 Some(v) => v,
                 None => {
@@ -4197,14 +4204,19 @@ impl AppState {
             };
             if let Some(limit) = policy.max_tokens {
                 if used_tokens >= limit {
-                    return Err(BudgetLedgerError::budget_exceeded(
-                        spec.level.as_str(),
+                    let message = if spec.level == BudgetScopeLevel::Global {
+                        "global token budget exhausted".to_string()
+                    } else {
                         format!(
                             "{} token budget exhausted ({}/{})",
                             spec.level.as_str(),
                             used_tokens,
                             limit
-                        ),
+                        )
+                    };
+                    return Err(BudgetLedgerError::budget_exceeded(
+                        spec.level.as_str(),
+                        message,
                     ));
                 }
                 let rem = limit - used_tokens;
@@ -4212,14 +4224,19 @@ impl AppState {
             }
             if let Some(limit) = policy.max_cost_microusd {
                 if used_cost >= limit {
-                    return Err(BudgetLedgerError::budget_exceeded(
-                        spec.level.as_str(),
+                    let message = if spec.level == BudgetScopeLevel::Global {
+                        "global cost budget exhausted".to_string()
+                    } else {
                         format!(
                             "{} cost budget exhausted ({}/{} microusd)",
                             spec.level.as_str(),
                             used_cost,
                             limit
-                        ),
+                        )
+                    };
+                    return Err(BudgetLedgerError::budget_exceeded(
+                        spec.level.as_str(),
+                        message,
                     ));
                 }
                 let rem = limit - used_cost;
@@ -4228,30 +4245,40 @@ impl AppState {
             if let (Some(max_rpm), Some(win)) = (policy.max_rpm, window)
                 && win.requests >= max_rpm
             {
-                return Err(BudgetLedgerError::rate_limited(
-                    "rpm_limit_exceeded",
-                    spec.level.as_str(),
-                    win.retry_after_seconds,
+                let message = if spec.level == BudgetScopeLevel::Global {
+                    "global RPM limit exceeded".to_string()
+                } else {
                     format!(
                         "{} RPM limit exceeded ({}/{})",
                         spec.level.as_str(),
                         win.requests,
                         max_rpm
-                    ),
+                    )
+                };
+                return Err(BudgetLedgerError::rate_limited(
+                    "rpm_limit_exceeded",
+                    spec.level.as_str(),
+                    win.retry_after_seconds,
+                    message,
                 ));
             }
             if let (Some(max_tpm), Some(win)) = (policy.max_tpm, window) {
                 if win.tokens >= max_tpm {
-                    return Err(BudgetLedgerError::rate_limited(
-                        "tpm_limit_exceeded",
-                        spec.level.as_str(),
-                        win.retry_after_seconds,
+                    let message = if spec.level == BudgetScopeLevel::Global {
+                        "global TPM limit exceeded".to_string()
+                    } else {
                         format!(
                             "{} TPM limit exceeded ({}/{})",
                             spec.level.as_str(),
                             win.tokens,
                             max_tpm
-                        ),
+                        )
+                    };
+                    return Err(BudgetLedgerError::rate_limited(
+                        "tpm_limit_exceeded",
+                        spec.level.as_str(),
+                        win.retry_after_seconds,
+                        message,
                     ));
                 }
                 let rem = max_tpm - win.tokens;
@@ -4310,6 +4337,7 @@ impl AppState {
                     let new_settled_tokens = bucket
                         .settled_tokens
                         .checked_add(total_tokens)
+                        .filter(|v| v.checked_add(bucket.reserved_tokens).is_some())
                         .ok_or_else(|| {
                             BudgetLedgerError::bad_request(
                                 "INVALID_REQUEST",
@@ -4323,6 +4351,7 @@ impl AppState {
                     let new_settled_cost = bucket
                         .settled_cost_microusd
                         .checked_add(actual_cost)
+                        .filter(|v| v.checked_add(bucket.reserved_cost_microusd).is_some())
                         .ok_or_else(|| {
                             BudgetLedgerError::bad_request(
                                 "INVALID_REQUEST",
@@ -4460,6 +4489,7 @@ impl AppState {
                     let new_settled_tokens = snapshot
                         .settled_tokens
                         .checked_add(total_tokens)
+                        .filter(|v| v.checked_add(snapshot.reserved_tokens).is_some())
                         .ok_or_else(|| {
                             BudgetLedgerError::bad_request(
                                 "INVALID_REQUEST",
@@ -4473,6 +4503,7 @@ impl AppState {
                     let new_settled_cost = snapshot
                         .settled_cost_microusd
                         .checked_add(actual_cost)
+                        .filter(|v| v.checked_add(snapshot.reserved_cost_microusd).is_some())
                         .ok_or_else(|| {
                             BudgetLedgerError::bad_request(
                                 "INVALID_REQUEST",

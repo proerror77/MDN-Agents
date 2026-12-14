@@ -1662,6 +1662,9 @@ STRICT RULES:\n\
             "remaining_token_budget": ctx.remaining_token_budget,
         }))?;
 
+        let est_input_tokens =
+            (((system_instruction.len() + user_payload.len()) / 4) as i64).max(1);
+        let est_max_output_tokens = ctx.remaining_token_budget.clamp(1, 4096);
         let mut body = json!({
             "model": model,
             "messages": [
@@ -1669,12 +1672,15 @@ STRICT RULES:\n\
                 {"role": "user", "content": user_payload},
             ],
             "temperature": 0.2,
+            "max_tokens": est_max_output_tokens,
             "response_format": { "type": "json_object" },
         });
-
-        let est_input_tokens =
-            (((system_instruction.len() + user_payload.len()) / 4) as i64).max(1);
-        let est_max_output_tokens = ctx.remaining_token_budget.clamp(1, 4096);
+        let job_agent_id = state
+            .get_evolve_job(ctx.job_id)
+            .await
+            .ok()
+            .and_then(|job| job.agent_id)
+            .map(|id| id.to_string());
         let est_cost_microusd = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
             Some(&provider),
             &model,
@@ -1691,7 +1697,7 @@ STRICT RULES:\n\
                     Uuid::new_v4()
                 ),
                 crate::BudgetReservationScope {
-                    agent_id: None,
+                    agent_id: job_agent_id,
                     session_id: None,
                     run_id: Some(ctx.job_id.to_string()),
                 },

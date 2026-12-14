@@ -3703,7 +3703,7 @@ async fn postgres_budget_ledger_trusted_settlement_auth_evidence_and_provider_re
             "expected preserved provider_request_id 'record-88': {ledger_k}"
         );
 
-        // Ordinary operator CAN idempotently replay already-settled immutable fact (200 replayed=true)
+        // Ordinary operator MUST NOT bypass settled-replay authority checks on another actor's reservation (403 SETTLEMENT_FORBIDDEN).
         let (st, _, op_replay) = send_json_request(
             &app,
             Method::POST,
@@ -3716,9 +3716,27 @@ async fn postgres_budget_ledger_trusted_settlement_auth_evidence_and_provider_re
             })),
         )
         .await;
-        anyhow::ensure!(st == StatusCode::OK, "operator replay of settled fact failed: {op_replay}");
-        anyhow::ensure!(op_replay["replayed"] == true);
-        anyhow::ensure!(op_replay["ledger_entry_id"] == entry_k);
+        anyhow::ensure!(
+            st == StatusCode::FORBIDDEN && op_replay["error"]["code"] == "SETTLEMENT_FORBIDDEN",
+            "operator must not probe/replay another caller's settled reservation: {st} {op_replay}"
+        );
+
+        // Trusted settlement caller CAN idempotently replay already-settled immutable fact (200 replayed=true)
+        let (st, _, svc_replay) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{id_k}/reconcile"),
+            &svc_headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": { "input_tokens": 17, "output_tokens": 23, "actual_cost_microusd": 88 },
+                "provider_request_id": "record-88"
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "service replay of settled fact failed: {svc_replay}");
+        anyhow::ensure!(svc_replay["replayed"] == true);
+        anyhow::ensure!(svc_replay["ledger_entry_id"] == entry_k);
 
         // Swapped provider_request_id on settled replay MUST return 409 RECONCILE_CONFLICT!
         let (st, _, pid_conflict) = send_json_request(
@@ -6482,7 +6500,7 @@ async fn budget_ledger_p0_p1_security_overflow_redaction_and_case_switch_regress
         )
     );
 
-    let state = AppState::in_memory();
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let tenant_id = state.configured_tenant_id().to_string();
     let app = build_router(state.clone());
     let op_headers = [
