@@ -873,12 +873,53 @@ pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> R
                             }
                             if let Some(t_details) =
                                 t_obj.get("details_json").and_then(Value::as_object)
-                                && let Some(err_key) =
-                                    eval_details_has_truthy_error_field(t_details)
                             {
-                                return Err(format!(
-                                    "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] recorded execution error field '{err_key}'"
-                                ));
+                                if t_details
+                                    .get("trial_receipt_verified")
+                                    .and_then(Value::as_bool)
+                                    == Some(false)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] failed trial receipt verification"
+                                    ));
+                                }
+                                if t_details.get("clearance_allowed").and_then(Value::as_bool)
+                                    == Some(false)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] denied by Foundry model clearance gate"
+                                    ));
+                                }
+                                if let Some(err_key) =
+                                    eval_details_has_truthy_error_field(t_details)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] recorded execution error field '{err_key}'"
+                                    ));
+                                }
+                            }
+                            let trial_judge = t_obj
+                                .get("judge_verdict_json")
+                                .or_else(|| {
+                                    t_obj
+                                        .get("details_json")
+                                        .and_then(|d| d.get("judge_verdict"))
+                                })
+                                .and_then(Value::as_object);
+                            if let Some(tj) = trial_judge {
+                                if tj.get("blocked").and_then(Value::as_bool) == Some(true)
+                                    || tj.get("clearance_allowed").and_then(Value::as_bool)
+                                        == Some(false)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}].judge_verdict was blocked by clearance gate"
+                                    ));
+                                }
+                                if let Some(err_key) = eval_details_has_truthy_error_field(tj) {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}].judge_verdict recorded execution error field '{err_key}'"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1322,8 +1363,9 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
 }
 
 fn redact_known_api_key_prefixes(input: &str) -> String {
-    const PREFIXES: [&str; 8] = [
-        "sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "AKIA",
+    const PREFIXES: [&str; 12] = [
+        "sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "AKIA", "hvs.", "hvb.",
+        "hvr.", "AIza",
     ];
     let mut output = String::with_capacity(input.len());
     let bytes = input.as_bytes();

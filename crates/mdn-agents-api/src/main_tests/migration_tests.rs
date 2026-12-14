@@ -96,7 +96,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0096_evolve_jobs.sql"));
     assert!(names.contains(&"0097_evolve_release_identity_and_readback.sql"));
     assert!(names.contains(&"0098_evolve_compute_ml_loop.sql"));
-    assert!(names.contains(&"0107_aip_eval_platform.sql"));
+    assert!(names.contains(&"0103_aip_eval_platform.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -105,7 +105,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
 
 #[test]
 fn aip_eval_platform_migration_enforces_rls_and_constraints() {
-    let migration = include_str!("../../../../db/migrations/0107_aip_eval_platform.sql");
+    let migration = include_str!("../../../../db/migrations/0103_aip_eval_platform.sql");
     assert!(migration.contains("ALTER COLUMN agent_id DROP NOT NULL"));
     assert!(migration.contains("ALTER COLUMN agent_version_id DROP NOT NULL"));
     assert!(migration.contains("ADD COLUMN IF NOT EXISTS target_kind"));
@@ -1381,7 +1381,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0090_fde_proposals.sql"),
         include_str!("../../../../db/migrations/0096_evolve_jobs.sql"),
         include_str!("../../../../db/migrations/0098_evolve_compute_ml_loop.sql"),
-        include_str!("../../../../db/migrations/0107_aip_eval_platform.sql"),
+        include_str!("../../../../db/migrations/0103_aip_eval_platform.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

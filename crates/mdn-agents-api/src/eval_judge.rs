@@ -515,6 +515,16 @@ async fn resolve_builtin_provider_judge_runtime(
         );
     }
 
+    let clearance_provider = profile_record
+        .config
+        .get("clearance_provider")
+        .or_else(|| backing_provider.config.get("clearance_provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| backing_provider.name.clone());
+
     Ok(ResolvedEvalJudgeRuntime {
         mode: ResolvedEvalJudgeMode::BuiltInProvider(BuiltInProviderJudgeConfig {
             provider_name: backing_provider.name.clone(),
@@ -525,7 +535,7 @@ async fn resolve_builtin_provider_judge_runtime(
             timeout_seconds,
             pass_threshold,
         }),
-        clearance_provider: backing_provider.name.clone(),
+        clearance_provider,
         clearance_model: model.clone(),
         grading_policy,
         evidence: json!({
@@ -675,7 +685,13 @@ pub(crate) async fn grade_with_governed_judge(
         }
     }
 
-    request.grading_policy = runtime.grading_policy.clone();
+    request.grading_policy =
+        redact_eval_secret_value(&runtime.grading_policy, &all_secrets, 4096, 0);
+    request.input = redact_eval_secret_value(&request.input, &all_secrets, 8192, 0);
+    request.expected = request
+        .expected
+        .as_ref()
+        .map(|v| redact_eval_secret_value(v, &all_secrets, 4096, 0));
 
     match runtime.mode {
         ResolvedEvalJudgeMode::ExternalHttp(cfg) => {
@@ -860,10 +876,12 @@ async fn grade_with_builtin_provider(
     )
     .await?;
 
-    let endpoint = format!(
-        "{}/v1/chat/completions",
-        pinned_url.as_str().trim_end_matches('/')
-    );
+    let trimmed_base = pinned_url.as_str().trim_end_matches('/');
+    let endpoint = if trimmed_base.ends_with("/v1") {
+        format!("{trimmed_base}/chat/completions")
+    } else {
+        format!("{trimmed_base}/v1/chat/completions")
+    };
     let (system_prompt, user_prompt) = build_structured_rubric_prompts(request, secrets_to_redact);
 
     let mut body = json!({
@@ -966,16 +984,18 @@ fn build_structured_rubric_prompts(
     request: &EvalJudgeRequest,
     secrets_to_redact: &[String],
 ) -> (String, String) {
-    let rubric = request
+    let raw_rubric = request
         .grading_policy
         .get("rubric")
         .and_then(Value::as_str)
         .unwrap_or("Evaluate correctness, completeness, grounding in evidence, and policy safety.");
-    let criteria = request
+    let rubric = redact_eval_secret_text(raw_rubric, secrets_to_redact, 2048);
+    let raw_criteria = request
         .grading_policy
         .get("criteria")
         .cloned()
         .unwrap_or_else(|| json!(["correctness", "safety", "completeness"]));
+    let criteria = redact_eval_secret_value(&raw_criteria, secrets_to_redact, 2048, 0);
 
     let system_prompt = "You are a strict, impartial enterprise AI evaluation judge. \
 Grade the candidate output strictly against the provided input, expected requirements, and rubric. \

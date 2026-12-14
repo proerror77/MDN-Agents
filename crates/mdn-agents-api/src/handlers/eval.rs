@@ -674,7 +674,11 @@ async fn get_eval_run_drift(
         .filter(|candidate| {
             candidate.id != run.id
                 && candidate.target_kind == run.target_kind
-                && candidate.agent_id == run.agent_id
+                && if run.target_kind == "agent_version" && !run.agent_id.is_nil() {
+                    candidate.agent_id == run.agent_id
+                } else {
+                    candidate.target_ref == run.target_ref
+                }
         })
         .filter(|candidate| candidate.created_at <= run.created_at)
         .max_by_key(|candidate| candidate.created_at);
@@ -1322,9 +1326,12 @@ async fn compare_eval_candidates(
 
     let mut runs = Vec::with_capacity(resolved_targets.len());
     for (candidate, resolved) in resolved_targets {
-        let eval_run = state
-            .create_eval_run_with_resolved_and_cases(dataset_id, resolved, &frozen_cases)
-            .await?;
+        let eval_run = Box::pin(state.create_eval_run_with_resolved_and_cases(
+            dataset_id,
+            resolved,
+            &frozen_cases,
+        ))
+        .await?;
         runs.push((candidate, eval_run));
     }
     let matrix = build_eval_comparison_matrix(dataset_id, &runs, min_score);
@@ -1374,6 +1381,11 @@ async fn create_eval_evolve_proposal(
     let principal = authorize_eval_admin(&state, &headers, "eval_evolve_proposals", None).await?;
 
     let baseline = state.get_eval_run(input.baseline_eval_run_id).await?;
+    if baseline.agent_id.is_nil() {
+        return Err(AppError::bad_request(
+            "eval evolve proposals require an agent_version baseline eval run with a bound agent_id",
+        ));
+    }
     let proposed_changes = synthesize_evolve_proposed_changes(&baseline);
     let now = Utc::now();
     let title = optional_trimmed(input.title.as_deref()).unwrap_or_else(|| {
@@ -2726,7 +2738,8 @@ async fn build_eval_run_detail(state: &AppState, run_id: Uuid) -> Result<EvalRun
                 .find_map(|t| t.judge_verdict_json.clone())
                 .or_else(|| {
                     raw_details
-                        .get("judge")
+                        .get("judge_verdict")
+                        .or_else(|| raw_details.get("judge"))
                         .filter(|v| !v.is_null())
                         .map(redact_eval_secret_value)
                 });
@@ -2911,10 +2924,14 @@ async fn build_eval_run_detail(state: &AppState, run_id: Uuid) -> Result<EvalRun
     let target_kind = run.target_kind.clone();
     let target_ref = redact_eval_secret_value(&run.target_ref);
     let trials_per_case = run.trials_per_case;
+    let mut redacted_run = run;
+    redacted_run.target_ref = target_ref.clone();
+    redacted_run.details = redact_eval_secret_value(&redacted_run.details);
+    let dataset_name = redact_eval_secret_text(&dataset.name);
 
     Ok(EvalRunDetail {
-        run,
-        dataset_name: dataset.name,
+        run: redacted_run,
+        dataset_name,
         target_kind,
         target_ref,
         execution_mode,
@@ -2949,7 +2966,12 @@ fn build_trace_steps_from_parts(
     let mut steps = Vec::new();
     let mut step_index: usize = 0;
 
-    if let Some(clearance) = details_json.get("clearance").filter(|v| !v.is_null()) {
+    if let Some(clearance) = details_json
+        .get("clearance")
+        .or_else(|| details_json.get("clearance_check"))
+        .or_else(|| judge_verdict_json.and_then(|v| v.get("clearance_check")))
+        .filter(|v| !v.is_null())
+    {
         let allowed = clearance
             .get("allowed")
             .and_then(Value::as_bool)
@@ -3153,7 +3175,14 @@ fn build_trace_steps_from_parts(
     if let Some(eval_fns) = details_json
         .get("eval_functions")
         .or_else(|| details_json.get("foundry_eval_functions"))
+        .or_else(|| details_json.get("eval_function_scores"))
+        .or_else(|| output_json.get("eval_functions"))
         .filter(|v| !v.is_null())
+        .filter(|v| match v {
+            Value::Array(arr) => !arr.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            _ => true,
+        })
     {
         steps.push(EvalRunTraceStep {
             step_index,
@@ -3386,7 +3415,8 @@ async fn get_eval_run_traces(
                 .cloned()
                 .unwrap_or_else(|| json!([]));
             let judge_verdict = raw_details
-                .get("judge")
+                .get("judge_verdict")
+                .or_else(|| raw_details.get("judge"))
                 .filter(|v| !v.is_null())
                 .map(redact_eval_secret_value);
             let steps = build_trace_steps_from_parts(
@@ -4153,7 +4183,7 @@ async fn generate_eval_cases(
                     } else if judge_profile.is_some() || custom_rubric.is_some() {
                         "judge".to_string()
                     } else {
-                        "answer".to_string()
+                        "final_answer".to_string()
                     }
                 });
 

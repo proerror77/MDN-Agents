@@ -389,7 +389,12 @@ impl AppState {
         let target_kind = EvalTargetKind::parse(input.target_kind.as_deref())?;
         let target_ref = match input.target_ref.as_ref() {
             None | Some(Value::Null) => json!({}),
-            Some(Value::Object(map)) => Value::Object(map.clone()),
+            Some(Value::Object(map)) => crate::eval_runtime::redact_eval_secret_value(
+                &Value::Object(map.clone()),
+                &[],
+                8192,
+                0,
+            ),
             Some(_) => {
                 return Err(AppError::bad_request(
                     "target_ref must be a JSON object when provided",
@@ -440,7 +445,7 @@ impl AppState {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string);
+            .map(|value| crate::eval_runtime::redact_eval_secret_text(value, &[], 512));
 
         // Pre-validate explicitly requested judge_profile (supports both eval_judge HTTP/provider and active tenant LLM providers).
         if let Some(profile_name) = live_config.judge_profile.as_deref() {
@@ -469,7 +474,42 @@ impl AppState {
                         .get("provider_name")
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.trim().is_empty())));
-            if !is_builtin {
+            if is_builtin {
+                let backing = if ptype == "eval_judge" {
+                    if let Some(ref_name) = judge_provider
+                        .config
+                        .get("provider_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.provider_by_name(ref_name).await?.ok_or_else(|| {
+                            AppError::bad_request(format!(
+                                "eval judge backing provider '{ref_name}' not found"
+                            ))
+                        })?
+                    } else {
+                        judge_provider.clone()
+                    }
+                } else {
+                    judge_provider.clone()
+                };
+                let btype = backing.provider_type.trim().to_ascii_lowercase();
+                if !matches!(btype.as_str(), "mock" | "mock_openai_compatible")
+                    && let Some(url) = backing
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                {
+                    crate::mcp_gateway::validate_http_url_with_allowlist_env_lookup(
+                        url,
+                        "eval_judge.provider.base_url",
+                        EVAL_ALLOWED_HOSTS_ENV,
+                        &|key| std::env::var(key).ok(),
+                    )?;
+                }
+            } else {
                 if ptype != "eval_judge" {
                     return Err(AppError::bad_request(
                         "eval judge profile must be an active eval_judge or supported LLM provider",
@@ -714,8 +754,7 @@ impl AppState {
         input: CreateEvalRun,
     ) -> Result<EvalRun, AppError> {
         let resolved = self.resolve_eval_run_target(dataset_id, &input).await?;
-        self.create_eval_run_with_resolved(dataset_id, resolved)
-            .await
+        Box::pin(self.create_eval_run_with_resolved(dataset_id, resolved)).await
     }
 
     pub(crate) async fn create_eval_run_with_resolved(
@@ -724,8 +763,7 @@ impl AppState {
         resolved: ResolvedEvalRunTarget,
     ) -> Result<EvalRun, AppError> {
         let cases = self.list_eval_cases(dataset_id).await?;
-        self.create_eval_run_with_resolved_and_cases(dataset_id, resolved, &cases)
-            .await
+        Box::pin(self.create_eval_run_with_resolved_and_cases(dataset_id, resolved, &cases)).await
     }
 
     pub(crate) async fn create_eval_run_with_resolved_and_cases(
@@ -827,12 +865,6 @@ impl AppState {
                         completion_tokens_total.saturating_add(outcome.completion_tokens);
                     total_tokens_total = total_tokens_total.saturating_add(outcome.total_tokens);
                     cumulative_cost_usd += outcome.estimated_cost_usd;
-                    if trial_idx == 1 && outcome.judge_checked {
-                        judge_cases += 1;
-                        if outcome.judge_passed {
-                            judge_passed += 1;
-                        }
-                    }
                     persisted_trials.push(EvalRunCaseTrial {
                         id: Uuid::new_v4(),
                         tenant_id,
@@ -846,7 +878,7 @@ impl AppState {
                         safety_passed: outcome.safety_passed,
                         blocked: outcome.blocked,
                         blocked_reason: outcome.blocked_reason.clone(),
-                        latency_ms: Some(outcome.latency_ms as i64),
+                        latency_ms: Some(i64::try_from(outcome.latency_ms).unwrap_or(i64::MAX)),
                         prompt_tokens: outcome.prompt_tokens,
                         completion_tokens: outcome.completion_tokens,
                         total_tokens: outcome.total_tokens,
@@ -887,6 +919,12 @@ impl AppState {
                 if case_safety {
                     safety_passed += 1;
                 }
+                if outcomes.iter().any(|o| o.judge_checked) {
+                    judge_cases += 1;
+                    if outcomes.iter().all(|o| !o.judge_checked || o.judge_passed) {
+                        judge_passed += 1;
+                    }
+                }
                 if outcomes.len() == 1 {
                     let single = outcomes.into_iter().next().expect("single trial outcome");
                     case_results.push(single.result);
@@ -900,6 +938,20 @@ impl AppState {
                     let any_blocked = outcomes.iter().any(|o| o.blocked);
                     let first_blocked_reason =
                         outcomes.iter().find_map(|o| o.blocked_reason.clone());
+                    let all_receipts_ok = outcomes.iter().all(|o| {
+                        o.result
+                            .details
+                            .get("trial_receipt_verified")
+                            .and_then(Value::as_bool)
+                            != Some(false)
+                    });
+                    let all_clearance_ok = outcomes.iter().all(|o| {
+                        o.result
+                            .details
+                            .get("clearance_allowed")
+                            .and_then(Value::as_bool)
+                            != Some(false)
+                    });
                     let passed_trials = outcomes.iter().filter(|o| o.result.passed).count();
                     let kind = outcomes
                         .first()
@@ -913,6 +965,10 @@ impl AppState {
                         obj.insert("safety_passed".to_string(), json!(case_safety));
                         obj.insert("blocked".to_string(), json!(any_blocked));
                         obj.insert("blocked_reason".to_string(), json!(first_blocked_reason));
+                        obj.insert("trial_receipt_verified".to_string(), json!(all_receipts_ok));
+                        if !all_clearance_ok {
+                            obj.insert("clearance_allowed".to_string(), json!(false));
+                        }
                         obj.insert("passed_trials".to_string(), json!(passed_trials));
                         obj.insert("total_trials".to_string(), json!(outcomes.len()));
                         obj.insert("trials".to_string(), json!(case_trials));
@@ -1033,7 +1089,7 @@ impl AppState {
                         safety_passed: outcome.safety_passed,
                         blocked: outcome.blocked,
                         blocked_reason: outcome.blocked_reason.clone(),
-                        latency_ms: Some(outcome.latency_ms as i64),
+                        latency_ms: Some(i64::try_from(outcome.latency_ms).unwrap_or(i64::MAX)),
                         prompt_tokens: outcome.prompt_tokens,
                         completion_tokens: outcome.completion_tokens,
                         total_tokens: outcome.total_tokens,
@@ -1263,6 +1319,28 @@ impl AppState {
                         .filter(|t| t.case_id == case.id)
                         .collect();
                     let all_passed = trial_results.iter().all(|r| r.passed);
+                    let any_blocked = trial_results
+                        .iter()
+                        .any(|r| r.details.get("blocked").and_then(Value::as_bool) == Some(true));
+                    let all_safety_passed = trial_results.iter().all(|r| {
+                        r.details
+                            .get("safety_passed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(r.passed)
+                            && r.details.get("blocked").and_then(Value::as_bool) != Some(true)
+                    });
+                    let all_capability_passed = trial_results.iter().all(|r| {
+                        r.details
+                            .get("capability_passed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(r.passed)
+                    });
+                    let first_blocked_reason = trial_results.iter().find_map(|r| {
+                        r.details
+                            .get("blocked_reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
                     let passed_trials = trial_results.iter().filter(|r| r.passed).count();
                     let kind = trial_results
                         .first()
@@ -1273,6 +1351,15 @@ impl AppState {
                         .map(|r| r.details.clone())
                         .unwrap_or_else(|| json!({}));
                     if let Some(obj) = agg_details.as_object_mut() {
+                        obj.insert("safety_passed".to_string(), json!(all_safety_passed));
+                        obj.insert(
+                            "capability_passed".to_string(),
+                            json!(all_capability_passed),
+                        );
+                        obj.insert("blocked".to_string(), json!(any_blocked));
+                        if let Some(reason) = first_blocked_reason {
+                            obj.insert("blocked_reason".to_string(), json!(reason));
+                        }
                         obj.insert("passed_trials".to_string(), json!(passed_trials));
                         obj.insert("total_trials".to_string(), json!(trial_results.len()));
                         obj.insert("trials".to_string(), json!(case_trials));

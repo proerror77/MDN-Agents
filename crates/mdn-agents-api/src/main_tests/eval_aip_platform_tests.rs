@@ -2125,3 +2125,324 @@ async fn eval_generate_cases_all_sources_rbac_and_csv_formula_neutralization() {
 
     mcp_handle.abort();
 }
+
+#[tokio::test]
+async fn eval_aip_p0_p1_fail_closed_grading_redaction_and_non_agent_proposal_guards() {
+    // 1. P0-3: grade_foundry_eval_functions fails closed on empty evalFunctions and empty struct.
+    let (_scores_empty, failures_empty) = crate::eval_foundry_trial::grade_foundry_eval_functions(
+        &[],
+        None,
+        &json!({ "kind": "foundry_eval_function" }),
+    );
+    assert!(
+        !failures_empty.is_empty(),
+        "empty evalFunctions must fail closed when kind=foundry_eval_function"
+    );
+    let (_scores_struct, failures_struct) = crate::eval_foundry_trial::grade_foundry_eval_functions(
+        &[json!({ "functionName": "broken_fn", "result": { "status": "failed" } })],
+        None,
+        &json!({ "kind": "foundry_eval_function" }),
+    );
+    assert!(
+        !failures_struct.is_empty(),
+        "evalFunction object missing both passed and score must fail closed"
+    );
+    let (_scores_missing, failures_missing) =
+        crate::eval_foundry_trial::grade_foundry_eval_functions(
+            &[json!({ "functionName": "other_fn", "result": true })],
+            Some(&json!({ "eval_function_expectations": { "required_fn": true } })),
+            &json!({ "kind": "foundry_eval_function" }),
+        );
+    assert!(
+        failures_missing
+            .iter()
+            .any(|msg| msg.contains("required_fn")),
+        "missing expected evalFunction must fail closed: {failures_missing:?}"
+    );
+
+    // 2. P0-1 / P2-6: Vault tokens (hvs.) and Google API keys (AIza) are redacted.
+    let redacted = crate::eval_runtime::redact_eval_secret_text(
+        "vault=hvs.CAESIFakeVaultToken1234567890 google=AIzaSyFakeGoogleApiKey1234567890",
+        &[],
+        512,
+    );
+    assert!(!redacted.contains("CAESIFakeVaultToken"));
+    assert!(!redacted.contains("AIzaSyFakeGoogleApiKey"));
+
+    // 3. P1-3 & P1-5: generate-cases recent_sessions emits 'final_answer' (not 'answer'),
+    //    and POST /api/eval/evolve-proposals rejects nil-agent_id runs with 400.
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({"name": "Eval Guard Agent", "provider": "mock", "model": "mock-1"}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let _session: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({
+                "agent_id": agent.id,
+                "title": "No-tool session for case generation",
+                "message": "Summarize the latest risk report"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({"name": "P0/P1 Guard Dataset", "description": "guard checks"}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let generated: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/generate-cases", dataset.id),
+            json!({"source_kind": "recent_sessions", "limit": 5}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let generated_cases = generated["cases"].as_array().expect("cases array");
+    assert!(!generated_cases.is_empty());
+    for case in generated_cases {
+        assert_ne!(
+            case["grading_policy"]["kind"],
+            json!("answer"),
+            "generated case must never emit unsupported grading kind 'answer'"
+        );
+    }
+
+    // Create a non-agent_version eval run (model_config -> nil agent_id) and verify proposal creation returns 400.
+    let model_run_id = Uuid::new_v4();
+    let now = Utc::now();
+    {
+        let StoreBackend::Memory(store) = &state.store else {
+            panic!("expected memory store");
+        };
+        store.write().await.eval_runs.insert(
+            model_run_id,
+            EvalRun {
+                id: model_run_id,
+                dataset_id: dataset.id,
+                agent_id: Uuid::nil(),
+                agent_version_id: Uuid::nil(),
+                target_kind: "model_config".to_string(),
+                target_ref: json!({"provider": "mock", "model": "mock-1"}),
+                trials_per_case: 1,
+                status: "completed".to_string(),
+                score: Some(0.5),
+                details: json!({"execution_mode": "live_replay", "cases": []}),
+                created_at: now,
+                completed_at: Some(now),
+            },
+        );
+    }
+    let (st_prop, prop_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/evolve-proposals",
+            json!({"baseline_eval_run_id": model_run_id}),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_prop, StatusCode::BAD_REQUEST, "{prop_err}");
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_0103_aip_eval_platform_trials_constraints_and_nobypassrls() -> anyhow::Result<()>
+{
+    use sqlx::postgres::PgPoolOptions;
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&pool).await?;
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    for (tid, label) in [(tenant_a, "Eval A"), (tenant_b, "Eval B")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tid)
+            .bind(label)
+            .bind(format!("eval-0103-{}", tid.simple()))
+            .execute(&pool)
+            .await?;
+    }
+
+    let dataset_a = Uuid::new_v4();
+    let case_a = Uuid::new_v4();
+    let run_a = Uuid::new_v4();
+    let trial_a = Uuid::new_v4();
+
+    sqlx::query("INSERT INTO eval_datasets (id, tenant_id, name, description) VALUES ($1, $2, 'PG 0103 Suite', 'pg test')")
+        .bind(dataset_a)
+        .bind(tenant_a)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO eval_cases (id, tenant_id, dataset_id, input, grading_policy)
+         VALUES ($1, $2, $3, '{\"prompt\":\"hello\"}'::jsonb, '{\"kind\":\"final_answer\"}'::jsonb)",
+    )
+    .bind(case_a)
+    .bind(tenant_a)
+    .bind(dataset_a)
+    .execute(&pool)
+    .await?;
+    // Verify 0103 nullable agent_id & agent_version_id for non-agent_version targets.
+    sqlx::query(
+        "INSERT INTO eval_runs (id, tenant_id, dataset_id, agent_id, agent_version_id, target_kind, target_ref, trials_per_case, status, score, details)
+         VALUES ($1, $2, $3, NULL, NULL, 'foundry_workflow_revision', '{\"workflow_id\":\"wf-1\"}'::jsonb, 2, 'completed', 0.9, '{}'::jsonb)",
+    )
+    .bind(run_a)
+    .bind(tenant_a)
+    .bind(dataset_a)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO eval_run_case_trials
+            (id, tenant_id, eval_run_id, dataset_id, case_id, trial_index, kind, passed, score, safety_passed, blocked, latency_ms)
+         VALUES ($1, $2, $3, $4, $5, 1, 'foundry_trial', TRUE, 0.9, TRUE, FALSE, 42)",
+    )
+    .bind(trial_a)
+    .bind(tenant_a)
+    .bind(run_a)
+    .bind(dataset_a)
+    .bind(case_a)
+    .execute(&pool)
+    .await?;
+
+    // Verify UNIQUE (tenant_id, eval_run_id, case_id, trial_index) rejects duplicates.
+    let dup_err = sqlx::query(
+        "INSERT INTO eval_run_case_trials
+            (id, tenant_id, eval_run_id, dataset_id, case_id, trial_index, kind, passed, safety_passed, blocked)
+         VALUES ($1, $2, $3, $4, $5, 1, 'foundry_trial', TRUE, TRUE, FALSE)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_a)
+    .bind(run_a)
+    .bind(dataset_a)
+    .bind(case_a)
+    .execute(&pool)
+    .await;
+    anyhow::ensure!(
+        dup_err.is_err(),
+        "duplicate (tenant, run, case, trial_index) must fail"
+    );
+
+    // Verify CHECK (latency_ms >= 0) rejects negative latency.
+    let neg_err = sqlx::query(
+        "INSERT INTO eval_run_case_trials
+            (id, tenant_id, eval_run_id, dataset_id, case_id, trial_index, kind, passed, safety_passed, blocked, latency_ms)
+         VALUES ($1, $2, $3, $4, $5, 2, 'foundry_trial', TRUE, TRUE, FALSE, -1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_a)
+    .bind(run_a)
+    .bind(dataset_a)
+    .bind(case_a)
+    .execute(&pool)
+    .await;
+    anyhow::ensure!(
+        neg_err.is_err(),
+        "negative latency_ms must fail CHECK constraint"
+    );
+
+    // Verify forced RLS under a genuine NOBYPASSRLS role.
+    let role_name = format!(
+        "mdn_eval_rls_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role_name} NOLOGIN NOBYPASSRLS;
+         GRANT USAGE ON SCHEMA public TO {role_name};
+         GRANT SELECT ON eval_runs, eval_run_case_trials TO {role_name};"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let rls_check: anyhow::Result<()> = async {
+        let mut tx_a = pool.begin().await?;
+        sqlx::raw_sql(&format!("SET LOCAL ROLE {role_name};"))
+            .execute(&mut *tx_a)
+            .await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_a.to_string())
+            .execute(&mut *tx_a)
+            .await?;
+        let count_a: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM eval_run_case_trials WHERE id = $1")
+                .bind(trial_a)
+                .fetch_one(&mut *tx_a)
+                .await?;
+        anyhow::ensure!(
+            count_a == 1,
+            "tenant A must see its own trial row under NOBYPASSRLS"
+        );
+        tx_a.rollback().await?;
+
+        let mut tx_b = pool.begin().await?;
+        sqlx::raw_sql(&format!("SET LOCAL ROLE {role_name};"))
+            .execute(&mut *tx_b)
+            .await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_b.to_string())
+            .execute(&mut *tx_b)
+            .await?;
+        let count_b: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM eval_run_case_trials WHERE id = $1")
+                .bind(trial_a)
+                .fetch_one(&mut *tx_b)
+                .await?;
+        anyhow::ensure!(
+            count_b == 0,
+            "tenant B must see 0 of tenant A's trial rows under NOBYPASSRLS"
+        );
+        let run_count_b: i64 = sqlx::query_scalar("SELECT count(*) FROM eval_runs WHERE id = $1")
+            .bind(run_a)
+            .fetch_one(&mut *tx_b)
+            .await?;
+        anyhow::ensure!(
+            run_count_b == 0,
+            "tenant B must see 0 of tenant A's eval_runs under NOBYPASSRLS"
+        );
+        tx_b.rollback().await?;
+        Ok(())
+    }
+    .await;
+
+    let _ = sqlx::raw_sql(&format!(
+        "REVOKE ALL PRIVILEGES ON eval_runs, eval_run_case_trials FROM {role_name};
+         REVOKE USAGE ON SCHEMA public FROM {role_name};
+         DROP ROLE IF EXISTS {role_name};"
+    ))
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id IN ($1, $2)")
+        .bind(tenant_a)
+        .bind(tenant_b)
+        .execute(&pool)
+        .await;
+
+    rls_check
+}
