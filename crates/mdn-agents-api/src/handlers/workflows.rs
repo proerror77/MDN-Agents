@@ -1555,7 +1555,7 @@ async fn update_workflow_step_run(
         .transpose()?
         .unwrap_or_else(|| current.status.clone());
     if current.handoff_id.is_some()
-        && (next_status == "completed" || input.output_payload.is_some())
+        && (crate::workflow_step_status_successful(&next_status) || input.output_payload.is_some())
     {
         return Err(AppError::forbidden(
             "handoff-backed workflow steps must complete through the handoff completion contract",

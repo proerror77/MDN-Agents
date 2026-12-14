@@ -1637,6 +1637,27 @@ impl AppState {
                 if !crate::workflow_run_status_allows_step_creation(&run_status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
+                if let Some(handoff_id) = step.handoff_id {
+                    let handoff_row = sqlx::query(
+                        "SELECT status, completion
+                         FROM agent_handoff_events
+                         WHERE tenant_id = $1 AND id = $2
+                         FOR UPDATE",
+                    )
+                    .bind(tenant_id)
+                    .bind(handoff_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                    let handoff_status: String = handoff_row.try_get("status")?;
+                    let handoff_completion: Option<serde_json::Value> =
+                        handoff_row.try_get("completion")?;
+                    if handoff_status != "accepted" || handoff_completion.is_some() {
+                        return Err(AppError::conflict(
+                            "agent handoff is no longer accepted and cannot materialize workflow work",
+                        ));
+                    }
+                }
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                     .bind(lock_key)
                     .execute(&mut *tx)

@@ -3247,13 +3247,16 @@ pub(crate) async fn update_workflow_step_after_worker_session(
     let mut next_status =
         managed_workflow_step_outcome(session, session_loop_job, error_message.as_deref());
     let mut business_output = None;
-    if matches!(
-        session.status,
-        SessionStatus::Idle | SessionStatus::Terminated
-    ) && session_loop_job.status == SessionLoopJobStatus::Completed
+    if step.handoff_id.is_none()
+        && matches!(
+            session.status,
+            SessionStatus::Idle | SessionStatus::Terminated
+        )
+        && session_loop_job.status == SessionLoopJobStatus::Completed
         && error_message.is_none()
         && let Some(call) = successful_provider_completion_for_job(state, session_loop_job).await?
         && call.task_grant_id == step.task_grant_id
+        && call.args.get("agent_handoff_id").is_none()
     {
         match crate::workflow_output::step_output_schema(state, step).await? {
             Some(schema) if call.args["workflow_step_run_id"] == json!(step.id) => {
@@ -3264,6 +3267,12 @@ pub(crate) async fn update_workflow_step_after_worker_session(
             }
             None if call.args.get("workflow_step_run_id").is_none() => next_status = "completed",
             _ => {}
+        }
+    }
+    if next_status == "completed" {
+        let live_run = state.get_workflow_run(run.id).await?;
+        if workflow_run_execution_denial(&live_run.status).is_some() {
+            return state.get_workflow_step_run(step.id).await;
         }
     }
     let mut next = step.clone();

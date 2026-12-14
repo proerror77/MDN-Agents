@@ -4,10 +4,20 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
-use crate::store_rows::{agent_handoff_assignment_from_row, agent_handoff_event_from_row};
+use crate::store_rows::{
+    agent_handoff_assignment_from_row, agent_handoff_event_from_row, workflow_run_from_row,
+    workflow_step_run_from_row,
+};
 use crate::{
     AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState, Session,
+    WORKFLOW_STEP_CLAIM_OWNER_VERSION, WorkflowRun, WorkflowStepRun, workflow_run_execution_denial,
 };
+
+pub(crate) struct AtomicHandoffCompletion {
+    pub(crate) handoff: AgentHandoffEvent,
+    pub(crate) step_and_run: Option<(WorkflowStepRun, WorkflowRun)>,
+    pub(crate) previous_step_status: Option<String>,
+}
 
 impl AppState {
     pub(crate) async fn list_agent_handoff_events(
@@ -216,63 +226,285 @@ impl AppState {
         }
     }
 
-    // The first completion fixes result and provenance. A retry only projects
-    // the saved completion into events, artifacts and the workflow.
-    pub(crate) async fn save_agent_handoff_completion(
+    // Atomically commit handoff completion together with any workflow step closure and child
+    // task-grant finalization inside one Postgres transaction (or one MemoryStore write guard).
+    // Lock order matches `create_workflow_step_run_with_task_grant`:
+    //   workflow_runs -> agent_handoff_events -> workflow_step_runs -> task_grants.
+    // The first completion fixes result and provenance; retries return the already-committed row
+    // without mutating step or handoff state.
+    pub(crate) async fn commit_agent_handoff_completion_atomically(
         &self,
         id: Uuid,
         completion: AgentHandoffCompletion,
-    ) -> Result<AgentHandoffEvent, AppError> {
+        expected_step: Option<&WorkflowStepRun>,
+        next_step: Option<WorkflowStepRun>,
+        worker: Option<&str>,
+    ) -> Result<AtomicHandoffCompletion, AppError> {
+        let enforce_init_lock = completion.source_tool_call_id.is_none();
+        let now = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
-                if crate::handlers::agent_handoffs::is_memory_handoff_assignment_initializing(
-                    self.current_tenant_id(),
-                    id,
-                ) {
+                if enforce_init_lock
+                    && crate::handlers::agent_handoffs::is_memory_handoff_assignment_initializing(
+                        self.current_tenant_id(),
+                        id,
+                    )
+                {
                     return Err(AppError::conflict(
                         "agent handoff assignment initialization in progress",
                     ));
                 }
                 let mut store = inner.write().await;
+                let existing_handoff = store
+                    .agent_handoff_events
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                if existing_handoff.completion.is_some() || existing_handoff.status == "completed" {
+                    let step_and_run = expected_step.and_then(|exp| {
+                        let step = store.workflow_step_runs.get(&exp.id)?.clone();
+                        let run = store.workflow_runs.get(&step.workflow_run_id)?.clone();
+                        Some((step, run))
+                    });
+                    return Ok(AtomicHandoffCompletion {
+                        handoff: existing_handoff,
+                        step_and_run,
+                        previous_step_status: None,
+                    });
+                }
+                if existing_handoff.status != "accepted" {
+                    return Err(AppError::conflict("handoff status changed"));
+                }
+                let mut committed_step_and_run = None;
+                let mut previous_step_status = None;
+                if let (Some(exp), Some(mut next)) = (expected_step, next_step) {
+                    let run = store
+                        .workflow_runs
+                        .get(&exp.workflow_run_id)
+                        .cloned()
+                        .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                    if let Some(reason) = workflow_run_execution_denial(&run.status) {
+                        return Err(AppError::conflict(reason));
+                    }
+                    let current_step = store.workflow_step_runs.get(&exp.id).ok_or_else(|| {
+                        AppError::conflict("workflow step changed since it was read")
+                    })?;
+                    if exp.status == "running"
+                        && exp.claimed_by_worker.is_some()
+                        && (exp.claimed_by_worker.as_deref() != worker
+                            || exp.claim_owner_version != WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                    {
+                        return Err(AppError::forbidden(
+                            "workflow step update requires the current claim owner",
+                        ));
+                    }
+                    if exp.updated_at != current_step.updated_at
+                        || exp.status != current_step.status
+                        || exp.claimed_by_worker != current_step.claimed_by_worker
+                        || exp.claim_owner_version != current_step.claim_owner_version
+                        || exp.lease_expires_at != current_step.lease_expires_at
+                        || exp.output_payload != current_step.output_payload
+                        || exp.artifact_ids != current_step.artifact_ids
+                        || exp.approval_ids != current_step.approval_ids
+                        || exp.tool_call_ids != current_step.tool_call_ids
+                        || exp.started_at != current_step.started_at
+                    {
+                        return Err(AppError::conflict(
+                            "workflow step changed since it was read",
+                        ));
+                    }
+                    previous_step_status = Some(current_step.status.clone());
+                    next.updated_at = next
+                        .updated_at
+                        .max(exp.updated_at + chrono::Duration::microseconds(1));
+                    if let Some(grant_id) = next.task_grant_id
+                        && let Some(grant) = store.task_grants.get_mut(&grant_id)
+                        && grant.status == "active"
+                    {
+                        grant.status = "completed".to_string();
+                        grant.updated_at = now;
+                    }
+                    store.workflow_step_runs.insert(next.id, next.clone());
+                    committed_step_and_run = Some((next, run));
+                }
                 let event = store
                     .agent_handoff_events
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
-                match event.status.as_str() {
-                    "accepted" if event.completion.is_none() => {
-                        event.completion = Some(completion);
-                        event.updated_at = Utc::now();
-                    }
-                    "accepted" | "completed" => {}
-                    _ => return Err(AppError::conflict("handoff status changed")),
-                }
-                Ok(event.clone())
+                event.completion = Some(completion);
+                event.updated_at = now;
+                Ok(AtomicHandoffCompletion {
+                    handoff: event.clone(),
+                    step_and_run: committed_step_and_run,
+                    previous_step_status,
+                })
             }
             StoreBackend::Postgres(pool) => {
-                let updated = sqlx::query(
+                let tenant_id = self.current_tenant_id();
+                let mut tx = pool.begin().await?;
+                let locked_run = if let Some(exp) = expected_step {
+                    let row = sqlx::query(
+                        "SELECT * FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+                    )
+                    .bind(tenant_id)
+                    .bind(exp.workflow_run_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                    Some(workflow_run_from_row(row)?)
+                } else {
+                    None
+                };
+                let handoff_row = sqlx::query(
+                    "SELECT *, (assignment_init_lock_token IS NOT NULL AND assignment_init_lock_expires_at > NOW()) AS init_locked
+                     FROM agent_handoff_events
+                     WHERE tenant_id = $1 AND id = $2
+                     FOR UPDATE",
+                )
+                .bind(tenant_id)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                let init_locked: bool = handoff_row.try_get("init_locked")?;
+                let current_handoff = agent_handoff_event_from_row(handoff_row)?;
+                if current_handoff.completion.is_some() || current_handoff.status == "completed" {
+                    let step_and_run = if let (Some(exp), Some(run)) = (expected_step, locked_run) {
+                        let step_row = sqlx::query(
+                            "SELECT * FROM workflow_step_runs WHERE tenant_id = $1 AND id = $2",
+                        )
+                        .bind(tenant_id)
+                        .bind(exp.id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        step_row
+                            .map(workflow_step_run_from_row)
+                            .transpose()?
+                            .map(|step| (step, run))
+                    } else {
+                        None
+                    };
+                    tx.commit().await?;
+                    return Ok(AtomicHandoffCompletion {
+                        handoff: current_handoff,
+                        step_and_run,
+                        previous_step_status: None,
+                    });
+                }
+                if enforce_init_lock && init_locked {
+                    return Err(AppError::conflict(
+                        "agent handoff assignment initialization in progress",
+                    ));
+                }
+                if current_handoff.status != "accepted" {
+                    return Err(AppError::conflict("handoff status changed"));
+                }
+                let mut committed_step_and_run = None;
+                let mut previous_step_status = None;
+                if let (Some(exp), Some(mut next), Some(run)) =
+                    (expected_step, next_step, locked_run)
+                {
+                    if let Some(reason) = workflow_run_execution_denial(&run.status) {
+                        return Err(AppError::conflict(reason));
+                    }
+                    if exp.status == "running"
+                        && exp.claimed_by_worker.is_some()
+                        && (exp.claimed_by_worker.as_deref() != worker
+                            || exp.claim_owner_version != WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                    {
+                        return Err(AppError::forbidden(
+                            "workflow step update requires the current claim owner",
+                        ));
+                    }
+                    next.updated_at = next
+                        .updated_at
+                        .max(exp.updated_at + chrono::Duration::microseconds(1));
+                    let step_row = sqlx::query(
+                        "UPDATE workflow_step_runs
+                         SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $16, runtime_event_cursor = $17, resume_after_event_seq = $18, active_attempt_id = $19
+                         WHERE tenant_id = $1 AND id = $2
+                           AND status = $20 AND updated_at = $21
+                           AND claimed_by_worker IS NOT DISTINCT FROM $22
+                           AND claim_owner_version = $23
+                           AND lease_expires_at IS NOT DISTINCT FROM $24
+                           AND output_payload = $25
+                           AND artifact_ids = $26
+                           AND approval_ids = $27
+                           AND tool_call_ids = $28
+                           AND started_at IS NOT DISTINCT FROM $29
+                         RETURNING *",
+                    )
+                    .bind(tenant_id)
+                    .bind(next.id)
+                    .bind(&next.status)
+                    .bind(&next.output_payload)
+                    .bind(serde_json::to_value(&next.artifact_ids)?)
+                    .bind(serde_json::to_value(&next.approval_ids)?)
+                    .bind(serde_json::to_value(&next.tool_call_ids)?)
+                    .bind(&next.claimed_by_worker)
+                    .bind(next.lease_expires_at)
+                    .bind(next.context_packet_id)
+                    .bind(next.started_at)
+                    .bind(next.completed_at)
+                    .bind(next.scheduled_at)
+                    .bind(next.updated_at)
+                    .bind(next.claim_owner_version)
+                    .bind(&next.external_run_ref)
+                    .bind(&next.runtime_event_cursor)
+                    .bind(next.resume_after_event_seq)
+                    .bind(next.active_attempt_id)
+                    .bind(&exp.status)
+                    .bind(exp.updated_at)
+                    .bind(&exp.claimed_by_worker)
+                    .bind(exp.claim_owner_version)
+                    .bind(exp.lease_expires_at)
+                    .bind(&exp.output_payload)
+                    .bind(serde_json::to_value(&exp.artifact_ids)?)
+                    .bind(serde_json::to_value(&exp.approval_ids)?)
+                    .bind(serde_json::to_value(&exp.tool_call_ids)?)
+                    .bind(exp.started_at)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::conflict("workflow step changed since it was read"))?;
+                    let updated_step = workflow_step_run_from_row(step_row)?;
+                    if let Some(grant_id) = updated_step.task_grant_id {
+                        sqlx::query(
+                            "UPDATE task_grants
+                             SET status = 'completed', updated_at = $3
+                             WHERE tenant_id = $1 AND id = $2 AND status = 'active'",
+                        )
+                        .bind(tenant_id)
+                        .bind(grant_id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    previous_step_status = Some(exp.status.clone());
+                    committed_step_and_run = Some((updated_step, run));
+                }
+                let updated_handoff_row = sqlx::query(
                     "UPDATE agent_handoff_events
                      SET completion = $3, updated_at = $4
                      WHERE tenant_id = $1
                        AND id = $2
                        AND status = 'accepted'
                        AND completion IS NULL
-                       AND (assignment_init_lock_token IS NULL OR assignment_init_lock_expires_at <= NOW())
                      RETURNING *",
                 )
-                .bind(self.current_tenant_id())
+                .bind(tenant_id)
                 .bind(id)
                 .bind(sqlx::types::Json(completion))
-                .bind(Utc::now())
-                .fetch_optional(pool)
-                .await?;
-                if let Some(row) = updated {
-                    return agent_handoff_event_from_row(row);
-                }
-                let current = self.get_agent_handoff_event(id).await?;
-                if current.completion.is_none() && current.status != "completed" {
-                    return Err(AppError::conflict("handoff status changed"));
-                }
-                Ok(current)
+                .bind(now)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::conflict("handoff status changed"))?;
+                let updated_handoff = agent_handoff_event_from_row(updated_handoff_row)?;
+                tx.commit().await?;
+                Ok(AtomicHandoffCompletion {
+                    handoff: updated_handoff,
+                    step_and_run: committed_step_and_run,
+                    previous_step_status,
+                })
             }
         }
     }
@@ -314,6 +546,7 @@ impl AppState {
     pub(crate) async fn link_agent_handoff_event_audit(
         &self,
         id: Uuid,
+        expected_status: &str,
         audit_id: Uuid,
     ) -> Result<AgentHandoffEvent, AppError> {
         let updated_at = Utc::now();
@@ -324,8 +557,10 @@ impl AppState {
                     .agent_handoff_events
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
-                event.audit_trace_id = Some(audit_id);
-                event.updated_at = updated_at;
+                if event.status == expected_status && event.completion.is_none() {
+                    event.audit_trace_id = Some(audit_id);
+                    event.updated_at = updated_at;
+                }
                 Ok(event.clone())
             }
             StoreBackend::Postgres(pool) => {
@@ -333,17 +568,23 @@ impl AppState {
                     "UPDATE agent_handoff_events
                      SET audit_trace_id = $3,
                          updated_at = $4
-                     WHERE tenant_id = $1 AND id = $2
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status = $5
+                       AND completion IS NULL
                      RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)
                 .bind(audit_id)
                 .bind(updated_at)
+                .bind(expected_status)
                 .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
-                agent_handoff_event_from_row(row)
+                .await?;
+                match row {
+                    Some(row) => agent_handoff_event_from_row(row),
+                    None => self.get_agent_handoff_event(id).await,
+                }
             }
         }
     }

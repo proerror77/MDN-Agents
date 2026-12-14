@@ -897,7 +897,7 @@ async fn escalate_agent_handoff_event(
     )
     .await?;
     let updated = state
-        .link_agent_handoff_event_audit(updated.id, audit.id)
+        .link_agent_handoff_event_audit(updated.id, &updated.status, audit.id)
         .await?;
     Ok(Json(updated))
 }
