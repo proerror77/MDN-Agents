@@ -113,6 +113,8 @@ mod scheduler_due_run_tests;
 mod streamable_http_mcp_tests;
 #[path = "main_tests/tenant_worker_controller_tests.rs"]
 mod tenant_worker_controller_tests;
+#[path = "main_tests/unified_budget_ledger_tests.rs"]
+mod unified_budget_ledger_tests;
 #[path = "main_tests/wave1_budgets_and_brakes_tests.rs"]
 mod wave1_budgets_and_brakes_tests;
 #[path = "main_tests/worker_readiness_tests.rs"]
@@ -23236,7 +23238,7 @@ fn test_state_with_worker(execution_worker: Arc<dyn ExecutionWorker>) -> AppStat
     }
     AppState {
         process_role: ProcessRole::Worker,
-        store: StoreBackend::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
+        store: StoreBackend::memory(),
         execution_queue: ExecutionQueue::default(),
         execution_worker,
         authorizer: Arc::new(RoleBasedAuthorizer),
@@ -24404,6 +24406,8 @@ impl EvalJudgeClient for RecordingEvalJudgeClient {
             score: Some(0.92),
             message: "judge accepted answer".to_string(),
             details: json!({"criterion": "answer_quality"}),
+            usage: None,
+            provider_request_id: None,
         })
     }
 }

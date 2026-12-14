@@ -3082,6 +3082,9 @@ pub(crate) fn trusted_ingress_token() -> Result<Option<String>, AppError> {
         || insecure_dev_auth_enabled()
         || std::env::var("MDN_AGENTS_DEV_ADMIN_TOKEN").is_ok_and(|v| !v.trim().is_empty())
         || std::env::var("MDN_AGENTS_WORKER_TOKEN").is_ok_and(|v| v.trim() == token)
+        || std::env::var("MDN_AGENTS_BUDGET_SERVICE_TOKEN").is_ok_and(|v| v.trim() == token)
+        || std::env::var("MDN_AGENTS_BUDGET_SETTLEMENT_TOKEN").is_ok_and(|v| v.trim() == token)
+        || std::env::var("MDN_AGENTS_PLATFORM_ADMIN_TOKEN").is_ok_and(|v| v.trim() == token)
         || token.len() < 32
         || !token.bytes().all(|c| c.is_ascii_graphic())
     {
@@ -3120,6 +3123,14 @@ pub(crate) async fn principal_from_request(
     {
         return Err(AppError::unauthorized(
             "runtime bridge token cannot access platform API routes",
+        ));
+    }
+    if crate::budget_ledger_runtime::budget_service_token_authenticated(headers)
+        || crate::budget_ledger_runtime::budget_settlement_token_authenticated(headers)
+        || crate::budget_ledger_runtime::platform_admin_token_authenticated(headers)
+    {
+        return Err(AppError::unauthorized(
+            "budget bearer token cannot access non-budget platform API routes",
         ));
     }
     let tenant_id = resolve_request_tenant_id(state, headers)?;
@@ -3295,9 +3306,36 @@ pub(crate) async fn legacy_principal_from_request(
     })
 }
 
+pub(crate) fn is_budget_api_path(path: &str) -> bool {
+    path == "/v1/budgets" || path.starts_with("/v1/budgets/")
+}
+
 pub(crate) fn resolve_request_tenant_id(
     state: &AppState,
     headers: &HeaderMap,
+) -> Result<Uuid, AppError> {
+    resolve_request_tenant_id_inner(state, headers, false)
+}
+
+pub(crate) fn resolve_budget_request_tenant_id(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Uuid, AppError> {
+    resolve_request_tenant_id_inner(state, headers, true)
+}
+
+pub(crate) fn resolve_request_tenant_id_for_path(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<Uuid, AppError> {
+    resolve_request_tenant_id_inner(state, headers, is_budget_api_path(path))
+}
+
+fn resolve_request_tenant_id_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    allow_budget_bearer_routing: bool,
 ) -> Result<Uuid, AppError> {
     let requested_tenant_id = header_value(headers, "x-mdn-agents-tenant-id")
         .map(|value| {
@@ -3306,10 +3344,16 @@ pub(crate) fn resolve_request_tenant_id(
         })
         .transpose()?;
 
+    let budget_bearer_authorized = allow_budget_bearer_routing
+        && (crate::budget_ledger_runtime::budget_service_token_authenticated(headers)
+            || crate::budget_ledger_runtime::budget_settlement_token_authenticated(headers)
+            || crate::budget_ledger_runtime::platform_admin_token_authenticated(headers));
+
     match (state.tenant_runtime_mode, requested_tenant_id) {
         (TenantRuntimeMode::TenantRouted, Some(tenant_id))
             if insecure_dev_auth_enabled()
                 || trusted_tenant_header_enabled()
+                || budget_bearer_authorized
                 || (worker_token_authenticated(headers)
                     && state.process_role == ProcessRole::Worker
                     && tenant_id == state.configured_tenant_id()) =>

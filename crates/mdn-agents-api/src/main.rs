@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
 #[cfg(test)]
 use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(test)]
 use tokio::sync::RwLock;
 use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
 use tracing::info;
@@ -55,6 +56,7 @@ mod agent_runtime_profile_release;
 mod approval_runtime;
 mod artifact_files;
 mod authorization;
+mod budget_ledger_runtime;
 mod canonical_json;
 mod cli_input;
 mod codex_app_server;
@@ -124,6 +126,7 @@ mod store_approvals;
 mod store_artifacts;
 mod store_audit;
 mod store_backend;
+mod store_budget_ledger;
 mod store_codex_app_server;
 mod store_context_packets;
 mod store_cost_alert_routes;
@@ -333,7 +336,9 @@ pub(crate) use stage2_readiness::build_stage2_completion_readiness;
 #[cfg(test)]
 pub(crate) use stage2_readiness::parse_stage2_open_gaps;
 pub(crate) use state::AppState;
-use store_backend::{MemoryStore, StoreBackend};
+#[cfg(test)]
+use store_backend::MemoryStore;
+use store_backend::StoreBackend;
 pub(crate) use store_entities::{
     agent_release_enforcement_required, configured_agent_release_environment,
 };
@@ -376,6 +381,7 @@ pub(crate) use types::artifact::{
     RemoteComputerArtifactSyncResponse,
 };
 pub(crate) use types::audit::AuditLog;
+pub(crate) use types::budget_ledger::*;
 pub(crate) use types::codex_app_server::{
     CodexAppServerControlPlaneAttentionItem, CodexAppServerControlPlaneSummary,
     CodexAppServerDeploymentReadiness, CodexAppServerOpsValidationRun, CodexAppServerPollRequest,
@@ -643,7 +649,6 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
     let tenant_runtime_mode = tenant_runtime_mode_from_env()?;
     let store = match std::env::var("DATABASE_URL") {
         Ok(database_url) if !database_url.trim().is_empty() => {
-            let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
             let default_tenant_id = tenant_id;
             let pool = PgPoolOptions::new()
                 .max_connections(
@@ -653,9 +658,12 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
                         .unwrap_or(20),
                 )
                 .after_connect(move |conn, _meta| {
-                    let tenant_setting = tenant_setting.clone();
                     Box::pin(async move {
+                        let tenant_id = current_request_tenant_id(default_tenant_id);
+                        let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
                         conn.execute(tenant_setting.as_str()).await?;
+                        conn.execute("SET mandoforge.platform_admin = 'false'")
+                            .await?;
                         Ok(())
                     })
                 })
@@ -664,6 +672,8 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
                         let tenant_id = current_request_tenant_id(default_tenant_id);
                         let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
                         conn.execute(tenant_setting.as_str()).await?;
+                        conn.execute("SET mandoforge.platform_admin = 'false'")
+                            .await?;
                         Ok(true)
                     })
                 })
@@ -683,9 +693,7 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
         _ if require_postgres => anyhow::bail!(
             "MDN_AGENTS_PROCESS_ROLE=worker requires DATABASE_URL-backed Postgres state"
         ),
-        _ if allow_in_memory_store_from_env() => {
-            StoreBackend::Memory(Arc::new(RwLock::new(MemoryStore::default())))
-        }
+        _ if allow_in_memory_store_from_env() => StoreBackend::memory(),
         _ => anyhow::bail!(
             "DATABASE_URL is required; set MDN_AGENTS_ALLOW_IN_MEMORY_STORE=1 only for local development"
         ),
@@ -727,39 +735,54 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
     Ok(state)
 }
 
+#[inline(never)]
+fn merge_handler_router(
+    router: Router<AppState>,
+    builder: fn() -> Router<AppState>,
+) -> Router<AppState> {
+    router.merge(builder())
+}
+
 pub(crate) fn build_router(state: AppState) -> Router {
     let tenant_context_state = state.clone();
-    Router::new()
-        .merge(handlers::deployment::router())
-        .merge(handlers::agents::router())
-        .merge(handlers::agent_releases::router())
-        .merge(handlers::agent_handoffs::router())
-        .merge(handlers::semantic::router())
-        .merge(handlers::memory_governance::router())
-        .merge(handlers::sessions::router())
-        .merge(handlers::manager_plans::router())
-        .merge(handlers::workflows::router())
-        .merge(handlers::tools::router())
-        .merge(handlers::tenant::router())
-        .merge(handlers::collaboration::router())
-        .merge(handlers::providers::router())
-        .merge(handlers::mcp::router())
-        .merge(handlers::policy::router())
-        .merge(handlers::vault::router())
-        .merge(handlers::codex_app_server::router())
-        .merge(handlers::packs::router())
-        .merge(handlers::github::router())
-        .merge(handlers::eval::router())
-        .merge(handlers::foundry::router())
-        .merge(handlers::usage::router())
-        .merge(handlers::scheduler::router())
-        .merge(handlers::observability::router())
-        .merge(handlers::approvals::router())
-        .merge(handlers::approval_notifications::router())
-        .merge(handlers::execution_jobs::router())
-        .merge(handlers::remote_computers::router())
-        .merge(handlers::runtime_bridge::router())
-        .merge(handlers::audit_logs::router())
+    let builders: &[fn() -> Router<AppState>] = &[
+        handlers::deployment::router,
+        handlers::agents::router,
+        handlers::agent_releases::router,
+        handlers::agent_handoffs::router,
+        handlers::semantic::router,
+        handlers::memory_governance::router,
+        handlers::sessions::router,
+        handlers::manager_plans::router,
+        handlers::workflows::router,
+        handlers::tools::router,
+        handlers::tenant::router,
+        handlers::collaboration::router,
+        handlers::providers::router,
+        handlers::mcp::router,
+        handlers::policy::router,
+        handlers::vault::router,
+        handlers::codex_app_server::router,
+        handlers::packs::router,
+        handlers::github::router,
+        handlers::eval::router,
+        handlers::foundry::router,
+        handlers::budget_ledger::router,
+        handlers::usage::router,
+        handlers::scheduler::router,
+        handlers::observability::router,
+        handlers::approvals::router,
+        handlers::approval_notifications::router,
+        handlers::execution_jobs::router,
+        handlers::remote_computers::router,
+        handlers::runtime_bridge::router,
+        handlers::audit_logs::router,
+    ];
+    let mut router = Router::new();
+    for &builder in builders {
+        router = merge_handler_router(router, builder);
+    }
+    router
         .fallback_service(static_web_service())
         .route_layer(middleware::from_fn_with_state(
             tenant_context_state,

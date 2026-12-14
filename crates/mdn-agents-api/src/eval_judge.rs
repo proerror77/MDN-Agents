@@ -35,6 +35,10 @@ pub(crate) struct EvalJudgeResponse {
     pub(crate) message: String,
     #[serde(default)]
     pub(crate) details: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_request_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -129,6 +133,14 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
         )
         .await??;
         let status = response.status();
+        let header_request_id = response
+            .headers()
+            .get("x-request-id")
+            .or_else(|| response.headers().get("request-id"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         if !status.is_success() {
             return Err(AppError::bad_request(format!(
                 "eval judge failed with status {status}"
@@ -144,6 +156,24 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(serde_json::from_slice::<EvalJudgeResponse>(&bytes)?)
+        let mut parsed = serde_json::from_slice::<EvalJudgeResponse>(&bytes)?;
+        if parsed
+            .provider_request_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            parsed.provider_request_id = header_request_id.or_else(|| {
+                parsed
+                    .details
+                    .get("provider_request_id")
+                    .or_else(|| parsed.details.get("request_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            });
+        }
+        Ok(parsed)
     }
 }

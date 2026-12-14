@@ -84,6 +84,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             });
         }
         let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+            state,
+            ctx.session_id,
+            "codex_app_server",
+            None,
+        )
+        .await?;
         let config = codex_app_server_config(state)?;
         let metadata = json!({
             "source": "mdn_agents_delegated_runtime",
@@ -262,6 +269,39 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 )
                 .await?;
             if !delegated_runtime_status_is_nonterminal(status) {
+                if let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result) {
+                    let (ledger_entry_id, inserted_new) =
+                        crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
+                            state,
+                            ctx.session_id,
+                            "codex-app-server",
+                            "codex_app_server",
+                            Some(&polled.turn_id),
+                            Some(ctx.workflow_step_run_id),
+                            0,
+                            &usage,
+                        )
+                        .await?;
+                    if inserted_new {
+                        state
+                            .append_event(
+                                "runtime_adapter",
+                                Some(ctx.workflow_step_run_id),
+                                ctx.session_id,
+                                "runtime.usage",
+                                json!({
+                                    "profile": "codex-app-server",
+                                    "runtime_type": "codex_app_server",
+                                    "source": "delegated_runtime",
+                                    "thread_id": thread.thread_id,
+                                    "turn_id": polled.turn_id,
+                                    "usage": usage,
+                                    "ledger_entry_id": ledger_entry_id,
+                                }),
+                            )
+                            .await?;
+                    }
+                }
                 state
                     .append_event(
                         "runtime_adapter",
@@ -384,6 +424,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         };
 
         let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+            state,
+            ctx.session_id,
+            "codex_app_server",
+            None,
+        )
+        .await?;
         let config = codex_app_server_config(state)?;
         let resume_message = req
             .rehydrate_prompt
@@ -435,6 +482,40 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 .get_turn_status(config, &turn.turn_id) => polled?,
         };
         let status = polled.status.as_deref().unwrap_or("unknown");
+        if !delegated_runtime_status_is_nonterminal(status)
+            && let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result)
+        {
+            let (ledger_entry_id, inserted_new) =
+                crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
+                    state,
+                    ctx.session_id,
+                    "codex-app-server",
+                    "codex_app_server",
+                    Some(&polled.turn_id),
+                    Some(ctx.workflow_step_run_id),
+                    0,
+                    &usage,
+                )
+                .await?;
+            if inserted_new {
+                state
+                    .append_event(
+                        "runtime_adapter",
+                        Some(ctx.workflow_step_run_id),
+                        ctx.session_id,
+                        "runtime.usage",
+                        json!({
+                            "profile": "codex-app-server",
+                            "runtime_type": "codex_app_server",
+                            "source": "delegated_runtime",
+                            "turn_id": polled.turn_id,
+                            "usage": usage,
+                            "ledger_entry_id": ledger_entry_id,
+                        }),
+                    )
+                    .await?;
+            }
+        }
         let cursor = format!("turn.resume_poll:{status}");
         sink.record_progress(RuntimeAdapterStreamUpdate {
             external_run_ref: Some(external_run_ref.clone()),

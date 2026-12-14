@@ -100,10 +100,18 @@ pub(crate) struct MemoryStore {
     pub(crate) runtime_delegated_actions: HashMap<Uuid, RuntimeDelegatedAction>,
     pub(crate) foundry_ontology_dependencies: HashMap<Uuid, FoundryOntologyDependency>,
     pub(crate) fde_proposals: HashMap<Uuid, FdeProposalRecord>,
+    pub(crate) budget_ledger: Box<crate::store_budget_ledger::MemoryBudgetLedger>,
 }
 
 #[derive(Clone)]
 pub(crate) enum StoreBackend {
     Memory(Arc<RwLock<MemoryStore>>),
     Postgres(PgPool),
+}
+
+impl StoreBackend {
+    #[inline(never)]
+    pub(crate) fn memory() -> Self {
+        Self::Memory(Arc::new(RwLock::new(MemoryStore::default())))
+    }
 }

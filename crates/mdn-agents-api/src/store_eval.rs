@@ -1136,22 +1136,127 @@ impl AppState {
             agent_id: agent_version.agent_id,
             agent_version_id: agent_version.id,
         };
-        match self.eval_judge_client.grade(&runtime.config, request).await {
-            Ok(response) => EvalCaseResult::from_match(
+        let judge_model = runtime
+            .evidence
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("eval_judge")
+            .to_string();
+        let (est_judge_in, est_judge_out) =
+            crate::budget_ledger_runtime::estimate_eval_judge_tokens(&request);
+        let est_judge_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+            None,
+            &judge_model,
+            est_judge_in,
+            est_judge_out,
+        );
+        let mut budget_res = match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+            self,
+            format!("agents:eval-judge-case:{}:{}", case.id, Uuid::new_v4()),
+            crate::BudgetReservationScope {
+                agent_id: Some(agent_version.agent_id.to_string()),
+                session_id: None,
+                run_id: None,
+            },
+            "eval_judge".to_string(),
+            judge_model.clone(),
+            Some("judge".to_string()),
+            None,
+            None,
+            Some("eval.judge".to_string()),
+            est_judge_in,
+            est_judge_out,
+            est_judge_cost,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(budget_err) => {
+                crate::budget_ledger_runtime::record_budget_denial_audit(
+                    self,
+                    None,
+                    "judge",
+                    &budget_err,
+                    "eval_judge",
+                    &judge_model,
+                )
+                .await;
+                let error_message = format!(
+                    "budget ledger denied eval judge ({}): {}",
+                    budget_err.code, budget_err.message
+                );
+                return EvalCaseResult::fail(
+                    case.id,
+                    "judge",
+                    error_message.clone(),
+                    json!({
+                        "configured": true,
+                        "error": error_message,
+                        "execution_error": true,
+                        "error_code": budget_err.code,
+                        "judge": runtime.evidence,
+                        "agent_id": agent_version.agent_id,
+                        "agent_version_id": agent_version.id,
+                    }),
+                );
+            }
+        };
+        if let Err(dispatch_err) = budget_res.mark_dispatched(self).await {
+            let _ = budget_res
+                .settle_error(self, true, Some(dispatch_err.code.to_string()))
+                .await;
+            crate::budget_ledger_runtime::record_budget_denial_audit(
+                self,
+                None,
+                "judge",
+                &dispatch_err,
+                "eval_judge",
+                &judge_model,
+            )
+            .await;
+            let error_message = format!(
+                "budget ledger denied eval judge dispatch ({}): {}",
+                dispatch_err.code, dispatch_err.message
+            );
+            return EvalCaseResult::fail(
                 case.id,
                 "judge",
-                response.passed,
-                response.message,
+                error_message.clone(),
                 json!({
                     "configured": true,
-                    "score": response.score,
-                    "judge_details": response.details,
+                    "error": error_message,
+                    "execution_error": true,
+                    "error_code": dispatch_err.code,
                     "judge": runtime.evidence,
                     "agent_id": agent_version.agent_id,
                     "agent_version_id": agent_version.id,
                 }),
-            ),
+            );
+        }
+        match self.eval_judge_client.grade(&runtime.config, request).await {
+            Ok(response) => {
+                let _ = budget_res.settle_eval_judge_response(self, &response).await;
+                EvalCaseResult::from_match(
+                    case.id,
+                    "judge",
+                    response.passed,
+                    response.message,
+                    json!({
+                        "configured": true,
+                        "score": response.score,
+                        "judge_details": response.details,
+                        "judge": runtime.evidence,
+                        "agent_id": agent_version.agent_id,
+                        "agent_version_id": agent_version.id,
+                    }),
+                )
+            }
             Err(error) => {
+                let unbilled =
+                    crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
+                let _ = budget_res
+                    .settle_error(self, unbilled, Some(error.status.as_u16().to_string()))
+                    .await;
                 let error_message = error.message;
                 EvalCaseResult::fail(
                     case.id,
