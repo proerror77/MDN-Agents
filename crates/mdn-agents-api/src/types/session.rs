@@ -62,8 +62,8 @@ impl SessionOriginKind {
 
 #[derive(Debug, Default)]
 pub(crate) struct SessionOrigin {
-    pub(crate) kind: SessionOriginKind,
-    pub(crate) reference: Option<String>,
+    kind: SessionOriginKind,
+    reference: Option<String>,
 }
 
 impl SessionOrigin {
@@ -86,6 +86,10 @@ impl SessionOrigin {
             kind: SessionOriginKind::Handoff,
             reference: Some(source_session_id.to_string()),
         }
+    }
+
+    pub(crate) fn into_parts(self) -> (SessionOriginKind, Option<String>) {
+        (self.kind, self.reference)
     }
 }
 

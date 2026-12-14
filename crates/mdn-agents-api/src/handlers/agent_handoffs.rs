@@ -563,7 +563,7 @@ async fn assign_agent_handoff_event_locked(
         }
         (None, None) => {
             let now = Utc::now();
-            let origin = SessionOrigin::handoff(source_session.id);
+            let (origin_kind, origin_ref) = SessionOrigin::handoff(source_session.id).into_parts();
             crate::Session {
                 id: Uuid::new_v4(),
                 agent_id: handoff.target_agent_id,
@@ -573,8 +573,8 @@ async fn assign_agent_handoff_event_locked(
                     format!("Handoff {} for {}", handoff.intent, target_agent.name)
                 }),
                 status: crate::SessionStatus::Idle,
-                origin: origin.kind,
-                origin_ref: origin.reference,
+                origin: origin_kind,
+                origin_ref,
                 mode: None,
                 mcp_server_id: None,
                 target_ontology: None,

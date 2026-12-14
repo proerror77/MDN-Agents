@@ -1103,7 +1103,7 @@ impl AppState {
 
         let mut agent_scope_cache: HashMap<(Uuid, Option<Uuid>), AgentSessionScope> =
             HashMap::new();
-        let mut filtered = Vec::with_capacity(sessions.len());
+        let mut filtered = Vec::with_capacity(sessions.len().min(limit));
 
         for session in sessions {
             if filtered.len() == limit {
@@ -1463,6 +1463,7 @@ impl AppState {
         target_ontology: Option<String>,
         origin: SessionOrigin,
     ) -> Result<Session, AppError> {
+        let (origin_kind, origin_ref) = origin.into_parts();
         let now = Utc::now();
         let session = Session {
             id: Uuid::new_v4(),
@@ -1471,8 +1472,8 @@ impl AppState {
             environment_id: input.environment_id,
             title: input.title,
             status: SessionStatus::Idle,
-            origin: origin.kind,
-            origin_ref: origin.reference,
+            origin: origin_kind,
+            origin_ref,
             mode: mode.clone(),
             mcp_server_id,
             target_ontology,

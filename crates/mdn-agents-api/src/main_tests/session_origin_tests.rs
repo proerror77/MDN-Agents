@@ -255,6 +255,9 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
         ambiguous,
         unrelated,
         foreign_link,
+        wf_handoff_new,
+        wf_handoff_reused,
+        multi_handoff,
     ] = std::array::from_fn(|_| Uuid::new_v4());
     for id in [
         primary,
@@ -265,12 +268,23 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
         ambiguous,
         unrelated,
         foreign_link,
+        wf_handoff_new,
+        wf_handoff_reused,
+        multi_handoff,
     ] {
         sqlx::query("INSERT INTO sessions (id, tenant_id, agent_id, title, status, created_at)
                      VALUES ($1, $2, $3, 'Legacy', 'idle',
-                         now() + CASE WHEN $1 IN ($4, $5) THEN interval '1 minute' ELSE interval '-1 minute' END)")
-            .bind(id).bind(tenant).bind(agent.id).bind(specialist).bind(ambiguous)
-            .execute(&mut *tx).await.unwrap();
+                         now() + CASE WHEN $1 IN ($4, $5, $6, $7) THEN interval '1 minute' ELSE interval '-1 minute' END)")
+            .bind(id)
+            .bind(tenant)
+            .bind(agent.id)
+            .bind(specialist)
+            .bind(ambiguous)
+            .bind(wf_handoff_new)
+            .bind(multi_handoff)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
     }
 
     let mut definition = Uuid::nil();
@@ -319,7 +333,13 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
     .execute(&mut *tx)
     .await
     .unwrap();
-    for id in [specialist, reused, ambiguous] {
+    for id in [
+        specialist,
+        reused,
+        ambiguous,
+        wf_handoff_new,
+        wf_handoff_reused,
+    ] {
         let event = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO agent_handoff_events
@@ -340,9 +360,47 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'assigned')")
             .bind(Uuid::new_v4()).bind(tenant).bind(event).bind(plan).bind(source).bind(id).bind(agent.id)
             .execute(&mut *tx).await.unwrap();
+        if id == wf_handoff_new || id == wf_handoff_reused {
+            sqlx::query(
+                "INSERT INTO workflow_step_runs
+                             (id, tenant_id, workflow_run_id, step_key, step_type, session_id, handoff_id)
+                         VALUES ($1, $2, $3, $4, 'handoff', $5, $6)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(tenant)
+            .bind(run_id)
+            .bind(format!("handoff-step-{id}"))
+            .bind(id)
+            .bind(event)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+    }
+    for _ in 0..2 {
+        let event = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_handoff_events
+                         (id, tenant_id, source_session_id, source_agent_id, target_agent_id,
+                          intent, schema_version, risk_level, status)
+                     VALUES ($1, $2, $3, $4, $4, 'legacy-multi', '1', 'low', 'accepted')",
+        )
+        .bind(event)
+        .bind(tenant)
+        .bind(source)
+        .bind(agent.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO agent_handoff_assignments
+                         (id, tenant_id, agent_handoff_event_id, manager_plan_id,
+                          source_session_id, specialist_session_id, source_agent_id, target_agent_id, status)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'assigned')")
+            .bind(Uuid::new_v4()).bind(tenant).bind(event).bind(plan).bind(source).bind(multi_handoff).bind(agent.id)
+            .execute(&mut *tx).await.unwrap();
     }
 
-    let migration = include_str!("../../../../db/migrations/0100_session_origin.sql");
+    let migration = include_str!("../../../../db/migrations/0102_session_origin.sql");
     sqlx::raw_sql(migration).execute(&mut *tx).await.unwrap();
     let reused_origin: String = sqlx::query_scalar("SELECT origin FROM sessions WHERE id = $1")
         .bind(reused)
@@ -360,6 +418,9 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
         (primary, "workflow", Some(definition)),
         (step, "workflow", Some(definition)),
         (specialist, "handoff", Some(source)),
+        (wf_handoff_new, "handoff", Some(source)),
+        (wf_handoff_reused, "unknown", None),
+        (multi_handoff, "unknown", None),
         (reused, "api", None),
         (ambiguous, "unknown", None),
         (unrelated, "unknown", None),
@@ -414,9 +475,9 @@ async fn assert_session_origin_upgrade(
         .partition(|path| path.file_name().unwrap().to_str().unwrap() < "0099");
     let expected = [
         "0099_execution_jobs_retry_backoff.sql",
-        "0100_session_origin.sql",
-        "0105_agent_handoff_completion.sql",
-        "0106_agent_handoff_assignment_request_digest.sql",
+        "0100_unified_budget_ledger.sql",
+        "0101_agent_handoff_completion_and_assignment_digest.sql",
+        "0102_session_origin.sql",
     ];
     let integration_tail = expected.map(|name| {
         tail.iter()
@@ -471,13 +532,12 @@ async fn assert_session_origin_upgrade(
     .await?;
     tx.commit().await?;
 
-    run_migrations_from_paths(&pool, integration_tail[..1].to_vec()).await?;
+    run_migrations_from_paths(&pool, integration_tail[..3].to_vec()).await?;
     let error = verify_migrations_applied(&pool, TenantRuntimeMode::SingleRuntimeTenant)
         .await
-        .expect_err("worker startup must require 0100");
-    assert!(error.to_string().contains(expected[1]));
-    run_migrations_from_paths(&pool, integration_tail[1..2].to_vec()).await?;
-    run_migrations_from_paths(&pool, integration_tail[2..].to_vec()).await?;
+        .expect_err("worker startup must require 0102");
+    assert!(error.to_string().contains(expected[3]));
+    run_migrations_from_paths(&pool, integration_tail[3..].to_vec()).await?;
     run_migrations(&pool).await?;
     let ledger = |pool: sqlx::PgPool| async move {
         sqlx::query_as::<_, (String, String, String)>(
@@ -514,4 +574,106 @@ async fn assert_session_origin_upgrade(
 
     restarted.close().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn session_origin_filters_respect_non_admin_team_scope() {
+    let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    let app = build_router(state.clone());
+    let org: Value = request_json(
+        app.clone(),
+        request(
+            "POST",
+            "/api/organizations",
+            json!({"name": "Origin Scope Org", "slug": "origin-scope-org"}),
+        ),
+    )
+    .await;
+    let org_id = org["id"].as_str().unwrap();
+    let team_a: Value = request_json(
+        app.clone(),
+        request(
+            "POST",
+            &format!("/api/organizations/{org_id}/teams"),
+            json!({"name": "Origin Team A", "slug": "origin-team-a"}),
+        ),
+    )
+    .await;
+    let team_b: Value = request_json(
+        app.clone(),
+        request(
+            "POST",
+            &format!("/api/organizations/{org_id}/teams"),
+            json!({"name": "Origin Team B", "slug": "origin-team-b"}),
+        ),
+    )
+    .await;
+    let team_a_id = Uuid::parse_str(team_a["id"].as_str().unwrap()).unwrap();
+    let team_b_id = Uuid::parse_str(team_b["id"].as_str().unwrap()).unwrap();
+    let agent_a: Agent = request_json(
+        app.clone(),
+        request(
+            "POST",
+            "/api/agents",
+            json!({"name": "Team A Agent", "provider": "mock", "team_id": team_a_id}),
+        ),
+    )
+    .await;
+    let agent_b: Agent = request_json(
+        app.clone(),
+        request(
+            "POST",
+            "/api/agents",
+            json!({"name": "Team B Agent", "provider": "mock", "team_id": team_b_id}),
+        ),
+    )
+    .await;
+    let session_a = create_api_session(&app, agent_a.id).await;
+    let _session_b = create_api_session(&app, agent_b.id).await;
+    let version_a = session_a["agent_version_id"].as_str().unwrap();
+
+    let _: Value = request_json(
+        app.clone(),
+        request(
+            "POST",
+            &format!("/api/organizations/{org_id}/memberships"),
+            json!({
+                "user_id": "team-a-viewer",
+                "role": "viewer",
+                "team_id": team_a_id
+            }),
+        ),
+    )
+    .await;
+    let viewer_headers = &[
+        ("x-mdn-agents-subject", "team-a-viewer"),
+        ("x-mdn-agents-roles", "viewer"),
+    ];
+    let visible: Vec<Session> = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "GET",
+            &format!("/api/sessions?origin=api&agent_version_id={version_a}&limit=10"),
+            Value::Null,
+            viewer_headers,
+        ),
+    )
+    .await;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id.to_string(), session_a["id"].as_str().unwrap());
+
+    let cross_team: Vec<Session> = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "GET",
+            &format!("/api/sessions?origin=api&agent_id={}&limit=10", agent_b.id),
+            Value::Null,
+            viewer_headers,
+        ),
+    )
+    .await;
+    assert!(
+        cross_team.is_empty(),
+        "team-a viewer must not read team-b sessions through origin filters"
+    );
 }

@@ -40,9 +40,11 @@ fn use_read<T: DeserializeOwned + 'static>(path: Option<String>, refresh: u32) -
             move || cancelled.set(true)
         }
     });
+    // Preserve the previously loaded response for the same path while a manual
+    // refresh is in flight so <SessionReplay> stays mounted and retains its tab.
     result
         .as_ref()
-        .and_then(|(loaded, response)| (loaded == &key).then(|| response.clone()))
+        .and_then(|(loaded, response)| (loaded.0 == key.0).then(|| response.clone()))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -250,7 +252,7 @@ fn SessionReplay(props: &ReplayProps) -> Html {
                 html! { <p>{&session.status}{for session.mode.iter().map(|mode| html! { <span>{" · "}{mode}</span> })}</p> }
             } else { Html::default() }}
             <label class="agent-manager-sequence">{lang.text("Replay through event", "回放至事件")}
-                <select onchange={pick_seq}>
+                <select value={at_seq.map(|seq| seq.to_string()).unwrap_or_default()} onchange={pick_seq}>
                     <option value="" selected={at_seq.is_none()}>{lang.text("Current", "当前")}</option>
                     <option value="0" selected={*at_seq == Some(0)}>{lang.text("Before first event", "首个事件前")}</option>
                     {for events.as_deref().and_then(|result| result.as_ref().ok()).into_iter().flatten().map(|event| html! {

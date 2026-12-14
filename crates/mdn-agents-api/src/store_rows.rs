@@ -63,6 +63,21 @@ pub(crate) fn agent_from_row(row: PgRow) -> Result<Agent, AppError> {
 
 pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
     let status: String = row.try_get("status")?;
+    let origin_raw: String = row.try_get("origin")?;
+    let origin = SessionOriginKind::parse(&origin_raw)
+        .map_err(|_| AppError::internal(format!("invalid stored session origin: {origin_raw}")))?;
+    let origin_ref: Option<String> = row.try_get("origin_ref")?;
+    let valid_origin_ref = match origin {
+        SessionOriginKind::Api | SessionOriginKind::Unknown => origin_ref.is_none(),
+        SessionOriginKind::Workflow | SessionOriginKind::Handoff => {
+            origin_ref.as_deref().is_some_and(|r| !r.trim().is_empty())
+        }
+    };
+    if !valid_origin_ref {
+        return Err(AppError::internal(format!(
+            "inconsistent stored session origin/origin_ref for origin {origin_raw}"
+        )));
+    }
     Ok(Session {
         id: row.try_get("id")?,
         agent_id: row.try_get("agent_id")?,
@@ -70,8 +85,8 @@ pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
         environment_id: row.try_get("environment_id").unwrap_or(None),
         title: row.try_get("title")?,
         status: SessionStatus::try_from(status.as_str())?,
-        origin: SessionOriginKind::parse(row.try_get("origin")?).unwrap_or_default(),
-        origin_ref: row.try_get("origin_ref")?,
+        origin,
+        origin_ref,
         mode: row.try_get("fde_mode").unwrap_or(None),
         mcp_server_id: row.try_get("mcp_server_id").unwrap_or(None),
         target_ontology: row.try_get("target_ontology").unwrap_or(None),
