@@ -2217,7 +2217,9 @@ async fn eval_aip_p0_p1_fail_closed_grading_redaction_and_non_agent_proposal_gua
         ),
     )
     .await;
-    let generated_cases = generated["cases"].as_array().expect("cases array");
+    let generated_cases = generated["draft_cases"]
+        .as_array()
+        .expect("draft_cases array");
     assert!(!generated_cases.is_empty());
     for case in generated_cases {
         assert_ne!(
@@ -2244,11 +2246,12 @@ async fn eval_aip_p0_p1_fail_closed_grading_redaction_and_non_agent_proposal_gua
                 target_kind: "model_config".to_string(),
                 target_ref: json!({"provider": "mock", "model": "mock-1"}),
                 trials_per_case: 1,
+                max_cost_usd: None,
+                aggregate_stats: json!({}),
                 status: "completed".to_string(),
                 score: Some(0.5),
                 details: json!({"execution_mode": "live_replay", "cases": []}),
                 created_at: now,
-                completed_at: Some(now),
             },
         );
     }
@@ -2368,6 +2371,43 @@ async fn postgres_0103_aip_eval_platform_trials_constraints_and_nobypassrls() ->
         "negative latency_ms must fail CHECK constraint"
     );
 
+    // Verify AppState Postgres store readback for non-agent_version (NULL agent_id) runs and trials.
+    let mut state_a = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state_a.store = StoreBackend::Postgres(pool.clone());
+    state_a.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_a);
+    state_a.tenant_id = tenant_a;
+    state_a.tenant_runtime_mode = TenantRuntimeMode::SingleRuntimeTenant;
+    let loaded_run = state_a
+        .get_eval_run(run_a)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    anyhow::ensure!(loaded_run.id == run_a);
+    anyhow::ensure!(loaded_run.agent_id.is_nil());
+    anyhow::ensure!(loaded_run.target_kind == "foundry_workflow_revision");
+    let loaded_trials = state_a
+        .list_eval_run_case_trials(run_a)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    anyhow::ensure!(loaded_trials.len() == 1 && loaded_trials[0].id == trial_a);
+
+    let mut state_b = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state_b.store = StoreBackend::Postgres(pool.clone());
+    state_b.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_b);
+    state_b.tenant_id = tenant_b;
+    state_b.tenant_runtime_mode = TenantRuntimeMode::SingleRuntimeTenant;
+    anyhow::ensure!(
+        state_b.get_eval_run(run_a).await.is_err(),
+        "tenant B AppState must not read tenant A eval_run"
+    );
+    anyhow::ensure!(
+        state_b
+            .list_eval_run_case_trials(run_a)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?
+            .is_empty(),
+        "tenant B AppState must see 0 of tenant A trials"
+    );
+
     // Verify forced RLS under a genuine NOBYPASSRLS role.
     let role_name = format!(
         "mdn_eval_rls_{}",
@@ -2386,7 +2426,7 @@ async fn postgres_0103_aip_eval_platform_trials_constraints_and_nobypassrls() ->
         sqlx::raw_sql(&format!("SET LOCAL ROLE {role_name};"))
             .execute(&mut *tx_a)
             .await?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, true)")
             .bind(tenant_a.to_string())
             .execute(&mut *tx_a)
             .await?;
@@ -2405,7 +2445,7 @@ async fn postgres_0103_aip_eval_platform_trials_constraints_and_nobypassrls() ->
         sqlx::raw_sql(&format!("SET LOCAL ROLE {role_name};"))
             .execute(&mut *tx_b)
             .await?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, true)")
             .bind(tenant_b.to_string())
             .execute(&mut *tx_b)
             .await?;

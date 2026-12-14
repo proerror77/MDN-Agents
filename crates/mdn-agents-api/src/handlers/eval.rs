@@ -2926,7 +2926,14 @@ async fn build_eval_run_detail(state: &AppState, run_id: Uuid) -> Result<EvalRun
     let trials_per_case = run.trials_per_case;
     let mut redacted_run = run;
     redacted_run.target_ref = target_ref.clone();
-    redacted_run.details = redact_eval_secret_value(&redacted_run.details);
+    redacted_run.details = crate::eval_runtime::redact_eval_secret_value_with_limits(
+        &redacted_run.details,
+        &[],
+        16_384,
+        0,
+        16,
+        512,
+    );
     let dataset_name = redact_eval_secret_text(&dataset.name);
 
     Ok(EvalRunDetail {

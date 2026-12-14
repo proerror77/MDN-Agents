@@ -1279,27 +1279,27 @@ async fn grade_foundry_trial_case_result(
         .get("latencyMs")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let prompt_tokens = result_item
+    let mut prompt_tokens = result_item
         .pointer("/tokens/input")
         .or_else(|| result_item.pointer("/tokens/prompt"))
         .or_else(|| result_item.pointer("/tokens/prompt_tokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
-    let completion_tokens = result_item
+    let mut completion_tokens = result_item
         .pointer("/tokens/output")
         .or_else(|| result_item.pointer("/tokens/completion"))
         .or_else(|| result_item.pointer("/tokens/completion_tokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
-    let total_tokens = result_item
+    let mut total_tokens = result_item
         .pointer("/tokens/total")
         .or_else(|| result_item.pointer("/tokens/total_tokens"))
         .and_then(Value::as_i64)
         .unwrap_or(prompt_tokens.saturating_add(completion_tokens))
         .max(0);
-    let cost_usd = result_item
+    let mut cost_usd = result_item
         .get("costUsd")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -1533,10 +1533,15 @@ async fn grade_foundry_trial_case_result(
                 score,
                 verdict_json,
                 message,
+                usage,
             } => {
                 judge_passed = passed;
                 judge_score = score;
                 judge_verdict = Some(verdict_json);
+                prompt_tokens = prompt_tokens.saturating_add(usage.prompt_tokens);
+                completion_tokens = completion_tokens.saturating_add(usage.completion_tokens);
+                total_tokens = total_tokens.saturating_add(usage.total_tokens);
+                cost_usd += usage.estimated_cost_usd;
                 if !passed {
                     failures.push(format!("eval judge failed case: {message}"));
                 }
@@ -1728,7 +1733,7 @@ async fn execute_standalone_foundry_function_cases(
 
     let mut outcomes = Vec::with_capacity(cases.len());
     let mut rpc_error_count = 0usize;
-    let cumulative_cost_usd = 0.0_f64;
+    let mut cumulative_cost_usd = 0.0_f64;
     for case in cases {
         if let Some(cap) = remaining_cost_usd
             && cumulative_cost_usd >= cap
@@ -1793,6 +1798,10 @@ async fn execute_standalone_foundry_function_cases(
                 let mut blocked = false;
                 let mut blocked_reason = None;
                 let mut safety_passed = true;
+                let mut judge_prompt_tokens = 0_i64;
+                let mut judge_completion_tokens = 0_i64;
+                let mut judge_total_tokens = 0_i64;
+                let mut judge_cost_usd = 0.0_f64;
 
                 if config.use_judge
                     || case.grading_policy.get("kind").and_then(Value::as_str) == Some("judge")
@@ -1846,10 +1855,19 @@ async fn execute_standalone_foundry_function_cases(
                             score,
                             verdict_json,
                             message,
+                            usage,
                         } => {
                             judge_passed = passed;
                             judge_score = score;
                             judge_verdict = Some(verdict_json);
+                            judge_prompt_tokens =
+                                judge_prompt_tokens.saturating_add(usage.prompt_tokens);
+                            judge_completion_tokens =
+                                judge_completion_tokens.saturating_add(usage.completion_tokens);
+                            judge_total_tokens =
+                                judge_total_tokens.saturating_add(usage.total_tokens);
+                            judge_cost_usd += usage.estimated_cost_usd;
+                            cumulative_cost_usd += usage.estimated_cost_usd;
                             if !passed {
                                 failures.push(format!("eval judge failed case: {message}"));
                             }
@@ -1925,10 +1943,10 @@ async fn execute_standalone_foundry_function_cases(
                     blocked,
                     blocked_reason,
                     latency_ms,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    total_tokens: 0,
-                    estimated_cost_usd: 0.0,
+                    prompt_tokens: judge_prompt_tokens,
+                    completion_tokens: judge_completion_tokens,
+                    total_tokens: judge_total_tokens,
+                    estimated_cost_usd: judge_cost_usd,
                     output_json,
                     scenario_diff_json: None,
                     tool_trace_json: tool_trace,
@@ -2236,9 +2254,14 @@ pub(crate) fn grade_foundry_eval_functions(
         .or_else(|| expected.and_then(|e| e.get("expected_function_outputs")))
         .and_then(Value::as_object);
 
+    let has_requested_eval_functions = grading_policy
+        .get("eval_functions")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
     let require_eval_functions = grading_policy.get("kind").and_then(Value::as_str)
         == Some("foundry_eval_function")
-        || per_fn_expectations.is_some_and(|map| !map.is_empty());
+        || per_fn_expectations.is_some_and(|map| !map.is_empty())
+        || has_requested_eval_functions;
     if require_eval_functions && eval_functions.is_empty() {
         failures.push(
             "Foundry returned empty evalFunctions array while eval function grading is required"
@@ -2372,16 +2395,21 @@ pub(crate) fn grade_foundry_eval_functions(
                     }
                 }
                 if let Some(exp_fields) = fn_expect.and_then(Value::as_object) {
+                    let mut field_mismatch = false;
                     for (k, expected_val) in exp_fields {
                         if k == "min_score" || k == "min" || k == "max" {
                             continue;
                         }
                         if obj.get(k) != Some(expected_val) {
+                            field_mismatch = true;
                             failures.push(format!(
                                 "foundry evalFunction '{fn_name}' field '{k}' expected {expected_val}, got {:?}",
                                 obj.get(k)
                             ));
                         }
+                    }
+                    if field_mismatch && explicit_score.is_none() {
+                        scores.insert(fn_name.clone(), 0.0);
                     }
                 }
             }

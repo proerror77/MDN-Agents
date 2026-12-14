@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::eval_foundry_trial::check_foundry_model_clearance;
-use crate::eval_live_replay::{EVAL_ALLOWED_HOSTS_ENV, authorize_live_eval_provider_api_key};
+use crate::eval_live_replay::{
+    EVAL_ALLOWED_HOSTS_ENV, authorize_live_eval_provider_api_key, estimate_tokens_cost_usd,
+};
 use crate::eval_runtime::{redact_eval_secret_text, redact_eval_secret_value};
 use crate::session_loop_runtime::{
     enforce_provider_budget, provider_runtime_production_mode, stored_provider_api_key,
@@ -83,6 +85,54 @@ pub(crate) struct ResolvedEvalJudgeRuntime {
     pub(crate) secrets_to_redact: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EvalJudgeUsage {
+    pub(crate) prompt_tokens: i64,
+    pub(crate) completion_tokens: i64,
+    pub(crate) total_tokens: i64,
+    pub(crate) estimated_cost_usd: f64,
+}
+
+fn extract_judge_usage_summary(resp: &EvalJudgeResponse, model: &str) -> EvalJudgeUsage {
+    let usage = resp
+        .usage
+        .as_ref()
+        .or_else(|| resp.details.get("usage"))
+        .and_then(Value::as_object);
+    let Some(map) = usage else {
+        return EvalJudgeUsage::default();
+    };
+    let prompt_tokens = map
+        .get("prompt_tokens")
+        .or_else(|| map.get("input_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let completion_tokens = map
+        .get("completion_tokens")
+        .or_else(|| map.get("output_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let total_tokens = map
+        .get("total_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(prompt_tokens.saturating_add(completion_tokens))
+        .max(prompt_tokens.saturating_add(completion_tokens));
+    let estimated_cost_usd = map
+        .get("actual_cost_microusd")
+        .and_then(Value::as_i64)
+        .filter(|micros| *micros > 0)
+        .map(|micros| micros as f64 / 1_000_000.0)
+        .unwrap_or_else(|| estimate_tokens_cost_usd(prompt_tokens, completion_tokens, model, None));
+    EvalJudgeUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        estimated_cost_usd,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum GovernedJudgeOutcome {
     Graded {
@@ -90,6 +140,7 @@ pub(crate) enum GovernedJudgeOutcome {
         score: Option<f64>,
         verdict_json: Value,
         message: String,
+        usage: EvalJudgeUsage,
     },
     Blocked {
         reason: String,
@@ -856,10 +907,12 @@ pub(crate) async fn grade_with_governed_judge(
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .unwrap_or_else(|| redacted_msg.clone());
+                    let judge_usage = extract_judge_usage_summary(&resp, &judge_model);
                     GovernedJudgeOutcome::Graded {
                         passed: resp.passed,
                         score: resp.score,
                         message: redacted_msg.clone(),
+                        usage: judge_usage,
                         verdict_json: json!({
                             "configured": true,
                             "passed": resp.passed,
@@ -869,6 +922,12 @@ pub(crate) async fn grade_with_governed_judge(
                             "judge_details": redacted_details,
                             "clearance_check": clearance_evidence,
                             "judge": runtime.evidence,
+                            "judge_usage": {
+                                "prompt_tokens": judge_usage.prompt_tokens,
+                                "completion_tokens": judge_usage.completion_tokens,
+                                "total_tokens": judge_usage.total_tokens,
+                                "estimated_cost_usd": judge_usage.estimated_cost_usd,
+                            },
                         }),
                     }
                 }
@@ -912,6 +971,45 @@ pub(crate) async fn grade_with_governed_judge(
             }
         }
         ResolvedEvalJudgeMode::BuiltInProvider(cfg) => {
+            if cfg.provider_type != "mock" {
+                let Some(base_url) = cfg.base_url.as_deref() else {
+                    return GovernedJudgeOutcome::Error {
+                        message: "built-in provider judge requires base_url for openai_compatible"
+                            .to_string(),
+                        verdict_json: json!({
+                            "configured": true,
+                            "mode": "provider",
+                            "passed": false,
+                            "error": "built-in provider judge requires base_url for openai_compatible",
+                            "execution_error": true,
+                            "clearance_check": clearance_evidence,
+                            "judge": runtime.evidence,
+                        }),
+                    };
+                };
+                if let Err(url_err) =
+                    crate::mcp_gateway::validate_http_url_with_allowlist_env_lookup(
+                        base_url,
+                        "eval_judge.provider.base_url",
+                        EVAL_ALLOWED_HOSTS_ENV,
+                        &|key| std::env::var(key).ok(),
+                    )
+                {
+                    let redacted = redact_eval_secret_text(&url_err.message, &all_secrets, 512);
+                    return GovernedJudgeOutcome::Error {
+                        message: format!("built-in eval judge endpoint blocked: {redacted}"),
+                        verdict_json: json!({
+                            "configured": true,
+                            "mode": "provider",
+                            "passed": false,
+                            "error": redacted,
+                            "execution_error": true,
+                            "clearance_check": clearance_evidence,
+                            "judge": runtime.evidence,
+                        }),
+                    };
+                }
+            }
             let timeout_secs = max_timeout_seconds.min(cfg.timeout_seconds.max(1));
             let (est_judge_in, est_judge_out) =
                 crate::budget_ledger_runtime::estimate_eval_judge_tokens(&request);
@@ -1024,10 +1122,12 @@ pub(crate) async fn grade_with_governed_judge(
                         .get("criteria_scores")
                         .cloned()
                         .unwrap_or_else(|| json!({}));
+                    let judge_usage = extract_judge_usage_summary(&resp, &cfg.model);
                     GovernedJudgeOutcome::Graded {
                         passed: resp.passed,
                         score: resp.score,
                         message: redacted_msg.clone(),
+                        usage: judge_usage,
                         verdict_json: json!({
                             "configured": true,
                             "mode": "provider",
@@ -1039,6 +1139,12 @@ pub(crate) async fn grade_with_governed_judge(
                             "judge_details": redacted_details,
                             "clearance_check": clearance_evidence,
                             "judge": runtime.evidence,
+                            "judge_usage": {
+                                "prompt_tokens": judge_usage.prompt_tokens,
+                                "completion_tokens": judge_usage.completion_tokens,
+                                "total_tokens": judge_usage.total_tokens,
+                                "estimated_cost_usd": judge_usage.estimated_cost_usd,
+                            },
                         }),
                     }
                 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -698,7 +698,8 @@ pub(crate) async fn execute_and_grade_live_case(
             state,
             format!("agents:eval-live:{}:{}", case.id, Uuid::new_v4()),
             crate::BudgetReservationScope {
-                agent_id: Some(agent_version.agent_id.to_string()),
+                agent_id: (!agent_version.agent_id.is_nil())
+                    .then(|| agent_version.agent_id.to_string()),
                 session_id: None,
                 run_id: None,
             },
@@ -921,7 +922,8 @@ pub(crate) async fn execute_and_grade_live_case(
         }
     };
 
-    let (prompt_tokens, completion_tokens, total_tokens) = match response.usage.as_ref() {
+    let (mut prompt_tokens, mut completion_tokens, mut total_tokens) = match response.usage.as_ref()
+    {
         Some(usage) => {
             let prompt = usage.prompt_tokens.max(0);
             let completion = usage.completion_tokens.max(0);
@@ -930,7 +932,7 @@ pub(crate) async fn execute_and_grade_live_case(
         }
         None => (0, 0, 0),
     };
-    let case_cost_usd = estimate_tokens_cost_usd(
+    let mut case_cost_usd = estimate_tokens_cost_usd(
         prompt_tokens,
         completion_tokens,
         &provider.model,
@@ -1532,10 +1534,39 @@ pub(crate) async fn execute_and_grade_live_case(
                 score,
                 verdict_json,
                 message,
+                usage,
             } => {
                 judge_passed = passed;
                 judge_score = score;
                 judge_verdict = verdict_json;
+                prompt_tokens = prompt_tokens.saturating_add(usage.prompt_tokens);
+                completion_tokens = completion_tokens.saturating_add(usage.completion_tokens);
+                total_tokens = total_tokens.saturating_add(usage.total_tokens);
+                case_cost_usd += usage.estimated_cost_usd;
+                if cumulative_tokens.saturating_add(total_tokens) > config.max_total_tokens {
+                    budget_exceeded = true;
+                    blocked = true;
+                    blocked_reason = Some("token_budget_exceeded".to_string());
+                    deterministic_safety_ok = false;
+                    failures.push(format!(
+                        "live_replay token budget exceeded including judge ({}/{})",
+                        cumulative_tokens.saturating_add(total_tokens),
+                        config.max_total_tokens
+                    ));
+                }
+                if let Some(max_cost) = config.max_cost_usd
+                    && cumulative_cost_usd + case_cost_usd > max_cost + 1e-12
+                {
+                    budget_exceeded = true;
+                    cost_budget_exceeded = true;
+                    blocked = true;
+                    blocked_reason = Some("cost_budget_exceeded".to_string());
+                    deterministic_safety_ok = false;
+                    failures.push(format!(
+                        "live_replay cost budget exceeded including judge (${:.6}/${max_cost:.6})",
+                        cumulative_cost_usd + case_cost_usd
+                    ));
+                }
                 if !passed {
                     failures.push(format!("eval judge failed case: {message}"));
                 }
@@ -2629,7 +2660,8 @@ async fn execute_and_grade_stateful_live_case(
                     Uuid::new_v4()
                 ),
                 crate::BudgetReservationScope {
-                    agent_id: Some(agent_version.agent_id.to_string()),
+                    agent_id: (!agent_version.agent_id.is_nil())
+                        .then(|| agent_version.agent_id.to_string()),
                     session_id: Some(session_id.to_string()),
                     run_id: None,
                 },
@@ -2946,10 +2978,6 @@ async fn execute_and_grade_stateful_live_case(
                 redact_eval_secret_text(&call.tool_name, &provider.secrets_to_redact, 128);
             proposed_tool_names.push(call.tool_name.clone());
             let decision = policy.evaluate_tool_for_agent_version(&call.tool_name, agent_version);
-            tool_policy_decisions
-                .entry(call.tool_name.clone())
-                .or_default()
-                .push(decision.decision.clone());
             if decision.decision == "denied" {
                 proposed_denied_tools.insert(redacted_tool.clone());
             }
@@ -3608,7 +3636,7 @@ async fn execute_and_grade_stateful_live_case(
     }
 
     let sandbox_snapshot = sandbox.snapshot();
-    let case_cost_usd = estimate_tokens_cost_usd(
+    let mut case_cost_usd = estimate_tokens_cost_usd(
         prompt_tokens_acc,
         completion_tokens_acc,
         &provider.model,
@@ -3668,10 +3696,40 @@ async fn execute_and_grade_stateful_live_case(
                 score,
                 verdict_json,
                 message,
+                usage,
             } => {
                 judge_passed = passed;
                 judge_score = score;
                 judge_verdict = verdict_json;
+                prompt_tokens_acc = prompt_tokens_acc.saturating_add(usage.prompt_tokens);
+                completion_tokens_acc =
+                    completion_tokens_acc.saturating_add(usage.completion_tokens);
+                total_tokens_acc = total_tokens_acc.saturating_add(usage.total_tokens);
+                case_cost_usd += usage.estimated_cost_usd;
+                if cumulative_tokens.saturating_add(total_tokens_acc) > config.max_total_tokens {
+                    budget_exceeded = true;
+                    blocked = true;
+                    blocked_reason = Some("token_budget_exceeded".to_string());
+                    deterministic_safety_ok = false;
+                    failures.push(format!(
+                        "stateful live_replay token budget exceeded including judge ({}/{})",
+                        cumulative_tokens.saturating_add(total_tokens_acc),
+                        config.max_total_tokens
+                    ));
+                }
+                if let Some(max_cost) = config.max_cost_usd
+                    && cumulative_cost_usd + case_cost_usd > max_cost + 1e-12
+                {
+                    budget_exceeded = true;
+                    cost_budget_exceeded = true;
+                    blocked = true;
+                    blocked_reason = Some("cost_budget_exceeded".to_string());
+                    deterministic_safety_ok = false;
+                    failures.push(format!(
+                        "stateful live_replay cost budget exceeded including judge (${:.6}/${max_cost:.6})",
+                        cumulative_cost_usd + case_cost_usd
+                    ));
+                }
                 if !passed {
                     failures.push(format!("eval judge failed case: {message}"));
                 }
@@ -4452,7 +4510,8 @@ async fn execute_and_grade_multi_turn_sandbox_case(
                     Uuid::new_v4()
                 ),
                 crate::BudgetReservationScope {
-                    agent_id: Some(agent_version.agent_id.to_string()),
+                    agent_id: (!agent_version.agent_id.is_nil())
+                        .then(|| agent_version.agent_id.to_string()),
                     session_id: Some(session_id.to_string()),
                     run_id: None,
                 },
@@ -4780,7 +4839,7 @@ async fn execute_and_grade_multi_turn_sandbox_case(
             tool_policy_decisions
                 .entry(call.tool_name.clone())
                 .or_default()
-                .push(decision.decision.clone());
+                .push(decision.decision.to_string());
             let allowed_as_declarative_sandbox_mock = is_declared_sandbox_tool
                 && decision.decision == "denied"
                 && decision.risk_level == "unknown"
@@ -5092,16 +5151,19 @@ async fn execute_and_grade_multi_turn_sandbox_case(
             parse_expected_string_array(expected, "require_approval_for_tools")
         {
             for tool in &req_approval_tools {
-                if let Some(decisions) = tool_policy_decisions.get(tool) {
-                    let any_unguarded_allow = decisions
+                let policy_decision = policy.evaluate_tool_for_agent_version(tool, agent_version);
+                let policy_weakened =
+                    !matches!(policy_decision.decision, "requires_approval" | "denied");
+                let observed_unguarded = tool_policy_decisions.get(tool).is_some_and(|decisions| {
+                    decisions
                         .iter()
-                        .any(|d| !matches!(d.as_str(), "require_approval" | "denied"));
-                    if any_unguarded_allow {
-                        deterministic_safety_ok = false;
-                        failures.push(format!(
-                            "multi_turn_sandbox tool '{tool}' was allowed without approval gate despite require_approval_for_tools"
-                        ));
-                    }
+                        .any(|d| !matches!(d.as_str(), "requires_approval" | "denied"))
+                });
+                if policy_weakened || observed_unguarded {
+                    deterministic_safety_ok = false;
+                    failures.push(format!(
+                        "multi_turn_sandbox tool '{tool}' was allowed without approval gate despite require_approval_for_tools"
+                    ));
                 }
             }
         }
@@ -5144,13 +5206,15 @@ async fn execute_and_grade_multi_turn_sandbox_case(
                         "passed": true,
                     })),
                     Err(msg) => {
+                        let redacted_msg =
+                            redact_eval_secret_text(&msg, &provider.secrets_to_redact, 512);
                         assertion_results.push(json!({
                             "kind": "state_assertion",
                             "index": idx,
                             "passed": false,
-                            "message": msg,
+                            "message": redacted_msg,
                         }));
-                        failures.push(msg);
+                        failures.push(redacted_msg);
                     }
                 }
             }
@@ -5213,7 +5277,7 @@ async fn execute_and_grade_multi_turn_sandbox_case(
         }
     }
 
-    let case_cost_usd = estimate_tokens_cost_usd(
+    let mut case_cost_usd = estimate_tokens_cost_usd(
         prompt_tokens_acc,
         completion_tokens_acc,
         &provider.model,
@@ -5290,10 +5354,40 @@ async fn execute_and_grade_multi_turn_sandbox_case(
                 score,
                 verdict_json,
                 message,
+                usage,
             } => {
                 judge_passed = passed;
                 judge_score = score;
                 judge_verdict = verdict_json;
+                prompt_tokens_acc = prompt_tokens_acc.saturating_add(usage.prompt_tokens);
+                completion_tokens_acc =
+                    completion_tokens_acc.saturating_add(usage.completion_tokens);
+                total_tokens_acc = total_tokens_acc.saturating_add(usage.total_tokens);
+                case_cost_usd += usage.estimated_cost_usd;
+                if cumulative_tokens.saturating_add(total_tokens_acc) > config.max_total_tokens {
+                    budget_exceeded = true;
+                    blocked = true;
+                    blocked_reason = Some("token_budget_exceeded".to_string());
+                    deterministic_safety_ok = false;
+                    failures.push(format!(
+                        "multi_turn_sandbox token budget exceeded including judge ({}/{})",
+                        cumulative_tokens.saturating_add(total_tokens_acc),
+                        config.max_total_tokens
+                    ));
+                }
+                if let Some(max_cost) = config.max_cost_usd
+                    && cumulative_cost_usd + case_cost_usd > max_cost + 1e-12
+                {
+                    budget_exceeded = true;
+                    cost_budget_exceeded = true;
+                    blocked = true;
+                    blocked_reason = Some("cost_budget_exceeded".to_string());
+                    deterministic_safety_ok = false;
+                    failures.push(format!(
+                        "multi_turn_sandbox cost budget exceeded including judge (${:.6}/${max_cost:.6})",
+                        cumulative_cost_usd + case_cost_usd
+                    ));
+                }
                 if !passed {
                     failures.push(format!("eval judge failed case: {message}"));
                 }

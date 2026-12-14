@@ -1457,7 +1457,18 @@ pub(crate) fn redact_eval_secret_value(
     max_string_bytes: usize,
     depth: usize,
 ) -> Value {
-    if depth >= 8 {
+    redact_eval_secret_value_with_limits(value, exact_secrets, max_string_bytes, depth, 8, 64)
+}
+
+pub(crate) fn redact_eval_secret_value_with_limits(
+    value: &Value,
+    exact_secrets: &[String],
+    max_string_bytes: usize,
+    depth: usize,
+    max_depth: usize,
+    max_collection_items: usize,
+) -> Value {
+    if depth >= max_depth {
         return Value::String("[truncated]".to_string());
     }
     match value {
@@ -1469,15 +1480,22 @@ pub(crate) fn redact_eval_secret_value(
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .take(64)
+                .take(max_collection_items)
                 .map(|item| {
-                    redact_eval_secret_value(item, exact_secrets, max_string_bytes, depth + 1)
+                    redact_eval_secret_value_with_limits(
+                        item,
+                        exact_secrets,
+                        max_string_bytes,
+                        depth + 1,
+                        max_depth,
+                        max_collection_items,
+                    )
                 })
                 .collect(),
         ),
         Value::Object(map) => {
             let mut next = serde_json::Map::new();
-            for (key, child) in map.iter().take(64) {
+            for (key, child) in map.iter().take(max_collection_items) {
                 let sanitized_key = redact_eval_secret_text(key, exact_secrets, 128);
                 if is_sensitive_eval_object_key(key) {
                     next.insert(
@@ -1487,7 +1505,14 @@ pub(crate) fn redact_eval_secret_value(
                 } else {
                     next.insert(
                         sanitized_key,
-                        redact_eval_secret_value(child, exact_secrets, max_string_bytes, depth + 1),
+                        redact_eval_secret_value_with_limits(
+                            child,
+                            exact_secrets,
+                            max_string_bytes,
+                            depth + 1,
+                            max_depth,
+                            max_collection_items,
+                        ),
                     );
                 }
             }

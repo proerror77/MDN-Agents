@@ -1281,6 +1281,35 @@ impl AppState {
                             .filter(|v| !v.is_null())
                             .cloned()
                     };
+                    let t_prompt_tokens = result
+                        .details
+                        .pointer("/judge_usage/prompt_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let t_completion_tokens = result
+                        .details
+                        .pointer("/judge_usage/completion_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let t_total_tokens = result
+                        .details
+                        .pointer("/judge_usage/total_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(t_prompt_tokens.saturating_add(t_completion_tokens))
+                        .max(0);
+                    let t_cost_usd = result
+                        .details
+                        .pointer("/judge_usage/estimated_cost_usd")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    prompt_tokens_total = prompt_tokens_total.saturating_add(t_prompt_tokens);
+                    completion_tokens_total =
+                        completion_tokens_total.saturating_add(t_completion_tokens);
+                    total_tokens_total = total_tokens_total.saturating_add(t_total_tokens);
+                    cumulative_cost_usd += t_cost_usd;
                     persisted_trials.push(EvalRunCaseTrial {
                         id: Uuid::new_v4(),
                         tenant_id,
@@ -1295,10 +1324,10 @@ impl AppState {
                         blocked: t_blocked,
                         blocked_reason: t_blocked_reason,
                         latency_ms: result.details.get("latency_ms").and_then(Value::as_i64),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        total_tokens: 0,
-                        estimated_cost_usd: 0.0,
+                        prompt_tokens: t_prompt_tokens,
+                        completion_tokens: t_completion_tokens,
+                        total_tokens: t_total_tokens,
+                        estimated_cost_usd: t_cost_usd,
                         output_json: json!({ "message": result.message }),
                         scenario_diff_json: None,
                         tool_trace_json: json!([]),
@@ -2032,6 +2061,7 @@ impl AppState {
                 score,
                 mut verdict_json,
                 message,
+                usage: _,
             } => {
                 if let Some(obj) = verdict_json.as_object_mut() {
                     obj.insert("agent_id".to_string(), json!(agent_version.agent_id));
