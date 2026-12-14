@@ -2471,6 +2471,23 @@ async fn core_gaps_hardening_regressions_guard_tools_grok_argv_redaction_and_ups
         runtime_type: "grok_cli".to_string(),
         source: crate::execution::AgentCliProfileConfigSource::Managed,
     };
+    let raw_grok_ndjson = concat!(
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_secret_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp.call\",\"arguments\":\"{\\\"api_key\\\":\\\"sk-top-secret-999\\\",\\\"password\\\":\\\"hunter2\\\",\\\"safe\\\":\\\"ok\\\"}\"}}]}\n",
+        "{\"role\":\"assistant\",\"finish_reason\":\"error\"}\n",
+        "{\"type\":\"done\"}\n"
+    );
+    let parsed_events = crate::execution::parse_runtime_adapter_events("grok_cli", raw_grok_ndjson);
+    assert_eq!(parsed_events.len(), 3);
+    for parsed in &parsed_events {
+        let rendered = parsed.event.to_string();
+        assert!(
+            !rendered.contains("sk-top-secret-999") && !rendered.contains("hunter2"),
+            "parse_runtime_adapter_events must redact stringified JSON secrets for runtime_adapter.event: {rendered}"
+        );
+    }
+
+    // Also test direct raw (un-parsed) RuntimeAdapterEvent ingestion into record_runtime_adapter_turn_metadata
+    // to prove BOTH runtime.item AND runtime.tool_call redact stringified JSON secrets.
     let events = vec![
         crate::execution::RuntimeAdapterEvent {
             index: 0,
@@ -2514,15 +2531,24 @@ async fn core_gaps_hardening_regressions_guard_tools_grok_argv_redaction_and_ups
     .expect("record hardening turn");
 
     let recorded_events = state.list_events(session.id).await.expect("list events");
+    assert!(
+        recorded_events
+            .iter()
+            .any(|e| e.event_type == "runtime.item"),
+        "expected runtime.item event to be recorded"
+    );
+    for ev in &recorded_events {
+        let serialized = ev.payload.to_string();
+        assert!(
+            !serialized.contains("sk-top-secret-999") && !serialized.contains("hunter2"),
+            "stringified JSON tool secrets must be redacted across ALL session events (including runtime.item & runtime.tool_call), leaked in {}: {serialized}",
+            ev.event_type
+        );
+    }
     let tool_ev = recorded_events
         .iter()
         .find(|e| e.event_type == "runtime.tool_call")
         .expect("runtime.tool_call event");
-    let serialized = tool_ev.payload.to_string();
-    assert!(
-        !serialized.contains("sk-top-secret-999") && !serialized.contains("hunter2"),
-        "stringified JSON tool secrets must be redacted in runtime.tool_call: {serialized}"
-    );
     assert_eq!(tool_ev.payload["tool_call"]["args"]["safe"], json!("ok"));
 
     let turns = state

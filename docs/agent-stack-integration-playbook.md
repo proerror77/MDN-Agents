@@ -80,9 +80,8 @@ Before merging any swarm branch, confirm byte-level / schema-level parity across
 4. **`MDN-Agents` PR `#131`** (`feat/wave1-a2-unified-budget-ledger`, migration `0100`)
    - Retarget base from `feat/125-wave1-budgets-and-loop-brakes` -> `main`, rebase cleanly onto updated `main`.
    - Mark ready for review, re-run CI (including Postgres 17 tests), record exact-head approval, merge to `main`.
-5. **`MDN-Agents` PR `#127`** (`proerror77/42-handoff-result-port`, migrations `0105`, `0106`)
-   - Retarget base -> `main`, rebase cleanly onto updated `main` (resolving any additive merge in `main.rs`/`store_backend.rs`/`migration_tests.rs`).
-   - Re-run CI + exact-head approval, merge to `main`.
+5. **`MDN-Agents` PR `#143` (continuation of `#127`)** (`proerror77/42-handoff-result-port`, consolidated migration `0101_agent_handoff_completion_and_assignment_digest.sql`)
+   - Rebased onto `main`, verified with full CI + exact-head approval, merged to `main`.
 
 ### Wave 3 — Cross-Repo Budget Gate & Session Origin (Collision Resolution)
 
@@ -109,18 +108,14 @@ Before merging any swarm branch, confirm byte-level / schema-level parity across
 
 ### Wave 5 — `MDN-Agents` Agent Stack Swarm Branches (Strict Additive Order)
 
-10. **`feat/agent-stack-core-gaps`** (`@core-gaps`, migration `0109_runtime_turns_projection.sql`)
-    - Rebase onto `MDN-Agents` `main` (post-`#130`).
-    - Brings in `contracts/fde-modes/mdn-fde-modes-v1.json`, Issue `#39` `ontology_read_guard.rs`, `0109_runtime_turns_projection.sql` + `GET /api/sessions/{id}/runtime-turns`, and Issue `#41` `grok_cli`.
-    - Run full Rust fmt/clippy/test + Postgres 17 migration/RLS tests -> approve exact head -> merge.
-11. **`feat/aip-eval-platform`** (`@eval-backend`, migration `0107_aip_eval_platform.sql`)
-    - Rebase onto updated `MDN-Agents` `main`.
-    - Confirm `0107_aip_eval_platform.sql` coexists cleanly with `0099–0106` & `0109`, and `tenant_isolation_tracked_tables()` + `migration_tests.rs` include all new tables.
-    - Run `cargo test -p mdn-agents-api eval` + `migration_tests` + Postgres 17 RLS tests -> approve exact head -> merge.
-12. **`feat/aip-evolve-fleet`** (`@evolve-fleet`, migration `0108_aip_evolve_fleet.sql`)
-    - Rebase onto updated `MDN-Agents` `main` (now containing `#127` handoff results, `contracts/fde-modes/mdn-fde-modes-v1.json`, and `0107`/`0109`).
-    - Confirm `core_gaps_tests::fde_modes_contract_registry_matches_rust_implementation` passes with all 8 modes (including `evolve`) and all 6 artifact kinds (including `workflow_revision`) active!
-    - Run `cargo test -p mdn-agents-api evolve_fleet` + `fde` + `core_gaps` + `migration_tests` + `./scripts/verify-workflow-pack-manifest.sh` -> approve exact head -> merge.
+10. **`feat/aip-eval-platform`** (PR `#140`, migration `0103_aip_eval_platform.sql`)
+    - Merged to `main` after `0102_session_origin.sql` with forced RLS and full Rust + Postgres 17 checks.
+11. **`feat/aip-evolve-fleet`** (PR `#141`, migration `0104_aip_evolve_fleet.sql`)
+    - Merged to `main` after `0103_aip_eval_platform.sql` with `packs/aip-evolve/` skill materialization, four-eyes workflow revision governance, and forced RLS.
+12. **`feat/agent-stack-core-gaps`** (PR `#137`, migration `0105_runtime_turns_projection.sql`)
+    - Rebase/merge onto `MDN-Agents` `main` (post-`0104`).
+    - Brings in `contracts/fde-modes/mdn-fde-modes-v1.json` (verified 1:1 with all 8 FDE modes and 6 artifact kinds including `evolve` / `workflow_revision`), Issue `#39` `ontology_read_guard.rs`, `0105_runtime_turns_projection.sql` + `GET /api/sessions/{id}/runtime-turns`, and Issue `#41` `grok_cli`.
+    - Run full Rust fmt/clippy/test + Postgres 17 `NOBYPASSRLS` migration/RLS tests -> approve exact head -> merge.
 13. **`feat/agent-stack-web-ui`** (`@agent-stack-ui`, `web-ui/` only)
     - Rebase onto updated `MDN-Agents` `main` (which now exposes ALL Eval, Evolve Fleet, Session Origin `#130`, and `runtime-turns` routes!).
     - **Critical gate**: run `node scripts/verify-ui-api-truth-gate.mjs` to prove 100% of `/api/...` routes called in `web-ui/src/` exist literally in backend routers!

@@ -234,7 +234,7 @@ pub(crate) fn grok_cli_launch_args(
         let trimmed = flag.trim();
         trimmed.eq_ignore_ascii_case("-p") || trimmed.eq_ignore_ascii_case("--single")
     }) {
-        trailing_prompt_flag = composed.pop().map(|flag| flag.trim().to_string());
+        trailing_prompt_flag = composed.pop().map(|flag| flag.trim().to_ascii_lowercase());
     }
 
     let mut extra = request_args.to_vec();
@@ -242,7 +242,7 @@ pub(crate) fn grok_cli_launch_args(
         let trimmed = flag.trim();
         trimmed.eq_ignore_ascii_case("-p") || trimmed.eq_ignore_ascii_case("--single")
     }) {
-        let extra_flag = extra.pop().map(|flag| flag.trim().to_string());
+        let extra_flag = extra.pop().map(|flag| flag.trim().to_ascii_lowercase());
         if trailing_prompt_flag.is_none() {
             trailing_prompt_flag = extra_flag;
         }

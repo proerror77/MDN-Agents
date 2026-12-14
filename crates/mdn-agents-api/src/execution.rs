@@ -6130,7 +6130,10 @@ pub(crate) fn runtime_adapter_external_run_ref(
         .or_else(|| runtime_adapter_turn_id(adapter_event_type, event))
 }
 
-fn parse_runtime_adapter_events(runtime_type: &str, stdout: &str) -> Vec<RuntimeAdapterEvent> {
+pub(crate) fn parse_runtime_adapter_events(
+    runtime_type: &str,
+    stdout: &str,
+) -> Vec<RuntimeAdapterEvent> {
     let mode = runtime_adapter_log_mode(runtime_type);
     if mode == RuntimeAdapterLogMode::Stdout {
         return Vec::new();
@@ -6171,7 +6174,13 @@ pub(crate) fn runtime_adapter_event_type(event: &Value) -> String {
         .to_string()
 }
 
+const MAX_RUNTIME_ADAPTER_JSON_STRING_REDACT_DEPTH: usize = 4;
+
 pub(crate) fn redact_runtime_adapter_event(value: Value) -> Value {
+    redact_runtime_adapter_event_inner(value, 0)
+}
+
+fn redact_runtime_adapter_event_inner(value: Value, depth: usize) -> Value {
     match value {
         Value::Object(object) => Value::Object(
             object
@@ -6181,7 +6190,7 @@ pub(crate) fn redact_runtime_adapter_event(value: Value) -> Value {
                     if runtime_adapter_redacts_key(&lower) {
                         (key, Value::String("[REDACTED]".to_string()))
                     } else {
-                        (key, redact_runtime_adapter_event(value))
+                        (key, redact_runtime_adapter_event_inner(value, depth))
                     }
                 })
                 .collect(),
@@ -6189,10 +6198,27 @@ pub(crate) fn redact_runtime_adapter_event(value: Value) -> Value {
         Value::Array(values) => Value::Array(
             values
                 .into_iter()
-                .map(redact_runtime_adapter_event)
+                .map(|item| redact_runtime_adapter_event_inner(item, depth))
                 .collect(),
         ),
-        Value::String(text) if text.contains("mf_rtb_") => Value::String("[REDACTED]".to_string()),
+        Value::String(text) => {
+            if text.contains("mf_rtb_") {
+                return Value::String("[REDACTED]".to_string());
+            }
+            let trimmed = text.trim();
+            if depth < MAX_RUNTIME_ADAPTER_JSON_STRING_REDACT_DEPTH
+                && (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                let redacted = redact_runtime_adapter_event_inner(parsed.clone(), depth + 1);
+                if redacted != parsed
+                    && let Ok(serialized) = serde_json::to_string(&redacted)
+                {
+                    return Value::String(serialized);
+                }
+            }
+            Value::String(text)
+        }
         value => value,
     }
 }
@@ -6371,6 +6397,7 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
     }
 
     for item in &metadata.items {
+        let redacted_item = redact_runtime_adapter_event(item.value.clone());
         state
             .append_event(
                 "runtime_adapter",
@@ -6381,7 +6408,7 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
                     "profile": profile,
                     "runtime_type": &config.runtime_type,
                     "turn_id": &metadata.turn_id,
-                    "item": &item.value,
+                    "item": redacted_item,
                     "source_event_index": item.event_index,
                 }),
             )
@@ -6663,7 +6690,11 @@ fn build_runtime_adapter_turn_metadata(
                 )
             });
             let next_is_completed = next_status.as_deref() == Some("completed");
-            if !(is_generic_stream_end && existing_is_non_completed_terminal && next_is_completed) {
+            if next_status.is_some()
+                && !(is_generic_stream_end
+                    && existing_is_non_completed_terminal
+                    && next_is_completed)
+            {
                 metadata.status = next_status;
             }
         }
@@ -6735,7 +6766,16 @@ fn is_runtime_turn_completed_event_value(adapter_event_type: &str, event: &Value
                 .is_some_and(|reason| {
                     matches!(
                         reason,
-                        "stop" | "end_turn" | "completed" | "length" | "error" | "failed"
+                        "stop"
+                            | "end_turn"
+                            | "completed"
+                            | "length"
+                            | "error"
+                            | "failed"
+                            | "failure"
+                            | "cancelled"
+                            | "canceled"
+                            | "interrupted"
                     )
                 }))
 }
