@@ -21,10 +21,10 @@ use crate::{
     materialize_handoff_artifacts, materialize_workflow_handoff_assignment,
     normalize_handoff_human_escalation_status, normalize_optional_text,
     record_agent_handoff_assignment_audit_and_events,
-    record_agent_handoff_assignment_remote_computer_event,
-    record_agent_handoff_audit_and_event_with_id, require_active_task_grant_for_session,
-    session_thread_event_payload, start_assigned_handoff_work, task_grant_remaining_budgets,
-    transition_agent_handoff_event, visible_session_ids_for_principal,
+    record_agent_handoff_assignment_remote_computer_event, record_agent_handoff_audit_and_event,
+    require_active_task_grant_for_session, session_thread_event_payload,
+    start_assigned_handoff_work, task_grant_remaining_budgets, transition_agent_handoff_event,
+    visible_session_ids_for_principal,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -250,7 +250,7 @@ enum AssignmentInitialization {
         _guard: MemoryAssignmentInitialization,
     },
     Postgres {
-        state: AppState,
+        state: Box<AppState>,
         handoff_id: Uuid,
         lock_token: Uuid,
         released: bool,
@@ -322,7 +322,7 @@ impl AssignmentInitialization {
                     return Err(busy());
                 }
                 Ok(Self::Postgres {
-                    state: state.clone(),
+                    state: Box::new(state.clone()),
                     handoff_id,
                     lock_token,
                     released: false,
@@ -872,18 +872,19 @@ async fn escalate_agent_handoff_event(
             "handoff escalation status must be required, requested, or resolved",
         ));
     }
-    let pending_audit_id = Uuid::new_v4();
     let updated = state
-        .update_agent_handoff_event_escalation(current.id, &next_status, Some(pending_audit_id))
+        .update_agent_handoff_event_escalation(current.id, &next_status, None)
         .await?;
-    let _ = record_agent_handoff_audit_and_event_with_id(
+    let audit = record_agent_handoff_audit_and_event(
         &state,
         &updated,
         "agent_handoff.escalated",
         input.reason,
-        Some(pending_audit_id),
     )
     .await?;
+    let updated = state
+        .link_agent_handoff_event_audit(updated.id, audit.id)
+        .await?;
     Ok(Json(updated))
 }
 

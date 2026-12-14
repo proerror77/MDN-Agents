@@ -157,7 +157,9 @@ impl AppState {
                     return Err(AppError::conflict("handoff status changed"));
                 }
                 event.status = status.to_string();
-                event.audit_trace_id = audit_trace_id;
+                if let Some(audit_id) = audit_trace_id {
+                    event.audit_trace_id = Some(audit_id);
+                }
                 if status == "accepted" {
                     event.review_status = "approved".to_string();
                 }
@@ -174,7 +176,7 @@ impl AppState {
                 let row = sqlx::query(
                     "UPDATE agent_handoff_events
                      SET status = $3,
-                         audit_trace_id = $4,
+                         audit_trace_id = COALESCE($4, audit_trace_id),
                          review_status = CASE
                             WHEN $3 = 'accepted' THEN 'approved'
                             WHEN $3 = 'rejected' THEN 'rejected'
@@ -285,6 +287,43 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn link_agent_handoff_event_audit(
+        &self,
+        id: Uuid,
+        audit_id: Uuid,
+    ) -> Result<AgentHandoffEvent, AppError> {
+        let updated_at = Utc::now();
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let event = store
+                    .agent_handoff_events
+                    .get_mut(&id)
+                    .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                event.audit_trace_id = Some(audit_id);
+                event.updated_at = updated_at;
+                Ok(event.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "UPDATE agent_handoff_events
+                     SET audit_trace_id = $3,
+                         updated_at = $4
+                     WHERE tenant_id = $1 AND id = $2
+                     RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
+                )
+                .bind(self.current_tenant_id())
+                .bind(id)
+                .bind(audit_id)
+                .bind(updated_at)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                agent_handoff_event_from_row(row)
+            }
+        }
+    }
+
     pub(crate) async fn update_agent_handoff_event_escalation(
         &self,
         id: Uuid,
@@ -310,7 +349,9 @@ impl AppState {
                 if human_escalation_status == "requested" {
                     event.review_status = "human_review_required".to_string();
                 }
-                event.audit_trace_id = audit_trace_id;
+                if let Some(audit_id) = audit_trace_id {
+                    event.audit_trace_id = Some(audit_id);
+                }
                 event.updated_at = updated_at;
                 Ok(event.clone())
             }
@@ -322,7 +363,7 @@ impl AppState {
                             WHEN $3 = 'requested' THEN 'human_review_required'
                             ELSE review_status
                          END,
-                         audit_trace_id = $4,
+                         audit_trace_id = COALESCE($4, audit_trace_id),
                          updated_at = $5
                      WHERE tenant_id = $1
                        AND id = $2

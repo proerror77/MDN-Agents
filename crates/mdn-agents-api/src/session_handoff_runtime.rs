@@ -2336,25 +2336,17 @@ pub(crate) async fn transition_agent_handoff_event(
         ));
     }
     // Run CAS transition BEFORE appending transition audit/events so a lost CAS race
-    // never records false failure/rejection audit entries.
-    let pending_audit_id = Uuid::new_v4();
+    // never records false failure/rejection audit entries, then link the persisted audit_trace_id
+    // after audit_logs insertion so Postgres FK agent_handoff_events_audit_trace_id_fkey holds.
     let updated = state
-        .update_agent_handoff_event_status(
-            current.id,
-            &current.status,
-            next_status,
-            Some(pending_audit_id),
-        )
+        .update_agent_handoff_event_status(current.id, &current.status, next_status, None)
         .await?;
     let event_type = format!("agent_handoff.{next_status}");
-    let _ = record_agent_handoff_audit_and_event_with_id(
-        &state,
-        &updated,
-        &event_type,
-        input.reason,
-        Some(pending_audit_id),
-    )
-    .await?;
+    let audit =
+        record_agent_handoff_audit_and_event(&state, &updated, &event_type, input.reason).await?;
+    let updated = state
+        .link_agent_handoff_event_audit(updated.id, audit.id)
+        .await?;
     if next_status == "failed" {
         if let Some((step, run)) =
             verified_workflow_step_for_handoff(&state, &updated, None).await?
@@ -2432,16 +2424,6 @@ pub(crate) async fn record_agent_handoff_audit_and_event(
     handoff: &AgentHandoffEvent,
     action: &str,
     reason: Option<String>,
-) -> Result<AuditLog, AppError> {
-    record_agent_handoff_audit_and_event_with_id(state, handoff, action, reason, None).await
-}
-
-pub(crate) async fn record_agent_handoff_audit_and_event_with_id(
-    state: &AppState,
-    handoff: &AgentHandoffEvent,
-    action: &str,
-    reason: Option<String>,
-    explicit_audit_id: Option<Uuid>,
 ) -> Result<AuditLog, AppError> {
     let mut details = json!({
         "agent_handoff_event_id": handoff.id,
@@ -2523,7 +2505,7 @@ pub(crate) async fn record_agent_handoff_audit_and_event_with_id(
             details.clone(),
         )
         .await?;
-    let mut audit = new_audit_log(
+    let audit = new_audit_log(
         Some(handoff.source_session_id),
         "agent",
         Some(handoff.source_agent_id),
@@ -2532,9 +2514,6 @@ pub(crate) async fn record_agent_handoff_audit_and_event_with_id(
         Some(handoff.id),
         details,
     );
-    if let Some(id) = explicit_audit_id {
-        audit.id = id;
-    }
     state.append_audit_log(audit).await
 }
 
