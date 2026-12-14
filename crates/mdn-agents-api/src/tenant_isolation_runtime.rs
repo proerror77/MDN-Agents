@@ -463,10 +463,15 @@ pub(crate) fn tenant_isolation_tracked_tables() -> Vec<&'static str> {
         "eval_datasets",
         "eval_cases",
         "eval_runs",
+        "eval_run_case_trials",
         "eval_evolve_proposals",
         "evolve_jobs",
         "evolve_job_rounds",
         "evolve_compute_releases",
+        "evolve_fleet_runs",
+        "evolve_fleet_nodes",
+        "evolve_fleet_insights",
+        "evolve_fleet_artifacts",
         "usage_rollups",
         "agent_releases",
         "policy_revisions",
@@ -487,6 +492,11 @@ pub(crate) fn tenant_isolation_tracked_tables() -> Vec<&'static str> {
         "runtime_turns",
         "foundry_ontology_dependencies",
         "fde_proposals",
+        "budget_policies",
+        "budget_buckets",
+        "budget_kill_switches",
+        "budget_reservations",
+        "budget_ledger_entries",
     ]
 }
 

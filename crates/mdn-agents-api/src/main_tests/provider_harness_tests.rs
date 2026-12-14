@@ -356,9 +356,17 @@ async fn provider_harness_records_one_authoritative_success_response() {
     let (state, session) = harness_test_session().await;
     let provider = HarnessTestProvider { fail: false };
 
-    run_provider_harness(&state, session.id, &provider, "harness-test", None, None)
-        .await
-        .expect("provider response");
+    run_provider_harness(
+        &state,
+        session.id,
+        &provider,
+        "harness-test",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("provider response");
 
     let events = state.list_events(session.id).await.expect("events");
     assert_eq!(
@@ -403,9 +411,17 @@ async fn provider_harness_failure_is_audited_and_cannot_execute_tools() {
     let (state, session) = harness_test_session().await;
     let provider = HarnessTestProvider { fail: true };
 
-    let error = run_provider_harness(&state, session.id, &provider, "harness-test", None, None)
-        .await
-        .expect_err("provider failure");
+    let error = run_provider_harness(
+        &state,
+        session.id,
+        &provider,
+        "harness-test",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("provider failure");
     assert_eq!(error.message, "provider harness test failure");
 
     let events = state.list_events(session.id).await.expect("events");
@@ -1431,12 +1447,12 @@ async fn workflow_turn_end_does_not_complete_an_unfinished_task() {
         .enqueue_session_loop_job(session.id, None, "test turn")
         .await
         .unwrap();
-    state
+    let running = state
         .start_session_loop_job(job.id, "worker-turn-test")
         .await
         .unwrap();
     let completed = state
-        .complete_session_loop_job(job.id, "worker-turn-test")
+        .complete_session_loop_job(running.id, "worker-turn-test", running.attempt_count)
         .await
         .unwrap();
     let refs = collect_session_runtime_refs(&state, session.id)
@@ -1709,12 +1725,12 @@ async fn assert_context_reads_are_session_scoped(state: &AppState, session: &Ses
         .enqueue_session_loop_job(session.id, None, "context test")
         .await
         .unwrap();
-    state
+    let running = state
         .start_session_loop_job(job.id, "primary-worker")
         .await
         .unwrap();
     let job = state
-        .complete_session_loop_job(job.id, "primary-worker")
+        .complete_session_loop_job(running.id, "primary-worker", running.attempt_count)
         .await
         .unwrap();
     let updated =
@@ -1860,7 +1876,9 @@ async fn assert_managed_step_output(output: Option<Value>, branch_status: Option
         });
         async move {
             sender.send(body).unwrap();
-            Json(json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}]}))
+            Json(
+                json!({"choices": [{"message": {"role":"assistant", "tool_calls":[completion]}}], "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
+            )
         }
     };
     let provider = Router::new().route("/v1/chat/completions", axum::routing::post(respond));
@@ -2028,7 +2046,7 @@ async fn workflow_step_completion_keeps_shared_session_open_until_last_step() {
             "step completion must leave shared conversation available for graph continuation"
         );
         let completed_job = state
-            .complete_session_loop_job(job.id, "workflow-worker")
+            .complete_session_loop_job(job.id, "workflow-worker", job.attempt_count)
             .await
             .unwrap();
         let updated = update_workflow_step_after_worker_session(
@@ -2335,6 +2353,7 @@ async fn assert_terminal_typed_recovery(
         "completed",
         "Ready",
         Some((&contract, job.id, Some(&json!(true)))),
+        None,
         None,
     )
     .await
@@ -2967,6 +2986,7 @@ async fn workflow_task_details_reach_both_runtime_paths_and_provider_context() {
         "input-test",
         Some(event.seq),
         Some(event.seq),
+        None,
     )
     .await
     .unwrap();

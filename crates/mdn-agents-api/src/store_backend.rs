@@ -9,17 +9,18 @@ use crate::{
     AgentTeammate, AgentVersion, Approval, ApprovalCommitToken, ApprovalEscalationRule,
     ApprovalGroup, ApprovalNotificationChannelPolicy, Artifact, AuditLog, CodexAppServerRun,
     ContextPacket, CostAlertRoute, Environment, EvalCase, EvalDataset, EvalEvolveProposal, EvalRun,
-    EvolveComputeRelease, EvolveJob, EvolveJobRound, FdeProposalRecord, FoundryOntologyDependency,
-    ManagerAgentPlan, McpServerRecord, Membership, MemoryWritebackCandidate, Organization,
-    PolicyRevision, Project, ProjectGitHubBinding, ProviderAccess, ProviderRecord, RemoteComputer,
-    RemoteComputerAttachment, RemoteComputerJobAssignment, RemoteComputerLease,
-    RemoteComputerSidecarHeartbeat, RemoteComputerStateLock, RuntimeBridgeToken,
-    RuntimeDelegatedAction, RuntimeTurn, SecretRecord, SemanticLink, SemanticObject,
-    SemanticSource, Session, SessionEvent, SessionLoopJob, SessionThread, Squad, SquadMember,
-    TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup, WorkItem, WorkItemActivityEntry,
-    WorkItemAssignment, WorkItemReview, WorkflowDefinition, WorkflowPackBinding,
-    WorkflowPackInstallation, WorkflowPackProfileAsset, WorkflowPackRuntimeObject, WorkflowRun,
-    WorkflowStepRun, WorkflowTransition,
+    EvalRunCaseTrial, EvolveComputeRelease, EvolveFleetArtifact, EvolveFleetInsight,
+    EvolveFleetNode, EvolveFleetRun, EvolveJob, EvolveJobRound, FdeProposalRecord,
+    FoundryOntologyDependency, ManagerAgentPlan, McpServerRecord, Membership,
+    MemoryWritebackCandidate, Organization, PolicyRevision, Project, ProjectGitHubBinding,
+    ProviderAccess, ProviderRecord, RemoteComputer, RemoteComputerAttachment,
+    RemoteComputerJobAssignment, RemoteComputerLease, RemoteComputerSidecarHeartbeat,
+    RemoteComputerStateLock, RuntimeBridgeToken, RuntimeDelegatedAction, RuntimeTurn, SecretRecord,
+    SemanticLink, SemanticObject, SemanticSource, Session, SessionEvent, SessionLoopJob,
+    SessionThread, Squad, SquadMember, TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup,
+    WorkItem, WorkItemActivityEntry, WorkItemAssignment, WorkItemReview, WorkflowDefinition,
+    WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
+    WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun, WorkflowTransition,
 };
 
 #[derive(Default)]
@@ -66,10 +67,15 @@ pub(crate) struct MemoryStore {
     pub(crate) eval_datasets: HashMap<Uuid, EvalDataset>,
     pub(crate) eval_cases: HashMap<Uuid, EvalCase>,
     pub(crate) eval_runs: HashMap<Uuid, EvalRun>,
+    pub(crate) eval_run_case_trials: HashMap<Uuid, Vec<EvalRunCaseTrial>>,
     pub(crate) eval_evolve_proposals: HashMap<Uuid, EvalEvolveProposal>,
     pub(crate) evolve_jobs: HashMap<Uuid, EvolveJob>,
     pub(crate) evolve_job_rounds: HashMap<Uuid, Vec<EvolveJobRound>>,
     pub(crate) evolve_compute_releases: HashMap<Uuid, EvolveComputeRelease>,
+    pub(crate) evolve_fleet_runs: HashMap<Uuid, EvolveFleetRun>,
+    pub(crate) evolve_fleet_nodes: HashMap<Uuid, EvolveFleetNode>,
+    pub(crate) evolve_fleet_insights: HashMap<Uuid, EvolveFleetInsight>,
+    pub(crate) evolve_fleet_artifacts: HashMap<Uuid, EvolveFleetArtifact>,
     pub(crate) usage_rollups: HashMap<Uuid, UsageRollup>,
     pub(crate) codex_app_server_runs: HashMap<Uuid, CodexAppServerRun>,
     pub(crate) remote_computers: HashMap<Uuid, RemoteComputer>,
@@ -101,10 +107,18 @@ pub(crate) struct MemoryStore {
     pub(crate) runtime_turns: HashMap<Uuid, RuntimeTurn>,
     pub(crate) foundry_ontology_dependencies: HashMap<Uuid, FoundryOntologyDependency>,
     pub(crate) fde_proposals: HashMap<Uuid, FdeProposalRecord>,
+    pub(crate) budget_ledger: Box<crate::store_budget_ledger::MemoryBudgetLedger>,
 }
 
 #[derive(Clone)]
 pub(crate) enum StoreBackend {
     Memory(Arc<RwLock<MemoryStore>>),
     Postgres(PgPool),
+}
+
+impl StoreBackend {
+    #[inline(never)]
+    pub(crate) fn memory() -> Self {
+        Self::Memory(Arc::new(RwLock::new(MemoryStore::default())))
+    }
 }

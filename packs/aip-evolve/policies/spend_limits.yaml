@@ -1,0 +1,19 @@
+run_limits:
+  default_max_iterations: 5
+  hard_max_iterations: 20
+  default_max_cases: 10
+  hard_max_cases: 50
+  default_max_spend_usd: 5.0
+  hard_max_spend_usd: 1000.0
+  allowed_prompt_fields:
+    - systemPrompt
+    - goal
+model_clearance:
+  require_foundry_check_model_clearance: true
+  fail_closed_on_error: true
+  fail_closed_on_uncleared_or_unsupported: true
+trial_isolation:
+  require_isolated_scenario: true
+  never_route_to_reviewers: true
+  never_execute_merge_action: true
+  count_blocked_cases_explicitly: true

@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["include_evidence_table", "include_limitations", "include_receipt_refs"],
+  "properties": {
+    "include_evidence_table": { "const": true },
+    "include_limitations": { "const": true },
+    "include_receipt_refs": { "const": true }
+  }
+}

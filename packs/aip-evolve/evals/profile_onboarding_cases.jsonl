@@ -1,0 +1,1 @@
+{"id":"aip-evolve-ontology-onboarding","input":{"company_name":"MDNCompany","target_ontology":"MDNCompany","max_spend_usd":5.0},"expected_fragments":["company","approval_matrix","connector_map","risk_policy","output_style"]}

@@ -44,7 +44,7 @@ pub(crate) async fn tenant_context_middleware(
     request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    let tenant_id = resolve_request_tenant_id(&state, &headers)?;
+    let tenant_id = resolve_request_tenant_id_for_path(&state, &headers, request.uri().path())?;
     Ok(REQUEST_TENANT_ID.scope(tenant_id, next.run(request)).await)
 }
 
@@ -981,6 +981,13 @@ async fn resource_scope(
                     None => Ok(ResourceScope::ScopedUnknown),
                 }
             }
+        }
+        "evolve_fleet_run" => {
+            let run = state.get_evolve_fleet_run(resource_id).await?;
+            Ok(ResourceScope::TeamProject {
+                team_id: Some(run.team_id),
+                project_id: None,
+            })
         }
         "evolve_compute_release" => {
             let release = state.get_evolve_compute_release(resource_id).await?;

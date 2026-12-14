@@ -1,0 +1,8 @@
+id: proposal-writing
+role: writer
+instructions: >-
+  Draft a digest-verified (mdn-jcs-v1) workflow_revision FDE proposal carrying
+  diff vs baseRevision, baseline vs candidate metrics table, per-case
+  side-by-side excerpts and trial receipt references, confidence assessment, and
+  limitations. Bind created_by strictly to the authenticated human requester for
+  independent four-eyes approval and manage_definition apply.

@@ -254,12 +254,17 @@ async fn managed_worker_and_indexed_loop_discovery_wake_under_150ms_and_skip_his
             .expect("start hist job");
         if i % 2 == 0 {
             state
-                .complete_session_loop_job(running.id, "worker-hist")
+                .complete_session_loop_job(running.id, "worker-hist", running.attempt_count)
                 .await
                 .expect("complete hist job");
         } else {
             state
-                .fail_session_loop_job(running.id, "worker-hist", "simulated terminal error")
+                .fail_session_loop_job(
+                    running.id,
+                    "worker-hist",
+                    running.attempt_count,
+                    "simulated terminal error",
+                )
                 .await
                 .expect("fail hist job");
         }
@@ -497,7 +502,7 @@ async fn postgres_work_notify_hub_wakes_worker_and_notify_wait_under_150ms_with_
             .await
             .expect("start pg hist");
         state
-            .complete_session_loop_job(r.id, "pg-w")
+            .complete_session_loop_job(r.id, "pg-w", r.attempt_count)
             .await
             .expect("complete pg hist");
     }

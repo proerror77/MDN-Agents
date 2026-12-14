@@ -1,18 +1,20 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
+use uuid::Uuid;
 
+use crate::types::session::SessionOriginKind;
 use crate::{
     Agent, AgentHandoffAssignment, AgentHandoffEvent, AgentRelease, AgentRuntimeProfile,
     AgentTeammate, AgentVersion, AppError, Approval, ApprovalCommitToken, ApprovalEscalationRule,
     ApprovalGroup, ApprovalNotificationChannelPolicy, Artifact, AuditLog, ContextPacket,
-    CostAlertRoute, Environment, EvalCase, EvalDataset, EvalRun, ManagerAgentPlan, McpServerRecord,
-    Membership, MemoryWritebackCandidate, Organization, PolicyRevision, Project, ProviderAccess,
-    ProviderRecord, SecretRecord, SemanticLink, SemanticObject, SemanticSource, Session,
-    SessionEvent, SessionLoopJob, SessionLoopJobStatus, SessionStatus, SessionThread, Squad,
-    SquadMember, TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup, WorkItem,
-    WorkItemActivityEntry, WorkItemAssignment, WorkItemReview, WorkflowDefinition,
-    WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
+    CostAlertRoute, Environment, EvalCase, EvalDataset, EvalRun, EvalRunCaseTrial,
+    ManagerAgentPlan, McpServerRecord, Membership, MemoryWritebackCandidate, Organization,
+    PolicyRevision, Project, ProviderAccess, ProviderRecord, SecretRecord, SemanticLink,
+    SemanticObject, SemanticSource, Session, SessionEvent, SessionLoopJob, SessionLoopJobStatus,
+    SessionStatus, SessionThread, Squad, SquadMember, TaskGrant, Team, TenantInvitation, ToolCall,
+    UsageRollup, WorkItem, WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
+    WorkflowDefinition, WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
     WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun, WorkflowTransition,
 };
 
@@ -62,6 +64,21 @@ pub(crate) fn agent_from_row(row: PgRow) -> Result<Agent, AppError> {
 
 pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
     let status: String = row.try_get("status")?;
+    let origin_raw: String = row.try_get("origin")?;
+    let origin = SessionOriginKind::parse(&origin_raw)
+        .map_err(|_| AppError::internal(format!("invalid stored session origin: {origin_raw}")))?;
+    let origin_ref: Option<String> = row.try_get("origin_ref")?;
+    let valid_origin_ref = match origin {
+        SessionOriginKind::Api | SessionOriginKind::Unknown => origin_ref.is_none(),
+        SessionOriginKind::Workflow | SessionOriginKind::Handoff => {
+            origin_ref.as_deref().is_some_and(|r| !r.trim().is_empty())
+        }
+    };
+    if !valid_origin_ref {
+        return Err(AppError::internal(format!(
+            "inconsistent stored session origin/origin_ref for origin {origin_raw}"
+        )));
+    }
     Ok(Session {
         id: row.try_get("id")?,
         agent_id: row.try_get("agent_id")?,
@@ -69,6 +86,8 @@ pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
         environment_id: row.try_get("environment_id").unwrap_or(None),
         title: row.try_get("title")?,
         status: SessionStatus::try_from(status.as_str())?,
+        origin,
+        origin_ref,
         mode: row.try_get("fde_mode").unwrap_or(None),
         mcp_server_id: row.try_get("mcp_server_id").unwrap_or(None),
         target_ontology: row.try_get("target_ontology").unwrap_or(None),
@@ -397,6 +416,10 @@ pub(crate) fn event_from_row(row: PgRow) -> Result<SessionEvent, AppError> {
 
 pub(crate) fn agent_handoff_event_from_row(row: PgRow) -> Result<AgentHandoffEvent, AppError> {
     Ok(AgentHandoffEvent {
+        result_schema: row.try_get("result_schema")?,
+        completion: row
+            .try_get::<Option<sqlx::types::Json<_>>, _>("completion")?
+            .map(|value| value.0),
         id: row.try_get("id")?,
         source_session_id: row.try_get("source_session_id")?,
         source_agent_id: row.try_get("source_agent_id")?,
@@ -423,6 +446,8 @@ pub(crate) fn agent_handoff_assignment_from_row(
     row: PgRow,
 ) -> Result<AgentHandoffAssignment, AppError> {
     Ok(AgentHandoffAssignment {
+        request_digest: row.try_get("request_digest")?,
+        initial_message: row.try_get("initial_message")?,
         id: row.try_get("id")?,
         agent_handoff_event_id: row.try_get("agent_handoff_event_id")?,
         manager_plan_id: row.try_get("manager_plan_id")?,
@@ -1049,14 +1074,59 @@ pub(crate) fn eval_case_from_row(row: PgRow) -> Result<EvalCase, AppError> {
 }
 
 pub(crate) fn eval_run_from_row(row: PgRow) -> Result<EvalRun, AppError> {
+    let agent_id: Option<Uuid> = row.try_get("agent_id")?;
+    let agent_version_id: Option<Uuid> = row.try_get("agent_version_id")?;
     Ok(EvalRun {
         id: row.try_get("id")?,
         dataset_id: row.try_get("dataset_id")?,
-        agent_id: row.try_get("agent_id")?,
-        agent_version_id: row.try_get("agent_version_id")?,
+        agent_id: agent_id.unwrap_or_else(Uuid::nil),
+        agent_version_id: agent_version_id.unwrap_or_else(Uuid::nil),
+        target_kind: row
+            .try_get::<String, _>("target_kind")
+            .unwrap_or_else(|_| crate::default_eval_target_kind_string()),
+        target_ref: row
+            .try_get::<Value, _>("target_ref")
+            .unwrap_or_else(|_| json!({})),
+        trials_per_case: row.try_get::<i32, _>("trials_per_case").unwrap_or(1),
+        max_cost_usd: row
+            .try_get::<Option<f64>, _>("max_cost_usd")
+            .unwrap_or(None),
+        aggregate_stats: row
+            .try_get::<Value, _>("aggregate_stats")
+            .unwrap_or_else(|_| json!({})),
         status: row.try_get("status")?,
         score: row.try_get("score")?,
         details: row.try_get("details")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+pub(crate) fn eval_run_case_trial_from_row(row: PgRow) -> Result<EvalRunCaseTrial, AppError> {
+    Ok(EvalRunCaseTrial {
+        id: row.try_get("id")?,
+        tenant_id: row.try_get("tenant_id")?,
+        eval_run_id: row.try_get("eval_run_id")?,
+        dataset_id: row.try_get("dataset_id")?,
+        case_id: row.try_get("case_id")?,
+        trial_index: row.try_get("trial_index")?,
+        kind: row.try_get("kind")?,
+        passed: row.try_get("passed")?,
+        score: row.try_get("score")?,
+        safety_passed: row.try_get("safety_passed")?,
+        blocked: row.try_get("blocked")?,
+        blocked_reason: row.try_get("blocked_reason")?,
+        latency_ms: row.try_get("latency_ms")?,
+        prompt_tokens: row.try_get("prompt_tokens")?,
+        completion_tokens: row.try_get("completion_tokens")?,
+        total_tokens: row.try_get("total_tokens")?,
+        estimated_cost_usd: row.try_get("estimated_cost_usd")?,
+        output_json: row.try_get("output_json")?,
+        scenario_diff_json: row.try_get("scenario_diff_json")?,
+        tool_trace_json: row.try_get("tool_trace_json")?,
+        judge_verdict_json: row.try_get("judge_verdict_json")?,
+        foundry_receipt_id: row.try_get("foundry_receipt_id")?,
+        foundry_receipt_digest: row.try_get("foundry_receipt_digest")?,
+        details_json: row.try_get("details_json")?,
         created_at: row.try_get("created_at")?,
     })
 }

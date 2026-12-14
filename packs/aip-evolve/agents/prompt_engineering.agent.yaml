@@ -1,0 +1,8 @@
+id: prompt-engineering
+role: analyzer
+instructions: >-
+  Propose targeted edits strictly to limits.allowed_prompt_fields (systemPrompt
+  and/or goal) grounded in Analysis insights, prior trial failure diagnostics,
+  the mapped engine objective, and human Resume instructions. Never alter
+  workflow structure, actions, functions, validation functions, reviewers, or
+  merge actions.

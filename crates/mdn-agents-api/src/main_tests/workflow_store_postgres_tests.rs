@@ -1,6 +1,6 @@
 use super::*;
 
-async fn postgres_workflow_store_state() -> AppState {
+pub(super) async fn postgres_workflow_store_state() -> AppState {
     let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
         .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
     let pool = sqlx::postgres::PgPoolOptions::new()

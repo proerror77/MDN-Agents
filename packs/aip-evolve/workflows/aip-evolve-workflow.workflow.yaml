@@ -1,0 +1,37 @@
+id: aip-evolve-workflow
+entry_agent: orchestrator
+steps:
+  - agent: orchestrator
+    output_schema: evolve-run-input
+  - agent: analysis
+    skills:
+      - evolve-workflow-analysis
+    handoff_intent: analyze-workflow-baseline
+  - agent: test-creation
+    skills:
+      - evolve-fixture-test-creation
+    handoff_intent: build-validation-suite
+  - agent: model-swapping
+    skills:
+      - evolve-model-clearance-selection
+    handoff_intent: propose-cleared-models
+  - agent: prompt-engineering
+    skills:
+      - evolve-prompt-engineering
+    handoff_intent: synthesize-prompt-candidates
+  - agent: evaluation
+    skills:
+      - evolve-trial-scoring
+    handoff_intent: evaluate-trial-variants
+    output_schema: evolve-evidence
+  - agent: proposal-writing
+    skills:
+      - evolve-proposal-writing
+    handoff_intent: draft-workflow-revision-proposal
+    output_schema: workflow-revision-proposal
+approval:
+  required_before_external_write: true
+  four_eyes_required: true
+output:
+  draft_only: true
+  provenance_required: true

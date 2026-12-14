@@ -7,6 +7,7 @@ scripts/verify-ecommerce-platform-closed-loop.sh
 
 test -f schemas/workflow-pack-manifest.schema.json
 test -f packs/ai-governance/package.yaml
+test -f packs/aip-evolve/package.yaml
 test -f packs/ecommerce-amazon/package.yaml
 test -f packs/ecommerce-core/package.yaml
 test -f packs/ecommerce-taobao/package.yaml

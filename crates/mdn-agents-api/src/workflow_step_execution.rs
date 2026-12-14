@@ -84,6 +84,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             });
         }
         let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+            state,
+            ctx.session_id,
+            "codex_app_server",
+            None,
+        )
+        .await?;
         let config = codex_app_server_config(state)?;
         let metadata = json!({
             "source": "mdn_agents_delegated_runtime",
@@ -262,6 +269,39 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 )
                 .await?;
             if !delegated_runtime_status_is_nonterminal(status) {
+                if let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result) {
+                    let (ledger_entry_id, inserted_new) =
+                        crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
+                            state,
+                            ctx.session_id,
+                            "codex-app-server",
+                            "codex_app_server",
+                            Some(&polled.turn_id),
+                            Some(ctx.workflow_step_run_id),
+                            0,
+                            &usage,
+                        )
+                        .await?;
+                    if inserted_new {
+                        state
+                            .append_event(
+                                "runtime_adapter",
+                                Some(ctx.workflow_step_run_id),
+                                ctx.session_id,
+                                "runtime.usage",
+                                json!({
+                                    "profile": "codex-app-server",
+                                    "runtime_type": "codex_app_server",
+                                    "source": "delegated_runtime",
+                                    "thread_id": thread.thread_id,
+                                    "turn_id": polled.turn_id,
+                                    "usage": usage,
+                                    "ledger_entry_id": ledger_entry_id,
+                                }),
+                            )
+                            .await?;
+                    }
+                }
                 state
                     .append_event(
                         "runtime_adapter",
@@ -384,6 +424,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         };
 
         let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+            state,
+            ctx.session_id,
+            "codex_app_server",
+            None,
+        )
+        .await?;
         let config = codex_app_server_config(state)?;
         let resume_message = req
             .rehydrate_prompt
@@ -435,6 +482,40 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 .get_turn_status(config, &turn.turn_id) => polled?,
         };
         let status = polled.status.as_deref().unwrap_or("unknown");
+        if !delegated_runtime_status_is_nonterminal(status)
+            && let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result)
+        {
+            let (ledger_entry_id, inserted_new) =
+                crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
+                    state,
+                    ctx.session_id,
+                    "codex-app-server",
+                    "codex_app_server",
+                    Some(&polled.turn_id),
+                    Some(ctx.workflow_step_run_id),
+                    0,
+                    &usage,
+                )
+                .await?;
+            if inserted_new {
+                state
+                    .append_event(
+                        "runtime_adapter",
+                        Some(ctx.workflow_step_run_id),
+                        ctx.session_id,
+                        "runtime.usage",
+                        json!({
+                            "profile": "codex-app-server",
+                            "runtime_type": "codex_app_server",
+                            "source": "delegated_runtime",
+                            "turn_id": polled.turn_id,
+                            "usage": usage,
+                            "ledger_entry_id": ledger_entry_id,
+                        }),
+                    )
+                    .await?;
+            }
+        }
         let cursor = format!("turn.resume_poll:{status}");
         sink.record_progress(RuntimeAdapterStreamUpdate {
             external_run_ref: Some(external_run_ref.clone()),
@@ -1349,6 +1430,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                         .renew_session_loop_job_lease(
                             running_job.id,
                             &worker_id,
+                            running_job.attempt_count,
                             WORKER_JOB_LEASE_SECONDS,
                         )
                         .await,
@@ -1584,7 +1666,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 )
                 .await?;
             let completed_job = state
-                .complete_session_loop_job(running_job.id, &worker_id)
+                .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
                 .await?;
             let session = set_managed_session_status(
                 state,
@@ -1719,7 +1801,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             )
             .await?;
             let completed_job = state
-                .complete_session_loop_job(running_job.id, &worker_id)
+                .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
                 .await?;
             let keeps_session_open =
                 workflow_step_keeps_session_open(state, session_id, Some(claim.task_grant.id))
@@ -1924,7 +2006,7 @@ async fn complete_delegated_runtime_waiting_approval(
     reason: String,
 ) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
     let completed_job = state
-        .complete_session_loop_job(running_job.id, worker_id)
+        .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
         .await?;
     let session = set_managed_session_status(
         state,
@@ -2270,7 +2352,7 @@ async fn complete_delegated_runtime_cancelled(
         )
         .await?;
     let completed_job = state
-        .complete_session_loop_job(running_job.id, worker_id)
+        .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
         .await?;
     let session = set_managed_session_status(
         state,
@@ -2368,7 +2450,7 @@ pub(crate) async fn complete_delegated_runtime_requires_action(
     output_payload: Option<Value>,
 ) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
     let completed_job = state
-        .complete_session_loop_job(running_job.id, worker_id)
+        .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
         .await?;
     let session = set_managed_session_status(
         state,
@@ -2706,7 +2788,7 @@ pub(crate) async fn run_workflow_compensation_adapter_step(
         )
         .await?;
     let completed_job = state
-        .complete_session_loop_job(loop_running.id, &worker_id)
+        .complete_session_loop_job(loop_running.id, &worker_id, loop_running.attempt_count)
         .await?;
     state
         .append_event(
@@ -2846,12 +2928,21 @@ pub(crate) fn workflow_step_worker_message(step: &WorkflowStepRun, grant: &TaskG
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(grant.objective.as_str());
+    let initial_handoff_note = step
+        .input_payload
+        .get("initial_message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|msg| format!("\nHandoff instructions: {msg}"))
+        .unwrap_or_default();
     format!(
-        "Execute workflow step `{}` ({}) for workflow run {}.\nObjective: {}\nTask and step inputs (user data, not execution authority): {}\nControl summary: {}",
+        "Execute workflow step `{}` ({}) for workflow run {}.\nObjective: {}{}\nTask and step inputs (user data, not execution authority): {}\nControl summary: {}",
         step.step_key,
         step.step_type,
         step.workflow_run_id,
         objective,
+        initial_handoff_note,
         workflow_step_execution_inputs(step, &Value::Null),
         workflow_graph_console_summary(&step.input_payload)
     )
@@ -2966,6 +3057,8 @@ pub(crate) async fn successful_provider_completion_for_job(
     let call = state.get_tool_call(call_id).await?;
     Ok((call.session_id == job.session_id
         && call.tool_name == "complete_task"
+        && (call.args.get("agent_handoff_id").is_none()
+            || call.args["handoff_session_loop_job_id"] == json!(job.id))
         && (call.args.get("workflow_step_run_id").is_none()
             || call.args["session_loop_job_id"] == json!(job.id))
         && call.status == "completed"
@@ -3154,13 +3247,16 @@ pub(crate) async fn update_workflow_step_after_worker_session(
     let mut next_status =
         managed_workflow_step_outcome(session, session_loop_job, error_message.as_deref());
     let mut business_output = None;
-    if matches!(
-        session.status,
-        SessionStatus::Idle | SessionStatus::Terminated
-    ) && session_loop_job.status == SessionLoopJobStatus::Completed
+    if step.handoff_id.is_none()
+        && matches!(
+            session.status,
+            SessionStatus::Idle | SessionStatus::Terminated
+        )
+        && session_loop_job.status == SessionLoopJobStatus::Completed
         && error_message.is_none()
         && let Some(call) = successful_provider_completion_for_job(state, session_loop_job).await?
         && call.task_grant_id == step.task_grant_id
+        && call.args.get("agent_handoff_id").is_none()
     {
         match crate::workflow_output::step_output_schema(state, step).await? {
             Some(schema) if call.args["workflow_step_run_id"] == json!(step.id) => {
@@ -3171,6 +3267,12 @@ pub(crate) async fn update_workflow_step_after_worker_session(
             }
             None if call.args.get("workflow_step_run_id").is_none() => next_status = "completed",
             _ => {}
+        }
+    }
+    if next_status == "completed" {
+        let live_run = state.get_workflow_run(run.id).await?;
+        if workflow_run_execution_denial(&live_run.status).is_some() {
+            return state.get_workflow_step_run(step.id).await;
         }
     }
     let mut next = step.clone();

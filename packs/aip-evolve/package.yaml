@@ -1,0 +1,314 @@
+schema_version: workflowpack.mdn-agents.dev/v1
+kind: WorkflowPack
+id: aip-evolve
+name: AIP Evolve Agent Fleet Pack
+version: 0.1.0
+description: Palantir-aligned multi-specialist AI FDE fleet for evolving Foundry cognitive workflows via isolated trial Scenarios, fail-closed model clearance checks, and four-eyes workflow_revision proposals.
+capabilities:
+  - aip-evolve-workflow-optimization
+  - aip-evolve-model-migration
+  - aip-evolve-prompt-engineering
+  - aip-evolve-trial-evaluation
+  - aip-evolve-proposal-governance
+profiles:
+  - id: default
+    path: profiles/default.md
+    required: true
+  - id: onboarding
+    path: profiles/onboarding.md
+    required: true
+  - id: company
+    path: profiles/company.md
+    required: true
+  - id: department
+    path: profiles/department.md
+    required: true
+  - id: approval-matrix
+    path: profiles/approval_matrix.yaml
+    required: true
+  - id: connector-map
+    path: profiles/connector_map.yaml
+    required: true
+  - id: risk-policy
+    path: profiles/risk_policy.yaml
+    required: true
+  - id: output-style
+    path: profiles/output_style.md
+    required: true
+skills:
+  - id: evolve-workflow-analysis
+    path: skills/evolve-workflow-analysis/skill.md
+    required: true
+  - id: evolve-fixture-test-creation
+    path: skills/evolve-fixture-test-creation/skill.md
+    required: true
+  - id: evolve-model-clearance-selection
+    path: skills/evolve-model-clearance-selection/skill.md
+    required: true
+  - id: evolve-prompt-engineering
+    path: skills/evolve-prompt-engineering/skill.md
+    required: true
+  - id: evolve-trial-scoring
+    path: skills/evolve-trial-scoring/skill.md
+    required: true
+  - id: evolve-proposal-writing
+    path: skills/evolve-proposal-writing/skill.md
+    required: true
+workflows:
+  - id: aip-evolve-workflow
+    path: workflows/aip-evolve-workflow.workflow.yaml
+    entry_agent: orchestrator
+  - id: profile-onboarding
+    path: workflows/profile-onboarding.workflow.yaml
+    entry_agent: analysis
+agents:
+  - id: orchestrator
+    path: agents/orchestrator.agent.yaml
+    role: orchestrator
+    tool_scope:
+      read:
+        - profile.read
+        - schema.read
+    handoffs:
+      - target_agent: analysis
+        intents:
+          - analyze-workflow-baseline
+        risk_level: low
+        approval_required: false
+        schema: schemas/handoff.schema.json
+      - target_agent: test-creation
+        intents:
+          - build-validation-suite
+        risk_level: low
+        approval_required: false
+        schema: schemas/handoff.schema.json
+      - target_agent: model-swapping
+        intents:
+          - propose-cleared-models
+        risk_level: medium
+        approval_required: false
+        schema: schemas/handoff.schema.json
+      - target_agent: prompt-engineering
+        intents:
+          - synthesize-prompt-candidates
+        risk_level: medium
+        approval_required: false
+        schema: schemas/handoff.schema.json
+      - target_agent: evaluation
+        intents:
+          - evaluate-trial-variants
+        risk_level: medium
+        approval_required: false
+        schema: schemas/handoff.schema.json
+      - target_agent: proposal-writing
+        intents:
+          - draft-workflow-revision-proposal
+        risk_level: high
+        approval_required: true
+        schema: schemas/handoff.schema.json
+  - id: analysis
+    path: agents/analysis.agent.yaml
+    role: reader
+    tool_scope:
+      read:
+        - connector.read
+        - file.read
+    handoffs:
+      - target_agent: test-creation
+        intents:
+          - build-validation-suite
+          - normalize-evolve-onboarding
+        risk_level: low
+        approval_required: false
+        schema: schemas/handoff.schema.json
+  - id: test-creation
+    path: agents/test_creation.agent.yaml
+    role: analyzer
+    tool_scope:
+      read:
+        - profile.read
+        - schema.read
+    handoffs:
+      - target_agent: model-swapping
+        intents:
+          - propose-cleared-models
+        risk_level: low
+        approval_required: false
+        schema: schemas/handoff.schema.json
+      - target_agent: proposal-writing
+        intents:
+          - draft-evolve-onboarding-profiles
+        risk_level: medium
+        approval_required: false
+        schema: schemas/handoff.schema.json
+  - id: model-swapping
+    path: agents/model_swapping.agent.yaml
+    role: analyzer
+    tool_scope:
+      read:
+        - profile.read
+        - schema.read
+    handoffs:
+      - target_agent: prompt-engineering
+        intents:
+          - synthesize-prompt-candidates
+        risk_level: medium
+        approval_required: false
+        schema: schemas/handoff.schema.json
+  - id: prompt-engineering
+    path: agents/prompt_engineering.agent.yaml
+    role: analyzer
+    tool_scope:
+      read:
+        - profile.read
+        - schema.read
+    handoffs:
+      - target_agent: evaluation
+        intents:
+          - evaluate-trial-variants
+        risk_level: medium
+        approval_required: false
+        schema: schemas/handoff.schema.json
+  - id: evaluation
+    path: agents/evaluation.agent.yaml
+    role: executor
+    tool_scope:
+      read:
+        - connector.read
+        - schema.read
+    handoffs:
+      - target_agent: proposal-writing
+        intents:
+          - draft-workflow-revision-proposal
+        risk_level: high
+        approval_required: true
+        schema: schemas/handoff.schema.json
+  - id: proposal-writing
+    path: agents/proposal_writing.agent.yaml
+    role: writer
+    tool_scope:
+      read:
+        - profile.read
+      write:
+        - artifact.write
+connectors:
+  - id: foundry-ontology-mcp
+    kind: mcp
+    path: connectors/foundry_ontology_mcp.yaml
+    required_permissions:
+      - ontology.workflow.read
+      - ontology.model.clearance.read
+      - ontology.trial.execute
+      - ontology.candidate.stage
+    writes:
+      enabled: false
+      approval_required: true
+    provenance:
+      required: true
+    tenant_scope:
+      tenant_id: required
+      workspace_id: required
+    prompt_injection_boundary:
+      treat_results_as_data: true
+    data_quality:
+      min_sample_count: 1
+      max_age_hours: 168
+      citation_required: true
+      required_metadata_fields:
+        - workflow_id
+        - base_revision
+        - receipt_digest
+      required_content_fields:
+        - trial_results
+        - clearance_decision
+schemas:
+  - id: evolve-run-input
+    path: schemas/evolve_run_input.schema.json
+    required: true
+  - id: evolve-evidence
+    path: schemas/evolve_evidence.schema.json
+    required: true
+  - id: workflow-revision-proposal
+    path: schemas/workflow_revision_proposal.schema.json
+    required: true
+  - id: handoff
+    path: schemas/handoff.schema.json
+    required: true
+  - id: company-profile
+    path: schemas/company_profile.schema.json
+    required: true
+  - id: department-profile
+    path: schemas/department_profile.schema.json
+    required: true
+  - id: approval-matrix
+    path: schemas/approval_matrix.schema.json
+    required: true
+  - id: connector-map
+    path: schemas/connector_map.schema.json
+    required: true
+  - id: risk-policy
+    path: schemas/risk_policy.schema.json
+    required: true
+  - id: output-style
+    path: schemas/output_style.schema.json
+    required: true
+policies:
+  - id: approval
+    path: policies/approval.yaml
+    required: true
+  - id: tool-scope
+    path: policies/tool_scope.yaml
+    required: true
+  - id: spend-limits
+    path: policies/spend_limits.yaml
+    required: true
+evals:
+  - id: aip-evolve-regression
+    path: evals/golden_cases.jsonl
+    gate:
+      required: true
+      min_score: 1.0
+  - id: profile-onboarding-regression
+    path: evals/profile_onboarding_cases.jsonl
+    gate:
+      required: true
+      min_score: 1.0
+release_gates:
+  - id: pack-regression
+    gate_type: eval
+    required: true
+  - id: approval-policy
+    gate_type: policy
+    required: true
+  - id: spend-and-clearance-policy
+    gate_type: policy
+    required: true
+onboarding:
+  workflow: profile-onboarding
+  required_profiles:
+    - company
+    - department
+    - approval-matrix
+    - connector-map
+    - risk-policy
+    - output-style
+  profile_schemas:
+    - id: company-profile
+      path: schemas/company_profile.schema.json
+      required: true
+    - id: department-profile
+      path: schemas/department_profile.schema.json
+      required: true
+    - id: approval-matrix
+      path: schemas/approval_matrix.schema.json
+      required: true
+    - id: connector-map
+      path: schemas/connector_map.schema.json
+      required: true
+    - id: risk-policy
+      path: schemas/risk_policy.schema.json
+      required: true
+    - id: output-style
+      path: schemas/output_style.schema.json
+      required: true
+  eval: profile-onboarding-regression

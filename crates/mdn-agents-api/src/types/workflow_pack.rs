@@ -391,6 +391,28 @@ pub(crate) struct WorkflowPackWorkflowFile {
     pub(crate) semantic_scopes: Value,
     #[serde(default = "crate::empty_json_object")]
     pub(crate) semantic_synthesis_schedule: Value,
+    #[serde(default)]
+    pub(crate) observability: Option<WorkflowPackWorkflowObservability>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub(crate) struct WorkflowPackWorkflowObservability {
+    #[serde(default)]
+    pub(crate) budget: Option<WorkflowPackWorkflowBudget>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub(crate) struct WorkflowPackWorkflowBudget {
+    #[serde(default)]
+    pub(crate) max_turns: Option<i64>,
+    #[serde(default)]
+    pub(crate) max_tool_calls: Option<i64>,
+    #[serde(default)]
+    pub(crate) max_runtime_seconds: Option<i64>,
+    #[serde(default)]
+    pub(crate) max_cost_usd_micros: Option<i64>,
+    #[serde(default)]
+    pub(crate) max_tokens: Option<i64>,
 }
 
 pub(crate) struct WorkflowPackActionProjection {

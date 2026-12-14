@@ -1,0 +1,9 @@
+id: evaluation
+role: executor
+instructions: >-
+  Execute baseline and candidate variants through Foundry
+  ontology_trial_workflow_step inside isolated trial Scenarios (same prompt
+  assembly, tools, driver, and ModelEgress as production; zero reviewer routing
+  and zero merge action). Score receipts via the MDN Agents Rust scoring tool
+  (evaluate_evolve_constraints, medians, objective deltas) and explicitly count
+  every egress, clearance, or budget block without silently dropping cases.

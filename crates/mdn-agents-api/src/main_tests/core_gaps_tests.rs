@@ -125,7 +125,7 @@ fn fde_modes_contract_registry_matches_rust_implementation() {
     }
     for contract_mode_id in &contract_mode_ids {
         assert!(
-            CANONICAL_FDE_MODE_IDS.contains(contract_mode_id) || *contract_mode_id == "evolve",
+            CANONICAL_FDE_MODE_IDS.contains(contract_mode_id),
             "contract mode '{contract_mode_id}' drifted from fde_modes.rs"
         );
     }
@@ -148,8 +148,7 @@ fn fde_modes_contract_registry_matches_rust_implementation() {
     }
     for contract_kind in &contract_artifact_kinds {
         assert!(
-            CANONICAL_FDE_ARTIFACT_KINDS.contains(contract_kind)
-                || *contract_kind == "workflow_revision",
+            CANONICAL_FDE_ARTIFACT_KINDS.contains(contract_kind),
             "contract artifact kind '{contract_kind}' drifted from fde_modes.rs"
         );
     }
@@ -1658,7 +1657,38 @@ async fn postgres_runtime_turns_projection_and_rls_isolation() {
             .await
             .expect("insert tenant");
     }
-    drop(bootstrap_pool);
+    let rls_role = format!(
+        "runtime_turns_rls_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let rls_pass = "rls_test_pass_123";
+    bootstrap_pool
+        .execute(
+            format!(
+                "CREATE ROLE {rls_role} LOGIN PASSWORD '{rls_pass}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;"
+            )
+            .as_str(),
+        )
+        .await
+        .expect("create NOBYPASSRLS role");
+    bootstrap_pool
+        .execute(
+            format!(
+                "GRANT USAGE ON SCHEMA public TO {rls_role};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {rls_role};
+                 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {rls_role};"
+            )
+            .as_str(),
+        )
+        .await
+        .expect("grant permissions");
+
+    let mut parsed_url = reqwest::Url::parse(&database_url).expect("parse postgres url");
+    parsed_url.set_username(&rls_role).expect("set user");
+    parsed_url
+        .set_password(Some(rls_pass))
+        .expect("set password");
+    let rls_url = parsed_url.to_string();
 
     let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_a}'");
     let pool = PgPoolOptions::new()
@@ -1679,9 +1709,9 @@ async fn postgres_runtime_turns_projection_and_rls_isolation() {
                 Ok(true)
             })
         })
-        .connect(&database_url)
+        .connect(&rls_url)
         .await
-        .expect("connect tenant-routed pool");
+        .expect("connect NOBYPASSRLS tenant-routed pool");
 
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.store = StoreBackend::Postgres(pool.clone());
@@ -1799,6 +1829,49 @@ async fn postgres_runtime_turns_projection_and_rls_isolation() {
         st_b == StatusCode::NOT_FOUND || st_b == StatusCode::FORBIDDEN,
         "cross-tenant readback must be isolated, got {st_b}"
     );
+
+    // Direct SQL under NOBYPASSRLS role scoped to tenant_a sees 1 row, scoped to tenant_b sees 0 rows.
+    let mut conn_rls = pool.acquire().await.expect("acquire NOBYPASSRLS conn");
+    conn_rls
+        .execute(format!("SET mandoforge.tenant_id = '{tenant_a}'").as_str())
+        .await
+        .expect("set tenant_a");
+    let count_a: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_turns WHERE id = $1")
+        .bind(projected.id)
+        .fetch_one(&mut *conn_rls)
+        .await
+        .expect("count tenant_a");
+    assert_eq!(
+        count_a, 1,
+        "NOBYPASSRLS tenant_a must see its projected turn"
+    );
+
+    conn_rls
+        .execute(format!("SET mandoforge.tenant_id = '{tenant_b}'").as_str())
+        .await
+        .expect("set tenant_b");
+    let count_b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_turns")
+        .fetch_one(&mut *conn_rls)
+        .await
+        .expect("count tenant_b");
+    assert_eq!(
+        count_b, 0,
+        "NOBYPASSRLS tenant_b must see 0 rows in runtime_turns under FORCE ROW LEVEL SECURITY"
+    );
+
+    drop(conn_rls);
+    pool.close().await;
+    let _ = bootstrap_pool
+        .execute(
+            format!(
+                "REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {rls_role};
+                 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {rls_role};
+                 REVOKE USAGE ON SCHEMA public FROM {rls_role};
+                 DROP ROLE IF EXISTS {rls_role};"
+            )
+            .as_str(),
+        )
+        .await;
 }
 
 // ============================================================================

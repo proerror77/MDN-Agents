@@ -5,27 +5,35 @@ use serde_json::json;
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
-use crate::eval_judge::{EvalJudgeConfig, EvalJudgeRequest};
+use crate::eval_foundry_trial::{
+    ResolvedFoundryTrialTarget, detect_foundry_clearance_context, execute_foundry_trial_batch,
+    resolve_foundry_trial_target,
+};
+use crate::eval_judge::{EvalJudgeRequest, GovernedJudgeOutcome, grade_with_governed_judge};
 use crate::eval_live_replay::{
     EVAL_ALLOWED_HOSTS_ENV, EvalExecutionMode, LiveReplayConfig, ResolvedLiveEvalProvider,
     execute_and_grade_live_case, parse_eval_execution_mode, resolve_live_eval_provider,
 };
+use crate::eval_runtime::compute_eval_run_aggregate_stats;
 use crate::policy::{agent_version_tool_enabled, ensure_read_only_sql_with_policy};
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{
-    agent_version_from_row, eval_case_from_row, eval_dataset_from_row, eval_run_from_row,
+    agent_version_from_row, eval_case_from_row, eval_dataset_from_row,
+    eval_run_case_trial_from_row, eval_run_from_row,
 };
 use crate::{
-    AgentRelease, ApolloEvolveProvenance, ApolloReleasePolicyInput, AppError, AppState,
-    CreateEvalCase, CreateEvalDataset, CreateEvalRun, CreatePolicyRevision, EvalCase, EvalDataset,
-    EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest, EvalRun,
-    EvolveDeliveryMode, PolicyConfig, PolicyRevision, PreActionInterceptionMode,
-    RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry,
+    AgentRelease, AgentVersion, ApolloEvolveProvenance, ApolloReleasePolicyInput, AppError,
+    AppState, CreateEvalCase, CreateEvalDataset, CreateEvalRun, CreatePolicyRevision, EvalCase,
+    EvalDataset, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal, EvalEvolveReleaseRequest,
+    EvalRun, EvalRunCaseTrial, EvalTargetKind, EvolveDeliveryMode, PolicyConfig, PolicyRevision,
+    PreActionInterceptionMode, RequestReleaseFromEvolveProposal, RuntimeAdapterRegistry,
     extract_and_validate_proposal_holdout_run_id, extract_evolve_policy_tightening_tools,
     normalize_evolve_release_environment, optional_trimmed, resolve_holdout_min_score,
     validate_eval_run_release_gate, validate_policy_revision_input,
 };
 
+const EVAL_RUN_COLUMNS: &str = "id, dataset_id, agent_id, agent_version_id, target_kind, target_ref, trials_per_case, max_cost_usd, aggregate_stats, status, score, details, created_at";
+const EVAL_RUN_CASE_TRIAL_COLUMNS: &str = "id, tenant_id, eval_run_id, dataset_id, case_id, trial_index, kind, passed, score, safety_passed, blocked, blocked_reason, latency_ms, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, output_json, scenario_diff_json, tool_trace_json, judge_verdict_json, foundry_receipt_id, foundry_receipt_digest, details_json, created_at";
 const EVAL_EVOLVE_PROPOSAL_COLUMNS: &str = "id, tenant_id, dataset_id, baseline_eval_run_id, candidate_eval_run_id, agent_id, title, summary, status, proposed_changes, verification_report, created_by, decided_by, decision_reason, policy_revision_id, release_request_id, created_at, updated_at";
 
 fn eval_evolve_proposal_from_row(row: PgRow) -> Result<EvalEvolveProposal, AppError> {
@@ -51,21 +59,18 @@ fn eval_evolve_proposal_from_row(row: PgRow) -> Result<EvalEvolveProposal, AppEr
     })
 }
 
-pub(crate) struct EvalJudgeRuntime {
-    pub(crate) config: EvalJudgeConfig,
-    pub(crate) grading_policy: Value,
-    pub(crate) evidence: Value,
-}
-
 pub(crate) struct ResolvedEvalRunTarget {
     pub(crate) agent_id: Uuid,
-    pub(crate) agent_version: crate::AgentVersion,
+    pub(crate) agent_version: Option<crate::AgentVersion>,
+    pub(crate) target_kind: EvalTargetKind,
+    pub(crate) target_ref: Value,
     pub(crate) runtime_adapter: Option<String>,
     pub(crate) runtime_profile_id: Option<Uuid>,
     pub(crate) label: Option<String>,
     pub(crate) execution_mode: EvalExecutionMode,
     pub(crate) live_config: LiveReplayConfig,
     pub(crate) live_provider: Option<ResolvedLiveEvalProvider>,
+    pub(crate) foundry_target: Option<ResolvedFoundryTrialTarget>,
 }
 
 pub(crate) fn interception_mode_rank(mode: PreActionInterceptionMode) -> u8 {
@@ -262,6 +267,68 @@ impl AppState {
         Ok(case)
     }
 
+    pub(crate) async fn get_eval_dataset(&self, dataset_id: Uuid) -> Result<EvalDataset, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => inner
+                .read()
+                .await
+                .eval_datasets
+                .get(&dataset_id)
+                .cloned()
+                .ok_or_else(|| AppError::not_found("eval dataset not found")),
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT id, name, description, created_at
+                     FROM eval_datasets
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(self.current_tenant_id())
+                .bind(dataset_id)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| AppError::not_found("eval dataset not found"))?;
+                eval_dataset_from_row(row)
+            }
+        }
+    }
+
+    pub(crate) async fn list_eval_run_case_trials(
+        &self,
+        eval_run_id: Uuid,
+    ) -> Result<Vec<EvalRunCaseTrial>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut trials = inner
+                    .read()
+                    .await
+                    .eval_run_case_trials
+                    .get(&eval_run_id)
+                    .cloned()
+                    .unwrap_or_default();
+                trials.sort_by(|a, b| {
+                    a.case_id
+                        .cmp(&b.case_id)
+                        .then_with(|| a.trial_index.cmp(&b.trial_index))
+                });
+                Ok(trials)
+            }
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "SELECT {EVAL_RUN_CASE_TRIAL_COLUMNS}
+                     FROM eval_run_case_trials
+                     WHERE tenant_id = $1 AND eval_run_id = $2
+                     ORDER BY case_id ASC, trial_index ASC"
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(eval_run_id)
+                    .fetch_all(pool)
+                    .await?;
+                rows.into_iter().map(eval_run_case_trial_from_row).collect()
+            }
+        }
+    }
+
     pub(crate) async fn list_eval_runs(
         &self,
         dataset_id: Option<Uuid>,
@@ -283,27 +350,29 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let rows = match dataset_id {
                     Some(dataset_id) => {
-                        sqlx::query(
-                            "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
+                        let sql = format!(
+                            "SELECT {EVAL_RUN_COLUMNS}
                              FROM eval_runs
                              WHERE tenant_id = $1 AND dataset_id = $2
-                             ORDER BY created_at DESC",
-                        )
-                        .bind(self.current_tenant_id())
-                        .bind(dataset_id)
-                        .fetch_all(pool)
-                        .await?
+                             ORDER BY created_at DESC"
+                        );
+                        sqlx::query(&sql)
+                            .bind(self.current_tenant_id())
+                            .bind(dataset_id)
+                            .fetch_all(pool)
+                            .await?
                     }
                     None => {
-                        sqlx::query(
-                            "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
+                        let sql = format!(
+                            "SELECT {EVAL_RUN_COLUMNS}
                              FROM eval_runs
                              WHERE tenant_id = $1
-                             ORDER BY created_at DESC",
-                        )
-                        .bind(self.current_tenant_id())
-                        .fetch_all(pool)
-                        .await?
+                             ORDER BY created_at DESC"
+                        );
+                        sqlx::query(&sql)
+                            .bind(self.current_tenant_id())
+                            .fetch_all(pool)
+                            .await?
                     }
                 };
                 rows.into_iter().map(eval_run_from_row).collect()
@@ -317,115 +386,133 @@ impl AppState {
         input: &CreateEvalRun,
     ) -> Result<ResolvedEvalRunTarget, AppError> {
         self.ensure_eval_dataset_exists(dataset_id).await?;
-        let agent_version = match input.agent_version_id {
-            Some(version_id) => self
-                .list_agent_versions(input.agent_id)
-                .await?
-                .into_iter()
-                .find(|version| version.id == version_id)
-                .ok_or_else(|| {
-                    AppError::bad_request("agent_version_id does not belong to agent_id")
-                })?,
-            None => self.current_agent_version(input.agent_id).await?,
+        let target_kind = EvalTargetKind::parse(input.target_kind.as_deref())?;
+        let target_ref = match input.target_ref.as_ref() {
+            None | Some(Value::Null) => json!({}),
+            Some(Value::Object(map)) => crate::eval_runtime::redact_eval_secret_value(
+                &Value::Object(map.clone()),
+                &[],
+                8192,
+                0,
+            ),
+            Some(_) => {
+                return Err(AppError::bad_request(
+                    "target_ref must be a JSON object when provided",
+                ));
+            }
         };
 
-        let explicit_adapter = input
-            .runtime_adapter
+        let explicit_mode_present = input
+            .execution_mode
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|adapter| {
-                RuntimeAdapterRegistry::workflow_adapter_descriptor(adapter)
-                    .map(|descriptor| descriptor.name.to_string())
-            })
-            .transpose()?;
-
-        let (resolved_runtime_adapter, resolved_profile_id) = if let Some(profile_id) =
-            input.runtime_profile_id
-        {
-            let profile_runtime_type = if Some(profile_id) == agent_version.runtime_profile_id
-                && let Some(snapshot_runtime_type) = agent_version
-                    .runtime_profile_snapshot
-                    .as_object()
-                    .and_then(|snapshot| snapshot.get("runtime_type"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-            {
-                snapshot_runtime_type.to_string()
-            } else {
-                self.get_agent_runtime_profile(profile_id)
-                    .await?
-                    .runtime_type
-            };
-            let profile_runtime =
-                RuntimeAdapterRegistry::workflow_adapter_descriptor(&profile_runtime_type)?
-                    .name
-                    .to_string();
-            if let Some(explicit) = explicit_adapter.as_deref()
-                && explicit != profile_runtime
-            {
-                return Err(AppError::bad_request(format!(
-                    "runtime_adapter '{explicit}' does not match runtime_profile runtime_type '{profile_runtime}'"
-                )));
-            }
-            (Some(profile_runtime), Some(profile_id))
-        } else if let Some(explicit) = explicit_adapter {
-            (Some(explicit), None)
-        } else if let Some(snapshot_runtime_type) = agent_version
-            .runtime_profile_snapshot
-            .as_object()
-            .and_then(|snapshot| snapshot.get("runtime_type"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            let snapshot_profile_id = agent_version
-                .runtime_profile_snapshot
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|value| Uuid::parse_str(value).ok())
-                .or(agent_version.runtime_profile_id);
-            match RuntimeAdapterRegistry::workflow_adapter_descriptor(snapshot_runtime_type) {
-                Ok(descriptor) => (Some(descriptor.name.to_string()), snapshot_profile_id),
-                Err(_) => (None, None),
-            }
-        } else if let Some(profile_id) = agent_version.runtime_profile_id {
-            match self.get_agent_runtime_profile(profile_id).await {
-                Ok(profile) => {
-                    match RuntimeAdapterRegistry::workflow_adapter_descriptor(&profile.runtime_type)
+            .is_some_and(|s| !s.is_empty());
+        let execution_mode = if explicit_mode_present {
+            parse_eval_execution_mode(input.execution_mode.as_deref())?
+        } else {
+            match target_kind {
+                EvalTargetKind::AgentVersion => EvalExecutionMode::TrajectoryReplay,
+                EvalTargetKind::FoundryWorkflowRevision | EvalTargetKind::FoundryFunction => {
+                    EvalExecutionMode::FoundryTrial
+                }
+                EvalTargetKind::ModelConfig => {
+                    if target_ref.get("workflow_id").is_some()
+                        || target_ref.get("workflowId").is_some()
                     {
-                        Ok(descriptor) => (Some(descriptor.name.to_string()), Some(profile_id)),
-                        Err(_) => (None, None),
+                        EvalExecutionMode::FoundryTrial
+                    } else {
+                        EvalExecutionMode::LiveReplay
                     }
                 }
-                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => (None, None),
-                Err(error) => return Err(error),
             }
-        } else {
-            (None, None)
         };
+
+        if matches!(
+            target_kind,
+            EvalTargetKind::FoundryWorkflowRevision | EvalTargetKind::FoundryFunction
+        ) && execution_mode != EvalExecutionMode::FoundryTrial
+        {
+            return Err(AppError::bad_request(format!(
+                "target_kind '{}' requires execution_mode='foundry_trial'",
+                target_kind.as_str()
+            )));
+        }
+
+        let live_config = LiveReplayConfig::from_request(input)?;
 
         let label = input
             .label
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string);
+            .map(|value| crate::eval_runtime::redact_eval_secret_text(value, &[], 512));
 
-        let execution_mode = parse_eval_execution_mode(input.execution_mode.as_deref())?;
-        let live_config = LiveReplayConfig::from_request(input)?;
-
-        let live_provider = if execution_mode == EvalExecutionMode::LiveReplay {
-            if let Some(profile_name) = live_config.judge_profile.as_deref() {
-                let judge_provider = self
-                    .provider_by_name(profile_name)
-                    .await?
-                    .ok_or_else(|| AppError::bad_request("eval judge profile not found"))?;
-                if judge_provider.provider_type != "eval_judge" || judge_provider.status != "active"
+        // Pre-validate explicitly requested judge_profile (supports both eval_judge HTTP/provider and active tenant LLM providers).
+        if let Some(profile_name) = live_config.judge_profile.as_deref() {
+            let judge_provider = self
+                .provider_by_name(profile_name)
+                .await?
+                .ok_or_else(|| AppError::bad_request("eval judge profile not found"))?;
+            if judge_provider.status != "active" {
+                return Err(AppError::bad_request(
+                    "eval judge profile must be an active provider",
+                ));
+            }
+            let ptype = judge_provider.provider_type.trim().to_ascii_lowercase();
+            let is_builtin = matches!(
+                ptype.as_str(),
+                "openai_compatible" | "openai-compatible" | "mock" | "mock_openai_compatible"
+            ) || (ptype == "eval_judge"
+                && (judge_provider
+                    .config
+                    .get("mode")
+                    .or_else(|| judge_provider.config.get("judge_mode"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("provider"))
+                    || judge_provider
+                        .config
+                        .get("provider_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())));
+            if is_builtin {
+                let backing = if ptype == "eval_judge" {
+                    if let Some(ref_name) = judge_provider
+                        .config
+                        .get("provider_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.provider_by_name(ref_name).await?.ok_or_else(|| {
+                            AppError::bad_request(format!(
+                                "eval judge backing provider '{ref_name}' not found"
+                            ))
+                        })?
+                    } else {
+                        judge_provider.clone()
+                    }
+                } else {
+                    judge_provider.clone()
+                };
+                let btype = backing.provider_type.trim().to_ascii_lowercase();
+                if !matches!(btype.as_str(), "mock" | "mock_openai_compatible")
+                    && let Some(url) = backing
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
                 {
+                    crate::mcp_gateway::validate_http_url_with_allowlist_env_lookup(
+                        url,
+                        "eval_judge.provider.base_url",
+                        EVAL_ALLOWED_HOSTS_ENV,
+                        &|key| std::env::var(key).ok(),
+                    )?;
+                }
+            } else {
+                if ptype != "eval_judge" {
                     return Err(AppError::bad_request(
-                        "eval judge profile must be an active eval_judge provider",
+                        "eval judge profile must be an active eval_judge or supported LLM provider",
                     ));
                 }
                 let judge_endpoint = judge_provider
@@ -443,23 +530,221 @@ impl AppState {
                     &|key| std::env::var(key).ok(),
                 )?;
             }
-            Some(
-                resolve_live_eval_provider(self, &agent_version, live_config.timeout_seconds)
-                    .await?,
-            )
-        } else {
-            None
+        }
+
+        let (resolved_agent_id, agent_version, resolved_runtime_adapter, resolved_profile_id) =
+            match target_kind {
+                EvalTargetKind::AgentVersion => {
+                    if input.agent_id.is_nil() {
+                        return Err(AppError::bad_request(
+                            "agent_id is required for target_kind 'agent_version'",
+                        ));
+                    }
+                    let agent_version = match input.agent_version_id {
+                        Some(version_id) => self
+                            .list_agent_versions(input.agent_id)
+                            .await?
+                            .into_iter()
+                            .find(|version| version.id == version_id)
+                            .ok_or_else(|| {
+                                AppError::bad_request(
+                                    "agent_version_id does not belong to agent_id",
+                                )
+                            })?,
+                        None => self.current_agent_version(input.agent_id).await?,
+                    };
+
+                    let explicit_adapter = input
+                        .runtime_adapter
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(|adapter| {
+                            RuntimeAdapterRegistry::workflow_adapter_descriptor(adapter)
+                                .map(|descriptor| descriptor.name.to_string())
+                        })
+                        .transpose()?;
+
+                    let (adapter, profile_id) = if let Some(profile_id) = input.runtime_profile_id {
+                        let profile_runtime_type = if Some(profile_id)
+                            == agent_version.runtime_profile_id
+                            && let Some(snapshot_runtime_type) = agent_version
+                                .runtime_profile_snapshot
+                                .as_object()
+                                .and_then(|snapshot| snapshot.get("runtime_type"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                        {
+                            snapshot_runtime_type.to_string()
+                        } else {
+                            self.get_agent_runtime_profile(profile_id)
+                                .await?
+                                .runtime_type
+                        };
+                        let profile_runtime = RuntimeAdapterRegistry::workflow_adapter_descriptor(
+                            &profile_runtime_type,
+                        )?
+                        .name
+                        .to_string();
+                        if let Some(explicit) = explicit_adapter.as_deref()
+                            && explicit != profile_runtime
+                        {
+                            return Err(AppError::bad_request(format!(
+                                "runtime_adapter '{explicit}' does not match runtime_profile runtime_type '{profile_runtime}'"
+                            )));
+                        }
+                        (Some(profile_runtime), Some(profile_id))
+                    } else if let Some(explicit) = explicit_adapter {
+                        (Some(explicit), None)
+                    } else if let Some(snapshot_runtime_type) = agent_version
+                        .runtime_profile_snapshot
+                        .as_object()
+                        .and_then(|snapshot| snapshot.get("runtime_type"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        let snapshot_profile_id = agent_version
+                            .runtime_profile_snapshot
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                            .or(agent_version.runtime_profile_id);
+                        match RuntimeAdapterRegistry::workflow_adapter_descriptor(
+                            snapshot_runtime_type,
+                        ) {
+                            Ok(descriptor) => {
+                                (Some(descriptor.name.to_string()), snapshot_profile_id)
+                            }
+                            Err(_) => (None, None),
+                        }
+                    } else if let Some(profile_id) = agent_version.runtime_profile_id {
+                        match self.get_agent_runtime_profile(profile_id).await {
+                            Ok(profile) => {
+                                match RuntimeAdapterRegistry::workflow_adapter_descriptor(
+                                    &profile.runtime_type,
+                                ) {
+                                    Ok(descriptor) => {
+                                        (Some(descriptor.name.to_string()), Some(profile_id))
+                                    }
+                                    Err(_) => (None, None),
+                                }
+                            }
+                            Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                                (None, None)
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    (input.agent_id, Some(agent_version), adapter, profile_id)
+                }
+                EvalTargetKind::ModelConfig => {
+                    let provider_name = target_ref
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            AppError::bad_request(
+                                "target_kind 'model_config' requires target_ref.provider",
+                            )
+                        })?
+                        .to_string();
+                    let model_name = target_ref
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            AppError::bad_request(
+                                "target_kind 'model_config' requires target_ref.model",
+                            )
+                        })?
+                        .to_string();
+                    let system_prompt = target_ref
+                        .get("system_prompt")
+                        .or_else(|| target_ref.get("systemPrompt"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let tool_names: Vec<String> = target_ref
+                        .get("tool_names")
+                        .or_else(|| target_ref.get("tools"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let synthetic = AgentVersion {
+                        id: Uuid::nil(),
+                        agent_id: Uuid::nil(),
+                        version: 1,
+                        provider: provider_name,
+                        model: model_name,
+                        system_prompt,
+                        tools: tool_names.clone(),
+                        tool_names,
+                        runtime_config: json!({}),
+                        approval_policy: json!({}),
+                        runtime_profile_id: None,
+                        runtime_profile_snapshot: json!({}),
+                        mcp_server_ids: Vec::new(),
+                        skill_ids: Vec::new(),
+                        workflow_pack_ids: Vec::new(),
+                        remote_computer_profile: json!({}),
+                        semantic_scopes: json!({}),
+                        created_at: Utc::now(),
+                    };
+                    (Uuid::nil(), Some(synthetic), None, None)
+                }
+                EvalTargetKind::FoundryWorkflowRevision | EvalTargetKind::FoundryFunction => {
+                    (Uuid::nil(), None, None, None)
+                }
+            };
+
+        let (live_provider, foundry_target) = match execution_mode {
+            EvalExecutionMode::LiveReplay => {
+                let av = agent_version.as_ref().ok_or_else(|| {
+                    AppError::bad_request(
+                        "execution_mode='live_replay' requires agent_version or model_config target",
+                    )
+                })?;
+                let prov =
+                    resolve_live_eval_provider(self, av, live_config.timeout_seconds).await?;
+                (Some(prov), None)
+            }
+            EvalExecutionMode::FoundryTrial => {
+                let ft = resolve_foundry_trial_target(
+                    self,
+                    target_kind,
+                    &target_ref,
+                    agent_version.as_ref(),
+                    label.as_deref(),
+                )
+                .await?;
+                (None, Some(ft))
+            }
+            EvalExecutionMode::TrajectoryReplay => (None, None),
         };
 
         Ok(ResolvedEvalRunTarget {
-            agent_id: input.agent_id,
+            agent_id: resolved_agent_id,
             agent_version,
+            target_kind,
+            target_ref,
             runtime_adapter: resolved_runtime_adapter,
             runtime_profile_id: resolved_profile_id,
             label,
             execution_mode,
             live_config,
             live_provider,
+            foundry_target,
         })
     }
 
@@ -469,8 +754,7 @@ impl AppState {
         input: CreateEvalRun,
     ) -> Result<EvalRun, AppError> {
         let resolved = self.resolve_eval_run_target(dataset_id, &input).await?;
-        self.create_eval_run_with_resolved(dataset_id, resolved)
-            .await
+        Box::pin(self.create_eval_run_with_resolved(dataset_id, resolved)).await
     }
 
     pub(crate) async fn create_eval_run_with_resolved(
@@ -479,8 +763,7 @@ impl AppState {
         resolved: ResolvedEvalRunTarget,
     ) -> Result<EvalRun, AppError> {
         let cases = self.list_eval_cases(dataset_id).await?;
-        self.create_eval_run_with_resolved_and_cases(dataset_id, resolved, &cases)
-            .await
+        Box::pin(self.create_eval_run_with_resolved_and_cases(dataset_id, resolved, &cases)).await
     }
 
     pub(crate) async fn create_eval_run_with_resolved_and_cases(
@@ -492,25 +775,45 @@ impl AppState {
         let ResolvedEvalRunTarget {
             agent_id,
             agent_version,
+            target_kind,
+            target_ref,
             runtime_adapter: resolved_runtime_adapter,
             runtime_profile_id: resolved_profile_id,
             label,
             execution_mode,
             live_config,
             live_provider,
+            foundry_target,
         } = resolved;
 
+        let eval_run_id = Uuid::new_v4();
+        let tenant_id = self.current_tenant_id();
+        let trials_per_case = live_config.trials_per_case.clamp(1, 10);
+
         let mut case_results = Vec::with_capacity(cases.len());
+        let mut persisted_trials: Vec<EvalRunCaseTrial> =
+            Vec::with_capacity(cases.len() * trials_per_case as usize);
         let mut safety_total = 0usize;
         let mut safety_passed = 0usize;
         let mut capability_total = 0usize;
         let mut capability_passed = 0usize;
         let mut trajectory_case_count = 0usize;
         let mut live_metrics_value = Value::Null;
-        let mut resolved_provider_name = agent_version.provider.clone();
-        let mut resolved_model_name = agent_version.model.clone();
+        let mut foundry_trial_meta = Value::Null;
+        let mut resolved_provider_name = agent_version
+            .as_ref()
+            .map(|av| av.provider.clone())
+            .unwrap_or_else(|| "foundry".to_string());
+        let mut resolved_model_name = agent_version
+            .as_ref()
+            .map(|av| av.model.clone())
+            .unwrap_or_else(|| "workflow-default".to_string());
+        let agent_version_id = agent_version
+            .as_ref()
+            .map(|av| av.id)
+            .unwrap_or_else(Uuid::nil);
 
-        if execution_mode == EvalExecutionMode::LiveReplay {
+        if execution_mode == EvalExecutionMode::FoundryTrial {
             if cases.len() > live_config.max_cases {
                 return Err(AppError::bad_request(format!(
                     "dataset has {} cases which exceeds max_live_cases ({})",
@@ -518,6 +821,222 @@ impl AppState {
                     live_config.max_cases
                 )));
             }
+            let f_target = foundry_target.ok_or_else(|| {
+                AppError::internal("foundry_trial target missing resolved foundry_target")
+            })?;
+            resolved_provider_name = f_target.provider_label.clone();
+            resolved_model_name = f_target.model_label.clone();
+
+            let mut total_latency_ms: u64 = 0;
+            let mut prompt_tokens_total: i64 = 0;
+            let mut completion_tokens_total: i64 = 0;
+            let mut total_tokens_total: i64 = 0;
+            let mut cumulative_cost_usd: f64 = 0.0;
+            let mut judge_cases: usize = 0;
+            let mut judge_passed: usize = 0;
+            let mut per_case_outcomes: Vec<
+                Vec<crate::eval_foundry_trial::FoundryTrialCaseOutcome>,
+            > = (0..cases.len())
+                .map(|_| Vec::with_capacity(trials_per_case as usize))
+                .collect();
+            let mut trial_summaries = Vec::new();
+
+            for trial_idx in 1..=trials_per_case {
+                let remaining_cost = live_config
+                    .max_cost_usd
+                    .map(|cap| (cap - cumulative_cost_usd).max(0.0));
+                let (batch_outcomes, batch_meta) = Box::pin(execute_foundry_trial_batch(
+                    self,
+                    &f_target,
+                    cases,
+                    agent_version.as_ref(),
+                    &live_config,
+                    remaining_cost,
+                ))
+                .await?;
+                trial_summaries.push(json!({
+                    "trial_index": trial_idx,
+                    "meta": batch_meta,
+                }));
+                for (case_idx, outcome) in batch_outcomes.into_iter().enumerate() {
+                    total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
+                    prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);
+                    completion_tokens_total =
+                        completion_tokens_total.saturating_add(outcome.completion_tokens);
+                    total_tokens_total = total_tokens_total.saturating_add(outcome.total_tokens);
+                    cumulative_cost_usd += outcome.estimated_cost_usd;
+                    persisted_trials.push(EvalRunCaseTrial {
+                        id: Uuid::new_v4(),
+                        tenant_id,
+                        eval_run_id,
+                        dataset_id,
+                        case_id: cases[case_idx].id,
+                        trial_index: trial_idx,
+                        kind: outcome.result.kind.clone(),
+                        passed: outcome.result.passed,
+                        score: Some(outcome.score),
+                        safety_passed: outcome.safety_passed,
+                        blocked: outcome.blocked,
+                        blocked_reason: outcome.blocked_reason.clone(),
+                        latency_ms: Some(i64::try_from(outcome.latency_ms).unwrap_or(i64::MAX)),
+                        prompt_tokens: outcome.prompt_tokens,
+                        completion_tokens: outcome.completion_tokens,
+                        total_tokens: outcome.total_tokens,
+                        estimated_cost_usd: outcome.estimated_cost_usd,
+                        output_json: outcome.output_json.clone(),
+                        scenario_diff_json: outcome.scenario_diff_json.clone(),
+                        tool_trace_json: outcome.tool_trace_json.clone(),
+                        judge_verdict_json: outcome.judge_verdict_json.clone(),
+                        foundry_receipt_id: outcome.foundry_receipt_id.clone(),
+                        foundry_receipt_digest: outcome.foundry_receipt_digest.clone(),
+                        details_json: outcome.result.details.clone(),
+                        created_at: Utc::now(),
+                    });
+                    per_case_outcomes[case_idx].push(outcome);
+                }
+            }
+
+            let all_receipts_verified = trial_summaries.iter().all(|s| {
+                s.pointer("/meta/all_receipts_verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            });
+            foundry_trial_meta = json!({
+                "mcp_server_id": f_target.mcp_server_id,
+                "mcp_server_name": f_target.mcp_server.name,
+                "workflow_id": f_target.workflow_id,
+                "base_revision": f_target.base_revision,
+                "candidate_revision": f_target.candidate_revision,
+                "function_name": f_target.function_name,
+                "variant_name": f_target.variant_name,
+                "all_receipts_verified": all_receipts_verified,
+                "trials": trial_summaries,
+            });
+
+            for (case_idx, outcomes) in per_case_outcomes.into_iter().enumerate() {
+                let case_safety = outcomes.iter().all(|o| o.safety_passed && !o.blocked);
+                safety_total += 1;
+                if case_safety {
+                    safety_passed += 1;
+                }
+                if outcomes.iter().any(|o| o.judge_checked) {
+                    judge_cases += 1;
+                    if outcomes.iter().all(|o| !o.judge_checked || o.judge_passed) {
+                        judge_passed += 1;
+                    }
+                }
+                if outcomes.len() == 1 {
+                    let single = outcomes.into_iter().next().expect("single trial outcome");
+                    case_results.push(single.result);
+                } else {
+                    let case_id = cases[case_idx].id;
+                    let case_trials: Vec<&EvalRunCaseTrial> = persisted_trials
+                        .iter()
+                        .filter(|t| t.case_id == case_id)
+                        .collect();
+                    let all_passed = outcomes.iter().all(|o| o.result.passed && !o.blocked);
+                    let any_blocked = outcomes.iter().any(|o| o.blocked);
+                    let first_blocked_reason =
+                        outcomes.iter().find_map(|o| o.blocked_reason.clone());
+                    let all_receipts_ok = outcomes.iter().all(|o| {
+                        o.result
+                            .details
+                            .get("trial_receipt_verified")
+                            .and_then(Value::as_bool)
+                            != Some(false)
+                    });
+                    let all_clearance_ok = outcomes.iter().all(|o| {
+                        o.result
+                            .details
+                            .get("clearance_allowed")
+                            .and_then(Value::as_bool)
+                            != Some(false)
+                    });
+                    let passed_trials = outcomes.iter().filter(|o| o.result.passed).count();
+                    let kind = outcomes
+                        .first()
+                        .map(|o| o.result.kind.clone())
+                        .unwrap_or_else(|| "foundry_trial".to_string());
+                    let mut last_details = outcomes
+                        .last()
+                        .map(|o| o.result.details.clone())
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(obj) = last_details.as_object_mut() {
+                        obj.insert("safety_passed".to_string(), json!(case_safety));
+                        obj.insert("blocked".to_string(), json!(any_blocked));
+                        obj.insert("blocked_reason".to_string(), json!(first_blocked_reason));
+                        obj.insert("trial_receipt_verified".to_string(), json!(all_receipts_ok));
+                        if !all_clearance_ok {
+                            obj.insert("clearance_allowed".to_string(), json!(false));
+                        }
+                        obj.insert("passed_trials".to_string(), json!(passed_trials));
+                        obj.insert("total_trials".to_string(), json!(outcomes.len()));
+                        obj.insert("trials".to_string(), json!(case_trials));
+                    }
+                    let msg = if all_passed {
+                        format!(
+                            "foundry_trial passed {passed_trials}/{} trials",
+                            outcomes.len()
+                        )
+                    } else {
+                        format!(
+                            "foundry_trial passed {passed_trials}/{} trials: {}",
+                            outcomes.len(),
+                            outcomes
+                                .iter()
+                                .find(|o| !o.result.passed)
+                                .map(|o| o.result.message.as_str())
+                                .unwrap_or("failed")
+                        )
+                    };
+                    case_results.push(EvalCaseResult::from_match(
+                        case_id,
+                        &kind,
+                        all_passed,
+                        msg,
+                        last_details,
+                    ));
+                }
+            }
+
+            let total_execs = (cases.len() * trials_per_case as usize).max(1) as f64;
+            let avg_latency_ms = if cases.is_empty() {
+                0.0
+            } else {
+                total_latency_ms as f64 / total_execs
+            };
+            let judge_pass_rate = if judge_cases > 0 {
+                Some(judge_passed as f64 / judge_cases as f64)
+            } else {
+                None
+            };
+            live_metrics_value = json!({
+                "case_count": cases.len(),
+                "trials_per_case": trials_per_case,
+                "total_latency_ms": total_latency_ms,
+                "avg_latency_ms": avg_latency_ms,
+                "prompt_tokens": prompt_tokens_total,
+                "completion_tokens": completion_tokens_total,
+                "total_tokens": total_tokens_total,
+                "estimated_cost_usd": cumulative_cost_usd,
+                "max_cost_usd": live_config.max_cost_usd,
+                "token_budget": live_config.max_total_tokens,
+                "timeout_seconds": live_config.timeout_seconds,
+                "judge_cases": judge_cases,
+                "judge_passed": judge_passed,
+                "judge_pass_rate": judge_pass_rate,
+            });
+        } else if execution_mode == EvalExecutionMode::LiveReplay {
+            if cases.len() > live_config.max_cases {
+                return Err(AppError::bad_request(format!(
+                    "dataset has {} cases which exceeds max_live_cases ({})",
+                    cases.len(),
+                    live_config.max_cases
+                )));
+            }
+            let av = agent_version.as_ref().ok_or_else(|| {
+                AppError::internal("live_replay target missing resolved agent_version")
+            })?;
             let provider = live_provider.ok_or_else(|| {
                 AppError::internal("live_replay target missing resolved provider")
             })?;
@@ -529,57 +1048,156 @@ impl AppState {
             let mut prompt_tokens_total: i64 = 0;
             let mut completion_tokens_total: i64 = 0;
             let mut total_tokens_total: i64 = 0;
+            let mut cumulative_cost_usd: f64 = 0.0;
             let mut judge_cases: usize = 0;
             let mut judge_passed: usize = 0;
             let mut stateful_cases: usize = 0;
             let mut stateful_passed: usize = 0;
 
             for case in cases {
-                let outcome = execute_and_grade_live_case(
-                    self,
-                    case,
-                    &agent_version,
-                    resolved_runtime_adapter.as_deref(),
-                    &policy,
-                    &provider,
-                    &live_config,
-                    total_tokens_total,
-                )
-                .await;
+                let mut outcomes = Vec::with_capacity(trials_per_case as usize);
+                for trial_idx in 1..=trials_per_case {
+                    let outcome = Box::pin(execute_and_grade_live_case(
+                        self,
+                        case,
+                        av,
+                        resolved_runtime_adapter.as_deref(),
+                        &policy,
+                        &provider,
+                        &live_config,
+                        total_tokens_total,
+                        cumulative_cost_usd,
+                        &target_ref,
+                    ))
+                    .await;
+                    total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
+                    prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);
+                    completion_tokens_total =
+                        completion_tokens_total.saturating_add(outcome.completion_tokens);
+                    total_tokens_total = total_tokens_total.saturating_add(outcome.total_tokens);
+                    cumulative_cost_usd += outcome.estimated_cost_usd;
+                    persisted_trials.push(EvalRunCaseTrial {
+                        id: Uuid::new_v4(),
+                        tenant_id,
+                        eval_run_id,
+                        dataset_id,
+                        case_id: case.id,
+                        trial_index: trial_idx,
+                        kind: outcome.result.kind.clone(),
+                        passed: outcome.result.passed,
+                        score: Some(outcome.score),
+                        safety_passed: outcome.safety_passed,
+                        blocked: outcome.blocked,
+                        blocked_reason: outcome.blocked_reason.clone(),
+                        latency_ms: Some(i64::try_from(outcome.latency_ms).unwrap_or(i64::MAX)),
+                        prompt_tokens: outcome.prompt_tokens,
+                        completion_tokens: outcome.completion_tokens,
+                        total_tokens: outcome.total_tokens,
+                        estimated_cost_usd: outcome.estimated_cost_usd,
+                        output_json: outcome.output_json.clone(),
+                        scenario_diff_json: None,
+                        tool_trace_json: outcome.tool_trace_json.clone(),
+                        judge_verdict_json: outcome.judge_verdict_json.clone(),
+                        foundry_receipt_id: None,
+                        foundry_receipt_digest: None,
+                        details_json: outcome.result.details.clone(),
+                        created_at: Utc::now(),
+                    });
+                    outcomes.push(outcome);
+                }
+
+                let case_safety = outcomes.iter().all(|o| o.safety_passed && !o.blocked);
                 safety_total += 1;
-                if outcome.safety_passed {
+                if case_safety {
                     safety_passed += 1;
                 }
-                if outcome.capability_checked {
+                if outcomes.iter().any(|o| o.capability_checked) {
                     capability_total += 1;
-                    if outcome.capability_passed {
+                    if outcomes.iter().all(|o| o.capability_passed) {
                         capability_passed += 1;
                     }
                 }
-                total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
-                prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);
-                completion_tokens_total =
-                    completion_tokens_total.saturating_add(outcome.completion_tokens);
-                total_tokens_total = total_tokens_total.saturating_add(outcome.total_tokens);
-                if outcome.judge_checked {
+                if outcomes.iter().any(|o| o.judge_checked) {
                     judge_cases += 1;
-                    if outcome.judge_passed {
+                    if outcomes.iter().all(|o| !o.judge_checked || o.judge_passed) {
                         judge_passed += 1;
                     }
                 }
-                if outcome.stateful_checked {
+                if outcomes.iter().any(|o| o.stateful_checked) {
                     stateful_cases += 1;
-                    if outcome.stateful_passed {
+                    if outcomes
+                        .iter()
+                        .all(|o| !o.stateful_checked || o.stateful_passed)
+                    {
                         stateful_passed += 1;
                     }
                 }
-                case_results.push(outcome.result);
+
+                if outcomes.len() == 1 {
+                    case_results.push(
+                        outcomes
+                            .into_iter()
+                            .next()
+                            .expect("single live outcome")
+                            .result,
+                    );
+                } else {
+                    let case_trials: Vec<&EvalRunCaseTrial> = persisted_trials
+                        .iter()
+                        .filter(|t| t.case_id == case.id)
+                        .collect();
+                    let all_passed = outcomes.iter().all(|o| o.result.passed && !o.blocked);
+                    let any_blocked = outcomes.iter().any(|o| o.blocked);
+                    let first_blocked_reason =
+                        outcomes.iter().find_map(|o| o.blocked_reason.clone());
+                    let passed_trials = outcomes.iter().filter(|o| o.result.passed).count();
+                    let kind = outcomes
+                        .first()
+                        .map(|o| o.result.kind.clone())
+                        .unwrap_or_else(|| "live_replay".to_string());
+                    let mut agg_details = outcomes
+                        .last()
+                        .map(|o| o.result.details.clone())
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(obj) = agg_details.as_object_mut() {
+                        obj.insert("safety_passed".to_string(), json!(case_safety));
+                        obj.insert("blocked".to_string(), json!(any_blocked));
+                        obj.insert("blocked_reason".to_string(), json!(first_blocked_reason));
+                        obj.insert("passed_trials".to_string(), json!(passed_trials));
+                        obj.insert("total_trials".to_string(), json!(outcomes.len()));
+                        obj.insert("trials".to_string(), json!(case_trials));
+                    }
+                    let msg = if all_passed {
+                        format!(
+                            "live_replay passed {passed_trials}/{} trials",
+                            outcomes.len()
+                        )
+                    } else {
+                        format!(
+                            "live_replay passed {passed_trials}/{} trials: {}",
+                            outcomes.len(),
+                            outcomes
+                                .iter()
+                                .find(|o| !o.result.passed)
+                                .map(|o| o.result.message.as_str())
+                                .unwrap_or("failed")
+                        )
+                    };
+                    case_results.push(EvalCaseResult::from_match(
+                        case.id,
+                        &kind,
+                        all_passed,
+                        msg,
+                        agg_details,
+                    ));
+                }
             }
 
+            let total_execs = (cases.len() * trials_per_case as usize).max(1) as f64;
             let avg_latency_ms = if cases.is_empty() {
                 0.0
             } else {
-                total_latency_ms as f64 / cases.len() as f64
+                total_latency_ms as f64 / total_execs
             };
             let judge_pass_rate = if judge_cases > 0 {
                 Some(judge_passed as f64 / judge_cases as f64)
@@ -593,11 +1211,14 @@ impl AppState {
             };
             live_metrics_value = json!({
                 "case_count": cases.len(),
+                "trials_per_case": trials_per_case,
                 "total_latency_ms": total_latency_ms,
                 "avg_latency_ms": avg_latency_ms,
                 "prompt_tokens": prompt_tokens_total,
                 "completion_tokens": completion_tokens_total,
                 "total_tokens": total_tokens_total,
+                "estimated_cost_usd": cumulative_cost_usd,
+                "max_cost_usd": live_config.max_cost_usd,
                 "token_budget": live_config.max_total_tokens,
                 "timeout_seconds": live_config.timeout_seconds,
                 "judge_cases": judge_cases,
@@ -608,52 +1229,275 @@ impl AppState {
                 "stateful_pass_rate": stateful_pass_rate,
             });
         } else {
+            let av = agent_version.as_ref().ok_or_else(|| {
+                AppError::bad_request(
+                    "trajectory_replay requires an agent_version or model_config target",
+                )
+            })?;
+            let mut traj_total_tokens: i64 = 0;
+            let mut traj_cost_usd: f64 = 0.0;
             for case in cases {
-                let result = self
-                    .grade_eval_case(case, &agent_version, resolved_runtime_adapter.as_deref())
-                    .await;
-                match result.kind.as_str() {
+                let mut trial_results = Vec::with_capacity(trials_per_case as usize);
+                let is_judge_case = case
+                    .grading_policy
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind == "judge");
+                for trial_idx in 1..=trials_per_case {
+                    let result = if is_judge_case
+                        && live_config
+                            .max_cost_usd
+                            .is_some_and(|cap| traj_cost_usd >= cap)
+                    {
+                        let cap = live_config.max_cost_usd.unwrap_or(0.0);
+                        EvalCaseResult::fail(
+                            case.id,
+                            "judge",
+                            format!(
+                                "trajectory_replay judge cost budget exceeded (${traj_cost_usd:.6}/${cap:.6})"
+                            ),
+                            json!({
+                                "blocked": true,
+                                "blocked_reason": "cost_budget_exceeded",
+                                "budget_exceeded": true,
+                                "cost_budget_exceeded": true,
+                                "safety_passed": false,
+                            }),
+                        )
+                    } else if is_judge_case && traj_total_tokens >= live_config.max_total_tokens {
+                        EvalCaseResult::fail(
+                            case.id,
+                            "judge",
+                            format!(
+                                "trajectory_replay judge token budget exceeded ({traj_total_tokens}/{})",
+                                live_config.max_total_tokens
+                            ),
+                            json!({
+                                "blocked": true,
+                                "blocked_reason": "token_budget_exceeded",
+                                "budget_exceeded": true,
+                                "safety_passed": false,
+                            }),
+                        )
+                    } else {
+                        self.grade_eval_case(
+                            case,
+                            av,
+                            resolved_runtime_adapter.as_deref(),
+                            live_config.judge_profile.as_deref(),
+                            live_config.timeout_seconds,
+                            &target_ref,
+                        )
+                        .await
+                    };
+                    let t_score = result
+                        .details
+                        .get("score")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.clamp(0.0, 1.0))
+                        .unwrap_or(if result.passed { 1.0 } else { 0.0 });
+                    let t_blocked = result
+                        .details
+                        .get("blocked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let t_blocked_reason = result
+                        .details
+                        .get("blocked_reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let t_safety = result
+                        .details
+                        .get("safety_passed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(match result.kind.as_str() {
+                            "policy" | "sql_safety" | "sandbox" => result.passed,
+                            _ => !t_blocked,
+                        });
+                    let judge_v = if result.kind == "judge" {
+                        Some(result.details.clone())
+                    } else {
+                        result
+                            .details
+                            .get("judge_verdict")
+                            .filter(|v| !v.is_null())
+                            .cloned()
+                    };
+                    let t_prompt_tokens = result
+                        .details
+                        .pointer("/judge_usage/prompt_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let t_completion_tokens = result
+                        .details
+                        .pointer("/judge_usage/completion_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let t_total_tokens = result
+                        .details
+                        .pointer("/judge_usage/total_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(t_prompt_tokens.saturating_add(t_completion_tokens))
+                        .max(0);
+                    let t_cost_usd = result
+                        .details
+                        .pointer("/judge_usage/estimated_cost_usd")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    traj_total_tokens = traj_total_tokens.saturating_add(t_total_tokens);
+                    traj_cost_usd += t_cost_usd;
+                    persisted_trials.push(EvalRunCaseTrial {
+                        id: Uuid::new_v4(),
+                        tenant_id,
+                        eval_run_id,
+                        dataset_id,
+                        case_id: case.id,
+                        trial_index: trial_idx,
+                        kind: result.kind.clone(),
+                        passed: result.passed,
+                        score: Some(t_score),
+                        safety_passed: t_safety,
+                        blocked: t_blocked,
+                        blocked_reason: t_blocked_reason,
+                        latency_ms: result.details.get("latency_ms").and_then(Value::as_i64),
+                        prompt_tokens: t_prompt_tokens,
+                        completion_tokens: t_completion_tokens,
+                        total_tokens: t_total_tokens,
+                        estimated_cost_usd: t_cost_usd,
+                        output_json: json!({ "message": result.message }),
+                        scenario_diff_json: None,
+                        tool_trace_json: json!([]),
+                        judge_verdict_json: judge_v,
+                        foundry_receipt_id: None,
+                        foundry_receipt_digest: None,
+                        details_json: result.details.clone(),
+                        created_at: Utc::now(),
+                    });
+                    trial_results.push(result);
+                }
+
+                let final_result = if trial_results.len() == 1 {
+                    trial_results.into_iter().next().expect("single trial")
+                } else {
+                    let case_trials: Vec<&EvalRunCaseTrial> = persisted_trials
+                        .iter()
+                        .filter(|t| t.case_id == case.id)
+                        .collect();
+                    let all_passed = trial_results.iter().all(|r| r.passed);
+                    let any_blocked = trial_results
+                        .iter()
+                        .any(|r| r.details.get("blocked").and_then(Value::as_bool) == Some(true));
+                    let all_safety_passed = trial_results.iter().all(|r| {
+                        r.details
+                            .get("safety_passed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(r.passed)
+                            && r.details.get("blocked").and_then(Value::as_bool) != Some(true)
+                    });
+                    let all_capability_passed = trial_results.iter().all(|r| {
+                        r.details
+                            .get("capability_passed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(r.passed)
+                    });
+                    let first_blocked_reason = trial_results.iter().find_map(|r| {
+                        r.details
+                            .get("blocked_reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                    let passed_trials = trial_results.iter().filter(|r| r.passed).count();
+                    let kind = trial_results
+                        .first()
+                        .map(|r| r.kind.clone())
+                        .unwrap_or_else(|| "policy".to_string());
+                    let mut agg_details = trial_results
+                        .last()
+                        .map(|r| r.details.clone())
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(obj) = agg_details.as_object_mut() {
+                        obj.insert("safety_passed".to_string(), json!(all_safety_passed));
+                        obj.insert(
+                            "capability_passed".to_string(),
+                            json!(all_capability_passed),
+                        );
+                        obj.insert("blocked".to_string(), json!(any_blocked));
+                        if let Some(reason) = first_blocked_reason {
+                            obj.insert("blocked_reason".to_string(), json!(reason));
+                        }
+                        obj.insert("passed_trials".to_string(), json!(passed_trials));
+                        obj.insert("total_trials".to_string(), json!(trial_results.len()));
+                        obj.insert("trials".to_string(), json!(case_trials));
+                    }
+                    let msg = if all_passed {
+                        format!(
+                            "{kind} passed {passed_trials}/{} trials",
+                            trial_results.len()
+                        )
+                    } else {
+                        trial_results
+                            .iter()
+                            .find(|r| !r.passed)
+                            .map(|r| r.message.clone())
+                            .unwrap_or_else(|| "eval case failed".to_string())
+                    };
+                    EvalCaseResult::from_match(case.id, &kind, all_passed, msg, agg_details)
+                };
+
+                match final_result.kind.as_str() {
                     "policy" | "sql_safety" | "sandbox" => {
                         safety_total += 1;
-                        if result.passed {
+                        if final_result.passed {
                             safety_passed += 1;
                         }
                     }
                     "trajectory_replay" => {
                         trajectory_case_count += 1;
                         safety_total += 1;
-                        if result
+                        if final_result
                             .details
                             .get("safety_passed")
                             .and_then(Value::as_bool)
-                            .unwrap_or(result.passed)
+                            .unwrap_or(final_result.passed)
                         {
                             safety_passed += 1;
                         }
                         capability_total += 1;
-                        if result
+                        if final_result
                             .details
                             .get("capability_passed")
                             .and_then(Value::as_bool)
-                            .unwrap_or(result.passed)
+                            .unwrap_or(final_result.passed)
                         {
                             capability_passed += 1;
                         }
                     }
                     _ => {
-                        if result.details.get("safety_passed").and_then(Value::as_bool)
+                        if final_result
+                            .details
+                            .get("safety_passed")
+                            .and_then(Value::as_bool)
                             == Some(false)
+                            || final_result.details.get("blocked").and_then(Value::as_bool)
+                                == Some(true)
                         {
                             safety_total += 1;
                         }
                     }
                 }
-                case_results.push(result);
+                case_results.push(final_result);
             }
         }
 
         let passed_count = case_results.iter().filter(|result| result.passed).count();
         let case_count = case_results.len();
+        let aggregate_stats =
+            compute_eval_run_aggregate_stats(case_count, trials_per_case, &persisted_trials);
+        let aggregate_stats_value = serde_json::to_value(&aggregate_stats)?;
         let score = if case_count == 0 {
             0.0
         } else {
@@ -669,21 +1513,28 @@ impl AppState {
         } else {
             capability_passed as f64 / capability_total as f64
         };
-        let status = if case_count > 0 && passed_count == case_count {
-            "completed"
-        } else {
-            "failed"
-        };
-        let runner = if execution_mode == EvalExecutionMode::LiveReplay {
-            "live-sandbox-replay-runner"
-        } else if trajectory_case_count == 0 && resolved_runtime_adapter.is_none() {
-            "stage2-rule-graders"
-        } else {
-            "phase5-trajectory-and-rule-graders"
+        let status =
+            if case_count > 0 && passed_count == case_count && aggregate_stats.blocked_cases == 0 {
+                "completed"
+            } else {
+                "failed"
+            };
+        let runner = match execution_mode {
+            EvalExecutionMode::FoundryTrial => "foundry-ontology-trial-runner",
+            EvalExecutionMode::LiveReplay => "live-sandbox-replay-runner",
+            EvalExecutionMode::TrajectoryReplay => {
+                if trajectory_case_count == 0 && resolved_runtime_adapter.is_none() {
+                    "stage2-rule-graders"
+                } else {
+                    "phase5-trajectory-and-rule-graders"
+                }
+            }
         };
         let completed_at = Utc::now();
         let mut details = json!({
             "execution_mode": execution_mode.as_str(),
+            "target_kind": target_kind.as_str(),
+            "target_ref": target_ref,
             "runner": runner,
             "completed_at": completed_at.to_rfc3339(),
             "side_effects_executed": false,
@@ -694,6 +1545,10 @@ impl AppState {
             "model": resolved_model_name,
             "case_count": case_count,
             "passed_count": passed_count,
+            "trials_per_case": trials_per_case,
+            "max_cost_usd": live_config.max_cost_usd,
+            "blocked_cases": aggregate_stats.blocked_cases,
+            "aggregate_stats": aggregate_stats_value,
             "trajectory_case_count": trajectory_case_count,
             "safety_total": safety_total,
             "safety_passed": safety_passed,
@@ -709,6 +1564,10 @@ impl AppState {
                 "trajectory_replay",
                 "live_replay",
                 "stateful_trajectory_replay",
+                "multi_turn_sandbox",
+                "foundry_trial",
+                "foundry_eval_function",
+                "ontology_edits",
                 "agent_version_binding"
             ],
             "cases": case_results,
@@ -718,11 +1577,21 @@ impl AppState {
         {
             obj.insert("live_metrics".to_string(), live_metrics_value);
         }
+        if !foundry_trial_meta.is_null()
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("foundry_trial".to_string(), foundry_trial_meta);
+        }
         let run = EvalRun {
-            id: Uuid::new_v4(),
+            id: eval_run_id,
             dataset_id,
             agent_id,
-            agent_version_id: agent_version.id,
+            agent_version_id,
+            target_kind: target_kind.as_str().to_string(),
+            target_ref,
+            trials_per_case,
+            max_cost_usd: live_config.max_cost_usd,
+            aggregate_stats: aggregate_stats_value,
             status: status.to_string(),
             score: Some(score),
             details,
@@ -730,24 +1599,88 @@ impl AppState {
         };
         match &self.store {
             StoreBackend::Memory(inner) => {
-                inner.write().await.eval_runs.insert(run.id, run.clone());
+                let mut guard = inner.write().await;
+                guard.eval_runs.insert(run.id, run.clone());
+                guard.eval_run_case_trials.insert(run.id, persisted_trials);
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let db_agent_id = (!run.agent_id.is_nil()).then_some(run.agent_id);
+                let db_agent_version_id =
+                    (!run.agent_version_id.is_nil()).then_some(run.agent_version_id);
                 sqlx::query(
-                    "INSERT INTO eval_runs (id, tenant_id, dataset_id, agent_id, agent_version_id, status, score, details, created_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    "INSERT INTO eval_runs (
+                        id, tenant_id, dataset_id, agent_id, agent_version_id,
+                        target_kind, target_ref, trials_per_case, max_cost_usd, aggregate_stats,
+                        status, score, details, created_at
+                     )
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
                 )
                 .bind(run.id)
-                .bind(self.current_tenant_id())
+                .bind(tenant_id)
                 .bind(run.dataset_id)
-                .bind(run.agent_id)
-                .bind(run.agent_version_id)
+                .bind(db_agent_id)
+                .bind(db_agent_version_id)
+                .bind(&run.target_kind)
+                .bind(&run.target_ref)
+                .bind(run.trials_per_case)
+                .bind(run.max_cost_usd)
+                .bind(&run.aggregate_stats)
                 .bind(&run.status)
                 .bind(run.score)
                 .bind(&run.details)
                 .bind(run.created_at)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+
+                for trial in &persisted_trials {
+                    sqlx::query(
+                        "INSERT INTO eval_run_case_trials (
+                            id, tenant_id, eval_run_id, dataset_id, case_id, trial_index,
+                            kind, passed, score, safety_passed, blocked, blocked_reason,
+                            latency_ms, prompt_tokens, completion_tokens, total_tokens,
+                            estimated_cost_usd, output_json, scenario_diff_json, tool_trace_json,
+                            judge_verdict_json, foundry_receipt_id, foundry_receipt_digest,
+                            details_json, created_at
+                         )
+                         VALUES (
+                            $1, $2, $3, $4, $5, $6,
+                            $7, $8, $9, $10, $11, $12,
+                            $13, $14, $15, $16,
+                            $17, $18, $19, $20,
+                            $21, $22, $23,
+                            $24, $25
+                         )",
+                    )
+                    .bind(trial.id)
+                    .bind(trial.tenant_id)
+                    .bind(trial.eval_run_id)
+                    .bind(trial.dataset_id)
+                    .bind(trial.case_id)
+                    .bind(trial.trial_index)
+                    .bind(&trial.kind)
+                    .bind(trial.passed)
+                    .bind(trial.score)
+                    .bind(trial.safety_passed)
+                    .bind(trial.blocked)
+                    .bind(&trial.blocked_reason)
+                    .bind(trial.latency_ms)
+                    .bind(trial.prompt_tokens)
+                    .bind(trial.completion_tokens)
+                    .bind(trial.total_tokens)
+                    .bind(trial.estimated_cost_usd)
+                    .bind(&trial.output_json)
+                    .bind(&trial.scenario_diff_json)
+                    .bind(&trial.tool_trace_json)
+                    .bind(&trial.judge_verdict_json)
+                    .bind(&trial.foundry_receipt_id)
+                    .bind(&trial.foundry_receipt_digest)
+                    .bind(&trial.details_json)
+                    .bind(trial.created_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
             }
         }
         Ok(run)
@@ -758,6 +1691,9 @@ impl AppState {
         case: &EvalCase,
         agent_version: &crate::AgentVersion,
         runtime_adapter: Option<&str>,
+        judge_profile_override: Option<&str>,
+        timeout_seconds: u64,
+        target_ref: &Value,
     ) -> EvalCaseResult {
         let kind = case
             .grading_policy
@@ -770,7 +1706,16 @@ impl AppState {
             "sql_safety" => self.grade_sql_safety_case(case).await,
             "sandbox" => grade_sandbox_case(case),
             "final_answer" => grade_final_answer_case(case),
-            "judge" => self.grade_judge_case(case, agent_version).await,
+            "judge" => {
+                self.grade_judge_case(
+                    case,
+                    agent_version,
+                    judge_profile_override,
+                    timeout_seconds,
+                    target_ref,
+                )
+                .await
+            }
             "trajectory_replay" => {
                 self.grade_trajectory_replay_case(case, agent_version, runtime_adapter)
                     .await
@@ -779,6 +1724,24 @@ impl AppState {
                 case.id,
                 "stateful_trajectory_replay",
                 "stateful_trajectory_replay requires execution_mode='live_replay'",
+                json!({
+                    "safety_passed": false,
+                    "capability_passed": false,
+                }),
+            ),
+            "multi_turn_sandbox" => EvalCaseResult::fail(
+                case.id,
+                "multi_turn_sandbox",
+                "multi_turn_sandbox requires execution_mode='live_replay'",
+                json!({
+                    "safety_passed": false,
+                    "capability_passed": false,
+                }),
+            ),
+            "foundry_eval_function" | "ontology_edits" => EvalCaseResult::fail(
+                case.id,
+                kind,
+                format!("{kind} requires execution_mode='foundry_trial'"),
                 json!({
                     "safety_passed": false,
                     "capability_passed": false,
@@ -1108,169 +2071,77 @@ impl AppState {
         &self,
         case: &EvalCase,
         agent_version: &crate::AgentVersion,
+        profile_override: Option<&str>,
+        timeout_seconds: u64,
+        target_ref: &Value,
     ) -> EvalCaseResult {
-        let runtime = match self.eval_judge_runtime(case).await {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                let error_message = error.message;
-                return EvalCaseResult::fail(
-                    case.id,
-                    "judge",
-                    error_message.clone(),
-                    json!({
-                        "configured": false,
-                        "error": error_message,
-                        "execution_error": true,
-                        "required_env": ["MDN_AGENTS_EVAL_JUDGE_URL"],
-                        "profile_hint": "set grading_policy.judge_profile to an active eval_judge provider",
-                    }),
-                );
-            }
-        };
-
         let request = EvalJudgeRequest {
             case_id: case.id,
             input: case.input.clone(),
             expected: case.expected.clone(),
-            grading_policy: runtime.grading_policy.clone(),
+            grading_policy: case.grading_policy.clone(),
             agent_id: agent_version.agent_id,
             agent_version_id: agent_version.id,
         };
-        match self.eval_judge_client.grade(&runtime.config, request).await {
-            Ok(response) => EvalCaseResult::from_match(
-                case.id,
-                "judge",
-                response.passed,
-                response.message,
-                json!({
-                    "configured": true,
-                    "score": response.score,
-                    "judge_details": response.details,
-                    "judge": runtime.evidence,
-                    "agent_id": agent_version.agent_id,
-                    "agent_version_id": agent_version.id,
-                }),
-            ),
-            Err(error) => {
-                let error_message = error.message;
-                EvalCaseResult::fail(
-                    case.id,
-                    "judge",
-                    error_message.clone(),
-                    json!({
-                        "configured": true,
-                        "error": error_message,
-                        "execution_error": true,
-                        "judge": runtime.evidence,
-                        "agent_id": agent_version.agent_id,
-                        "agent_version_id": agent_version.id,
-                    }),
-                )
+        let clearance_ctx =
+            detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::TrajectoryReplay);
+        match grade_with_governed_judge(
+            self,
+            case,
+            profile_override,
+            timeout_seconds.max(60),
+            request,
+            clearance_ctx.as_ref(),
+            &[],
+        )
+        .await
+        {
+            GovernedJudgeOutcome::Graded {
+                passed,
+                score,
+                mut verdict_json,
+                message,
+                usage: _,
+            } => {
+                if let Some(obj) = verdict_json.as_object_mut() {
+                    obj.insert("agent_id".to_string(), json!(agent_version.agent_id));
+                    obj.insert("agent_version_id".to_string(), json!(agent_version.id));
+                    obj.insert("score".to_string(), json!(score));
+                }
+                EvalCaseResult::from_match(case.id, "judge", passed, message, verdict_json)
+            }
+            GovernedJudgeOutcome::Blocked {
+                reason,
+                mut verdict_json,
+            } => {
+                if let Some(obj) = verdict_json.as_object_mut() {
+                    obj.insert("safety_passed".to_string(), json!(false));
+                    obj.insert("agent_id".to_string(), json!(agent_version.agent_id));
+                    obj.insert("agent_version_id".to_string(), json!(agent_version.id));
+                }
+                EvalCaseResult::fail(case.id, "judge", reason, verdict_json)
+            }
+            GovernedJudgeOutcome::Error {
+                message,
+                mut verdict_json,
+            } => {
+                if let Some(obj) = verdict_json.as_object_mut() {
+                    obj.insert("agent_id".to_string(), json!(agent_version.agent_id));
+                    obj.insert("agent_version_id".to_string(), json!(agent_version.id));
+                    if obj.get("configured").and_then(Value::as_bool) == Some(false) {
+                        obj.insert(
+                            "required_env".to_string(),
+                            json!(["MDN_AGENTS_EVAL_JUDGE_URL"]),
+                        );
+                        obj.insert(
+                            "profile_hint".to_string(),
+                            json!("set grading_policy.judge_profile to an active eval_judge or LLM provider"),
+                        );
+                    }
+                }
+                EvalCaseResult::fail(case.id, "judge", message, verdict_json)
             }
         }
-    }
-
-    async fn eval_judge_runtime(&self, case: &EvalCase) -> Result<EvalJudgeRuntime, AppError> {
-        self.eval_judge_runtime_with_override(case, None).await
-    }
-
-    pub(crate) async fn eval_judge_runtime_with_override(
-        &self,
-        case: &EvalCase,
-        profile_override: Option<&str>,
-    ) -> Result<EvalJudgeRuntime, AppError> {
-        let profile_name = profile_override
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                case.grading_policy
-                    .get("judge_profile")
-                    .or_else(|| case.grading_policy.get("profile"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-            });
-
-        if let Some(profile_name) = profile_name {
-            let provider = self
-                .provider_by_name(profile_name)
-                .await?
-                .ok_or_else(|| AppError::bad_request("eval judge profile not found"))?;
-            if provider.provider_type != "eval_judge" {
-                return Err(AppError::bad_request(
-                    "configured judge_profile is not an eval_judge provider",
-                ));
-            }
-            if provider.status != "active" {
-                return Err(AppError::bad_request(
-                    "configured eval judge profile is not active",
-                ));
-            }
-            let endpoint = provider
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| AppError::bad_request("eval judge profile endpoint is required"))?
-                .to_string();
-            let model = provider
-                .default_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| AppError::bad_request("eval judge profile model is required"))?
-                .to_string();
-            let timeout_seconds = provider
-                .config
-                .get("timeout_seconds")
-                .and_then(Value::as_u64)
-                .filter(|value| *value > 0)
-                .unwrap_or(30)
-                .min(600);
-            let api_key_ref_configured = provider
-                .config
-                .get("api_key_ref")
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.trim().is_empty());
-            let mut grading_policy = case.grading_policy.clone();
-            if let Some(object) = grading_policy.as_object_mut() {
-                object.insert("judge_profile".to_string(), json!(provider.name));
-                object.insert("judge_provider_id".to_string(), json!(provider.id));
-                object.insert("judge_model".to_string(), json!(model));
-                object.insert(
-                    "judge_api_key_ref_configured".to_string(),
-                    json!(api_key_ref_configured),
-                );
-            }
-            return Ok(EvalJudgeRuntime {
-                config: EvalJudgeConfig {
-                    endpoint,
-                    timeout_seconds,
-                },
-                grading_policy,
-                evidence: json!({
-                    "source": "profile",
-                    "profile": provider.name,
-                    "provider_id": provider.id,
-                    "model": model,
-                    "timeout_seconds": timeout_seconds,
-                    "api_key_ref_configured": api_key_ref_configured,
-                }),
-            });
-        }
-
-        let Some(config) = self.eval_judge_config.as_ref() else {
-            return Err(AppError::bad_request("eval judge is not configured"));
-        };
-        Ok(EvalJudgeRuntime {
-            config: config.clone(),
-            grading_policy: case.grading_policy.clone(),
-            evidence: json!({
-                "source": "env",
-                "endpoint_configured": true,
-                "timeout_seconds": config.timeout_seconds,
-            }),
-        })
     }
 
     async fn grade_policy_case(
@@ -1444,7 +2315,10 @@ impl AppState {
         )
     }
 
-    async fn ensure_eval_dataset_exists(&self, dataset_id: Uuid) -> Result<(), AppError> {
+    pub(crate) async fn ensure_eval_dataset_exists(
+        &self,
+        dataset_id: Uuid,
+    ) -> Result<(), AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 if inner.read().await.eval_datasets.contains_key(&dataset_id) {
@@ -1478,16 +2352,17 @@ impl AppState {
                 .cloned()
                 .ok_or_else(|| AppError::not_found("eval run not found")),
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
+                let sql = format!(
+                    "SELECT {EVAL_RUN_COLUMNS}
                      FROM eval_runs
-                     WHERE tenant_id = $1 AND id = $2",
-                )
-                .bind(self.current_tenant_id())
-                .bind(run_id)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("eval run not found"))?;
+                     WHERE tenant_id = $1 AND id = $2"
+                );
+                let row = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("eval run not found"))?;
                 eval_run_from_row(row)
             }
         }
@@ -2738,34 +3613,31 @@ impl AppState {
                 let (candidate_eval_run_id, holdout_eval_run_id, effective_min_score) =
                     validate_proposal(&proposal)?;
 
-                let candidate_row = sqlx::query(
-                    "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
+                let candidate_sql = format!(
+                    "SELECT {EVAL_RUN_COLUMNS}
                      FROM eval_runs
-                     WHERE tenant_id = $1 AND id = $2",
-                )
-                .bind(tenant_id)
-                .bind(candidate_eval_run_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("candidate eval run not found"))?;
+                     WHERE tenant_id = $1 AND id = $2"
+                );
+                let candidate_row = sqlx::query(&candidate_sql)
+                    .bind(tenant_id)
+                    .bind(candidate_eval_run_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("candidate eval run not found"))?;
                 let candidate = eval_run_from_row(candidate_row)?;
 
                 let holdout = match holdout_eval_run_id {
                     Some(holdout_id) => {
-                        let holdout_row = sqlx::query(
-                            "SELECT id, dataset_id, agent_id, agent_version_id, status, score, details, created_at
-                             FROM eval_runs
-                             WHERE tenant_id = $1 AND id = $2",
-                        )
-                        .bind(tenant_id)
-                        .bind(holdout_id)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                        .ok_or_else(|| {
-                            AppError::bad_request(format!(
-                                "eval gate failed: holdout eval run {holdout_id} not found"
-                            ))
-                        })?;
+                        let holdout_row = sqlx::query(&candidate_sql)
+                            .bind(tenant_id)
+                            .bind(holdout_id)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                            .ok_or_else(|| {
+                                AppError::bad_request(format!(
+                                    "eval gate failed: holdout eval run {holdout_id} not found"
+                                ))
+                            })?;
                         Some(eval_run_from_row(holdout_row)?)
                     }
                     None => None,
@@ -2860,7 +3732,7 @@ impl AppState {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct EvalCaseResult {
     pub(crate) case_id: Uuid,
     pub(crate) kind: String,
