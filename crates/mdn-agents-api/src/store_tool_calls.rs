@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -8,7 +8,9 @@ use uuid::Uuid;
 use crate::store_backend::{MemoryStore, StoreBackend};
 use crate::store_events::{POSTGRES_SESSION_EVENT_CHANNEL, session_event_notify_payload};
 use crate::store_rows::{task_grant_from_row, tool_call_from_row};
-use crate::store_workflows::{TASK_GRANT_COLUMNS, task_grant_tool_call_reservation_denial};
+use crate::store_workflows::{
+    TASK_GRANT_COLUMNS, task_grant_tool_call_reservation_denial_with_defaults,
+};
 use crate::{
     AppError, AppState, AuditLog, SessionEvent, SessionStatus, TaskGrant, ToolCall, new_audit_log,
     workflow_run_execution_denial, workflow_step_status_terminal,
@@ -269,6 +271,16 @@ impl AppState {
         agent_version_id: Uuid,
         agent_version: i32,
     ) -> Result<(ToolCall, Option<TaskGrant>), AppError> {
+        let policy_defaults = self
+            .policy_for_session(tool_call.session_id)
+            .await?
+            .defaults;
+        let lineage_defaults = if let Some(grant_id) = tool_call.task_grant_id {
+            self.policy_defaults_for_task_grant_lineage(grant_id)
+                .await?
+        } else {
+            HashMap::new()
+        };
         let (task_grant, events) = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -302,8 +314,14 @@ impl AppState {
                         lineage.push(grant);
                     }
                     for grant in &lineage {
+                        let grant_defaults =
+                            lineage_defaults.get(&grant.id).unwrap_or(&policy_defaults);
                         if let Some((message, expire)) =
-                            task_grant_tool_call_reservation_denial(grant, now)
+                            task_grant_tool_call_reservation_denial_with_defaults(
+                                grant,
+                                now,
+                                grant_defaults,
+                            )
                         {
                             if expire
                                 && let Some(stored) = store.task_grants.get_mut(&grant.id)
@@ -335,6 +353,16 @@ impl AppState {
                             .clone(),
                     )
                 } else {
+                    let prior_tool_calls = store
+                        .tool_calls
+                        .values()
+                        .filter(|existing| existing.session_id == tool_call.session_id)
+                        .count();
+                    if prior_tool_calls >= policy_defaults.max_tool_calls as usize {
+                        return Err(AppError::forbidden(
+                            "session tool call budget exceeded policy default",
+                        ));
+                    }
                     None
                 };
                 let (mut events, audit) = tool_invocation_records(
@@ -410,8 +438,14 @@ impl AppState {
                         lineage.push(grant);
                     }
                     for grant in &lineage {
+                        let grant_defaults =
+                            lineage_defaults.get(&grant.id).unwrap_or(&policy_defaults);
                         if let Some((message, expire)) =
-                            task_grant_tool_call_reservation_denial(grant, now)
+                            task_grant_tool_call_reservation_denial_with_defaults(
+                                grant,
+                                now,
+                                grant_defaults,
+                            )
                         {
                             if expire {
                                 sqlx::query(
@@ -459,6 +493,20 @@ impl AppState {
                     grant.updated_at = now;
                     Some(grant)
                 } else {
+                    let prior_tool_calls: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*)
+                         FROM tool_calls
+                         WHERE tenant_id = $1 AND session_id = $2",
+                    )
+                    .bind(tenant_id)
+                    .bind(tool_call.session_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if prior_tool_calls >= i64::from(policy_defaults.max_tool_calls) {
+                        return Err(AppError::forbidden(
+                            "session tool call budget exceeded policy default",
+                        ));
+                    }
                     None
                 };
                 let (mut events, audit) = tool_invocation_records(
@@ -926,8 +974,11 @@ impl AppState {
                     .filter(|call| session_id.is_none_or(|id| call.session_id == id))
                     .cloned()
                     .collect();
-                calls.sort_by_key(|call| call.created_at);
-                calls.reverse();
+                calls.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
                 Ok(calls)
             }
             StoreBackend::Postgres(pool) => {
@@ -937,7 +988,7 @@ impl AppState {
                             "SELECT id, session_id, event_id, tool_name, args, task_grant_id, normalized_args_hash, target_binding, status, risk_level, policy_decision, result, error, started_at, completed_at, created_at
                              FROM tool_calls
                              WHERE tenant_id = $1 AND session_id = $2
-                             ORDER BY created_at DESC",
+                             ORDER BY created_at DESC, id DESC",
                         )
                         .bind(self.current_tenant_id())
                         .bind(session_id)
@@ -949,7 +1000,7 @@ impl AppState {
                             "SELECT id, session_id, event_id, tool_name, args, task_grant_id, normalized_args_hash, target_binding, status, risk_level, policy_decision, result, error, started_at, completed_at, created_at
                              FROM tool_calls
                              WHERE tenant_id = $1
-                             ORDER BY created_at DESC",
+                             ORDER BY created_at DESC, id DESC",
                         )
                         .bind(self.current_tenant_id())
                         .fetch_all(pool)

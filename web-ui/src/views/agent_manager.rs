@@ -47,9 +47,11 @@ fn use_read<T: DeserializeOwned + 'static>(path: Option<String>, refresh: u32) -
             move || cancelled.set(true)
         }
     });
+    // Preserve the previously loaded response for the same path while a manual
+    // refresh is in flight so <SessionReplay> stays mounted and retains its tab.
     result
         .as_ref()
-        .and_then(|(loaded, response)| (loaded == &key).then(|| response.clone()))
+        .and_then(|(loaded, response)| (loaded.0 == key.0).then(|| response.clone()))
 }
 
 #[derive(PartialEq, Properties)]
