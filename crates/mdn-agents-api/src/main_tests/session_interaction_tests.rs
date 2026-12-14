@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "session_origin_tests.rs"]
+mod session_origin_tests;
+
 const ADMIN: &[(&str, &str)] = &[
     ("x-mdn-agents-subject", "reviewer"),
     ("x-mdn-agents-roles", "admin"),
@@ -146,6 +149,7 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
     )
     .await;
     assert!(code.is_success());
+    let events_before_replay = state.list_events(session.id).await.unwrap();
     let (_, past) = request(
         app.clone(),
         "GET",
@@ -157,6 +161,16 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
     assert_eq!(past["revision"], 1);
     assert_eq!(past["state"], "review");
     assert_eq!(past["allowed_events"], json!([]));
+    assert_eq!(past["items"].as_array().unwrap().len(), 1);
+    assert_eq!(past["items"][0]["seq"], seq);
+    assert_eq!(past["items"][0]["value"]["reason"], "updated volume");
+    let (_, current) = request(app.clone(), "GET", &view, Value::Null, ADMIN).await;
+    assert_eq!(current["revision"], 2);
+    assert_eq!(current["items"][1]["value"]["reason"], "reviewed");
+    assert_eq!(
+        serde_json::to_value(state.list_events(session.id).await.unwrap()).unwrap(),
+        serde_json::to_value(events_before_replay).unwrap()
+    );
     // A provider turn that saw only revision one cannot close over revision two.
     let deferred = apply_provider_completion_with_step(
         &state,
@@ -166,6 +180,7 @@ async fn session_interaction_uses_the_pinned_version_and_authenticated_original_
         "Older turn",
         None,
         Some(1),
+        None,
     )
     .await
     .unwrap();
@@ -261,7 +276,7 @@ async fn coalesced_session_interactions_reach_the_model_in_order() {
             let count=items.as_array().unwrap().len();
             Json(json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
                 "id":"finish", "type":"function","function":{"name":"complete_task",
-                "arguments":json!({"status":"completed","summary":format!("Reviewed {count} adjustments")}).to_string()}}]}}]}))
+                "arguments":json!({"status":"completed","summary":format!("Reviewed {count} adjustments")}).to_string()}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}))
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

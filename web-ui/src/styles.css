@@ -3279,3 +3279,62 @@ h2 {
 .task-step-result { display: flex; flex-wrap: wrap; gap: 12px; padding: 10px 0; }
 .task-step-result p { width: 100%; margin: 0; }
 .task-result-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.agent-manager-filters,
+.agent-manager-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 0.75rem;
+    margin-block-end: 1rem;
+}
+
+.agent-manager-filters label,
+.agent-manager-sequence {
+    display: grid;
+    gap: 0.25rem;
+}
+
+.agent-manager-sequence {
+    max-width: 32rem;
+    margin-block-end: 1rem;
+}
+
+.agent-manager-workspace {
+    display: grid;
+    grid-template-columns: minmax(15rem, 1fr) minmax(0, 2fr);
+    gap: 1.25rem;
+}
+
+.agent-manager-sessions,
+.agent-manager-events {
+    display: grid;
+    gap: 0.5rem;
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.agent-manager-sessions button {
+    display: grid;
+    gap: 0.25rem;
+    width: 100%;
+    text-align: start;
+    overflow-wrap: anywhere;
+}
+
+.agent-manager button[aria-pressed="true"] {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
+}
+
+.agent-manager-detail,
+.agent-manager-events summary {
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 54rem) {
+    .agent-manager-workspace {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}

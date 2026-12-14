@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mdn-agent-sdk"
+version = "0.3.0"
+description = "Pro-Code Python Agent SDK for MDN Agents — governed agents, sessions, SSE replay, Runtime Bridge, AIP Evals, AIP Evolve, and third-party SDK adapters."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["mdn-agents", "agent-sdk", "aip-evals", "aip-evolve", "mcp", "governance"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

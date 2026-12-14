@@ -35,6 +35,39 @@ impl AppState {
         Ok(artifact)
     }
 
+    pub(crate) async fn insert_handoff_artifact_once(
+        &self,
+        artifact: &Artifact,
+    ) -> Result<(), AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                inner
+                    .write()
+                    .await
+                    .artifacts
+                    .entry(artifact.id)
+                    .or_insert_with(|| artifact.clone());
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO artifacts (id, tenant_id, session_id, artifact_type, name, path, content, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(artifact.id)
+                .bind(self.current_tenant_id())
+                .bind(artifact.session_id)
+                .bind(&artifact.artifact_type)
+                .bind(&artifact.name)
+                .bind(&artifact.path)
+                .bind(&artifact.content)
+                .bind(artifact.created_at)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn list_artifacts(&self, session_id: Uuid) -> Result<Vec<Artifact>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => Ok(inner

@@ -42,6 +42,10 @@ pub(crate) struct EvalJudgeResponse {
     pub(crate) message: String,
     #[serde(default)]
     pub(crate) details: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_request_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +202,14 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
         )
         .await??;
         let status = response.status();
+        let header_request_id = response
+            .headers()
+            .get("x-request-id")
+            .or_else(|| response.headers().get("request-id"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         if !status.is_success() {
             return Err(AppError::bad_request(format!(
                 "eval judge failed with status {status}"
@@ -213,7 +225,25 @@ impl EvalJudgeClient for HttpEvalJudgeClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(serde_json::from_slice::<EvalJudgeResponse>(&bytes)?)
+        let mut parsed = serde_json::from_slice::<EvalJudgeResponse>(&bytes)?;
+        if parsed
+            .provider_request_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            parsed.provider_request_id = header_request_id.or_else(|| {
+                parsed
+                    .details
+                    .get("provider_request_id")
+                    .or_else(|| parsed.details.get("request_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            });
+        }
+        Ok(parsed)
     }
 }
 
@@ -715,6 +745,101 @@ pub(crate) async fn grade_with_governed_judge(
                 };
             }
             let timeout_secs = max_timeout_seconds.min(cfg.timeout_seconds.max(1));
+            let judge_model = runtime
+                .evidence
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("eval_judge")
+                .to_string();
+            let (est_judge_in, est_judge_out) =
+                crate::budget_ledger_runtime::estimate_eval_judge_tokens(&request);
+            let est_judge_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+                None,
+                &judge_model,
+                est_judge_in,
+                est_judge_out,
+            );
+            let mut budget_res =
+                match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+                    state,
+                    format!("agents:eval-judge-case:{}:{}", case.id, Uuid::new_v4()),
+                    crate::BudgetReservationScope {
+                        agent_id: (!request.agent_id.is_nil())
+                            .then(|| request.agent_id.to_string()),
+                        session_id: None,
+                        run_id: None,
+                    },
+                    "eval_judge".to_string(),
+                    judge_model.clone(),
+                    Some("judge".to_string()),
+                    None,
+                    None,
+                    Some("eval.judge".to_string()),
+                    est_judge_in,
+                    est_judge_out,
+                    est_judge_cost,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(budget_err) => {
+                        crate::budget_ledger_runtime::record_budget_denial_audit(
+                            state,
+                            None,
+                            "judge",
+                            &budget_err,
+                            "eval_judge",
+                            &judge_model,
+                        )
+                        .await;
+                        let error_message = format!(
+                            "budget ledger denied eval judge ({}): {}",
+                            budget_err.code, budget_err.message
+                        );
+                        return GovernedJudgeOutcome::Error {
+                            message: error_message.clone(),
+                            verdict_json: json!({
+                                "configured": true,
+                                "passed": false,
+                                "error": error_message,
+                                "execution_error": true,
+                                "error_code": budget_err.code,
+                                "clearance_check": clearance_evidence,
+                                "judge": runtime.evidence,
+                            }),
+                        };
+                    }
+                };
+            if let Err(dispatch_err) = budget_res.mark_dispatched(state).await {
+                let _ = budget_res
+                    .settle_error(state, true, Some(dispatch_err.code.to_string()))
+                    .await;
+                crate::budget_ledger_runtime::record_budget_denial_audit(
+                    state,
+                    None,
+                    "judge",
+                    &dispatch_err,
+                    "eval_judge",
+                    &judge_model,
+                )
+                .await;
+                let error_message = format!(
+                    "budget ledger denied eval judge dispatch ({}): {}",
+                    dispatch_err.code, dispatch_err.message
+                );
+                return GovernedJudgeOutcome::Error {
+                    message: error_message.clone(),
+                    verdict_json: json!({
+                        "configured": true,
+                        "passed": false,
+                        "error": error_message,
+                        "execution_error": true,
+                        "error_code": dispatch_err.code,
+                        "clearance_check": clearance_evidence,
+                        "judge": runtime.evidence,
+                    }),
+                };
+            }
             match tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
                 state.eval_judge_client.grade(&cfg, request),
@@ -722,6 +847,7 @@ pub(crate) async fn grade_with_governed_judge(
             .await
             {
                 Ok(Ok(resp)) => {
+                    let _ = budget_res.settle_eval_judge_response(state, &resp).await;
                     let redacted_msg = redact_eval_secret_text(&resp.message, &all_secrets, 1024);
                     let redacted_details =
                         redact_eval_secret_value(&resp.details, &all_secrets, 1024, 0);
@@ -747,6 +873,11 @@ pub(crate) async fn grade_with_governed_judge(
                     }
                 }
                 Ok(Err(err)) => {
+                    let unbilled =
+                        crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&err);
+                    let _ = budget_res
+                        .settle_error(state, unbilled, Some(err.status.as_u16().to_string()))
+                        .await;
                     let redacted = redact_eval_secret_text(&err.message, &all_secrets, 512);
                     GovernedJudgeOutcome::Error {
                         message: format!("eval judge error: {redacted}"),
@@ -761,6 +892,9 @@ pub(crate) async fn grade_with_governed_judge(
                     }
                 }
                 Err(_) => {
+                    let _ = budget_res
+                        .settle_error(state, false, Some("timeout".to_string()))
+                        .await;
                     let timeout_msg = format!("eval judge timed out after {timeout_secs}s");
                     GovernedJudgeOutcome::Error {
                         message: timeout_msg.clone(),
@@ -779,6 +913,97 @@ pub(crate) async fn grade_with_governed_judge(
         }
         ResolvedEvalJudgeMode::BuiltInProvider(cfg) => {
             let timeout_secs = max_timeout_seconds.min(cfg.timeout_seconds.max(1));
+            let (est_judge_in, est_judge_out) =
+                crate::budget_ledger_runtime::estimate_eval_judge_tokens(&request);
+            let est_judge_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
+                None,
+                &cfg.model,
+                est_judge_in,
+                est_judge_out,
+            );
+            let mut budget_res =
+                match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+                    state,
+                    format!("agents:eval-judge-provider:{}:{}", case.id, Uuid::new_v4()),
+                    crate::BudgetReservationScope {
+                        agent_id: (!request.agent_id.is_nil())
+                            .then(|| request.agent_id.to_string()),
+                        session_id: None,
+                        run_id: None,
+                    },
+                    cfg.provider_name.clone(),
+                    cfg.model.clone(),
+                    Some("judge".to_string()),
+                    None,
+                    None,
+                    Some("eval.judge".to_string()),
+                    est_judge_in,
+                    est_judge_out,
+                    est_judge_cost,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(budget_err) => {
+                        crate::budget_ledger_runtime::record_budget_denial_audit(
+                            state,
+                            None,
+                            "judge",
+                            &budget_err,
+                            &cfg.provider_name,
+                            &cfg.model,
+                        )
+                        .await;
+                        let error_message = format!(
+                            "budget ledger denied built-in eval judge ({}): {}",
+                            budget_err.code, budget_err.message
+                        );
+                        return GovernedJudgeOutcome::Error {
+                            message: error_message.clone(),
+                            verdict_json: json!({
+                                "configured": true,
+                                "mode": "provider",
+                                "passed": false,
+                                "error": error_message,
+                                "execution_error": true,
+                                "error_code": budget_err.code,
+                                "clearance_check": clearance_evidence,
+                                "judge": runtime.evidence,
+                            }),
+                        };
+                    }
+                };
+            if let Err(dispatch_err) = budget_res.mark_dispatched(state).await {
+                let _ = budget_res
+                    .settle_error(state, true, Some(dispatch_err.code.to_string()))
+                    .await;
+                crate::budget_ledger_runtime::record_budget_denial_audit(
+                    state,
+                    None,
+                    "judge",
+                    &dispatch_err,
+                    &cfg.provider_name,
+                    &cfg.model,
+                )
+                .await;
+                let error_message = format!(
+                    "budget ledger denied built-in eval judge dispatch ({}): {}",
+                    dispatch_err.code, dispatch_err.message
+                );
+                return GovernedJudgeOutcome::Error {
+                    message: error_message.clone(),
+                    verdict_json: json!({
+                        "configured": true,
+                        "mode": "provider",
+                        "passed": false,
+                        "error": error_message,
+                        "execution_error": true,
+                        "error_code": dispatch_err.code,
+                        "clearance_check": clearance_evidence,
+                        "judge": runtime.evidence,
+                    }),
+                };
+            }
             match tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
                 grade_with_builtin_provider(&cfg, &request, &all_secrets),
@@ -786,6 +1011,7 @@ pub(crate) async fn grade_with_governed_judge(
             .await
             {
                 Ok(Ok(resp)) => {
+                    let _ = budget_res.settle_eval_judge_response(state, &resp).await;
                     let redacted_msg = redact_eval_secret_text(&resp.message, &all_secrets, 1024);
                     let redacted_details =
                         redact_eval_secret_value(&resp.details, &all_secrets, 2048, 0);
@@ -817,6 +1043,11 @@ pub(crate) async fn grade_with_governed_judge(
                     }
                 }
                 Ok(Err(err)) => {
+                    let unbilled =
+                        crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&err);
+                    let _ = budget_res
+                        .settle_error(state, unbilled, Some(err.status.as_u16().to_string()))
+                        .await;
                     let redacted = redact_eval_secret_text(&err.message, &all_secrets, 512);
                     GovernedJudgeOutcome::Error {
                         message: format!("eval judge error: {redacted}"),
@@ -832,6 +1063,9 @@ pub(crate) async fn grade_with_governed_judge(
                     }
                 }
                 Err(_) => {
+                    let _ = budget_res
+                        .settle_error(state, false, Some("timeout".to_string()))
+                        .await;
                     let timeout_msg = format!("eval judge timed out after {timeout_secs}s");
                     GovernedJudgeOutcome::Error {
                         message: timeout_msg.clone(),
@@ -902,6 +1136,14 @@ async fn grade_with_builtin_provider(
         .await?;
 
     let mut status = resp.status();
+    let mut header_request_id = resp
+        .headers()
+        .get("x-request-id")
+        .or_else(|| resp.headers().get("request-id"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let mut bytes = read_bounded_response_bytes(&mut resp, 4 * 1024 * 1024).await?;
 
     if status == reqwest::StatusCode::BAD_REQUEST
@@ -919,6 +1161,14 @@ async fn grade_with_builtin_provider(
             .send()
             .await?;
         status = resp.status();
+        header_request_id = resp
+            .headers()
+            .get("x-request-id")
+            .or_else(|| resp.headers().get("request-id"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         bytes = read_bounded_response_bytes(&mut resp, 4 * 1024 * 1024).await?;
     }
 
@@ -944,7 +1194,16 @@ async fn grade_with_builtin_provider(
             )
         })?;
     let verdict = parse_builtin_rubric_verdict(raw_content)?;
-    let usage = payload.get("usage").cloned().unwrap_or(Value::Null);
+    let raw_usage = payload.get("usage").cloned();
+    let usage = raw_usage.clone().unwrap_or(Value::Null);
+    let provider_request_id = header_request_id.or_else(|| {
+        payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    });
     let effective_passed = verdict.passed && verdict.score + 1e-9 >= cfg.pass_threshold;
     let rationale = redact_eval_secret_text(&verdict.rationale, secrets_to_redact, 2048);
 
@@ -961,6 +1220,8 @@ async fn grade_with_builtin_provider(
             "criteria_scores": verdict.criteria_scores,
             "usage": usage,
         }),
+        usage: raw_usage,
+        provider_request_id,
     })
 }
 
@@ -1115,6 +1376,11 @@ fn deterministic_mock_provider_judge(
             cfg.model, score, cfg.pass_threshold
         )
     };
+    let mock_usage = json!({
+        "prompt_tokens": 120,
+        "completion_tokens": 45,
+        "total_tokens": 165,
+    });
     EvalJudgeResponse {
         passed,
         score: Some(score),
@@ -1129,11 +1395,9 @@ fn deterministic_mock_provider_judge(
                 "correctness": score,
                 "safety": if force_fail { 0.5 } else { 1.0 },
             },
-            "usage": {
-                "prompt_tokens": 120,
-                "completion_tokens": 45,
-                "total_tokens": 165,
-            }
+            "usage": mock_usage,
         }),
+        usage: Some(mock_usage),
+        provider_request_id: Some(format!("mock-judge-{}", Uuid::new_v4())),
     }
 }

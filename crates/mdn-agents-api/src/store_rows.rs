@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
+use crate::types::session::SessionOriginKind;
 use crate::{
     Agent, AgentHandoffAssignment, AgentHandoffEvent, AgentRelease, AgentRuntimeProfile,
     AgentTeammate, AgentVersion, AppError, Approval, ApprovalCommitToken, ApprovalEscalationRule,
@@ -63,6 +64,21 @@ pub(crate) fn agent_from_row(row: PgRow) -> Result<Agent, AppError> {
 
 pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
     let status: String = row.try_get("status")?;
+    let origin_raw: String = row.try_get("origin")?;
+    let origin = SessionOriginKind::parse(&origin_raw)
+        .map_err(|_| AppError::internal(format!("invalid stored session origin: {origin_raw}")))?;
+    let origin_ref: Option<String> = row.try_get("origin_ref")?;
+    let valid_origin_ref = match origin {
+        SessionOriginKind::Api | SessionOriginKind::Unknown => origin_ref.is_none(),
+        SessionOriginKind::Workflow | SessionOriginKind::Handoff => {
+            origin_ref.as_deref().is_some_and(|r| !r.trim().is_empty())
+        }
+    };
+    if !valid_origin_ref {
+        return Err(AppError::internal(format!(
+            "inconsistent stored session origin/origin_ref for origin {origin_raw}"
+        )));
+    }
     Ok(Session {
         id: row.try_get("id")?,
         agent_id: row.try_get("agent_id")?,
@@ -70,6 +86,8 @@ pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
         environment_id: row.try_get("environment_id").unwrap_or(None),
         title: row.try_get("title")?,
         status: SessionStatus::try_from(status.as_str())?,
+        origin,
+        origin_ref,
         mode: row.try_get("fde_mode").unwrap_or(None),
         mcp_server_id: row.try_get("mcp_server_id").unwrap_or(None),
         target_ontology: row.try_get("target_ontology").unwrap_or(None),
@@ -398,6 +416,10 @@ pub(crate) fn event_from_row(row: PgRow) -> Result<SessionEvent, AppError> {
 
 pub(crate) fn agent_handoff_event_from_row(row: PgRow) -> Result<AgentHandoffEvent, AppError> {
     Ok(AgentHandoffEvent {
+        result_schema: row.try_get("result_schema")?,
+        completion: row
+            .try_get::<Option<sqlx::types::Json<_>>, _>("completion")?
+            .map(|value| value.0),
         id: row.try_get("id")?,
         source_session_id: row.try_get("source_session_id")?,
         source_agent_id: row.try_get("source_agent_id")?,
@@ -424,6 +446,8 @@ pub(crate) fn agent_handoff_assignment_from_row(
     row: PgRow,
 ) -> Result<AgentHandoffAssignment, AppError> {
     Ok(AgentHandoffAssignment {
+        request_digest: row.try_get("request_digest")?,
+        initial_message: row.try_get("initial_message")?,
         id: row.try_get("id")?,
         agent_handoff_event_id: row.try_get("agent_handoff_event_id")?,
         manager_plan_id: row.try_get("manager_plan_id")?,

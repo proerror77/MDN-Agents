@@ -569,8 +569,11 @@ pub(crate) fn validate_policy_revision_input(
             "policy revision body must be a JSON object",
         ));
     }
-    serde_json::from_value::<PolicyConfig>(input.body.clone())
+    let parsed = serde_json::from_value::<PolicyConfig>(input.body.clone())
         .map_err(|error| AppError::bad_request(format!("invalid policy body: {error}")))?;
+    parsed
+        .validate()
+        .map_err(|reason| AppError::bad_request(format!("invalid policy body: {reason}")))?;
     Ok(input)
 }
 
