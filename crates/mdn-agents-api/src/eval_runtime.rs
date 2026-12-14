@@ -1497,7 +1497,9 @@ pub(crate) fn redact_eval_secret_value_with_limits(
             let mut next = serde_json::Map::new();
             for (key, child) in map.iter().take(max_collection_items) {
                 let sanitized_key = redact_eval_secret_text(key, exact_secrets, 128);
-                if is_sensitive_eval_object_key(key) {
+                let safe_boolean_indicator = matches!(child, Value::Bool(_))
+                    && (key.ends_with("_configured") || key.ends_with("Configured"));
+                if is_sensitive_eval_object_key(key) && !safe_boolean_indicator {
                     next.insert(
                         sanitized_key,
                         Value::String("[REDACTED_SECRET]".to_string()),
