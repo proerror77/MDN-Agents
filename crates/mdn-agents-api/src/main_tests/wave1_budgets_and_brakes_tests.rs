@@ -4282,7 +4282,7 @@ async fn r3_p1_1_pricing_rejects_partial_token_rates_and_env_zero_or_invalid_spo
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     drop(_neg);
 
-    let state = test_state();
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let _bad_req_limit = EnvVarGuard::set("MDN_AGENTS_PROVIDER_DAILY_REQUEST_LIMIT", "not-a-num");
     let req_err = crate::session_loop_runtime::enforce_env_fallback_provider_budget(
         &state,
