@@ -846,6 +846,7 @@ fn validate_handoff_json_schema(
             "boolean" => value.is_boolean(),
             "object" => value.is_object(),
             "array" => value.is_array(),
+            "null" => value.is_null(),
             _ => {
                 return Err(AppError::bad_request(format!(
                     "unsupported handoff {subject}_schema type {expected_type}"

@@ -1179,7 +1179,12 @@ fn provider_tool_schemas(
                     && let Some(schema) = handoff_result_schema
                 {
                     tool["function"]["description"] = json!("Finish or block the specialist handoff. Supply output matching handoff_result_schema when configured. When blocked, give a summary and omit output.");
-                    tool["function"]["parameters"]["properties"]["output"] = schema.clone();
+                    tool["function"]["parameters"]["properties"]["output"] =
+                        if uses_schema_reference(schema) {
+                            json!({"description": "Business output matching the standalone handoff_result_schema in context."})
+                        } else {
+                            schema.clone()
+                        };
                 }
                 tool
             })

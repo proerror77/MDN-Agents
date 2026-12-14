@@ -260,6 +260,13 @@ enum AssignmentInitialization {
 static MEMORY_ASSIGNMENTS_INITIALIZING: LazyLock<Mutex<HashSet<(Uuid, Uuid)>>> =
     LazyLock::new(Default::default);
 
+pub(crate) fn is_memory_handoff_assignment_initializing(tenant_id: Uuid, handoff_id: Uuid) -> bool {
+    MEMORY_ASSIGNMENTS_INITIALIZING
+        .lock()
+        .expect("assignment initialization lock")
+        .contains(&(tenant_id, handoff_id))
+}
+
 struct MemoryAssignmentInitialization((Uuid, Uuid));
 
 impl Drop for MemoryAssignmentInitialization {
@@ -364,6 +371,18 @@ async fn assign_agent_handoff_event(
     )
     .await?;
     let initialization = AssignmentInitialization::acquire(&state, id).await?;
+    let result = assign_agent_handoff_event_locked(&state, id, &headers, &principal, input).await;
+    initialization.release().await;
+    result.map(Json)
+}
+
+async fn assign_agent_handoff_event_locked(
+    state: &AppState,
+    id: Uuid,
+    headers: &HeaderMap,
+    principal: &crate::Principal,
+    input: CreateAgentHandoffAssignment,
+) -> Result<AgentHandoffAssignment, AppError> {
     let handoff = state.get_agent_handoff_event(id).await?;
     let request_digest = crate::canonical_json_args_sha256(&serde_json::json!({
         "subject_id": principal.subject_id,
@@ -384,16 +403,14 @@ async fn assign_agent_handoff_event(
             .is_some_and(|c| c.assignment_id == Some(existing_assignment.id))
     {
         let audit =
-            record_agent_handoff_assignment_audit_and_events(&state, existing_assignment, &handoff)
+            record_agent_handoff_assignment_audit_and_events(state, existing_assignment, &handoff)
                 .await?;
         let finalized = state
             .update_agent_handoff_assignment_audit_trace(existing_assignment.id, audit.id)
             .await?;
-        initialization.release().await;
-        return Ok(Json(finalized));
+        return Ok(finalized);
     }
     if handoff.status != "accepted" || handoff.completion.is_some() {
-        initialization.release().await;
         return Err(AppError::bad_request(
             "agent handoff must be accepted before assignment",
         ));
@@ -461,15 +478,16 @@ async fn assign_agent_handoff_event(
     }
     let source_session = state.get_session(handoff.source_session_id).await?;
     state.ensure_session_runnable(source_session.id).await?;
-    let policy_defaults = state.policy_for_session(source_session.id).await?.defaults;
     if release_enforced {
         let (_, parent_grant) =
-            require_active_task_grant_for_session(&state, source_session.id).await?;
-        task_grant_remaining_budgets(&parent_grant, Utc::now(), &policy_defaults)?;
+            require_active_task_grant_for_session(state, source_session.id).await?;
+        let parent_defaults = state.policy_defaults_for_task_grant(&parent_grant).await?;
+        task_grant_remaining_budgets(&parent_grant, Utc::now(), &parent_defaults)?;
     } else if let Some((_, parent_grant)) =
-        active_task_grant_for_session(&state, source_session.id).await?
+        active_task_grant_for_session(state, source_session.id).await?
     {
-        task_grant_remaining_budgets(&parent_grant, Utc::now(), &policy_defaults)?;
+        let parent_defaults = state.policy_defaults_for_task_grant(&parent_grant).await?;
+        task_grant_remaining_budgets(&parent_grant, Utc::now(), &parent_defaults)?;
     }
     let expected_target_version = state
         .runnable_agent_version(handoff.target_agent_id, source_session.environment_id)
@@ -480,7 +498,7 @@ async fn assign_agent_handoff_event(
             "production handoff runtime profile no longer matches the promoted target agent version",
         ));
     }
-    let parent_thread = ensure_primary_session_thread(&state, source_session.id).await?;
+    let parent_thread = ensure_primary_session_thread(state, source_session.id).await?;
 
     let initial_message = input.specialist_session_id.is_none().then(|| {
         input.message.clone().unwrap_or_else(|| {
@@ -497,8 +515,8 @@ async fn assign_agent_handoff_event(
                     ));
                 }
                 authorize_request(
-                    &state,
-                    &headers,
+                    state,
+                    headers,
                     Permission::SessionsRun,
                     "session",
                     Some(session_id),
@@ -517,8 +535,8 @@ async fn assign_agent_handoff_event(
                 ));
             }
             authorize_request(
-                &state,
-                &headers,
+                state,
+                headers,
                 Permission::SessionsRun,
                 "session",
                 Some(session_id),
@@ -655,18 +673,18 @@ async fn assign_agent_handoff_event(
             )
             .await?;
     }
-    ensure_primary_session_thread(&state, specialist_session.id).await?;
+    ensure_primary_session_thread(state, specialist_session.id).await?;
     let audit =
-        record_agent_handoff_assignment_audit_and_events(&state, &assignment, &handoff).await?;
+        record_agent_handoff_assignment_audit_and_events(state, &assignment, &handoff).await?;
     let child_thread = create_handoff_session_thread(
-        &state,
+        state,
         &assignment,
         &handoff,
         &specialist_session,
         Some(parent_thread.id),
     )
     .await?;
-    let artifact_ids = materialize_handoff_artifacts(&state, &assignment).await?;
+    let artifact_ids = materialize_handoff_artifacts(state, &assignment).await?;
     let mut thread_started = session_thread_event_payload(&child_thread);
     thread_started["status"] =
         serde_json::json!(if assignment.status == "waiting_remote_computer" {
@@ -693,13 +711,12 @@ async fn assign_agent_handoff_event(
     // Re-verify handoff has not been failed/completed before materializing step & starting work.
     let latest_handoff = state.get_agent_handoff_event(handoff.id).await?;
     if latest_handoff.status != "accepted" || latest_handoff.completion.is_some() {
-        initialization.release().await;
         return Err(AppError::conflict(
             "agent handoff is no longer accepted and cannot materialize workflow work",
         ));
     }
     materialize_workflow_handoff_assignment(
-        &state,
+        state,
         &latest_handoff,
         &assignment,
         &manager_plan,
@@ -709,12 +726,11 @@ async fn assign_agent_handoff_event(
         artifact_ids,
     )
     .await?;
-    start_assigned_handoff_work(&state, &assignment, false).await?;
+    start_assigned_handoff_work(state, &assignment, false).await?;
     let assignment = state
         .update_agent_handoff_assignment_audit_trace(assignment.id, audit.id)
         .await?;
-    initialization.release().await;
-    Ok(Json(assignment))
+    Ok(assignment)
 }
 
 async fn attach_agent_handoff_remote_computer_assignment(
@@ -812,24 +828,22 @@ async fn attach_agent_handoff_remote_computer_assignment(
         let thread = state
             .update_session_thread_status(thread.id, "running")
             .await?;
-        state
-            .append_event(
-                "system",
-                Some(thread.id),
-                updated.source_session_id,
-                "thread.status_changed",
-                session_thread_event_payload(&thread),
-            )
-            .await?;
-        state
-            .append_event(
-                "system",
-                Some(thread.id),
-                updated.specialist_session_id,
-                "thread.status_changed",
-                session_thread_event_payload(&thread),
-            )
-            .await?;
+        for session_id in [updated.source_session_id, updated.specialist_session_id] {
+            state
+                .append_event_once(
+                    crate::deterministic_record_id(
+                        updated.id,
+                        "handoff-remote-thread-running",
+                        &[&remote_assignment.id.to_string(), &session_id.to_string()],
+                    ),
+                    "system",
+                    Some(thread.id),
+                    session_id,
+                    "thread.status_changed",
+                    session_thread_event_payload(&thread),
+                )
+                .await?;
+        }
     }
     start_assigned_handoff_work(&state, &updated, true).await?;
     Ok(Json(updated))

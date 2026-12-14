@@ -3791,7 +3791,7 @@ pub(crate) async fn run_session_loop(
             && let Some((assignment, handoff)) = &specialist_handoff
         {
             let current = state.get_agent_handoff_event(handoff.id).await?;
-            if current.status != "accepted" {
+            if current.status != "accepted" || current.completion.is_some() {
                 return Err(AppError::conflict(
                     "handoff status changed during the specialist turn",
                 ));

@@ -148,6 +148,14 @@ impl AppState {
         let updated_at = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
+                if crate::handlers::agent_handoffs::is_memory_handoff_assignment_initializing(
+                    self.current_tenant_id(),
+                    id,
+                ) {
+                    return Err(AppError::conflict(
+                        "agent handoff assignment initialization in progress",
+                    ));
+                }
                 let mut store = inner.write().await;
                 let event = store
                     .agent_handoff_events
@@ -187,7 +195,11 @@ impl AppState {
                             ELSE human_escalation_status
                          END,
                          updated_at = $5
-                     WHERE tenant_id = $1 AND id = $2 AND status = $6 AND completion IS NULL
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status = $6
+                       AND completion IS NULL
+                       AND (assignment_init_lock_token IS NULL OR assignment_init_lock_expires_at <= NOW())
                      RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
@@ -213,6 +225,14 @@ impl AppState {
     ) -> Result<AgentHandoffEvent, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
+                if crate::handlers::agent_handoffs::is_memory_handoff_assignment_initializing(
+                    self.current_tenant_id(),
+                    id,
+                ) {
+                    return Err(AppError::conflict(
+                        "agent handoff assignment initialization in progress",
+                    ));
+                }
                 let mut store = inner.write().await;
                 let event = store
                     .agent_handoff_events
@@ -232,7 +252,11 @@ impl AppState {
                 let updated = sqlx::query(
                     "UPDATE agent_handoff_events
                      SET completion = $3, updated_at = $4
-                     WHERE tenant_id = $1 AND id = $2 AND status = 'accepted' AND completion IS NULL
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status = 'accepted'
+                       AND completion IS NULL
+                       AND (assignment_init_lock_token IS NULL OR assignment_init_lock_expires_at <= NOW())
                      RETURNING *",
                 )
                 .bind(self.current_tenant_id())
@@ -333,6 +357,14 @@ impl AppState {
         let updated_at = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
+                if crate::handlers::agent_handoffs::is_memory_handoff_assignment_initializing(
+                    self.current_tenant_id(),
+                    id,
+                ) {
+                    return Err(AppError::conflict(
+                        "agent handoff assignment initialization in progress",
+                    ));
+                }
                 let mut store = inner.write().await;
                 let event = store
                     .agent_handoff_events
@@ -369,6 +401,7 @@ impl AppState {
                        AND id = $2
                        AND status NOT IN ('completed', 'rejected')
                        AND completion IS NULL
+                       AND (assignment_init_lock_token IS NULL OR assignment_init_lock_expires_at <= NOW())
                      RETURNING id, source_session_id, source_agent_id, target_agent_id, manager_plan_id, intent, payload, schema_version, result_schema, completion, risk_level, approval_required, semantic_scopes, runtime_profile_id, remote_computer_required, review_status, human_escalation_status, status, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())

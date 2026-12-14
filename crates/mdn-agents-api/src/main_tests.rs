@@ -16498,30 +16498,87 @@ async fn assert_worker_handoff_finalization_recovery(
 #[tokio::test]
 async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
     let app = build_router(state.clone());
-    let manager: Agent = request_json(
-        app.clone(),
-        json_request(
-            "POST",
-            "/api/agents",
-            json!({"name": "Guard Manager", "role": "manager", "provider": "mock"}),
-        ),
-    )
-    .await;
-    let specialist: Agent = request_json(
-        app.clone(),
-        json_request(
-            "POST",
-            "/api/agents",
-            json!({"name": "Guard Specialist", "role": "specialist", "provider": "mock"}),
-        ),
-    )
-    .await;
 
-    // P2-2: invalid result_schema definition (non-object type) must fail closed.
+    // P2-2 / P2-3: invalid result_schema definition (non-object type) must fail closed,
+    // and valid nullable property schema must be accepted.
     let err = crate::validate_handoff_result_schema_definition(&json!({"type": "string"}))
         .expect_err("non-object result_schema must be rejected");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    let nullable_schema = json!({
+        "type": "object",
+        "required": ["disposition"],
+        "properties": {
+            "disposition": {"type": "string"},
+            "note": {"type": "null"}
+        }
+    });
+    crate::validate_handoff_result_schema_definition(&nullable_schema)
+        .expect("nullable property schema should be valid");
+    crate::validate_handoff_result_schema(
+        Some(&json!({"disposition": "reviewed", "note": null})),
+        Some(&nullable_schema),
+    )
+    .expect("null value must satisfy type=null schema");
+
+    let specialist: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Guard Specialist",
+                "kind": "specialist",
+                "agent_role": "specialist",
+                "provider": "openai-compatible",
+                "model": "gpt-5.5-mini",
+                "tools": ["file.read"],
+                "semantic_scopes": {
+                    "domain_scope": "legal",
+                    "workflow_scope": "guard-review"
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let manager: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Guard Manager",
+                "kind": "manager",
+                "agent_role": "manager",
+                "provider": "openai-compatible",
+                "model": "gpt-5.5-mini",
+                "runtime_config": {
+                    "handoffs": {
+                        "allowed_targets": [{
+                            "target_agent_id": specialist.id,
+                            "intents": ["review_contract"],
+                            "schema_versions": ["handoff.v1"],
+                            "risk_levels": ["medium"],
+                            "approval_required": false,
+                            "result_schema": {
+                                "type": "object",
+                                "required": ["disposition"],
+                                "properties": {"disposition": {"type": "string"}}
+                            }
+                        }]
+                    }
+                },
+                "semantic_scopes": {
+                    "domain_scope": "legal",
+                    "workflow_scope": "guard-review"
+                }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
 
     let definition: WorkflowDefinition = request_json(
         app.clone(),
@@ -16534,18 +16591,47 @@ async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
                 "trigger_type": "manual",
                 "default_agent_id": manager.id,
                 "release_state": "released",
-                "step_graph": {"steps": [{"key": "intake", "type": "agent", "agent_id": manager.id, "start": true}]},
+                "step_graph": {
+                    "steps": [
+                        {"key": "intake", "agent_role": "manager"},
+                        {"key": "review_contract", "agent_role": "specialist", "depends_on": ["intake"]}
+                    ]
+                },
                 "handoff_rules": {
-                    "rules": [{
-                        "key": "review_contract",
-                        "target_agent_id": specialist.id,
-                        "approval_required": false,
-                        "result_schema": {
-                            "type": "object",
-                            "required": ["disposition"],
-                            "properties": {"disposition": {"type": "string"}}
+                    "root_task_grant": {
+                        "max_turns": 5,
+                        "max_tool_calls": 6,
+                        "max_runtime_seconds": 3600,
+                        "max_cost_usd_micros": 1000,
+                        "semantic_scopes": {
+                            "domain_scope": "legal",
+                            "workflow_scope": "guard-review"
+                        },
+                        "memory_scope": {
+                            "mode": "snapshot_only",
+                            "allowed_scope_keys": [],
+                            "allowed_object_types": [],
+                            "allowed_source_types": [],
+                            "allowed_object_ids": [],
+                            "minimum_trust_level": "verified",
+                            "max_objects": 0,
+                            "approval_memory_allowed": false,
+                            "handoff_memory_allowed": false,
+                            "writeback_allowed": false
+                        },
+                        "tool_scope": {
+                            "read": ["file.read"],
+                            "write": [],
+                            "external_write": []
+                        },
+                        "connector_scope": {
+                            "mode": "read_only",
+                            "allowed_connector_ids": [],
+                            "allowed_tool_names": [],
+                            "tenant_scope": {},
+                            "side_effect_classes": []
                         }
-                    }]
+                    }
                 }
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -16557,7 +16643,7 @@ async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
         json_request_with_headers(
             "POST",
             "/api/workflow-runs",
-            json!({"workflow_definition_id": definition.id}),
+            json!({"workflow_definition_id": definition.id, "title": "guard workflow"}),
             &[("x-mdn-agents-roles", "operator")],
         ),
     )
@@ -16565,22 +16651,66 @@ async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
     let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
     let manager_session_id = Uuid::parse_str(run["primary_session_id"].as_str().unwrap()).unwrap();
 
-    let handoff: AgentHandoffEvent = request_json(
+    let plan: ManagerAgentPlan = request_json(
         app.clone(),
         json_request(
             "POST",
-            &format!("/api/sessions/{manager_session_id}/handoffs"),
+            &format!("/api/sessions/{manager_session_id}/manager-plans"),
             json!({
-                "target_agent_id": specialist.id,
-                "handoff_key": "review_contract",
-                "reason": "guard check",
-                "payload": {"topic": "guard"}
+                "specialist_agent_id": specialist.id,
+                "task_intake": {"goal": "Guard review"},
+                "decomposition": {"steps": ["assign specialist"]},
+                "specialist_selection": {"selected_agent_id": specialist.id},
+                "risk_classification": "medium",
+                "review": {"status": "pending"}
+            }),
+        ),
+    )
+    .await;
+    let reviewed: ManagerAgentPlan = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            &format!("/api/manager-plans/{}/review", plan.id),
+            json!({
+                "status": "approved",
+                "review": {"status": "approved", "summary": "Approved for guard check"}
             }),
         ),
     )
     .await;
 
-    // P0-1: Generic POST /api/workflow-runs/{run_id}/steps must forbid client-supplied handoff_id.
+    let handoff: AgentHandoffEvent = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            &format!("/api/sessions/{manager_session_id}/agent-handoffs"),
+            json!({
+                "target_agent_id": specialist.id,
+                "manager_plan_id": reviewed.id,
+                "intent": "review_contract",
+                "payload": {"topic": "guard"},
+                "schema_version": "handoff.v1",
+                "risk_level": "medium",
+                "semantic_scopes": {
+                    "domain_scope": "legal",
+                    "workflow_scope": "guard-review"
+                }
+            }),
+        ),
+    )
+    .await;
+    let _: AgentHandoffEvent = request_json(
+        app.clone(),
+        json_request(
+            "POST",
+            &format!("/api/agent-handoffs/{}/accept", handoff.id),
+            json!({"reason": "accepted for guard check"}),
+        ),
+    )
+    .await;
+
+    // P0-1: Generic POST /api/workflow-runs/{run_id}/steps must forbid client-supplied handoff_id (403).
     let (forge_status, forge_err) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -16595,7 +16725,7 @@ async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
         ),
     )
     .await;
-    assert_eq!(forge_status, StatusCode::BAD_REQUEST, "{forge_err}");
+    assert_eq!(forge_status, StatusCode::FORBIDDEN, "{forge_err}");
 
     // Assign handoff cleanly so a workflow step is materialized.
     let _assignment: AgentHandoffAssignment = request_json(
@@ -16613,7 +16743,7 @@ async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
         .unwrap()
         .expect("materialized handoff step");
 
-    // P0-1: PATCH /api/workflow-step-runs/{id} must forbid completing or mutating output_payload on a handoff step.
+    // P0-1: PATCH /api/workflow-step-runs/{id} must forbid completing or mutating output_payload on a handoff step (403).
     let (patch_status, patch_err) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -16624,7 +16754,7 @@ async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
         ),
     )
     .await;
-    assert_eq!(patch_status, StatusCode::BAD_REQUEST, "{patch_err}");
+    assert_eq!(patch_status, StatusCode::FORBIDDEN, "{patch_err}");
 
     // Complete handoff properly through the governed endpoint.
     let completed: AgentHandoffEvent = request_json(
@@ -16638,17 +16768,24 @@ async fn handoff_p0_p1_step_forging_escalation_and_schema_guards() {
     .await;
     assert_eq!(completed.status, "completed");
 
-    // P1-3: Escalating a completed handoff must fail 409 and leave audit_trace_id untouched.
+    // P1-3: Escalating a completed handoff via HTTP fails 400 and store-level CAS guard fails 409,
+    // leaving status and audit_trace_id untouched.
     let (esc_status, esc_err) = request_value(
         app.clone(),
-        json_request(
+        json_request_with_headers(
             "POST",
             &format!("/api/agent-handoffs/{}/escalate", handoff.id),
             json!({"reason": "late escalation"}),
+            &[("x-mdn-agents-roles", "admin")],
         ),
     )
     .await;
-    assert_eq!(esc_status, StatusCode::CONFLICT, "{esc_err}");
+    assert_eq!(esc_status, StatusCode::BAD_REQUEST, "{esc_err}");
+    let cas_err = state
+        .update_agent_handoff_event_escalation(handoff.id, "requested", None)
+        .await
+        .expect_err("store-level escalation CAS guard must reject completed handoff");
+    assert_eq!(cas_err.status, StatusCode::CONFLICT);
     let after = state.get_agent_handoff_event(handoff.id).await.unwrap();
     assert_eq!(after.audit_trace_id, completed.audit_trace_id);
     assert_eq!(after.status, "completed");
