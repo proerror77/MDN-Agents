@@ -56,6 +56,9 @@ pub(crate) struct BuilderDraft {
     pub(crate) require_approval_high_risk: bool,
     pub(crate) require_approval_external_writes: bool,
     pub(crate) approval_policy_json: String,
+    pub(crate) extra_runtime_config: Map<String, Value>,
+    pub(crate) remote_computer_profile: Value,
+    pub(crate) extra_semantic_scopes: Map<String, Value>,
 }
 
 impl Default for BuilderDraft {
@@ -86,6 +89,9 @@ impl Default for BuilderDraft {
             require_approval_high_risk: true,
             require_approval_external_writes: true,
             approval_policy_json: "{\n  \"require_approval_for_high_risk\": true,\n  \"require_approval_for_external_writes\": true,\n  \"approval_required_tools\": [],\n  \"blocked_tools\": []\n}".to_string(),
+            extra_runtime_config: Map::new(),
+            remote_computer_profile: json!({}),
+            extra_semantic_scopes: Map::new(),
         }
     }
 }
@@ -124,20 +130,33 @@ impl BuilderDraft {
 
         let tools = latest_version
             .map(|v| v.tools.clone())
-            .filter(|t| !t.is_empty())
             .unwrap_or_else(|| agent.tools.clone());
         let mcp_ids = latest_version
             .map(|v| v.mcp_server_ids.clone())
-            .filter(|m| !m.is_empty())
             .unwrap_or_else(|| agent.mcp_server_ids.clone());
         let skill_ids = latest_version
             .map(|v| v.skill_ids.clone())
-            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| agent.skill_ids.clone());
         let pack_ids = latest_version
             .map(|v| v.workflow_pack_ids.clone())
-            .filter(|p| !p.is_empty())
             .unwrap_or_else(|| agent.workflow_pack_ids.clone());
+        let mut extra_runtime_config = runtime_cfg.as_object().cloned().unwrap_or_default();
+        extra_runtime_config.remove("input_schema");
+        extra_runtime_config.remove("context_variables");
+        let remote_computer_profile = latest_version
+            .map(|v| v.remote_computer_profile.clone())
+            .unwrap_or_else(|| json!({}));
+        let mut extra_semantic_scopes = scopes.as_object().cloned().unwrap_or_default();
+        for key in [
+            "domain_scope",
+            "workflow_scope",
+            "lane_scope",
+            "share_policy",
+            "memory_scope",
+            "semantic_source_ids",
+        ] {
+            extra_semantic_scopes.remove(key);
+        }
 
         let empty_policy = json!({});
         let approval_pol_ref = if approval_pol.is_object() {
@@ -191,6 +210,9 @@ impl BuilderDraft {
                 .unwrap_or(true),
             approval_policy_json: serde_json::to_string_pretty(approval_pol_ref)
                 .unwrap_or_else(|_| "{}".to_string()),
+            extra_runtime_config,
+            remote_computer_profile,
+            extra_semantic_scopes,
         }
     }
 }
@@ -338,7 +360,7 @@ fn build_shared_agent_components(draft: &BuilderDraft) -> Result<SharedAgentComp
         json!(draft.require_approval_external_writes),
     );
 
-    let mut scopes = Map::new();
+    let mut scopes = draft.extra_semantic_scopes.clone();
     for (key, value) in [
         ("domain_scope", &draft.domain_scope),
         ("workflow_scope", &draft.workflow_scope),
@@ -358,10 +380,10 @@ fn build_shared_agent_components(draft: &BuilderDraft) -> Result<SharedAgentComp
         );
     }
 
-    let runtime_config = json!({
-        "input_schema": input_schema,
-        "context_variables": context_variables,
-    });
+    let mut runtime_cfg_map = draft.extra_runtime_config.clone();
+    runtime_cfg_map.insert("input_schema".to_string(), input_schema);
+    runtime_cfg_map.insert("context_variables".to_string(), context_variables);
+    let runtime_config = Value::Object(runtime_cfg_map);
 
     let mut tool_set = BTreeSet::new();
     for t in &draft.tools {
@@ -423,7 +445,11 @@ pub(crate) fn build_create_agent_body(draft: &BuilderDraft) -> Result<Value, Str
         "mcp_server_ids": parts.mcp_server_ids,
         "skill_ids": parts.skill_ids,
         "workflow_pack_ids": parts.workflow_pack_ids,
-        "remote_computer_profile": {},
+        "remote_computer_profile": if draft.remote_computer_profile.is_object() {
+            draft.remote_computer_profile.clone()
+        } else {
+            json!({})
+        },
         "semantic_scopes": parts.semantic_scopes,
         "release_state": label_or(&draft.release_state, "draft"),
     });
@@ -445,7 +471,11 @@ pub(crate) fn build_create_agent_version_body(draft: &BuilderDraft) -> Result<Va
         "mcp_server_ids": parts.mcp_server_ids,
         "skill_ids": parts.skill_ids,
         "workflow_pack_ids": parts.workflow_pack_ids,
-        "remote_computer_profile": {},
+        "remote_computer_profile": if draft.remote_computer_profile.is_object() {
+            draft.remote_computer_profile.clone()
+        } else {
+            json!({})
+        },
         "semantic_scopes": parts.semantic_scopes,
     });
     if !draft.runtime_profile_id.trim().is_empty() {
@@ -681,7 +711,8 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
         });
     }
 
-    // Load versions whenever selected_agent_id changes
+    // Load versions whenever selected_agent_id changes (cancel stale in-flight fetches)
+    let read_error = use_state(String::new);
     {
         let agent_id = (*selected_agent_id).clone();
         let agents_snapshot = data.agents.data.clone();
@@ -689,7 +720,9 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
         let versions_notice = versions_notice.clone();
         let selected_version_id = selected_version_id.clone();
         let draft = draft.clone();
+        let read_error = read_error.clone();
         use_effect_with(agent_id, move |agent_id| {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
             if agent_id.is_empty() {
                 versions.set(Vec::new());
                 selected_version_id.set(String::new());
@@ -698,9 +731,10 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                 let path = AGENT_VERSIONS_ROUTE.replace("{id}", agent_id);
                 let agent = agents_snapshot.into_iter().find(|a| a.id == *agent_id);
                 versions_notice.set("Loading versions…".to_string());
+                let active_task = active.clone();
                 spawn_local(async move {
                     match api_get::<Vec<AgentVersionInfo>>(&path).await {
-                        Ok(mut list) => {
+                        Ok(mut list) if active_task.get() => {
                             list.sort_by_key(|v| std::cmp::Reverse(v.version));
                             let latest = list.first().cloned();
                             if let Some(agent_ref) = agent.as_ref() {
@@ -709,19 +743,22 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                             selected_version_id
                                 .set(latest.as_ref().map(|v| v.id.clone()).unwrap_or_default());
                             versions_notice.set(format!("{} versions loaded.", list.len()));
+                            read_error.set(String::new());
                             versions.set(list);
                         }
-                        Err(error) => {
+                        Err(error) if active_task.get() => {
                             if let Some(agent_ref) = agent.as_ref() {
                                 draft.set(BuilderDraft::from_agent(agent_ref, None));
                             }
                             versions_notice.set(format!("Version readback failed: {error}"));
+                            read_error.set(format!("Version readback failed: {error}"));
                             versions.set(Vec::new());
                         }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -731,7 +768,9 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
         let preview_events = preview_events.clone();
         let preview_packets = preview_packets.clone();
         let preview_tool_calls = preview_tool_calls.clone();
+        let read_error = read_error.clone();
         use_effect_with((sid, *preview_refresh), move |(sid, _)| {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
             if sid.is_empty() {
                 preview_events.set(Vec::new());
                 preview_packets.set(Vec::new());
@@ -740,19 +779,35 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                 let events_path = SESSION_EVENTS_ROUTE.replace("{id}", sid);
                 let packets_path = SESSION_CONTEXT_PACKETS_ROUTE.replace("{id}", sid);
                 let calls_path = SESSION_TOOL_CALLS_ROUTE.replace("{id}", sid);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    if let Ok(ev) = api_get::<Vec<SessionEventInfo>>(&events_path).await {
-                        preview_events.set(ev);
+                    match api_get::<Vec<SessionEventInfo>>(&events_path).await {
+                        Ok(ev) if active_task.get() => preview_events.set(ev),
+                        Err(error) if active_task.get() => {
+                            preview_events.set(Vec::new());
+                            read_error.set(format!("Preview events failed: {error}"));
+                        }
+                        _ => {}
                     }
-                    if let Ok(pk) = api_get::<Vec<Value>>(&packets_path).await {
-                        preview_packets.set(pk);
+                    match api_get::<Vec<Value>>(&packets_path).await {
+                        Ok(pk) if active_task.get() => preview_packets.set(pk),
+                        Err(error) if active_task.get() => {
+                            preview_packets.set(Vec::new());
+                            read_error.set(format!("Preview context packets failed: {error}"));
+                        }
+                        _ => {}
                     }
-                    if let Ok(tc) = api_get::<Vec<Value>>(&calls_path).await {
-                        preview_tool_calls.set(tc);
+                    match api_get::<Vec<Value>>(&calls_path).await {
+                        Ok(tc) if active_task.get() => preview_tool_calls.set(tc),
+                        Err(error) if active_task.get() => {
+                            preview_tool_calls.set(Vec::new());
+                            read_error.set(format!("Preview tool calls failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -1197,6 +1252,10 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                     (lang.text("Eval datasets", "评测数据集").to_string(), eval_datasets.len().to_string()),
                 ]} />
             </section>
+
+            if !read_error.is_empty() {
+                <p role="alert" class="stack-alert">{ (*read_error).clone() }</p>
+            }
 
             <div class="builder-three-pane">
                 // LEFT PANE: Agent & Version Catalog
@@ -1946,6 +2005,10 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                     </div>
                 </section>
 
+            if !read_error.is_empty() {
+                <p role="alert" class="stack-alert">{ (*read_error).clone() }</p>
+            }
+
                 // RIGHT PANE: Built-in Preview & Debug Sandbox + Embedded AIP Evals Sidebar
                 <aside class="panel builder-right-pane">
                     <div class="stack-segmented" role="tablist">
@@ -2188,7 +2251,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                                     </div>
                                                     <p class="mono-meta">
                                                         { format!("score {score_str} · {passed}/{total} passed") }
-                                                        { if let Some(stats) = &run.aggregate_stats {
+                                                        { if let Some(stats) = run.aggregate_stats.as_ref().filter(|s| s.total_trials > 0) {
                                                             format!(" · pass@k {:.0}% · σ {:.3}", stats.pass_at_k * 100.0, stats.score_stddev)
                                                         } else {
                                                             String::new()

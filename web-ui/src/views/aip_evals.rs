@@ -427,7 +427,7 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
     // Trace viewer drawer state
     let trace_run_id = use_state(String::new);
     let trace_case_id = use_state(String::new);
-    let trace_trial_index = use_state(|| 0_i32);
+    let trace_trial_index = use_state(|| None::<i32>);
     let trace_response = use_state(|| None::<EvalRunTracesInfo>);
     let trace_notice = use_state(String::new);
 
@@ -438,24 +438,30 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
         let judge_profiles = judge_profiles.clone();
         let load_error = load_error.clone();
         use_effect_with(*refresh, move |_| {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            let active_task = active.clone();
             spawn_local(async move {
+                let mut errs = Vec::new();
                 match api_get::<Vec<EvalDatasetInfo>>(EVAL_DATASETS_ROUTE).await {
-                    Ok(list) => {
-                        datasets.set(list);
-                        load_error.set(String::new());
-                    }
-                    Err(error) => load_error.set(error),
+                    Ok(list) if active_task.get() => datasets.set(list),
+                    Err(error) if active_task.get() => errs.push(error),
+                    _ => {}
                 }
-                if let Ok(list) = api_get::<Vec<EvalRunInfo>>(EVAL_RUNS_ROUTE).await {
-                    runs.set(list);
+                match api_get::<Vec<EvalRunInfo>>(EVAL_RUNS_ROUTE).await {
+                    Ok(list) if active_task.get() => runs.set(list),
+                    Err(error) if active_task.get() => errs.push(error),
+                    _ => {}
                 }
-                if let Ok(list) =
-                    api_get::<Vec<EvalJudgeProfileInfo>>(EVAL_JUDGE_PROFILES_ROUTE).await
-                {
-                    judge_profiles.set(list);
+                match api_get::<Vec<EvalJudgeProfileInfo>>(EVAL_JUDGE_PROFILES_ROUTE).await {
+                    Ok(list) if active_task.get() => judge_profiles.set(list),
+                    Err(error) if active_task.get() => errs.push(error),
+                    _ => {}
+                }
+                if active_task.get() {
+                    load_error.set(errs.join(" | "));
                 }
             });
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -474,9 +480,11 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
         let filter_model = (*history_filter_model).clone();
         let cases = cases.clone();
         let metrics_history = metrics_history.clone();
+        let load_error = load_error.clone();
         use_effect_with(
             (ds_id, filter_mode, filter_model, *refresh),
             move |(ds_id, filter_mode, filter_model, _)| {
+                let active = std::rc::Rc::new(std::cell::Cell::new(true));
                 if ds_id.is_empty() {
                     cases.set(Vec::new());
                     metrics_history.set(None);
@@ -484,17 +492,27 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                     let cases_path = EVAL_DATASET_CASES_ROUTE.replace("{id}", ds_id);
                     let hist_path =
                         build_metrics_history_path(ds_id, "", filter_mode, filter_model, 40);
+                    let active_task = active.clone();
                     spawn_local(async move {
-                        if let Ok(list) = api_get::<Vec<EvalCaseInfo>>(&cases_path).await {
-                            cases.set(list);
+                        match api_get::<Vec<EvalCaseInfo>>(&cases_path).await {
+                            Ok(list) if active_task.get() => cases.set(list),
+                            Err(error) if active_task.get() => {
+                                cases.set(Vec::new());
+                                load_error.set(format!("Cases readback failed: {error}"));
+                            }
+                            _ => {}
                         }
-                        if let Ok(hist) = api_get::<EvalDatasetMetricsHistoryInfo>(&hist_path).await
-                        {
-                            metrics_history.set(Some(hist));
+                        match api_get::<EvalDatasetMetricsHistoryInfo>(&hist_path).await {
+                            Ok(hist) if active_task.get() => metrics_history.set(Some(hist)),
+                            Err(error) if active_task.get() => {
+                                metrics_history.set(None);
+                                load_error.set(format!("Metrics history readback failed: {error}"));
+                            }
+                            _ => {}
                         }
                     });
                 }
-                || ()
+                move || active.set(false)
             },
         );
     }
@@ -503,35 +521,49 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
     {
         let base_id = (*baseline_run_id).clone();
         let baseline_detail = baseline_detail.clone();
+        let load_error = load_error.clone();
         use_effect_with((base_id, *refresh), move |(base_id, _)| {
-            if base_id.is_empty() {
-                baseline_detail.set(None);
-            } else {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            baseline_detail.set(None);
+            if !base_id.is_empty() {
                 let path = EVAL_RUN_DETAIL_ROUTE.replace("{id}", base_id);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    if let Ok(detail) = api_get::<EvalRunDetailInfo>(&path).await {
-                        baseline_detail.set(Some(detail));
+                    match api_get::<EvalRunDetailInfo>(&path).await {
+                        Ok(detail) if active_task.get() => baseline_detail.set(Some(detail)),
+                        Err(error) if active_task.get() => {
+                            baseline_detail.set(None);
+                            load_error.set(format!("Baseline run readback failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
     {
         let cand_id = (*candidate_run_id).clone();
         let candidate_detail = candidate_detail.clone();
+        let load_error = load_error.clone();
         use_effect_with((cand_id, *refresh), move |(cand_id, _)| {
-            if cand_id.is_empty() {
-                candidate_detail.set(None);
-            } else {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            candidate_detail.set(None);
+            if !cand_id.is_empty() {
                 let path = EVAL_RUN_DETAIL_ROUTE.replace("{id}", cand_id);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    if let Ok(detail) = api_get::<EvalRunDetailInfo>(&path).await {
-                        candidate_detail.set(Some(detail));
+                    match api_get::<EvalRunDetailInfo>(&path).await {
+                        Ok(detail) if active_task.get() => candidate_detail.set(Some(detail)),
+                        Err(error) if active_task.get() => {
+                            candidate_detail.set(None);
+                            load_error.set(format!("Candidate run readback failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -545,6 +577,7 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
         use_effect_with(
             (tr_run, tr_case, tr_trial),
             move |(run_id, case_id, trial_idx)| {
+                let active = std::rc::Rc::new(std::cell::Cell::new(true));
                 if run_id.is_empty() {
                     trace_response.set(None);
                     trace_notice.set(String::new());
@@ -552,26 +585,28 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                     let path = build_traces_path(
                         run_id,
                         (!case_id.is_empty()).then_some(case_id.as_str()),
-                        Some(*trial_idx),
+                        *trial_idx,
                     );
                     trace_notice.set("Loading LLM & tool traces…".to_string());
+                    let active_task = active.clone();
                     spawn_local(async move {
                         match api_get::<EvalRunTracesInfo>(&path).await {
-                            Ok(resp) => {
+                            Ok(resp) if active_task.get() => {
                                 trace_notice.set(format!(
                                     "{} case trace(s) loaded.",
                                     resp.case_traces.len()
                                 ));
                                 trace_response.set(Some(resp));
                             }
-                            Err(error) => {
+                            Err(error) if active_task.get() => {
                                 trace_notice.set(format!("Trace readback failed: {error}"));
                                 trace_response.set(None);
                             }
+                            _ => {}
                         }
                     });
                 }
-                || ()
+                move || active.set(false)
             },
         );
     }
@@ -1704,7 +1739,13 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                         </thead>
                                         <tbody>
                                             { for matrix.entries.iter().map(|entry| {
-                                                let stats = entry.aggregate_stats.as_ref();
+                                                let stats = entry.aggregate_stats.as_ref().filter(|s| s.total_trials > 0);
+                                                let pass_at_1 = entry.pass_at_1.or_else(|| stats.map(|s| s.pass_at_1));
+                                                let pass_at_k = entry.pass_at_k.or_else(|| stats.map(|s| s.pass_at_k));
+                                                let score_stddev = entry.score_stddev.or_else(|| stats.map(|s| s.score_stddev));
+                                                let latency_p50 = entry.latency_p50_ms.or_else(|| stats.and_then(|s| s.latency_p50_ms)).or(entry.avg_latency_ms);
+                                                let est_cost = entry.estimated_cost_usd.or_else(|| stats.map(|s| s.estimated_cost_usd));
+                                                let blocked_cases = entry.blocked_cases.or_else(|| stats.map(|s| s.blocked_cases)).unwrap_or(0);
                                                 html! {
                                                     <tr key={entry.eval_run_id.clone()}>
                                                         <td>
@@ -1719,8 +1760,8 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                                             <span class="mono-meta">{ format_delta_pct(entry.score_delta_vs_baseline) }</span>
                                                         </td>
                                                         <td>
-                                                            { if let Some(s) = stats {
-                                                                format!("{:.0}% / {:.0}% / σ {:.3}", s.pass_at_1 * 100.0, s.pass_at_k * 100.0, s.score_stddev)
+                                                            { if let (Some(p1), Some(pk)) = (pass_at_1, pass_at_k) {
+                                                                format!("{:.0}% / {:.0}% / σ {:.3}", p1 * 100.0, pk * 100.0, score_stddev.unwrap_or(0.0))
                                                             } else {
                                                                 format!("{}/{}", entry.passed_count, entry.case_count)
                                                             } }
@@ -1728,18 +1769,16 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                                         <td>
                                                             { format!(
                                                                 "{}ms · {}",
-                                                                stats.and_then(|s| s.latency_p50_ms).or(entry.avg_latency_ms).map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".to_string()),
-                                                                format_usd(stats.map(|s| s.estimated_cost_usd))
+                                                                latency_p50.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".to_string()),
+                                                                format_usd(est_cost)
                                                             ) }
                                                         </td>
                                                         <td>
                                                             <span class={classes!("stack-pill", if entry.gate_passed { "good" } else { "bad" })}>
                                                                 { if entry.gate_passed { lang.text("PASS", "通过") } else { lang.text("BLOCKED", "未过门禁") } }
                                                             </span>
-                                                            { if let Some(s) = stats {
-                                                                if s.blocked_cases > 0 {
-                                                                    format!(" ({} blocked)", s.blocked_cases)
-                                                                } else { String::new() }
+                                                            { if blocked_cases > 0 {
+                                                                format!(" ({blocked_cases} blocked)")
                                                             } else { String::new() } }
                                                         </td>
                                                     </tr>
@@ -1902,7 +1941,7 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                                                             type="button"
                                                                             class="secondary stack-mini-btn"
                                                                             onclick={move |_| {
-                                                                                trace_trial_index.set(0);
+                                                                                trace_trial_index.set(None);
                                                                                 trace_case_id.set(cid.clone());
                                                                                 trace_run_id.set(inspect_run.clone());
                                                                             }}
@@ -1932,14 +1971,19 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                     </div>
                                     <div class="stack-actions-row">
                                         <label class="stack-inline-select">
-                                            <span>{ lang.text("Trial #", "试验序号") }</span>
+                                            <span>{ lang.text("Trial # (1-based, blank = all)", "试验序号（从 1 开始，留空=全部）") }</span>
                                             <input
-                                                value={trace_trial_index.to_string()}
+                                                value={trace_trial_index.map(|v| v.to_string()).unwrap_or_default()}
+                                                placeholder="all"
                                                 oninput={{
                                                     let trace_trial_index = trace_trial_index.clone();
                                                     Callback::from(move |e: InputEvent| {
-                                                        if let Ok(v) = e.target_unchecked_into::<HtmlInputElement>().value().parse::<i32>() {
-                                                            trace_trial_index.set(v.max(0));
+                                                        let raw = e.target_unchecked_into::<HtmlInputElement>().value();
+                                                        let trimmed = raw.trim();
+                                                        if trimmed.is_empty() {
+                                                            trace_trial_index.set(None);
+                                                        } else if let Ok(v) = trimmed.parse::<i32>() {
+                                                            trace_trial_index.set(Some(v.max(1)));
                                                         }
                                                     })
                                                 }}
@@ -2202,7 +2246,7 @@ fn render_candidate_editor(
                     />
                 </label>
                 <label>
-                    <span>{ lang.text("Workflow ID / Base Rev / Function", "工作流 ID / 基线版本 / 函数") }</span>
+                    <span>{ lang.text("Workflow ID / Base Rev", "工作流 ID / 基线版本") }</span>
                     <div class="stack-two-col">
                         <input
                             value={candidate.workflow_id.clone()}
@@ -2218,12 +2262,41 @@ fn render_candidate_editor(
                         />
                         <input
                             value={candidate.base_revision.clone()}
-                            placeholder="rev or function"
+                            placeholder="base_revision"
                             oninput={{
                                 let candidate = candidate.clone();
                                 Callback::from(move |e: InputEvent| {
                                     let mut next = (*candidate).clone();
                                     next.base_revision = e.target_unchecked_into::<HtmlInputElement>().value();
+                                    candidate.set(next);
+                                })
+                            }}
+                        />
+                    </div>
+                </label>
+                <label>
+                    <span>{ lang.text("Function Name / System Prompt Override", "函数名 / 系统提示词覆盖") }</span>
+                    <div class="stack-two-col">
+                        <input
+                            value={candidate.function_name.clone()}
+                            placeholder="function_name (foundry_function)"
+                            oninput={{
+                                let candidate = candidate.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    let mut next = (*candidate).clone();
+                                    next.function_name = e.target_unchecked_into::<HtmlInputElement>().value();
+                                    candidate.set(next);
+                                })
+                            }}
+                        />
+                        <input
+                            value={candidate.system_prompt.clone()}
+                            placeholder="optional system_prompt"
+                            oninput={{
+                                let candidate = candidate.clone();
+                                Callback::from(move |e: InputEvent| {
+                                    let mut next = (*candidate).clone();
+                                    next.system_prompt = e.target_unchecked_into::<HtmlInputElement>().value();
                                     candidate.set(next);
                                 })
                             }}

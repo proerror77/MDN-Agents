@@ -367,8 +367,20 @@ pub(crate) fn resolve_fleet_node_role<'a>(
 
 pub(crate) fn build_fde_apply_receipt_body(
     prop: &FdeChangeProposalReceiptInfo,
+    outcome: &str,
+    published_revision: &str,
+    failure_reason: &str,
     notes: &str,
 ) -> Result<Value, String> {
+    let outcome = match outcome.trim() {
+        "applied" => "applied",
+        "execution_failed" => "execution_failed",
+        other => {
+            return Err(format!(
+                "Explicit receipt outcome must be 'applied' or 'execution_failed' (got '{other}')."
+            ));
+        }
+    };
     let expected_digest = prop
         .artifact_digest
         .as_deref()
@@ -387,19 +399,51 @@ pub(crate) fn build_fde_apply_receipt_body(
         .as_ref()
         .and_then(|a| a.candidate_revision.clone());
     let mut body = Map::new();
-    body.insert("outcome".to_string(), json!("applied"));
+    body.insert("outcome".to_string(), json!(outcome));
     if let Some(digest) = expected_digest {
         body.insert("expected_artifact_digest".to_string(), json!(digest));
     }
     if let Some(wf) = wf_id {
         body.insert("workflow_id".to_string(), json!(wf));
     }
-    if let Some(base) = base_rev {
-        body.insert("base_revision".to_string(), base);
+    if let Some(base) = &base_rev {
+        body.insert("base_revision".to_string(), base.clone());
     }
     if let Some(cand) = cand_rev {
-        body.insert("candidate_revision".to_string(), cand.clone());
-        body.insert("published_revision".to_string(), cand);
+        body.insert("candidate_revision".to_string(), cand);
+    }
+    if outcome == "applied" {
+        let pub_rev = published_revision.trim();
+        if pub_rev.is_empty() {
+            return Err(
+                "Enter the actual published_revision returned by Foundry Gateway before recording an 'applied' receipt."
+                    .to_string(),
+            );
+        }
+        if base_rev
+            .as_ref()
+            .and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .is_some_and(|b| b.trim() == pub_rev)
+        {
+            return Err(
+                "published_revision must differ from base_revision when recording an 'applied' receipt."
+                    .to_string(),
+            );
+        }
+        body.insert("published_revision".to_string(), json!(pub_rev));
+    } else {
+        let reason = failure_reason.trim();
+        if reason.is_empty() {
+            return Err(
+                "Enter failure_reason (for example 'stale_base') when recording an 'execution_failed' receipt."
+                    .to_string(),
+            );
+        }
+        body.insert("failure_reason".to_string(), json!(reason));
     }
     let trimmed_notes = notes.trim();
     if !trimmed_notes.is_empty() {
@@ -437,6 +481,9 @@ pub(crate) fn build_native_evolve_job_body(
     max_rounds_raw: &str,
     trials_raw: &str,
     foundry_mcp_server_id: &str,
+    training_compute_endpoint_id: &str,
+    inference_compute_endpoint_id: &str,
+    holdout_dataset_config_raw: &str,
 ) -> Result<Value, String> {
     let target_kind = match target_kind.trim() {
         "" | "agent_behavior" => "agent_behavior",
@@ -448,11 +495,6 @@ pub(crate) fn build_native_evolve_job_body(
         "minimize_cost" | "minimize_latency" | "maximize_quality" | "balanced" => objective.trim(),
         other => return Err(format!("Unsupported objective '{other}'.")),
     };
-    if target_kind == "agent_behavior"
-        && (agent_id.trim().is_empty() || eval_suite_id.trim().is_empty())
-    {
-        return Err("agent_id and eval_suite_id are required for agent_behavior jobs.".to_string());
-    }
     let max_rounds = max_rounds_raw
         .trim()
         .parse::<i32>()
@@ -464,23 +506,55 @@ pub(crate) fn build_native_evolve_job_body(
     body.insert("objective".to_string(), json!(objective));
     body.insert("max_rounds".to_string(), json!(max_rounds));
     body.insert("trials_per_candidate".to_string(), json!(trials));
-    if !agent_id.trim().is_empty() {
+
+    if target_kind == "agent_behavior" {
+        if agent_id.trim().is_empty() || eval_suite_id.trim().is_empty() {
+            return Err(
+                "agent_id and eval_suite_id are required for agent_behavior jobs.".to_string(),
+            );
+        }
         body.insert("agent_id".to_string(), json!(agent_id.trim()));
-    }
-    if !eval_suite_id.trim().is_empty() {
         body.insert("eval_suite_id".to_string(), json!(eval_suite_id.trim()));
-    }
-    if !holdout_suite_id.trim().is_empty() {
-        body.insert(
-            "holdout_eval_suite_id".to_string(),
-            json!(holdout_suite_id.trim()),
-        );
-    }
-    if !foundry_mcp_server_id.trim().is_empty() {
+        if !holdout_suite_id.trim().is_empty() {
+            body.insert(
+                "holdout_eval_suite_id".to_string(),
+                json!(holdout_suite_id.trim()),
+            );
+        }
+        if !foundry_mcp_server_id.trim().is_empty() {
+            body.insert(
+                "foundry_mcp_server_id".to_string(),
+                json!(foundry_mcp_server_id.trim()),
+            );
+        }
+    } else {
+        if foundry_mcp_server_id.trim().is_empty()
+            || training_compute_endpoint_id.trim().is_empty()
+            || inference_compute_endpoint_id.trim().is_empty()
+        {
+            return Err(
+                "foundry_mcp_server_id, training_compute_endpoint_id, and inference_compute_endpoint_id are required for compute_ml / compute_optimizer jobs."
+                    .to_string(),
+            );
+        }
+        let holdout_cfg: Value = serde_json::from_str(holdout_dataset_config_raw.trim())
+            .map_err(|error| format!("Invalid holdout_dataset_config JSON: {error}"))?;
+        if !holdout_cfg.is_object() {
+            return Err("holdout_dataset_config must be a JSON object.".to_string());
+        }
         body.insert(
             "foundry_mcp_server_id".to_string(),
             json!(foundry_mcp_server_id.trim()),
         );
+        body.insert(
+            "training_compute_endpoint_id".to_string(),
+            json!(training_compute_endpoint_id.trim()),
+        );
+        body.insert(
+            "inference_compute_endpoint_id".to_string(),
+            json!(inference_compute_endpoint_id.trim()),
+        );
+        body.insert("holdout_dataset_config".to_string(), holdout_cfg);
     }
     Ok(Value::Object(body))
 }
@@ -561,6 +635,10 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
     let resume_instructions = use_state(String::new);
     let resume_rebase_rev = use_state(String::new);
     let review_comment = use_state(String::new);
+    let receipt_outcome = use_state(|| "applied".to_string());
+    let receipt_published_rev = use_state(String::new);
+    let receipt_failure_reason = use_state(String::new);
+    let read_error = use_state(String::new);
     let eval_datasets = use_state(Vec::<EvalDatasetInfo>::new);
 
     // Surface B: Native Evolve Jobs & Compute Releases state
@@ -580,6 +658,9 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
     let nj_max_rounds = use_state(|| "3".to_string());
     let nj_trials = use_state(|| "1".to_string());
     let nj_mcp_id = use_state(String::new);
+    let nj_train_ep_id = use_state(String::new);
+    let nj_infer_ep_id = use_state(String::new);
+    let nj_holdout_cfg = use_state(|| "{\n  \"dataset_rid\": \"\"\n}".to_string());
 
     // Observe-live form
     let obs_samples = use_state(|| "50".to_string());
@@ -595,19 +676,32 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         let fleet_runs = fleet_runs.clone();
         let native_jobs = native_jobs.clone();
         let eval_datasets = eval_datasets.clone();
+        let read_error = read_error.clone();
         use_effect_with(*refresh, move |_| {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            let active_task = active.clone();
             spawn_local(async move {
-                if let Ok(list) = api_get::<Vec<EvolveFleetRunInfo>>(EVOLVE_RUNS_ROUTE).await {
-                    fleet_runs.set(list);
+                let mut errs = Vec::new();
+                match api_get::<Vec<EvolveFleetRunInfo>>(EVOLVE_RUNS_ROUTE).await {
+                    Ok(list) if active_task.get() => fleet_runs.set(list),
+                    Err(error) if active_task.get() => errs.push(format!("Evolve runs: {error}")),
+                    _ => {}
                 }
-                if let Ok(list) = api_get::<Vec<EvolveJobInfo>>(EVOLVE_JOBS_ROUTE).await {
-                    native_jobs.set(list);
+                match api_get::<Vec<EvolveJobInfo>>(EVOLVE_JOBS_ROUTE).await {
+                    Ok(list) if active_task.get() => native_jobs.set(list),
+                    Err(error) if active_task.get() => errs.push(format!("Evolve jobs: {error}")),
+                    _ => {}
                 }
-                if let Ok(list) = api_get::<Vec<EvalDatasetInfo>>(EVAL_DATASETS_ROUTE).await {
-                    eval_datasets.set(list);
+                match api_get::<Vec<EvalDatasetInfo>>(EVAL_DATASETS_ROUTE).await {
+                    Ok(list) if active_task.get() => eval_datasets.set(list),
+                    Err(error) if active_task.get() => errs.push(format!("Eval datasets: {error}")),
+                    _ => {}
+                }
+                if active_task.get() {
+                    read_error.set(errs.join(" | "));
                 }
             });
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -624,44 +718,64 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         let fleet_detail = fleet_detail.clone();
         let fleet_graph = fleet_graph.clone();
         let linked_proposal = linked_proposal.clone();
+        let read_error = read_error.clone();
         use_effect_with((fid, *refresh), move |(fid, _)| {
-            if fid.is_empty() {
-                fleet_detail.set(None);
-                fleet_graph.set(None);
-                linked_proposal.set(None);
-            } else {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            fleet_detail.set(None);
+            fleet_graph.set(None);
+            linked_proposal.set(None);
+            if !fid.is_empty() {
                 let detail_path = EVOLVE_RUN_DETAIL_ROUTE.replace("{id}", fid);
                 let graph_path = EVOLVE_RUN_GRAPH_ROUTE.replace("{id}", fid);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    let detail = api_get::<EvolveFleetRunDetailInfo>(&detail_path).await.ok();
-                    let prop_id = detail.as_ref().and_then(|d| {
-                        d.proposal
-                            .as_ref()
-                            .map(|p| p.effective_id().to_string())
-                            .or_else(|| d.run.proposal_id.clone())
-                    });
-                    if let Some(d) = detail.as_ref()
-                        && let Some(prop) = d.proposal.clone()
-                    {
-                        linked_proposal.set(Some(prop));
-                    } else if let Some(pid) = prop_id.filter(|s| !s.is_empty()) {
-                        let prop_path = FDE_PROPOSAL_DETAIL_ROUTE.replace("{id}", &pid);
-                        if let Ok(prop) = api_get::<FdeChangeProposalReceiptInfo>(&prop_path).await
-                        {
-                            linked_proposal.set(Some(prop));
+                    match api_get::<EvolveFleetRunDetailInfo>(&detail_path).await {
+                        Ok(detail) if active_task.get() => {
+                            let prop_id = detail
+                                .proposal
+                                .as_ref()
+                                .map(|p| p.effective_id().to_string())
+                                .or_else(|| detail.run.proposal_id.clone());
+                            if let Some(prop) = detail.proposal.clone() {
+                                linked_proposal.set(Some(prop));
+                            } else if let Some(pid) = prop_id.filter(|s| !s.is_empty()) {
+                                let prop_path = FDE_PROPOSAL_DETAIL_ROUTE.replace("{id}", &pid);
+                                match api_get::<FdeChangeProposalReceiptInfo>(&prop_path).await {
+                                    Ok(prop) if active_task.get() => {
+                                        linked_proposal.set(Some(prop))
+                                    }
+                                    Err(error) if active_task.get() => {
+                                        linked_proposal.set(None);
+                                        read_error
+                                            .set(format!("Proposal readback failed: {error}"));
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                linked_proposal.set(None);
+                            }
+                            if active_task.get() {
+                                fleet_detail.set(Some(detail));
+                            }
                         }
-                    } else {
-                        linked_proposal.set(None);
+                        Err(error) if active_task.get() => {
+                            fleet_detail.set(None);
+                            linked_proposal.set(None);
+                            read_error.set(format!("Fleet run detail failed: {error}"));
+                        }
+                        _ => {}
                     }
-                    fleet_detail.set(detail);
-                    if let Ok(graph) = api_get::<EvolveFleetAgentGraphInfo>(&graph_path).await {
-                        fleet_graph.set(Some(graph));
-                    } else {
-                        fleet_graph.set(None);
+                    match api_get::<EvolveFleetAgentGraphInfo>(&graph_path).await {
+                        Ok(graph) if active_task.get() => fleet_graph.set(Some(graph)),
+                        Err(error) if active_task.get() => {
+                            fleet_graph.set(None);
+                            read_error.set(format!("Agent graph readback failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -680,30 +794,50 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         let jid = effective_job_id.clone();
         let job_detail = job_detail.clone();
         let compute_release = compute_release.clone();
+        let read_error = read_error.clone();
         use_effect_with((jid, *refresh), move |(jid, _)| {
-            if jid.is_empty() {
-                job_detail.set(None);
-                compute_release.set(None);
-            } else {
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            job_detail.set(None);
+            compute_release.set(None);
+            if !jid.is_empty() {
                 let path = EVOLVE_JOB_DETAIL_ROUTE.replace("{id}", jid);
+                let active_task = active.clone();
                 spawn_local(async move {
-                    if let Ok(detail) = api_get::<EvolveJobDetailInfo>(&path).await {
-                        let cr_id = detail.job.compute_release_id.clone();
-                        if let Some(cr) = detail.compute_release.clone() {
-                            compute_release.set(Some(cr));
-                        } else if let Some(cid) = cr_id {
-                            let cr_path = EVOLVE_COMPUTE_RELEASE_DETAIL_ROUTE.replace("{id}", &cid);
-                            if let Ok(cr) = api_get::<EvolveComputeReleaseInfo>(&cr_path).await {
+                    match api_get::<EvolveJobDetailInfo>(&path).await {
+                        Ok(detail) if active_task.get() => {
+                            let cr_id = detail.job.compute_release_id.clone();
+                            if let Some(cr) = detail.compute_release.clone() {
                                 compute_release.set(Some(cr));
+                            } else if let Some(cid) = cr_id {
+                                let cr_path =
+                                    EVOLVE_COMPUTE_RELEASE_DETAIL_ROUTE.replace("{id}", &cid);
+                                match api_get::<EvolveComputeReleaseInfo>(&cr_path).await {
+                                    Ok(cr) if active_task.get() => compute_release.set(Some(cr)),
+                                    Err(error) if active_task.get() => {
+                                        compute_release.set(None);
+                                        read_error.set(format!(
+                                            "Compute release readback failed: {error}"
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                compute_release.set(None);
                             }
-                        } else {
-                            compute_release.set(None);
+                            if active_task.get() {
+                                job_detail.set(Some(detail));
+                            }
                         }
-                        job_detail.set(Some(detail));
+                        Err(error) if active_task.get() => {
+                            job_detail.set(None);
+                            compute_release.set(None);
+                            read_error.set(format!("Native job detail failed: {error}"));
+                        }
+                        _ => {}
                     }
                 });
             }
-            || ()
+            move || active.set(false)
         });
     }
 
@@ -965,6 +1099,9 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
     let make_proposal_action = |action: &'static str| {
         let linked_proposal = linked_proposal.clone();
         let review_comment = review_comment.clone();
+        let receipt_outcome = receipt_outcome.clone();
+        let receipt_published_rev = receipt_published_rev.clone();
+        let receipt_failure_reason = receipt_failure_reason.clone();
         let fleet_busy = fleet_busy.clone();
         let fleet_notice = fleet_notice.clone();
         let refresh = refresh.clone();
@@ -989,7 +1126,13 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                         return;
                     }
                 },
-                "apply-receipt" => match build_fde_apply_receipt_body(prop, &review_comment) {
+                "apply-receipt" => match build_fde_apply_receipt_body(
+                    prop,
+                    &receipt_outcome,
+                    &receipt_published_rev,
+                    &receipt_failure_reason,
+                    &review_comment,
+                ) {
                     Ok(body) => (FDE_PROPOSAL_APPLY_RECEIPT_ROUTE.replace("{id}", &pid), body),
                     Err(error) => {
                         fleet_notice.set(error);
@@ -1036,6 +1179,9 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         let nj_max_rounds = nj_max_rounds.clone();
         let nj_trials = nj_trials.clone();
         let nj_mcp_id = nj_mcp_id.clone();
+        let nj_train_ep_id = nj_train_ep_id.clone();
+        let nj_infer_ep_id = nj_infer_ep_id.clone();
+        let nj_holdout_cfg = nj_holdout_cfg.clone();
         let native_busy = native_busy.clone();
         let native_notice = native_notice.clone();
         let selected_job_id = selected_job_id.clone();
@@ -1055,6 +1201,9 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                 &nj_max_rounds,
                 &nj_trials,
                 &nj_mcp_id,
+                &nj_train_ep_id,
+                &nj_infer_ep_id,
+                &nj_holdout_cfg,
             ) {
                 Ok(b) => b,
                 Err(error) => {
@@ -1256,6 +1405,10 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     (lang.text("Eval suites", "评测套件").to_string(), eval_datasets.len().to_string()),
                 ]} />
             </section>
+
+            if !read_error.is_empty() {
+                <p role="alert" class="stack-alert">{ (*read_error).clone() }</p>
+            }
 
             <div class="stack-toolbar-bar">
                 <div class="stack-segmented" role="tablist">
@@ -1895,21 +2048,65 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             >
                                                 { lang.text("Reject Proposal", "拒绝提案") }
                                             </button>
-                                            <button
-                                                type="button"
-                                                class="secondary"
-                                                disabled={*fleet_busy || prop.status != "approved"}
-                                                onclick={make_proposal_action("apply-receipt")}
-                                            >
-                                                { lang.text("Record Verified Apply Receipt", "登记已发布回执（需 manage_definition）") }
-                                            </button>
                                         </div>
-                                        <small class="mono-meta">
-                                            { lang.text(
-                                                "Publishing to Foundry executes via the Foundry Gateway apply path under the actor's manage_definition grant; stale_base fails closed.",
-                                                "向 Foundry 发布通过 Foundry Gateway apply 路径在操作者 manage_definition 权限下执行；若基线漂移（stale_base）将自动安全阻断。"
-                                            ) }
-                                        </small>
+                                        if prop.status == "approved" {
+                                            <div class="stack-subcard stack-form-grid">
+                                                <small class="mono-meta stack-span-full">
+                                                    { lang.text(
+                                                        "Out-of-band Foundry Gateway Receipt Recording: this form does NOT execute Foundry Gateway. After an authorized operator applies the approved revision via Foundry Gateway (manage_definition), enter the returned receipt evidence below.",
+                                                        "带外 Foundry Gateway 回执登记：本表单不会自动向 Foundry 发布。请在操作者使用 manage_definition 权限通过 Foundry Gateway 实际执行发布后，据实录入回执结果。"
+                                                    ) }
+                                                </small>
+                                                <label>
+                                                    <span>{ lang.text("Receipt Outcome", "执行回执结果") }</span>
+                                                    <select
+                                                        value={(*receipt_outcome).clone()}
+                                                        onchange={{
+                                                            let receipt_outcome = receipt_outcome.clone();
+                                                            Callback::from(move |e: Event| receipt_outcome.set(e.target_unchecked_into::<HtmlSelectElement>().value()))
+                                                        }}
+                                                    >
+                                                        <option value="applied" selected={*receipt_outcome == "applied"}>{ "applied" }</option>
+                                                        <option value="execution_failed" selected={*receipt_outcome == "execution_failed"}>{ "execution_failed" }</option>
+                                                    </select>
+                                                </label>
+                                                if *receipt_outcome == "applied" {
+                                                    <label>
+                                                        <span>{ lang.text("Published Revision (from Foundry)", "Foundry 返回的已发布版本号") }</span>
+                                                        <input
+                                                            value={(*receipt_published_rev).clone()}
+                                                            placeholder="e.g. 5"
+                                                            oninput={{
+                                                                let receipt_published_rev = receipt_published_rev.clone();
+                                                                Callback::from(move |e: InputEvent| receipt_published_rev.set(e.target_unchecked_into::<HtmlInputElement>().value()))
+                                                            }}
+                                                        />
+                                                    </label>
+                                                } else {
+                                                    <label>
+                                                        <span>{ lang.text("Failure Reason (e.g. stale_base)", "失败原因（如 stale_base）") }</span>
+                                                        <input
+                                                            value={(*receipt_failure_reason).clone()}
+                                                            placeholder="stale_base"
+                                                            oninput={{
+                                                                let receipt_failure_reason = receipt_failure_reason.clone();
+                                                                Callback::from(move |e: InputEvent| receipt_failure_reason.set(e.target_unchecked_into::<HtmlInputElement>().value()))
+                                                            }}
+                                                        />
+                                                    </label>
+                                                }
+                                                <div class="stack-actions-row stack-span-full">
+                                                    <button
+                                                        type="button"
+                                                        class="secondary"
+                                                        disabled={*fleet_busy || (*receipt_outcome == "applied" && receipt_published_rev.trim().is_empty()) || (*receipt_outcome == "execution_failed" && receipt_failure_reason.trim().is_empty())}
+                                                        onclick={make_proposal_action("apply-receipt")}
+                                                    >
+                                                        { lang.text("Record Out-of-Band Apply Receipt", "登记带外发布回执") }
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        }
                                     </div>
                                 } else {
                                     <p class="empty">{ lang.text("No workflow_revision proposal produced yet for the selected Evolve run.", "当前演进运行尚未生成 workflow_revision 提案。") }</p>
@@ -2061,6 +2258,41 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                     }}
                                 />
                             </label>
+                            if *nj_target_kind != "agent_behavior" {
+                                <label>
+                                    <span>{ lang.text("Training Compute Endpoint ID", "训练计算端点 ID") }</span>
+                                    <input
+                                        value={(*nj_train_ep_id).clone()}
+                                        placeholder="training_compute_endpoint_id"
+                                        oninput={{
+                                            let nj_train_ep_id = nj_train_ep_id.clone();
+                                            Callback::from(move |e: InputEvent| nj_train_ep_id.set(e.target_unchecked_into::<HtmlInputElement>().value()))
+                                        }}
+                                    />
+                                </label>
+                                <label>
+                                    <span>{ lang.text("Inference Compute Endpoint ID", "推理计算端点 ID") }</span>
+                                    <input
+                                        value={(*nj_infer_ep_id).clone()}
+                                        placeholder="inference_compute_endpoint_id"
+                                        oninput={{
+                                            let nj_infer_ep_id = nj_infer_ep_id.clone();
+                                            Callback::from(move |e: InputEvent| nj_infer_ep_id.set(e.target_unchecked_into::<HtmlInputElement>().value()))
+                                        }}
+                                    />
+                                </label>
+                                <label class="stack-span-full">
+                                    <span>{ lang.text("Holdout Dataset Config (JSON)", "留出数据集配置（JSON）") }</span>
+                                    <textarea
+                                        rows="2"
+                                        value={(*nj_holdout_cfg).clone()}
+                                        oninput={{
+                                            let nj_holdout_cfg = nj_holdout_cfg.clone();
+                                            Callback::from(move |e: InputEvent| nj_holdout_cfg.set(e.target_unchecked_into::<HtmlTextAreaElement>().value()))
+                                        }}
+                                    />
+                                </label>
+                            }
                             <div class="stack-actions-row stack-span-full">
                                 <button type="submit" disabled={*native_busy}>
                                     { lang.text("Create Native Evolve Job", "创建原生演进任务") }
@@ -2408,8 +2640,20 @@ mod tests {
     #[test]
     fn native_evolve_job_and_observe_live_builders_enforce_bounds() {
         assert!(
-            build_native_evolve_job_body("agent_behavior", "", "", "", "balanced", "3", "1", "")
-                .is_err()
+            build_native_evolve_job_body(
+                "agent_behavior",
+                "",
+                "",
+                "",
+                "balanced",
+                "3",
+                "1",
+                "",
+                "",
+                "",
+                "{}"
+            )
+            .is_err()
         );
         let job = build_native_evolve_job_body(
             "agent_behavior",
@@ -2420,11 +2664,48 @@ mod tests {
             "4",
             "2",
             "",
+            "",
+            "",
+            "{}",
         )
         .unwrap();
         assert_eq!(job["objective"], "minimize_cost");
         assert_eq!(job["max_rounds"], 4);
         assert_eq!(job["trials_per_candidate"], 2);
+        assert!(
+            build_native_evolve_job_body(
+                "compute_ml",
+                "agent-1",
+                "suite-1",
+                "",
+                "balanced",
+                "3",
+                "1",
+                "mcp-1",
+                "",
+                "",
+                "{}"
+            )
+            .is_err()
+        );
+        let ml_job = build_native_evolve_job_body(
+            "compute_ml",
+            "agent-1",
+            "suite-1",
+            "",
+            "maximize_quality",
+            "3",
+            "1",
+            "mcp-1",
+            "train-ep",
+            "infer-ep",
+            r#"{"dataset_rid":"rid.mdn.foundry.main.dataset.holdout"}"#,
+        )
+        .unwrap();
+        assert!(ml_job.get("agent_id").is_none());
+        assert!(ml_job.get("eval_suite_id").is_none());
+        assert_eq!(ml_job["training_compute_endpoint_id"], "train-ep");
+        assert_eq!(ml_job["inference_compute_endpoint_id"], "infer-ep");
 
         assert!(build_observe_live_body("0", "0.9", "1.0", "100", "0.01", "").is_err());
         assert!(build_observe_live_body("10", "1.5", "1.0", "100", "0.01", "").is_err());
@@ -2516,10 +2797,17 @@ mod tests {
             artifact_digest: None,
             ..Default::default()
         };
-        assert!(build_fde_apply_receipt_body(&prop, "published").is_err());
+        assert!(build_fde_apply_receipt_body(&prop, "applied", "5", "", "published").is_err());
 
         prop.artifact_digest = Some("sha256:abcdef0123456789".into());
-        let receipt = build_fde_apply_receipt_body(&prop, "published via gateway").unwrap();
+        assert!(build_fde_apply_receipt_body(&prop, "applied", "", "", "published").is_err());
+        assert!(build_fde_apply_receipt_body(&prop, "applied", "4", "", "same rev").is_err());
+        assert!(
+            build_fde_apply_receipt_body(&prop, "execution_failed", "", "", "no reason").is_err()
+        );
+        let receipt =
+            build_fde_apply_receipt_body(&prop, "applied", "5", "", "published via gateway")
+                .unwrap();
         assert_eq!(receipt["outcome"], "applied");
         assert_eq!(
             receipt["expected_artifact_digest"],

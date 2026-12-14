@@ -184,7 +184,10 @@ fn polling_schedule_for_view(current_view: View, document_visible: bool) -> Cons
         execution_jobs: PollSlot::active(rail_interval_ms, gate(true)),
         session_loop_jobs: PollSlot::active(POLL_LIVE_FAST_MS, gate(on_agent_activity)),
         tool_calls: PollSlot::active(POLL_LIVE_FAST_MS, gate(on_agent_activity)),
-        workflow_runs: PollSlot::active(POLL_LIVE_FAST_MS, gate(is_live_run_view)),
+        workflow_runs: PollSlot::active(
+            POLL_LIVE_FAST_MS,
+            gate(is_live_run_view || current_view == View::AipEvals),
+        ),
         workflow_definitions: PollSlot::active(POLL_VIEW_DETAIL_MS, gate(on_runs_detail)),
         runtime_adapters: PollSlot::active(POLL_CATALOG_READINESS_MS, gate(on_runs_detail)),
         task_board: PollSlot::active(POLL_LIVE_FAST_MS, gate(on_runs_detail)),

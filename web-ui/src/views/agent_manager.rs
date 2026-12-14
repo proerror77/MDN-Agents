@@ -410,53 +410,80 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                         { match sessions.as_deref() {
                             None => html! { <p role="status">{ lang.text("Loading sessions…", "正在加载会话…") }</p> },
                             Some(Err(error)) => html! { <p role="alert" class="stack-alert">{ error }</p> },
-                            Some(Ok(list)) if list.is_empty() => html! { <p class="empty">{ lang.text("No matching sessions.", "没有匹配的会话。") }</p> },
-                            Some(Ok(list)) => html! {
-                                <>
-                                { if list.len() == 200 {
-                                    html! { <p class="stack-inline-note">{ lang.text("Showing the newest 200 matches.", "显示最新的 200 条匹配结果。") }</p> }
-                                } else { Html::default() } }
-                                <ul class="agent-manager-sessions">
-                                    { for list.iter().map(|session| {
-                                        let id = session.id.clone();
-                                        let session_id = session_id.clone();
-                                        let at_seq = at_seq.clone();
-                                        let active = id == *session_id;
-                                        let pending_for_session = session_pending_approvals(&data.approvals.data, &session.id).len();
-                                        html! {
-                                            <li key={session.id.clone()}>
-                                                <button
-                                                    type="button"
-                                                    class={classes!("secondary", "agent-manager-session-card", status_tone(&session.status))}
-                                                    aria-pressed={active.to_string()}
-                                                    onclick={move |_| {
-                                                        if !active {
-                                                            at_seq.set(None);
-                                                            session_id.set(id.clone());
-                                                        }
-                                                    }}
-                                                >
-                                                    <div class="session-card-top">
-                                                        <StatusLogo status={session.status.clone()} />
-                                                        <strong>{ label_or(&session.title, "Untitled session") }</strong>
-                                                    </div>
-                                                    <small>
-                                                        { origin_label(&session.origin, lang) }
-                                                        { " · " }
-                                                        { &session.status }
-                                                        { if pending_for_session > 0 {
-                                                            format!(" · {pending_for_session} {}", lang.text("approval", "审批"))
-                                                        } else {
-                                                            String::new()
-                                                        } }
-                                                    </small>
-                                                    <small class="mono-meta">{ short_id(&session.id) }{ " · " }{ &session.created_at }</small>
-                                                </button>
-                                            </li>
-                                        }
-                                    }) }
-                                </ul>
-                                </>
+                            Some(Ok(raw_list)) => {
+                                let list: Vec<&Session> = raw_list
+                                    .iter()
+                                    .filter(|session| {
+                                        (filters.agent_version_id.trim().is_empty()
+                                            || session.agent_version_id.as_deref()
+                                                == Some(filters.agent_version_id.trim()))
+                                            && (filters.origin.trim().is_empty()
+                                                || {
+                                                    let eff_origin = if session.origin.trim().is_empty() {
+                                                        "unknown"
+                                                    } else {
+                                                        session.origin.trim()
+                                                    };
+                                                    eff_origin == filters.origin.trim()
+                                                })
+                                    })
+                                    .collect();
+                                if list.is_empty() {
+                                    html! { <p class="empty">{ lang.text("No matching sessions.", "没有匹配的会话。") }</p> }
+                                } else {
+                                    html! {
+                                        <>
+                                        { if raw_list.len() == 200 {
+                                            html! { <p class="stack-inline-note">{ lang.text("Showing the newest 200 matches.", "显示最新的 200 条匹配结果。") }</p> }
+                                        } else { Html::default() } }
+                                        <ul class="agent-manager-sessions">
+                                            { for list.into_iter().map(|session| {
+                                                let id = session.id.clone();
+                                                let session_id = session_id.clone();
+                                                let at_seq = at_seq.clone();
+                                                let active = id == *session_id;
+                                                let pending_for_session = session_pending_approvals(&data.approvals.data, &session.id).len();
+                                                html! {
+                                                    <li key={session.id.clone()}>
+                                                        <button
+                                                            type="button"
+                                                            class={classes!("secondary", "agent-manager-session-card", status_tone(&session.status))}
+                                                            aria-pressed={active.to_string()}
+                                                            onclick={move |_| {
+                                                                if !active {
+                                                                    at_seq.set(None);
+                                                                    session_id.set(id.clone());
+                                                                }
+                                                            }}
+                                                        >
+                                                            <div class="session-card-top">
+                                                                <StatusLogo status={session.status.clone()} />
+                                                                <strong>{ label_or(&session.title, "Untitled session") }</strong>
+                                                            </div>
+                                                            <small>
+                                                                { origin_label(&session.origin, lang) }
+                                                                { if let Some(mode) = session.mode.as_deref().filter(|m| !m.trim().is_empty()) {
+                                                                    format!(" · {mode}")
+                                                                } else {
+                                                                    String::new()
+                                                                } }
+                                                                { " · " }
+                                                                { &session.status }
+                                                                { if pending_for_session > 0 {
+                                                                    format!(" · {pending_for_session} {}", lang.text("approval", "审批"))
+                                                                } else {
+                                                                    String::new()
+                                                                } }
+                                                            </small>
+                                                            <small class="mono-meta">{ short_id(&session.id) }{ " · " }{ &session.created_at }</small>
+                                                        </button>
+                                                    </li>
+                                                }
+                                            }) }
+                                        </ul>
+                                        </>
+                                    }
+                                }
                             },
                         } }
                     </aside>

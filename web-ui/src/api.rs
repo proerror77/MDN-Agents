@@ -446,6 +446,8 @@ pub struct EvalDatasetInfo {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct EvalAggregateStatsInfo {
     #[serde(default)]
+    pub total_trials: i64,
+    #[serde(default)]
     pub pass_at_1: f64,
     #[serde(default)]
     pub pass_at_k: f64,
@@ -775,6 +777,24 @@ pub struct EvalComparisonEntry {
     pub case_count: i64,
     #[serde(default)]
     pub trials_per_case: Option<i32>,
+    #[serde(default)]
+    pub pass_at_1: Option<f64>,
+    #[serde(default)]
+    pub pass_at_k: Option<f64>,
+    #[serde(default)]
+    pub mean_score: Option<f64>,
+    #[serde(default)]
+    pub median_score: Option<f64>,
+    #[serde(default)]
+    pub score_stddev: Option<f64>,
+    #[serde(default)]
+    pub latency_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub latency_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub blocked_cases: Option<i64>,
     #[serde(default)]
     pub aggregate_stats: Option<EvalAggregateStatsInfo>,
     #[serde(default)]
