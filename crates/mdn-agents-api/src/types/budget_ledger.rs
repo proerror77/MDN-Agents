@@ -217,6 +217,76 @@ pub(crate) struct ReserveBudgetResponse {
     pub(crate) effective_limits: Value,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct BudgetReservationSnapshotQuery {
+    // An optional assertion only. The caller always determines the lookup tenant.
+    pub(crate) tenant_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BudgetReservationSnapshotResponse {
+    reservation_id: Uuid,
+    tenant_id: Uuid,
+    idempotency_key: String,
+    status: String,
+    retryable: bool,
+    reserved: BudgetReservedAmounts,
+    settled_outcome: Option<String>,
+    actual_input_tokens: Option<i64>,
+    actual_output_tokens: Option<i64>,
+    actual_total_tokens: Option<i64>,
+    actual_cost_microusd: Option<i64>,
+    released: Option<BudgetReservedAmounts>,
+    provider_request_id: Option<String>,
+    provider_request_id_bound: bool,
+    error_code: Option<String>,
+    ledger_entry_id: Option<Uuid>,
+    expires_at: DateTime<Utc>,
+    dispatched_at: Option<DateTime<Utc>>,
+    expired_at: Option<DateTime<Utc>>,
+    settled_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<&BudgetReservationRecord> for BudgetReservationSnapshotResponse {
+    fn from(record: &BudgetReservationRecord) -> Self {
+        Self {
+            reservation_id: record.id,
+            tenant_id: record.tenant_id,
+            idempotency_key: record.idempotency_key.clone(),
+            status: record.status.clone(),
+            retryable: record.retryable,
+            reserved: BudgetReservedAmounts {
+                tokens: record.reserved_tokens,
+                cost_microusd: record.reserved_cost_microusd,
+            },
+            settled_outcome: record.settled_outcome.clone(),
+            actual_input_tokens: record.actual_input_tokens,
+            actual_output_tokens: record.actual_output_tokens,
+            actual_total_tokens: record.actual_total_tokens,
+            actual_cost_microusd: record.actual_cost_microusd,
+            released: record
+                .released_tokens
+                .zip(record.released_cost_microusd)
+                .map(|(tokens, cost_microusd)| BudgetReservedAmounts {
+                    tokens,
+                    cost_microusd,
+                }),
+            provider_request_id: record.provider_request_id.clone(),
+            provider_request_id_bound: record.provider_request_id_bound,
+            error_code: record.error_code.clone(),
+            ledger_entry_id: record.ledger_entry_id,
+            expires_at: record.expires_at,
+            dispatched_at: record.dispatched_at,
+            expired_at: record.expired_at,
+            settled_at: record.settled_at,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DispatchBudgetReservationRequest {
     #[serde(default)]

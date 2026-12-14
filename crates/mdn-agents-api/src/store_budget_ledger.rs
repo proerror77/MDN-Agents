@@ -15,13 +15,14 @@ use crate::{
         BudgetKillSwitchRecord, BudgetLedgerEntryRecord, BudgetLedgerError, BudgetLedgerListQuery,
         BudgetLedgerResponse, BudgetPolicyListQuery, BudgetPolicyRecord, BudgetReconcileOutcome,
         BudgetReservationContext, BudgetReservationRecord, BudgetReservationScope,
-        BudgetReservationView, BudgetReservedAmounts, BudgetScopeLevel, BudgetSettledAmounts,
-        BudgetSettlementProof, BudgetSummaryQuery, BudgetSummaryResponse, BudgetSummaryTotals,
-        DEFAULT_BUDGET_LEASE_TTL_SECONDS, DirectExternalUsageInput,
-        DispatchBudgetReservationRequest, DispatchBudgetReservationResponse, KillSwitchScopeLevel,
-        MAX_BUDGET_LEASE_TTL_SECONDS, MIN_BUDGET_LEASE_TTL_SECONDS, ReconcileBudgetRequest,
-        ReconcileBudgetResponse, ReserveBudgetRequest, ReserveBudgetResponse,
-        UpsertBudgetKillSwitchRequest, UpsertBudgetPolicyRequest,
+        BudgetReservationSnapshotResponse, BudgetReservationView, BudgetReservedAmounts,
+        BudgetScopeLevel, BudgetSettledAmounts, BudgetSettlementProof, BudgetSummaryQuery,
+        BudgetSummaryResponse, BudgetSummaryTotals, DEFAULT_BUDGET_LEASE_TTL_SECONDS,
+        DirectExternalUsageInput, DispatchBudgetReservationRequest,
+        DispatchBudgetReservationResponse, KillSwitchScopeLevel, MAX_BUDGET_LEASE_TTL_SECONDS,
+        MIN_BUDGET_LEASE_TTL_SECONDS, ReconcileBudgetRequest, ReconcileBudgetResponse,
+        ReserveBudgetRequest, ReserveBudgetResponse, UpsertBudgetKillSwitchRequest,
+        UpsertBudgetPolicyRequest,
     },
 };
 
@@ -1898,6 +1899,40 @@ impl AppState {
             },
             true,
         ))
+    }
+
+    /// Read the persisted reservation without advancing leases or changing any holds.
+    pub(crate) async fn get_budget_reservation(
+        &self,
+        auth_tenant_id: Uuid,
+        reservation_id: Uuid,
+    ) -> Result<BudgetReservationSnapshotResponse, BudgetLedgerError> {
+        let snapshot = match &self.store {
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
+                let row = sqlx::query(
+                    "SELECT * FROM budget_reservations WHERE id = $1 AND tenant_id = $2",
+                )
+                .bind(reservation_id)
+                .bind(auth_tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                row.map(|row| {
+                    BudgetReservationSnapshotResponse::from(&reservation_row_to_record(&row))
+                })
+            }
+            StoreBackend::Memory(store) => store
+                .read()
+                .await
+                .budget_ledger
+                .reservations
+                .get(&reservation_id)
+                .filter(|record| record.tenant_id == auth_tenant_id)
+                .map(BudgetReservationSnapshotResponse::from),
+        };
+        snapshot.ok_or_else(|| BudgetLedgerError::not_found("budget reservation not found"))
     }
 
     /// Pre-send dispatch fence (`POST /v1/budgets/reservations/{reservation_id}/dispatch`).

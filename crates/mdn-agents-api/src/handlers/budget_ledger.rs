@@ -20,15 +20,20 @@ use crate::{
         BudgetCaller, BudgetKillSwitchListQuery, BudgetKillSwitchListResponse,
         BudgetKillSwitchRecord, BudgetLedgerError, BudgetLedgerListQuery, BudgetLedgerResponse,
         BudgetPolicyListQuery, BudgetPolicyListResponse, BudgetPolicyRecord, BudgetPrincipalKind,
-        BudgetSummaryQuery, BudgetSummaryResponse, DispatchBudgetReservationRequest,
-        DispatchBudgetReservationResponse, ReconcileBudgetRequest, ReconcileBudgetResponse,
-        ReserveBudgetRequest, UpsertBudgetKillSwitchRequest, UpsertBudgetPolicyRequest,
+        BudgetReservationSnapshotQuery, BudgetReservationSnapshotResponse, BudgetSummaryQuery,
+        BudgetSummaryResponse, DispatchBudgetReservationRequest, DispatchBudgetReservationResponse,
+        ReconcileBudgetRequest, ReconcileBudgetResponse, ReserveBudgetRequest,
+        UpsertBudgetKillSwitchRequest, UpsertBudgetPolicyRequest,
     },
 };
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/budgets/reservations", post(reserve_budget))
+        .route(
+            "/v1/budgets/reservations/{reservation_id}",
+            get(get_budget_reservation),
+        )
         .route(
             "/v1/budgets/reservations/{reservation_id}/dispatch",
             post(dispatch_budget_reservation),
@@ -162,6 +167,36 @@ async fn reserve_budget(
         StatusCode::OK
     };
     Ok((status, Json(response)).into_response())
+}
+
+async fn get_budget_reservation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reservation_id): Path<Uuid>,
+    Query(query): Query<BudgetReservationSnapshotQuery>,
+) -> Result<Json<BudgetReservationSnapshotResponse>, BudgetApiError> {
+    let caller = authenticate_budget_caller(
+        &state,
+        &headers,
+        Permission::SessionsRun,
+        "budget_reservations",
+        true,
+        false,
+    )
+    .await?;
+    if query.tenant_id.is_some_and(|id| id != caller.tenant_id) {
+        return Err(BudgetLedgerError::forbidden(
+            "TENANT_MISMATCH",
+            "tenant_mismatch",
+            "request tenant_id does not match authenticated tenant",
+        )
+        .into());
+    }
+    Ok(Json(
+        state
+            .get_budget_reservation(caller.tenant_id, reservation_id)
+            .await?,
+    ))
 }
 
 async fn dispatch_budget_reservation(
