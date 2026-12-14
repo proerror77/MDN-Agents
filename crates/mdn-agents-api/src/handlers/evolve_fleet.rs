@@ -96,7 +96,7 @@ async fn preview_evolve_fleet_brief_handler(
     authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
+        Permission::Admin,
         "evolve_fleet_runs",
         None,
     )
@@ -104,7 +104,7 @@ async fn preview_evolve_fleet_brief_handler(
     authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::AgentsRead,
+        Permission::Admin,
         "mcp_server",
         Some(input.target.mcp_server_id),
     )
@@ -123,7 +123,7 @@ async fn create_evolve_fleet_run_handler(
     let principal = authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
+        Permission::Admin,
         "evolve_fleet_runs",
         None,
     )
@@ -131,7 +131,7 @@ async fn create_evolve_fleet_run_handler(
     authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
+        Permission::Admin,
         "mcp_server",
         Some(input.target.mcp_server_id),
     )
@@ -140,7 +140,7 @@ async fn create_evolve_fleet_run_handler(
         authorize_evolve_fleet_permission(
             &state,
             &headers,
-            Permission::SessionsWrite,
+            Permission::Admin,
             "team",
             Some(team_id),
         )
@@ -153,6 +153,16 @@ async fn create_evolve_fleet_run_handler(
             Permission::AgentsRead,
             "agent",
             Some(agent_id),
+        )
+        .await?;
+    }
+    if let Some(environment_id) = input.environment_id {
+        authorize_evolve_fleet_permission(
+            &state,
+            &headers,
+            Permission::Admin,
+            "environment",
+            Some(environment_id),
         )
         .await?;
     }
@@ -224,8 +234,16 @@ async fn get_evolve_fleet_run_handler(
         &state,
         &headers,
         Permission::AgentsRead,
-        "evolve_fleet_runs",
-        None,
+        "evolve_fleet_run",
+        Some(id),
+    )
+    .await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::SessionsRead,
+        "evolve_fleet_run",
+        Some(id),
     )
     .await?;
     let run = state.get_evolve_fleet_run(id).await?;
@@ -243,9 +261,9 @@ async fn execute_evolve_fleet_run_handler(
     let principal = authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
-        "evolve_fleet_runs",
-        None,
+        Permission::Admin,
+        "evolve_fleet_run",
+        Some(id),
     )
     .await?;
     let run = state.get_evolve_fleet_run(id).await?;
@@ -253,7 +271,7 @@ async fn execute_evolve_fleet_run_handler(
     authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
+        Permission::Admin,
         "mcp_server",
         Some(run.target.mcp_server_id),
     )
@@ -272,8 +290,16 @@ async fn get_evolve_fleet_graph_handler(
         &state,
         &headers,
         Permission::AgentsRead,
-        "evolve_fleet_runs",
-        None,
+        "evolve_fleet_run",
+        Some(id),
+    )
+    .await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::SessionsRead,
+        "evolve_fleet_run",
+        Some(id),
     )
     .await?;
     let run = state.get_evolve_fleet_run(id).await?;
@@ -291,9 +317,9 @@ async fn resume_evolve_fleet_run_handler(
     let principal = authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
-        "evolve_fleet_runs",
-        None,
+        Permission::Admin,
+        "evolve_fleet_run",
+        Some(id),
     )
     .await?;
     let run = state.get_evolve_fleet_run(id).await?;
@@ -301,7 +327,7 @@ async fn resume_evolve_fleet_run_handler(
     authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
+        Permission::Admin,
         "mcp_server",
         Some(run.target.mcp_server_id),
     )
@@ -319,9 +345,9 @@ async fn cancel_evolve_fleet_run_handler(
     let principal = authorize_evolve_fleet_permission(
         &state,
         &headers,
-        Permission::SessionsWrite,
-        "evolve_fleet_runs",
-        None,
+        Permission::Admin,
+        "evolve_fleet_run",
+        Some(id),
     )
     .await?;
     let run = state.get_evolve_fleet_run(id).await?;

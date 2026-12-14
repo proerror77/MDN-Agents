@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -51,6 +51,49 @@ pub(crate) fn validate_evolve_fleet_node_status(raw: &str) -> Result<String, App
             EVOLVE_FLEET_NODE_STATUSES.join(", ")
         )))
     }
+}
+
+pub(crate) fn validate_evolve_fleet_insight_severity(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "info" | "warning" | "error" | "positive"
+    ) {
+        Ok(normalized)
+    } else {
+        Err(AppError::bad_request(
+            "evolve fleet insight severity must be one of: info, warning, error, positive",
+        ))
+    }
+}
+
+pub(crate) fn compute_evolve_fleet_apply_sync_fields(
+    outcome: &str,
+    is_stale_base: bool,
+    published_revision: Option<&str>,
+    failure_reason: Option<&str>,
+) -> (&'static str, String) {
+    let next_status = if outcome == "applied" {
+        "applied"
+    } else if is_stale_base {
+        "stale_base"
+    } else {
+        "failed"
+    };
+    let stop_reason = if outcome == "applied" {
+        match published_revision {
+            Some(rev) => format!("applied: published workflow revision {rev}"),
+            None => "applied: published workflow candidate revision".to_string(),
+        }
+    } else if is_stale_base {
+        "stale_base: published workflow base revision changed before apply; resume to rebase and re-evaluate".to_string()
+    } else {
+        format!(
+            "apply_failed: {}",
+            failure_reason.unwrap_or("execution_failed")
+        )
+    };
+    (next_status, stop_reason)
 }
 
 fn evolve_fleet_run_from_row(row: PgRow) -> Result<EvolveFleetRun, AppError> {
@@ -417,68 +460,76 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn sync_evolve_fleet_run_from_apply_receipt(
+    pub(crate) async fn claim_evolve_fleet_run_for_execution(
         &self,
-        fde_proposal_id: Uuid,
-        outcome: &str,
-        is_stale_base: bool,
-        published_revision: Option<&str>,
-        failure_reason: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+        id: Uuid,
+    ) -> Result<EvolveFleetRun, AppError> {
         let tenant_id = self.current_tenant_id();
-        let next_status = if outcome == "applied" {
-            "applied"
-        } else if is_stale_base {
-            "stale_base"
-        } else {
-            "failed"
-        };
-        let stop_reason = if outcome == "applied" {
-            match published_revision {
-                Some(rev) => format!("applied: published workflow revision {rev}"),
-                None => "applied: published workflow candidate revision".to_string(),
-            }
-        } else if is_stale_base {
-            "stale_base: published workflow base revision changed before apply; resume to rebase and re-evaluate".to_string()
-        } else {
-            format!(
-                "apply_failed: {}",
-                failure_reason.unwrap_or("execution_failed")
-            )
-        };
+        let now = Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                for run in store.evolve_fleet_runs.values_mut() {
-                    if run.tenant_id == tenant_id && run.fde_proposal_id == Some(fde_proposal_id) {
-                        run.status = next_status.to_string();
-                        run.stop_reason = Some(stop_reason.clone());
-                        run.updated_at = now;
-                        if next_status == "applied" {
-                            run.completed_at = Some(now);
-                        }
-                    }
+                let entry = store
+                    .evolve_fleet_runs
+                    .get_mut(&id)
+                    .filter(|r| r.tenant_id == tenant_id)
+                    .ok_or_else(|| AppError::not_found("evolve fleet run not found"))?;
+                if entry.status == "running" {
+                    return Err(AppError::conflict(
+                        "evolve fleet run is already executing; concurrent execution is forbidden",
+                    ));
                 }
-                Ok(())
+                if matches!(entry.status.as_str(), "applied" | "cancelled") {
+                    return Err(AppError::conflict(format!(
+                        "evolve fleet run in terminal status '{}' cannot be executed",
+                        entry.status
+                    )));
+                }
+                if entry.status == "stale_base" {
+                    return Err(AppError::conflict(
+                        "evolve fleet run is in 'stale_base' status; call POST /api/evolve/runs/{id}/resume with rebase_base_revision before re-executing",
+                    ));
+                }
+                entry.status = "running".to_string();
+                entry.stop_reason = None;
+                entry.updated_at = now;
+                Ok(entry.clone())
             }
             StoreBackend::Postgres(pool) => {
-                sqlx::query(
+                let sql = format!(
                     "UPDATE evolve_fleet_runs
-                     SET status = $3,
-                         stop_reason = $4,
-                         updated_at = $5,
-                         completed_at = CASE WHEN $3 = 'applied' THEN $5 ELSE completed_at END
-                     WHERE tenant_id = $1 AND fde_proposal_id = $2",
-                )
-                .bind(tenant_id)
-                .bind(fde_proposal_id)
-                .bind(next_status)
-                .bind(&stop_reason)
-                .bind(now)
-                .execute(pool)
-                .await?;
-                Ok(())
+                     SET status = 'running',
+                         stop_reason = NULL,
+                         updated_at = $3
+                     WHERE tenant_id = $1
+                       AND id = $2
+                       AND status NOT IN ('running', 'applied', 'cancelled', 'stale_base')
+                     RETURNING {EVOLVE_FLEET_RUN_COLUMNS}"
+                );
+                if let Some(row) = sqlx::query(&sql)
+                    .bind(tenant_id)
+                    .bind(id)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
+                {
+                    return evolve_fleet_run_from_row(row);
+                }
+                let existing = self.get_evolve_fleet_run(id).await?;
+                if existing.status == "running" {
+                    return Err(AppError::conflict(
+                        "evolve fleet run is already executing; concurrent execution is forbidden",
+                    ));
+                }
+                if existing.status == "stale_base" {
+                    return Err(AppError::conflict(
+                        "evolve fleet run is in 'stale_base' status; call POST /api/evolve/runs/{id}/resume with rebase_base_revision before re-executing",
+                    ));
+                }
+                Err(AppError::conflict(format!(
+                    "evolve fleet run in terminal status '{}' cannot be executed",
+                    existing.status
+                )))
             }
         }
     }
@@ -614,6 +665,7 @@ impl AppState {
         &self,
         mut insight: EvolveFleetInsight,
     ) -> Result<EvolveFleetInsight, AppError> {
+        insight.severity = validate_evolve_fleet_insight_severity(&insight.severity)?;
         insight.tenant_id = self.current_tenant_id();
         match &self.store {
             StoreBackend::Memory(inner) => {

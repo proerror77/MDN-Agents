@@ -1,7 +1,7 @@
 # AIP Evolve: Palantir-Aligned Re-architecture Design
 
 - Date: 2026-12-10
-- Status: Implemented in PR branch artifacts (MDN Agents Phase 2 & Phase 4: `evolve` FDE mode, `workflow_revision` FDE proposal lifecycle, AIP Evolve multi-specialist Agent Fleet & Agent Graph APIs, `0108_aip_evolve_fleet.sql`, and installable `packs/aip-evolve/` pack); **live production cutover remains pending explicit owner authorization** (company Foundry engine upgrade, publishing migrated/evolved revisions, and retiring the production overlay)
+- Status: Phase 2 & Phase 4 **deterministic/templated orchestrator scaffold** implemented in PR branch artifacts (`evolve` FDE mode, `workflow_revision` FDE proposal lifecycle, admin-only `/api/evolve/runs*` & Agent Graph APIs with real Foundry MCP inspection/clearance/trial/staging calls, `0104_aip_evolve_fleet.sql`, and installable `packs/aip-evolve/` pack); autonomous per-specialist multi-turn LLM execution, live `eval_judge` rubric scoring inside fleet iterations, and **live production cutover remain pending explicit owner authorization** (company Foundry engine upgrade, publishing migrated/evolved revisions, and retiring the production overlay)
 - Scope:
   - MDN Agents (this repository)
   - MDN Foundry

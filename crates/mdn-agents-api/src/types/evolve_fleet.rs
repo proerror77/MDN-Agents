@@ -118,14 +118,23 @@ impl EvolveAllowedModel {
                 });
             }
             validate_bounded_fleet_token(trimmed, "model.name", 128)?;
-            let inferred_provider = if trimmed.starts_with("deepseek") {
+            let lowered = trimmed.to_ascii_lowercase();
+            let inferred_provider = if lowered.starts_with("deepseek") {
                 "deepseek"
-            } else if trimmed.starts_with("claude") {
+            } else if lowered.starts_with("claude") {
                 "anthropic"
-            } else if trimmed.starts_with("gemini") {
+            } else if lowered.starts_with("gemini") {
                 "google"
-            } else {
+            } else if lowered.starts_with("gpt-")
+                || lowered.starts_with("o1")
+                || lowered.starts_with("o3")
+                || lowered.starts_with("o4")
+            {
                 "openai"
+            } else {
+                return Err(AppError::bad_request(format!(
+                    "ambiguous bare model '{trimmed}'; specify 'provider/name' or {{ provider, name }}"
+                )));
             };
             return Ok(Self {
                 provider: inferred_provider.to_string(),
@@ -340,7 +349,17 @@ impl EvolveFleetValidationInput {
                         "validation.dataset_id is required when validation.kind is 'suite'",
                     ));
                 }
-                self.count
+                match self.count {
+                    Some(raw) => {
+                        if !(1..=MAX_EVOLVE_FLEET_MAX_CASES).contains(&raw) {
+                            return Err(AppError::bad_request(format!(
+                                "validation.count must be between 1 and {MAX_EVOLVE_FLEET_MAX_CASES}"
+                            )));
+                        }
+                        Some(raw.min(max_cases))
+                    }
+                    None => None,
+                }
             }
             "representative_cases" => {
                 let raw = self.count.unwrap_or(DEFAULT_EVOLVE_FLEET_MAX_CASES);
@@ -664,6 +683,8 @@ pub(crate) struct CreateEvolveFleetRunRequest {
     pub(crate) team_id: Option<Uuid>,
     #[serde(default)]
     pub(crate) agent_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) environment_id: Option<Uuid>,
     pub(crate) target: EvolveFleetTargetInput,
     pub(crate) goal: EvolveFleetGoalInput,
     pub(crate) validation: EvolveFleetValidationInput,

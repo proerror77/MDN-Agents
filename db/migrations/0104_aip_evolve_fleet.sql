@@ -1,4 +1,4 @@
--- 0108_aip_evolve_fleet.sql
+-- 0104_aip_evolve_fleet.sql
 -- Palantir-aligned AIP Evolve Phase 2 & Phase 4:
 -- 1. Extend canonical FDE mode CHECK constraints on sessions and fde_proposals to include 'evolve'.
 -- 2. Create tenant-scoped, forced-RLS tables for AIP Evolve multi-specialist Agent Fleet runs,

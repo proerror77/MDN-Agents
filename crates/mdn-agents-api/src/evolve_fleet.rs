@@ -300,17 +300,26 @@ async fn resolve_or_create_fleet_agent(
     system_prompt: &str,
 ) -> Result<crate::Agent, AppError> {
     let existing = state.list_agents().await?;
-    if let Some(found) = existing.into_iter().find(|a| {
-        a.name == name
+    let scoped_name = format!("{name}-{}", &mcp_server_id.to_string()[..8]);
+    if let Some(found) = existing.iter().find(|a| {
+        (a.name == name || a.name == scoped_name)
             && a.team_id == Some(team_id)
             && (a.mcp_server_ids.is_empty() || a.mcp_server_ids.contains(&mcp_server_id))
     }) {
-        return Ok(found);
+        return Ok(found.clone());
     }
+    let name_taken_by_other_server = existing
+        .iter()
+        .any(|a| a.name == name && a.team_id == Some(team_id));
+    let effective_name = if name_taken_by_other_server {
+        scoped_name
+    } else {
+        name.to_string()
+    };
     let (provider, model) =
         resolve_team_fleet_provider_model(state, team_id, preferred_models).await?;
     let mut create = CreateAgent {
-        name: name.to_string(),
+        name: effective_name,
         kind: "managed".to_string(),
         provider,
         model,
@@ -393,8 +402,14 @@ pub(crate) async fn create_evolve_fleet_run(
     }
 
     if let Some(dataset_id) = validation.dataset_id {
-        // Verify eval dataset exists inside the current tenant.
-        let _cases = state.list_eval_cases(dataset_id).await?;
+        // Verify eval dataset exists inside the current tenant and is non-empty.
+        state.ensure_eval_dataset_exists(dataset_id).await?;
+        let cases = state.list_eval_cases(dataset_id).await?;
+        if cases.is_empty() {
+            return Err(AppError::bad_request(
+                "validation.dataset_id must reference an eval dataset with at least 1 case",
+            ));
+        }
     }
 
     let data_classification = input
@@ -445,14 +460,24 @@ pub(crate) async fn create_evolve_fleet_run(
     let orchestrator_agent = match input.agent_id {
         Some(agent_id) => {
             let ag = state.get_agent(agent_id).await?;
-            if ag.team_id.is_some_and(|tid| tid != team_id) {
+            if ag.team_id != Some(team_id) {
                 return Err(AppError::forbidden(
-                    "agent_id does not belong to target MCP server team",
+                    "agent_id must belong explicitly to target MCP server team",
+                ));
+            }
+            if ag.project_id.is_some() {
+                return Err(AppError::forbidden(
+                    "project-scoped agents cannot be attached to team-scoped evolve fleet runs",
                 ));
             }
             ag
         }
         None => {
+            if crate::agent_release_enforcement_required() {
+                return Err(AppError::forbidden(
+                    "production agent release enforcement requires an explicit promoted agent_id and active environment_id for AIP Evolve runs",
+                ));
+            }
             resolve_or_create_fleet_agent(
                 state,
                 team_id,
@@ -471,13 +496,30 @@ pub(crate) async fn create_evolve_fleet_run(
         .create_session_with_scope(
             CreateSession {
                 agent_id: orchestrator_agent.id,
-                environment_id: None,
+                environment_id: input.environment_id,
                 title: format!("[AIP Evolve] {title}"),
-                message: Some(brief.clone()),
+                // Do not emit user.message on creation: Postgres trigger 0077 would enqueue
+                // a split-brain session_loop_job concurrently with synchronous /execute runs.
+                message: None,
             },
             Some("evolve".to_string()),
             Some(server.id),
             target.target_ontology.clone(),
+        )
+        .await?;
+    let _ = state
+        .append_event(
+            "system",
+            None,
+            session.id,
+            "evolve_fleet.run_initialized",
+            json!({
+                "workflow_id": target.workflow_id,
+                "base_revision": target.base_revision,
+                "goal": goal,
+                "brief": brief,
+                "created_by": requester,
+            }),
         )
         .await?;
 
@@ -1225,6 +1267,13 @@ pub(crate) fn score_foundry_trial_receipt_tool(
 
         let (mut constraints_passed, mut violations) =
             evaluate_evolve_constraints(&base_agg, &cand_agg, constraints);
+        if base_completed == 0 {
+            constraints_passed = false;
+            violations.push(
+                "baseline had 0 completed trial cases; cannot verify candidate improvement over broken baseline"
+                    .to_string(),
+            );
+        }
         if completed_cases == 0 {
             constraints_passed = false;
             violations
@@ -1517,135 +1566,127 @@ async fn inspect_workflow_baseline(
         .step_id
         .clone()
         .unwrap_or_else(|| "proposal".to_string());
-    if let Some(tool_name) = resolve_foundry_tool_on_allowlist(
+    let tool_name = resolve_foundry_tool_on_allowlist(
         server,
         FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS,
         "inspect_workflow_revisions",
-    ) {
-        let mut args = Map::new();
-        args.insert("workflowId".to_string(), json!(target.workflow_id));
-        if let Ok(rev_num) = target.base_revision.parse::<u64>() {
-            args.insert("revision".to_string(), json!(rev_num));
-        }
-        let resp = invoke_foundry_mcp_tool(
-            state,
-            server,
-            tool_name,
-            Value::Object(args),
-            Some(session_id),
-        )
-        .await?;
-        let workflow_name = resp
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(&target.workflow_id)
-            .to_string();
-        let published_revision = resp
-            .get("publishedRevision")
-            .or_else(|| resp.get("published_revision"))
-            .and_then(|v| {
-                v.as_u64()
-                    .map(|n| n.to_string())
-                    .or_else(|| v.as_str().map(ToString::to_string))
-            });
-        let target_type = resp
-            .get("publishedTarget")
-            .and_then(|v| v.get("targetType").or_else(|| v.as_str().map(|_| v)))
-            .and_then(Value::as_str)
-            .or_else(|| resp.get("targetType").and_then(Value::as_str))
-            .map(ToString::to_string);
-        let release = resp
-            .get("publishedRelease")
-            .or_else(|| resp.get("release"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
+    )
+    .ok_or_else(|| {
+        AppError::forbidden(format!(
+            "MCP server '{}' tool_allowlist does not permit '{}' or 'inspect_workflow_revisions' (fail-closed)",
+            server.name, FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS
+        ))
+    })?;
 
-        // Extract cognitive step llm/goal from Foundry's canonical snapshot.body.proposal
-        // (automation.ts / workflow-records.ts) first, then fall back to steps[].
-        let step_obj = resp
-            .pointer("/snapshot/body/proposal")
-            .or_else(|| resp.pointer("/snapshot/proposal"))
-            .filter(|v| v.is_object())
-            .or_else(|| {
-                resp.pointer("/snapshot/body/steps")
-                    .or_else(|| resp.pointer("/snapshot/steps"))
-                    .and_then(Value::as_array)
-                    .and_then(|steps| {
-                        steps
-                            .iter()
-                            .find(|s| {
-                                s.get("id")
-                                    .or_else(|| s.get("name"))
-                                    .and_then(Value::as_str)
-                                    == Some(default_step.as_str())
-                            })
-                            .or_else(|| {
-                                steps.iter().find(|s| {
-                                    s.get("kind").and_then(Value::as_str) == Some("cognitive")
-                                        || s.get("llm").is_some()
-                                        || s.get("goal").is_some()
-                                })
-                            })
-                    })
-            });
-
-        let step_id = step_obj
-            .and_then(|s| {
-                s.get("name")
-                    .or_else(|| s.get("id"))
-                    .and_then(Value::as_str)
-            })
-            .map(ToString::to_string)
-            .unwrap_or(default_step);
-        let baseline_model = step_obj
-            .and_then(|s| s.pointer("/llm/model"))
-            .and_then(|v| EvolveAllowedModel::from_value(v).ok());
-        let baseline_system_prompt = step_obj
-            .and_then(|s| {
-                s.pointer("/llm/systemPrompt")
-                    .or_else(|| s.pointer("/llm/system_prompt"))
-            })
-            .and_then(Value::as_str)
-            .unwrap_or("Follow the workflow ontology schema and produce a grounded proposal.")
-            .to_string();
-        let baseline_no_tool_reminder = step_obj
-            .and_then(|s| {
-                s.pointer("/llm/noToolReminder")
-                    .or_else(|| s.pointer("/llm/no_tool_reminder"))
-            })
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let baseline_goal = step_obj
-            .and_then(|s| s.get("goal"))
-            .and_then(Value::as_str)
-            .unwrap_or("Analyze the target object and produce a validated workflow proposal.")
-            .to_string();
-
-        return Ok(WorkflowBaselineSnapshot {
-            workflow_name,
-            step_id,
-            target_type,
-            release,
-            published_revision,
-            baseline_model,
-            baseline_system_prompt,
-            baseline_goal,
-            baseline_no_tool_reminder,
-        });
+    let mut args = Map::new();
+    args.insert("workflowId".to_string(), json!(target.workflow_id));
+    if let Ok(rev_num) = target.base_revision.parse::<u64>() {
+        args.insert("revision".to_string(), json!(rev_num));
     }
+    let resp = invoke_foundry_mcp_tool(
+        state,
+        server,
+        tool_name,
+        Value::Object(args),
+        Some(session_id),
+    )
+    .await?;
+    let workflow_name = resp
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&target.workflow_id)
+        .to_string();
+    let published_revision = resp
+        .get("publishedRevision")
+        .or_else(|| resp.get("published_revision"))
+        .and_then(|v| parse_revision_value(v, "publishedRevision").ok());
+    if published_revision.is_none() {
+        return Err(AppError::bad_gateway(
+            "inspect_workflow_revisions response omitted a valid publishedRevision (fail-closed)",
+        ));
+    }
+    let target_type = resp
+        .get("publishedTarget")
+        .and_then(|v| v.get("targetType").or_else(|| v.as_str().map(|_| v)))
+        .and_then(Value::as_str)
+        .or_else(|| resp.get("targetType").and_then(Value::as_str))
+        .map(ToString::to_string);
+    let release = resp
+        .get("publishedRelease")
+        .or_else(|| resp.get("release"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    // Extract cognitive step llm/goal from Foundry's canonical snapshot.body.proposal
+    // (automation.ts / workflow-records.ts) first, then fall back to steps[].
+    let step_obj = resp
+        .pointer("/snapshot/body/proposal")
+        .or_else(|| resp.pointer("/snapshot/proposal"))
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            resp.pointer("/snapshot/body/steps")
+                .or_else(|| resp.pointer("/snapshot/steps"))
+                .and_then(Value::as_array)
+                .and_then(|steps| {
+                    steps
+                        .iter()
+                        .find(|s| {
+                            s.get("id")
+                                .or_else(|| s.get("name"))
+                                .and_then(Value::as_str)
+                                == Some(default_step.as_str())
+                        })
+                        .or_else(|| {
+                            steps.iter().find(|s| {
+                                s.get("kind").and_then(Value::as_str) == Some("cognitive")
+                                    || s.get("llm").is_some()
+                                    || s.get("goal").is_some()
+                            })
+                        })
+                })
+        })
+        .ok_or_else(|| {
+            AppError::bad_gateway(
+                "inspect_workflow_revisions response omitted target cognitive step snapshot (fail-closed)",
+            )
+        })?;
+
+    let step_id = step_obj
+        .get("name")
+        .or_else(|| step_obj.get("id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or(default_step);
+    let baseline_model = step_obj
+        .pointer("/llm/model")
+        .and_then(|v| EvolveAllowedModel::from_value(v).ok());
+    let baseline_system_prompt = step_obj
+        .pointer("/llm/systemPrompt")
+        .or_else(|| step_obj.pointer("/llm/system_prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let baseline_no_tool_reminder = step_obj
+        .pointer("/llm/noToolReminder")
+        .or_else(|| step_obj.pointer("/llm/no_tool_reminder"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let baseline_goal = step_obj
+        .get("goal")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
 
     Ok(WorkflowBaselineSnapshot {
-        workflow_name: target.workflow_id.clone(),
-        step_id: default_step,
-        target_type: None,
-        release: None,
-        published_revision: Some(target.base_revision.clone()),
-        baseline_model: None,
-        baseline_system_prompt:
-            "Follow the workflow ontology schema and produce a grounded proposal.".to_string(),
-        baseline_goal: "Analyze the target object and produce a validated workflow proposal."
-            .to_string(),
-        baseline_no_tool_reminder: None,
+        workflow_name,
+        step_id,
+        target_type,
+        release,
+        published_revision,
+        baseline_model,
+        baseline_system_prompt,
+        baseline_goal,
+        baseline_no_tool_reminder,
     })
 }
 
@@ -1675,6 +1716,14 @@ async fn dispatch_specialist_node(
     .await?;
 
     let now = Utc::now();
+    let is_proposal_writing = role == "proposal_writing";
+    let risk_level = if is_proposal_writing {
+        "high"
+    } else if matches!(role, "model_swapping" | "prompt_engineering" | "evaluation") {
+        "medium"
+    } else {
+        "low"
+    };
     let handoff = state
         .create_agent_handoff_event(AgentHandoffEvent {
             id: Uuid::new_v4(),
@@ -1685,21 +1734,22 @@ async fn dispatch_specialist_node(
             intent: intent.to_string(),
             payload,
             schema_version: "evolve_fleet_handoff.v1".to_string(),
-            risk_level: if role == "proposal_writing" {
-                "medium".to_string()
-            } else {
-                "low".to_string()
-            },
-            approval_required: false,
+            risk_level: risk_level.to_string(),
+            approval_required: is_proposal_writing,
             semantic_scopes: json!({
                 "evolve_run_id": run.id,
                 "workflow_id": run.target.workflow_id,
                 "role": role,
                 "iteration": iteration,
+                "approval_boundary": if is_proposal_writing { "fde_proposal_four_eyes" } else { "read_or_sandbox_trial" },
             }),
             runtime_profile_id: None,
             remote_computer_required: false,
-            review_status: "approved".to_string(),
+            review_status: if is_proposal_writing {
+                "pending_review".to_string()
+            } else {
+                "approved".to_string()
+            },
             human_escalation_status: "none".to_string(),
             status: "accepted".to_string(),
             audit_trace_id: None,
@@ -2002,26 +2052,229 @@ fn eval_case_to_trial_fixture(case: &crate::EvalCase, idx: usize) -> Value {
     Value::Object(fixture)
 }
 
+const MAX_EVOLVE_CANDIDATE_OVERRIDES: usize = 10;
+const MAX_EVOLVE_OVERRIDE_SYSTEM_PROMPT_BYTES: usize = 32_768;
+const MAX_EVOLVE_OVERRIDE_GOAL_BYTES: usize = 8_000;
+const MAX_EVOLVE_BRIEF_BYTES: usize = 8_000;
+
+fn validate_candidate_overrides(
+    run: &EvolveFleetRun,
+    overrides: &[EvolveCandidateVariantSpec],
+) -> Result<(), AppError> {
+    if overrides.len() > MAX_EVOLVE_CANDIDATE_OVERRIDES {
+        return Err(AppError::bad_request(format!(
+            "candidate_overrides cannot exceed {MAX_EVOLVE_CANDIDATE_OVERRIDES} variants per call"
+        )));
+    }
+    let allow_system_prompt = run
+        .limits
+        .allowed_prompt_fields
+        .iter()
+        .any(|f| f == "systemPrompt");
+    let allow_goal = run.limits.allowed_prompt_fields.iter().any(|f| f == "goal");
+    let mut seen_names = BTreeSet::new();
+    for ov in overrides {
+        let name = validate_bounded_fleet_token(&ov.name, "candidate_overrides[].name", 128)?;
+        if name.eq_ignore_ascii_case("baseline") {
+            return Err(AppError::bad_request(
+                "candidate_overrides[].name cannot be 'baseline'",
+            ));
+        }
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(AppError::bad_request(format!(
+                "duplicate candidate_overrides variant name '{name}'"
+            )));
+        }
+        if let Some(ref ov_model) = ov.model {
+            validate_bounded_fleet_token(
+                &ov_model.provider,
+                "candidate_overrides[].model.provider",
+                128,
+            )?;
+            validate_bounded_fleet_token(&ov_model.name, "candidate_overrides[].model.name", 128)?;
+            if run.limits.allowed_models.is_empty() {
+                return Err(AppError::bad_request(
+                    "candidate_overrides cannot specify model on a prompt-only run (limits.allowed_models is empty)",
+                ));
+            }
+            if !run
+                .limits
+                .allowed_models
+                .iter()
+                .any(|m| m.canonical_key() == ov_model.canonical_key())
+            {
+                return Err(AppError::bad_request(format!(
+                    "candidate_overrides model '{}/{}' is not in limits.allowed_models",
+                    ov_model.provider, ov_model.name
+                )));
+            }
+        }
+        if ov.no_tool_reminder.is_some() {
+            return Err(AppError::bad_request(
+                "candidate_overrides attempted to modify noToolReminder which is not in limits.allowed_prompt_fields",
+            ));
+        }
+        if let Some(ref sp) = ov.system_prompt {
+            if !allow_system_prompt {
+                return Err(AppError::bad_request(
+                    "candidate_overrides attempted to modify systemPrompt which is not in limits.allowed_prompt_fields",
+                ));
+            }
+            if sp.len() > MAX_EVOLVE_OVERRIDE_SYSTEM_PROMPT_BYTES
+                || sp
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err(AppError::bad_request(format!(
+                    "candidate_overrides[].system_prompt must be at most {MAX_EVOLVE_OVERRIDE_SYSTEM_PROMPT_BYTES} bytes without control characters"
+                )));
+            }
+        }
+        if let Some(ref g) = ov.goal {
+            if !allow_goal {
+                return Err(AppError::bad_request(
+                    "candidate_overrides attempted to modify goal which is not in limits.allowed_prompt_fields",
+                ));
+            }
+            if g.len() > MAX_EVOLVE_OVERRIDE_GOAL_BYTES
+                || g.chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err(AppError::bad_request(format!(
+                    "candidate_overrides[].goal must be at most {MAX_EVOLVE_OVERRIDE_GOAL_BYTES} bytes without control characters"
+                )));
+            }
+        }
+        if let Some(ref r) = ov.rationale
+            && (r.len() > 2000
+                || r.chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')))
+        {
+            return Err(AppError::bad_request(
+                "candidate_overrides[].rationale must be at most 2000 bytes without control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn fail_open_running_evolve_run_cleanup(
+    state: &AppState,
+    run: &mut EvolveFleetRun,
+    orchestrator_node: Option<&mut EvolveFleetNode>,
+    primary_thread_id: Option<Uuid>,
+    manager_plan_id: Option<Uuid>,
+    err_message: &str,
+) {
+    let stale = is_stale_base_error_message(err_message);
+    let now = Utc::now();
+    run.status = if stale {
+        "stale_base".to_string()
+    } else {
+        "failed".to_string()
+    };
+    run.stop_reason = Some(err_message.to_string());
+    if !stale {
+        run.completed_at = Some(now);
+    }
+    let _ = state.update_evolve_fleet_run(run.clone()).await;
+
+    let node_status = if stale { "blocked" } else { "failed" };
+    if let Some(orch) = orchestrator_node {
+        orch.status = node_status.to_string();
+        orch.summary = Some(err_message.to_string());
+        orch.metrics = json!({
+            "iterations_completed": run.current_iteration,
+            "total_spend_usd": run.total_spend_usd,
+            "total_tokens": run.total_tokens,
+            "blocked_cases_count": run.blocked_cases_count,
+            "proposal_id": run.fde_proposal_id,
+        });
+        orch.completed_at = Some(now);
+        let _ = state.update_evolve_fleet_node(orch.clone()).await;
+    }
+    if let Ok(nodes) = state.list_evolve_fleet_nodes(run.id).await {
+        for mut n in nodes {
+            if n.status == "running" {
+                n.status = node_status.to_string();
+                n.summary = Some(err_message.to_string());
+                n.completed_at = Some(now);
+                let tid = n.session_thread_id;
+                let hid = n.handoff_event_id;
+                let _ = state.update_evolve_fleet_node(n).await;
+                if let Some(thread_id) = tid {
+                    let _ = state
+                        .update_session_thread_status(thread_id, node_status)
+                        .await;
+                }
+                if let Some(handoff_id) = hid {
+                    let _ = state
+                        .update_agent_handoff_event_status(handoff_id, "failed", None)
+                        .await;
+                }
+            }
+        }
+    }
+    if let Some(pt_id) = primary_thread_id {
+        let _ = state.update_session_thread_status(pt_id, node_status).await;
+    }
+    if let Some(mp_id) = manager_plan_id {
+        let _ = state
+            .update_manager_agent_plan_review(
+                mp_id,
+                json!({
+                    "status": run.status,
+                    "iterations_completed": run.current_iteration,
+                    "total_spend_usd": run.total_spend_usd,
+                    "stop_reason": run.stop_reason,
+                }),
+                "blocked".to_string(),
+                None,
+            )
+            .await;
+    }
+}
+
 pub(crate) async fn execute_evolve_fleet_run(
     state: &AppState,
     principal: &Principal,
     run_id: Uuid,
     input: ExecuteEvolveFleetRunRequest,
 ) -> Result<EvolveFleetRunDetail, AppError> {
-    let mut run = state.get_evolve_fleet_run(run_id).await?;
-    if matches!(run.status.as_str(), "applied" | "cancelled") {
-        return Err(AppError::conflict(format!(
-            "evolve fleet run in terminal status '{}' cannot be executed",
-            run.status
+    let executor = validate_human_requester_subject(&principal.subject_id)?;
+    let existing_run = state.get_evolve_fleet_run(run_id).await?;
+    if !executor.eq_ignore_ascii_case(existing_run.created_by.trim()) {
+        return Err(AppError::forbidden(format!(
+            "four-eyes policy violation: only run requester '{}' may execute evolve fleet run {}",
+            existing_run.created_by, existing_run.id
         )));
     }
-    if run.status == "stale_base" {
-        return Err(AppError::conflict(
-            "evolve fleet run is in 'stale_base' status; call POST /api/evolve/runs/{id}/resume with rebase_base_revision before re-executing",
-        ));
-    }
+    validate_candidate_overrides(&existing_run, &input.candidate_overrides)?;
 
-    let server = state.get_mcp_server_by_id(run.target.mcp_server_id).await?;
+    let extra_instructions = match input
+        .additional_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if raw.len() > 4000
+                || raw
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err(AppError::bad_request(
+                    "additional_instructions must be at most 4000 characters without control characters",
+                ));
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+
+    let server = state
+        .get_mcp_server_by_id(existing_run.target.mcp_server_id)
+        .await?;
     if server.status != "active" {
         return Err(AppError::forbidden(format!(
             "target MCP server '{}' is not active",
@@ -2029,20 +2282,47 @@ pub(crate) async fn execute_evolve_fleet_run(
         )));
     }
 
-    let extra_instructions = input
-        .additional_instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    // Atomic CAS lock preventing concurrent double-execute and 2x budget bypass.
+    let mut run = state.claim_evolve_fleet_run_for_execution(run_id).await?;
 
-    let session = state.get_session(run.session_id).await?;
-    let threads = state.list_session_threads(Some(run.session_id)).await?;
+    let session = match state.get_session(run.session_id).await {
+        Ok(s) => s,
+        Err(err) => {
+            fail_open_running_evolve_run_cleanup(
+                state,
+                &mut run,
+                None,
+                None,
+                run.manager_plan_id,
+                &err.message,
+            )
+            .await;
+            return Err(err);
+        }
+    };
+    let threads = match state.list_session_threads(Some(run.session_id)).await {
+        Ok(t) => t,
+        Err(err) => {
+            fail_open_running_evolve_run_cleanup(
+                state,
+                &mut run,
+                None,
+                None,
+                run.manager_plan_id,
+                &err.message,
+            )
+            .await;
+            return Err(err);
+        }
+    };
     let primary_thread_id = match threads.iter().find(|t| t.thread_kind == "primary") {
-        Some(t) => Some(t.id),
+        Some(t) => {
+            let _ = state.update_session_thread_status(t.id, "running").await;
+            Some(t.id)
+        }
         None => {
             let now = Utc::now();
-            let primary = state
+            match state
                 .create_session_thread(SessionThread {
                     id: Uuid::new_v4(),
                     session_id: run.session_id,
@@ -2063,17 +2343,45 @@ pub(crate) async fn execute_evolve_fleet_run(
                     created_at: now,
                     updated_at: now,
                 })
-                .await?;
-            Some(primary.id)
+                .await
+            {
+                Ok(primary) => Some(primary.id),
+                Err(err) => {
+                    fail_open_running_evolve_run_cleanup(
+                        state,
+                        &mut run,
+                        None,
+                        None,
+                        run.manager_plan_id,
+                        &err.message,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
         }
     };
 
     // Ensure Manager Agent Plan exists for this run.
     let manager_plan = match run.manager_plan_id {
-        Some(plan_id) => state.get_manager_agent_plan(plan_id).await?,
+        Some(plan_id) => match state.get_manager_agent_plan(plan_id).await {
+            Ok(p) => p,
+            Err(err) => {
+                fail_open_running_evolve_run_cleanup(
+                    state,
+                    &mut run,
+                    None,
+                    primary_thread_id,
+                    Some(plan_id),
+                    &err.message,
+                )
+                .await;
+                return Err(err);
+            }
+        },
         None => {
             let now = Utc::now();
-            let plan = state
+            match state
                 .create_manager_agent_plan(ManagerAgentPlan {
                     id: Uuid::new_v4(),
                     session_id: run.session_id,
@@ -2110,25 +2418,81 @@ pub(crate) async fn execute_evolve_fleet_run(
                     created_at: now,
                     updated_at: now,
                 })
-                .await?;
-            run.manager_plan_id = Some(plan.id);
-            plan
+                .await
+            {
+                Ok(plan) => {
+                    run.manager_plan_id = Some(plan.id);
+                    if let Err(err) = state.update_evolve_fleet_run(run.clone()).await {
+                        fail_open_running_evolve_run_cleanup(
+                            state,
+                            &mut run,
+                            None,
+                            primary_thread_id,
+                            Some(plan.id),
+                            &err.message,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                    plan
+                }
+                Err(err) => {
+                    fail_open_running_evolve_run_cleanup(
+                        state,
+                        &mut run,
+                        None,
+                        primary_thread_id,
+                        None,
+                        &err.message,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
         }
     };
 
-    run.status = "running".to_string();
-    run.stop_reason = None;
-    run = state.update_evolve_fleet_run(run).await?;
-
     // Ensure root Orchestrator node exists in evolve_fleet_nodes.
-    let existing_nodes = state.list_evolve_fleet_nodes(run.id).await?;
+    let existing_nodes = match state.list_evolve_fleet_nodes(run.id).await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            fail_open_running_evolve_run_cleanup(
+                state,
+                &mut run,
+                None,
+                primary_thread_id,
+                Some(manager_plan.id),
+                &err.message,
+            )
+            .await;
+            return Err(err);
+        }
+    };
     let mut orchestrator_node = match existing_nodes
         .into_iter()
         .find(|n| n.role == "orchestrator")
     {
-        Some(node) => node,
+        Some(mut node) => {
+            node.status = "running".to_string();
+            node.completed_at = None;
+            match state.update_evolve_fleet_node(node).await {
+                Ok(updated) => updated,
+                Err(err) => {
+                    fail_open_running_evolve_run_cleanup(
+                        state,
+                        &mut run,
+                        None,
+                        primary_thread_id,
+                        Some(manager_plan.id),
+                        &err.message,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
         None => {
-            state
+            match state
                 .create_evolve_fleet_node(EvolveFleetNode {
                     id: Uuid::new_v4(),
                     tenant_id: state.current_tenant_id(),
@@ -2149,10 +2513,68 @@ pub(crate) async fn execute_evolve_fleet_run(
                     started_at: Utc::now(),
                     completed_at: None,
                 })
-                .await?
+                .await
+            {
+                Ok(node) => node,
+                Err(err) => {
+                    fail_open_running_evolve_run_cleanup(
+                        state,
+                        &mut run,
+                        None,
+                        primary_thread_id,
+                        Some(manager_plan.id),
+                        &err.message,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
         }
     };
 
+    match execute_evolve_fleet_run_body(
+        state,
+        principal,
+        &server,
+        &session,
+        primary_thread_id,
+        &manager_plan,
+        &mut run,
+        &mut orchestrator_node,
+        extra_instructions,
+        &input,
+    )
+    .await
+    {
+        Ok(detail) => Ok(detail),
+        Err(err) => {
+            fail_open_running_evolve_run_cleanup(
+                state,
+                &mut run,
+                Some(&mut orchestrator_node),
+                primary_thread_id,
+                Some(manager_plan.id),
+                &err.message,
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_evolve_fleet_run_body(
+    state: &AppState,
+    principal: &Principal,
+    server: &McpServerRecord,
+    session: &crate::Session,
+    primary_thread_id: Option<Uuid>,
+    manager_plan: &ManagerAgentPlan,
+    run: &mut EvolveFleetRun,
+    orchestrator_node: &mut EvolveFleetNode,
+    extra_instructions: Option<String>,
+    input: &ExecuteEvolveFleetRunRequest,
+) -> Result<EvolveFleetRunDetail, AppError> {
     let remaining_iterations = (run.limits.max_iterations - run.current_iteration).max(0);
     let iterations_to_run = input
         .max_iterations_this_call
@@ -2161,15 +2583,25 @@ pub(crate) async fn execute_evolve_fleet_run(
         .min(remaining_iterations);
 
     if iterations_to_run == 0 {
-        run.status = if run.best_candidate.is_some() {
+        let now = Utc::now();
+        run.status = if run.best_candidate.is_some() && run.fde_proposal_id.is_some() {
             "proposal_ready".to_string()
         } else {
             "completed_no_improvement".to_string()
         };
         run.stop_reason = Some("max_iterations_reached".to_string());
-        run.completed_at = Some(Utc::now());
-        run = state.update_evolve_fleet_run(run).await?;
-        return build_evolve_fleet_run_detail(state, principal, run).await;
+        run.completed_at = Some(now);
+        orchestrator_node.status = "completed".to_string();
+        orchestrator_node.summary = run.stop_reason.clone();
+        orchestrator_node.completed_at = Some(now);
+        let _ = state
+            .update_evolve_fleet_node(orchestrator_node.clone())
+            .await?;
+        if let Some(pt_id) = primary_thread_id {
+            let _ = state.update_session_thread_status(pt_id, "completed").await;
+        }
+        *run = state.update_evolve_fleet_run(run.clone()).await?;
+        return build_evolve_fleet_run_detail(state, principal, run.clone()).await;
     }
 
     let _ = map_goal_kind_to_objective(&run.goal.kind)?;
@@ -2188,6 +2620,7 @@ pub(crate) async fn execute_evolve_fleet_run(
     let mut stopped_due_to_budget = false;
     let mut stopped_due_to_stale_base = false;
     let mut stopped_due_to_clearance = false;
+    let mut stopped_due_to_staging_failure = false;
     let mut loop_stop_reason: Option<String> = None;
 
     for step_idx in 0..iterations_to_run {
@@ -2203,7 +2636,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         // ------------------------------------------------------------------
         let (analysis_node, analysis_thread, analysis_handoff) = dispatch_specialist_node(
             state,
-            &run,
+            run,
             orchestrator_node.id,
             primary_thread_id,
             manager_plan.id,
@@ -2224,7 +2657,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         .await?;
 
         let snapshot =
-            inspect_workflow_baseline(state, &server, &run.target, run.session_id).await?;
+            inspect_workflow_baseline(state, server, &run.target, run.session_id).await?;
         let base_drifted = snapshot
             .published_revision
             .as_deref()
@@ -2342,7 +2775,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         // ------------------------------------------------------------------
         let (test_node, test_thread, test_handoff) = dispatch_specialist_node(
             state,
-            &run,
+            run,
             orchestrator_node.id,
             primary_thread_id,
             manager_plan.id,
@@ -2363,42 +2796,68 @@ pub(crate) async fn execute_evolve_fleet_run(
             .validation
             .count
             .unwrap_or(run.limits.max_cases)
-            .min(run.limits.max_cases) as usize;
+            .clamp(1, run.limits.max_cases.max(1)) as usize;
         let mut fixture_cases: Vec<Value> = Vec::new();
         let mut seeded_from_foundry = 0usize;
 
-        if let Some(dataset_id) = run.eval_dataset_id {
+        if run.validation.kind == "suite" {
+            let dataset_id = run
+                .validation
+                .dataset_id
+                .or(run.eval_dataset_id)
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        "validation.dataset_id is required when validation.kind is 'suite'",
+                    )
+                })?;
+            state.ensure_eval_dataset_exists(dataset_id).await?;
             let cases = state.list_eval_cases(dataset_id).await?;
             for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                 fixture_cases.push(eval_case_to_trial_fixture(c, idx));
             }
-        }
+            if fixture_cases.is_empty() {
+                return Err(AppError::bad_request(format!(
+                    "validation eval dataset {dataset_id} contains 0 cases (fail-closed)"
+                )));
+            }
+            run.eval_dataset_id = Some(dataset_id);
+        } else {
+            if let Some(dataset_id) = run.eval_dataset_id {
+                state.ensure_eval_dataset_exists(dataset_id).await?;
+                let cases = state.list_eval_cases(dataset_id).await?;
+                for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
+                    fixture_cases.push(eval_case_to_trial_fixture(c, idx));
+                }
+            }
 
-        if fixture_cases.is_empty() {
-            // Seed fixture recipes via Foundry evaluation_cases_from_set (strict schema:
-            // { set: uuid, parameter: name, limit: 1..=8 }) when allowlisted and object_set
-            // identifies a saved Foundry ObjectSet UUID, then persist as EvalDataset.
-            if let Some(eval_set_tool) = resolve_foundry_tool_on_allowlist(
-                &server,
-                FOUNDRY_TOOL_EVALUATION_CASES_FROM_SET,
-                "evaluation_cases_from_set",
-            ) && let Some((set_uuid, set_param)) =
-                parse_foundry_object_set_spec(run.validation.object_set.as_deref())
-            {
-                let set_args = json!({
-                    "set": set_uuid,
-                    "parameter": set_param,
-                    "limit": desired_case_count.clamp(1, 8),
-                });
-                if let Ok(set_resp) = invoke_foundry_mcp_tool(
-                    state,
-                    &server,
-                    eval_set_tool,
-                    set_args,
-                    Some(run.session_id),
-                )
-                .await
+            if fixture_cases.is_empty() {
+                if let Some((set_uuid, set_param)) =
+                    parse_foundry_object_set_spec(run.validation.object_set.as_deref())
                 {
+                    let eval_set_tool = resolve_foundry_tool_on_allowlist(
+                        server,
+                        FOUNDRY_TOOL_EVALUATION_CASES_FROM_SET,
+                        "evaluation_cases_from_set",
+                    )
+                    .ok_or_else(|| {
+                        AppError::forbidden(format!(
+                            "MCP server '{}' tool_allowlist does not permit '{}' or 'evaluation_cases_from_set' required for object_set '{set_uuid}'",
+                            server.name, FOUNDRY_TOOL_EVALUATION_CASES_FROM_SET
+                        ))
+                    })?;
+                    let set_args = json!({
+                        "set": set_uuid,
+                        "parameter": set_param,
+                        "limit": desired_case_count.clamp(1, 8),
+                    });
+                    let set_resp = invoke_foundry_mcp_tool(
+                        state,
+                        server,
+                        eval_set_tool,
+                        set_args,
+                        Some(run.session_id),
+                    )
+                    .await?;
                     let items = set_resp
                         .get("cases")
                         .or_else(|| set_resp.get("items"))
@@ -2441,75 +2900,78 @@ pub(crate) async fn execute_evolve_fleet_run(
                         fixture_cases.push(Value::Object(fx));
                         seeded_from_foundry += 1;
                     }
-                }
-            }
-
-            if fixture_cases.is_empty() {
-                let fallback_count = desired_case_count.clamp(1, 3);
-                for idx in 0..fallback_count {
-                    let obj_type = snapshot
-                        .target_type
-                        .clone()
-                        .unwrap_or_else(|| "WorkflowTarget".to_string());
-                    fixture_cases.push(json!({
-                        "name": format!("{}-fixture-{}", run.target.workflow_id, idx + 1),
-                        "object": {
-                            "type": obj_type,
-                            "id": format!("fixture-obj-{}", idx + 1)
-                        },
-                        "fixtureEdits": [
-                            {
-                                "op": "create",
-                                "object": {
-                                    "type": obj_type,
-                                    "id": format!("fixture-obj-{}", idx + 1)
-                                },
-                                "properties": {
-                                    "workflowId": run.target.workflow_id,
-                                    "fixtureIndex": idx + 1,
-                                    "triggerState": "ready"
+                    if fixture_cases.is_empty() {
+                        return Err(AppError::bad_gateway(format!(
+                            "Foundry evaluation_cases_from_set for object_set '{set_uuid}' returned 0 cases (fail-closed)"
+                        )));
+                    }
+                } else {
+                    let fallback_count = desired_case_count.clamp(1, 3);
+                    for idx in 0..fallback_count {
+                        let obj_type = snapshot
+                            .target_type
+                            .clone()
+                            .unwrap_or_else(|| "WorkflowTarget".to_string());
+                        fixture_cases.push(json!({
+                            "name": format!("{}-fixture-{}", run.target.workflow_id, idx + 1),
+                            "object": {
+                                "type": obj_type,
+                                "id": format!("fixture-obj-{}", idx + 1)
+                            },
+                            "fixtureEdits": [
+                                {
+                                    "op": "create",
+                                    "object": {
+                                        "type": obj_type,
+                                        "id": format!("fixture-obj-{}", idx + 1)
+                                    },
+                                    "properties": {
+                                        "workflowId": run.target.workflow_id,
+                                        "fixtureIndex": idx + 1,
+                                        "triggerState": "ready"
+                                    }
                                 }
+                            ],
+                            "inputs": {
+                                "workflowId": run.target.workflow_id,
+                                "baseRevision": run.target.base_revision,
+                                "caseIndex": idx + 1
                             }
-                        ],
-                        "inputs": {
-                            "workflowId": run.target.workflow_id,
-                            "baseRevision": run.target.base_revision,
-                            "caseIndex": idx + 1
-                        }
-                    }));
+                        }));
+                    }
                 }
-            }
 
-            // Persist the fixture cases as a durable MDN Agents EvalDataset (Section 7.4).
-            let dataset = state
-                .create_eval_dataset(CreateEvalDataset {
-                    name: format!(
-                        "aip-evolve-{}-{}",
-                        run.target.workflow_id,
-                        &run.id.to_string()[..8]
-                    ),
-                    description: Some(format!(
-                        "Fixture recipes generated by AIP Evolve Test Creation specialist for workflow '{}' rev {}",
-                        run.target.workflow_id, run.target.base_revision
-                    )),
-                })
-                .await?;
-            for fx in &fixture_cases {
-                state
-                    .create_eval_case(
-                        dataset.id,
-                        CreateEvalCase {
-                            input: fx.clone(),
-                            expected: Some(json!({ "validation_passed": true })),
-                            grading_policy: json!({
-                                "kind": "foundry_trial_fixture",
-                                "require_validation_pass": true,
-                            }),
-                        },
-                    )
+                // Persist the fixture cases as a durable MDN Agents EvalDataset (Section 7.4).
+                let dataset = state
+                    .create_eval_dataset(CreateEvalDataset {
+                        name: format!(
+                            "aip-evolve-{}-{}",
+                            run.target.workflow_id,
+                            &run.id.to_string()[..8]
+                        ),
+                        description: Some(format!(
+                            "Fixture recipes generated by AIP Evolve Test Creation specialist for workflow '{}' rev {}",
+                            run.target.workflow_id, run.target.base_revision
+                        )),
+                    })
                     .await?;
+                for fx in &fixture_cases {
+                    state
+                        .create_eval_case(
+                            dataset.id,
+                            CreateEvalCase {
+                                input: fx.clone(),
+                                expected: Some(json!({ "validation_passed": true })),
+                                grading_policy: json!({
+                                    "kind": "foundry_trial_fixture",
+                                    "require_validation_pass": true,
+                                }),
+                            },
+                        )
+                        .await?;
+                }
+                run.eval_dataset_id = Some(dataset.id);
             }
-            run.eval_dataset_id = Some(dataset.id);
         }
 
         record_insight(
@@ -2536,6 +2998,28 @@ pub(crate) async fn execute_evolve_fleet_run(
             }),
         )
         .await?;
+        let suite_artifact_payload = if run.validation.kind == "suite" {
+            let case_names: Vec<String> = fixture_cases
+                .iter()
+                .filter_map(|c| {
+                    c.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+            json!({
+                "eval_dataset_id": run.eval_dataset_id,
+                "case_count": fixture_cases.len(),
+                "case_names": case_names,
+                "redacted_admin_dataset": true,
+            })
+        } else {
+            json!({
+                "eval_dataset_id": run.eval_dataset_id,
+                "case_count": fixture_cases.len(),
+                "cases": fixture_cases,
+            })
+        };
         record_artifact(
             state,
             run.id,
@@ -2543,11 +3027,7 @@ pub(crate) async fn execute_evolve_fleet_run(
             iteration,
             "validation_fixture_suite",
             format!("Validation Fixture Suite (iter {iteration})"),
-            json!({
-                "eval_dataset_id": run.eval_dataset_id,
-                "case_count": fixture_cases.len(),
-                "cases": fixture_cases,
-            }),
+            suite_artifact_payload,
         )
         .await?;
         finish_specialist_node(
@@ -2566,7 +3046,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         // ------------------------------------------------------------------
         let (model_node, model_thread, model_handoff) = dispatch_specialist_node(
             state,
-            &run,
+            run,
             orchestrator_node.id,
             primary_thread_id,
             manager_plan.id,
@@ -2578,13 +3058,49 @@ pub(crate) async fn execute_evolve_fleet_run(
             json!({
                 "allowed_models": run.limits.allowed_models,
                 "target_model": run.goal.target_model,
+                "baseline_model": snapshot.baseline_model,
                 "data_classification": run.data_classification,
             }),
         )
         .await?;
 
+        let Some(ref baseline_model) = snapshot.baseline_model else {
+            let msg = "Fail-closed clearance block: workflow baseline cognitive step did not declare an explicit llm.model to verify against Foundry check_model_clearance.".to_string();
+            record_insight(
+                state,
+                run.id,
+                Some(model_node.id),
+                iteration,
+                "model_clearance_blocked",
+                "Unknown baseline model blocked by fail-closed clearance gate",
+                msg.clone(),
+                "error",
+                json!({ "reason": "baseline_model_unknown" }),
+            )
+            .await?;
+            finish_specialist_node(
+                state,
+                model_node,
+                model_thread,
+                model_handoff,
+                "blocked",
+                msg.clone(),
+                json!({ "cleared_count": 0, "baseline_model_unknown": true }),
+            )
+            .await?;
+            stopped_due_to_clearance = true;
+            loop_stop_reason = Some(msg);
+            run.current_iteration = iteration;
+            break;
+        };
+
         let mut models_to_verify: Vec<EvolveAllowedModel> = Vec::new();
         let mut seen_verify_keys = BTreeSet::new();
+        // Always clearance-check the baseline model because trial_workflow_step unconditionally
+        // runs "baseline" on Foundry case data under data_classification.
+        if seen_verify_keys.insert(baseline_model.canonical_key()) {
+            models_to_verify.push(baseline_model.clone());
+        }
         if let Some(ref target_model) = run.goal.target_model
             && seen_verify_keys.insert(target_model.canonical_key())
         {
@@ -2595,40 +3111,23 @@ pub(crate) async fn execute_evolve_fleet_run(
                 models_to_verify.push(m.clone());
             }
         }
-        if models_to_verify.is_empty()
-            && let Some(ref base_m) = snapshot.baseline_model
-            && seen_verify_keys.insert(base_m.canonical_key())
-        {
-            models_to_verify.push(base_m.clone());
-        }
         for ov in &input.candidate_overrides {
-            if let Some(ref ov_model) = ov.model {
-                if !run.limits.allowed_models.is_empty()
-                    && !run
-                        .limits
-                        .allowed_models
-                        .iter()
-                        .any(|m| m.canonical_key() == ov_model.canonical_key())
-                {
-                    return Err(AppError::bad_request(format!(
-                        "candidate_overrides model '{}/{}' is not in limits.allowed_models",
-                        ov_model.provider, ov_model.name
-                    )));
-                }
-                if seen_verify_keys.insert(ov_model.canonical_key()) {
-                    models_to_verify.push(ov_model.clone());
-                }
+            if let Some(ref ov_model) = ov.model
+                && seen_verify_keys.insert(ov_model.canonical_key())
+            {
+                models_to_verify.push(ov_model.clone());
             }
         }
 
-        let mut cleared_models: Vec<EvolveAllowedModel> = Vec::new();
+        let mut all_cleared_models: Vec<EvolveAllowedModel> = Vec::new();
         let mut clearance_decisions: Vec<Value> = Vec::new();
         let mut denied_models: Vec<String> = Vec::new();
+        let mut baseline_cleared = false;
 
         for m in &models_to_verify {
             let decision = check_foundry_model_clearance(
                 state,
-                &server,
+                server,
                 &m.provider,
                 &m.name,
                 run.data_classification.as_deref(),
@@ -2646,7 +3145,10 @@ pub(crate) async fn execute_evolve_fleet_run(
                 "policy_digest": decision.policy_digest,
             }));
             if decision.allowed {
-                cleared_models.push(m.clone());
+                if m.canonical_key() == baseline_model.canonical_key() {
+                    baseline_cleared = true;
+                }
+                all_cleared_models.push(m.clone());
             } else {
                 let reason = decision
                     .reason
@@ -2676,6 +3178,27 @@ pub(crate) async fn execute_evolve_fleet_run(
             }
         }
 
+        // Candidate models strictly respect limits.allowed_models when specified;
+        // on prompt-only runs (allowed_models empty), only the clearance-verified baseline model is eligible.
+        let cleared_models: Vec<EvolveAllowedModel> = if run.limits.allowed_models.is_empty() {
+            if baseline_cleared {
+                vec![baseline_model.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            all_cleared_models
+                .iter()
+                .filter(|cm| {
+                    run.limits
+                        .allowed_models
+                        .iter()
+                        .any(|allowed| allowed.canonical_key() == cm.canonical_key())
+                })
+                .cloned()
+                .collect()
+        };
+
         if !denied_models.is_empty() {
             all_limitations.push(format!(
                 "Excluded models failing Foundry check_model_clearance: {}.",
@@ -2691,18 +3214,27 @@ pub(crate) async fn execute_evolve_fleet_run(
             "cleared_model_candidates",
             format!("Cleared Model Candidates (iter {iteration})"),
             json!({
+                "baseline_cleared": baseline_cleared,
                 "cleared_models": cleared_models,
                 "decisions": clearance_decisions,
             }),
         )
         .await?;
 
-        if !models_to_verify.is_empty() && cleared_models.is_empty() {
-            let msg = format!(
-                "Fail-closed clearance block: 0 of {} candidate model(s) passed Foundry check_model_clearance ({}).",
-                models_to_verify.len(),
-                denied_models.join("; ")
-            );
+        if models_to_verify.is_empty() || !baseline_cleared || cleared_models.is_empty() {
+            let msg = if !baseline_cleared {
+                format!(
+                    "Fail-closed clearance block: baseline model {}/{} failed Foundry check_model_clearance ({}).",
+                    baseline_model.provider,
+                    baseline_model.name,
+                    denied_models.join("; ")
+                )
+            } else {
+                format!(
+                    "Fail-closed clearance block: 0 eligible candidate model(s) passed Foundry check_model_clearance ({}).",
+                    denied_models.join("; ")
+                )
+            };
             finish_specialist_node(
                 state,
                 model_node,
@@ -2710,7 +3242,11 @@ pub(crate) async fn execute_evolve_fleet_run(
                 model_handoff,
                 "blocked",
                 msg.clone(),
-                json!({ "cleared_count": 0, "denied_count": denied_models.len() }),
+                json!({
+                    "baseline_cleared": baseline_cleared,
+                    "cleared_count": cleared_models.len(),
+                    "denied_count": denied_models.len()
+                }),
             )
             .await?;
             stopped_due_to_clearance = true;
@@ -2726,11 +3262,12 @@ pub(crate) async fn execute_evolve_fleet_run(
             model_handoff,
             "completed",
             format!(
-                "{} model(s) cleared by Foundry check_model_clearance ({} denied)",
+                "Baseline + {} candidate model(s) cleared by Foundry check_model_clearance ({} denied)",
                 cleared_models.len(),
                 denied_models.len()
             ),
             json!({
+                "baseline_cleared": baseline_cleared,
                 "cleared_count": cleared_models.len(),
                 "denied_count": denied_models.len(),
             }),
@@ -2742,7 +3279,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         // ------------------------------------------------------------------
         let (prompt_node, prompt_thread, prompt_handoff) = dispatch_specialist_node(
             state,
-            &run,
+            run,
             orchestrator_node.id,
             primary_thread_id,
             manager_plan.id,
@@ -2759,53 +3296,33 @@ pub(crate) async fn execute_evolve_fleet_run(
         )
         .await?;
 
-        let allow_system_prompt = run
-            .limits
-            .allowed_prompt_fields
-            .iter()
-            .any(|f| f == "systemPrompt");
-        let allow_goal = run.limits.allowed_prompt_fields.iter().any(|f| f == "goal");
-
-        let candidate_variants: Vec<EvolveCandidateVariantSpec> = if !input
-            .candidate_overrides
-            .is_empty()
-            && step_idx == 0
-        {
-            let mut validated_overrides = Vec::new();
-            for ov in &input.candidate_overrides {
-                if ov.system_prompt.is_some() && !allow_system_prompt {
-                    return Err(AppError::bad_request(
-                        "candidate_overrides attempted to modify systemPrompt which is not in limits.allowed_prompt_fields",
-                    ));
+        let candidate_variants: Vec<EvolveCandidateVariantSpec> =
+            if !input.candidate_overrides.is_empty() && step_idx == 0 {
+                let mut validated_overrides = Vec::new();
+                for ov in &input.candidate_overrides {
+                    if let Some(ref ov_model) = ov.model
+                        && !cleared_models
+                            .iter()
+                            .any(|cm| cm.canonical_key() == ov_model.canonical_key())
+                    {
+                        return Err(AppError::forbidden(format!(
+                            "candidate_overrides model {}/{} failed Foundry check_model_clearance",
+                            ov_model.provider, ov_model.name
+                        )));
+                    }
+                    validated_overrides.push(ov.clone());
                 }
-                if ov.goal.is_some() && !allow_goal {
-                    return Err(AppError::bad_request(
-                        "candidate_overrides attempted to modify goal which is not in limits.allowed_prompt_fields",
-                    ));
-                }
-                if let Some(ref ov_model) = ov.model
-                    && !cleared_models
-                        .iter()
-                        .any(|cm| cm.canonical_key() == ov_model.canonical_key())
-                {
-                    return Err(AppError::forbidden(format!(
-                        "candidate_overrides model {}/{} failed Foundry check_model_clearance",
-                        ov_model.provider, ov_model.name
-                    )));
-                }
-                validated_overrides.push(ov.clone());
-            }
-            validated_overrides
-        } else {
-            synthesize_prompt_variants(
-                &run,
-                &snapshot,
-                &cleared_models,
-                iteration,
-                extra_instructions.as_deref(),
-                &prior_diagnostics,
-            )
-        };
+                validated_overrides
+            } else {
+                synthesize_prompt_variants(
+                    run,
+                    &snapshot,
+                    &cleared_models,
+                    iteration,
+                    extra_instructions.as_deref(),
+                    &prior_diagnostics,
+                )
+            };
 
         record_artifact(
             state,
@@ -2839,7 +3356,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         // ------------------------------------------------------------------
         let (eval_node, eval_thread, eval_handoff) = dispatch_specialist_node(
             state,
-            &run,
+            run,
             orchestrator_node.id,
             primary_thread_id,
             manager_plan.id,
@@ -2858,7 +3375,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         .await?;
 
         let trial_tool = resolve_foundry_tool_on_allowlist(
-            &server,
+            server,
             FOUNDRY_TOOL_TRIAL_WORKFLOW_STEP,
             "trial_workflow_step",
         )
@@ -2896,7 +3413,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         }
 
         let remaining_spend = (run.limits.max_spend_usd - run.total_spend_usd).clamp(0.0001, 100.0);
-        let max_calls = (fixture_cases.len() * (candidate_variants.len() + 1)).clamp(1, 100);
+        let max_calls = (fixture_cases.len() * (candidate_variants.len() + 1)).clamp(1, 500);
         let base_rev_json = run
             .target
             .base_revision
@@ -2915,14 +3432,48 @@ pub(crate) async fn execute_evolve_fleet_run(
             }
         });
 
-        let trial_receipt = invoke_foundry_mcp_tool(
+        let trial_receipt = match invoke_foundry_mcp_tool(
             state,
-            &server,
+            server,
             trial_tool,
             trial_request,
             Some(run.session_id),
         )
-        .await?;
+        .await
+        {
+            Ok(receipt) => receipt,
+            Err(err) if is_stale_base_error_message(&err.message) => {
+                record_insight(
+                    state,
+                    run.id,
+                    Some(eval_node.id),
+                    iteration,
+                    "stale_base",
+                    "Base workflow revision drifted during trial_workflow_step",
+                    err.message.clone(),
+                    "error",
+                    json!({ "expected_base_revision": run.target.base_revision }),
+                )
+                .await?;
+                finish_specialist_node(
+                    state,
+                    eval_node,
+                    eval_thread,
+                    eval_handoff,
+                    "blocked",
+                    err.message.clone(),
+                    json!({ "stale_base": true }),
+                )
+                .await?;
+                stopped_due_to_stale_base = true;
+                loop_stop_reason = Some(format!(
+                    "stale_base during trial_workflow_step: {}",
+                    err.message
+                ));
+                break;
+            }
+            Err(err) => return Err(err),
+        };
 
         let scoring =
             score_foundry_trial_receipt_tool(&trial_receipt, &run.goal, &run.constraints)?;
@@ -3078,6 +3629,9 @@ pub(crate) async fn execute_evolve_fleet_run(
         )
         .await?;
 
+        // Checkpoint accrued spend, tokens, iteration, and dataset durably after each iteration.
+        *run = state.update_evolve_fleet_run(run.clone()).await?;
+
         let receipt_budget_exhausted = trial_receipt
             .pointer("/budget/exhausted")
             .and_then(Value::as_bool)
@@ -3106,7 +3660,7 @@ pub(crate) async fn execute_evolve_fleet_run(
     if !stopped_due_to_stale_base {
         let (prop_node, prop_thread, prop_handoff) = dispatch_specialist_node(
             state,
-            &run,
+            run,
             orchestrator_node.id,
             primary_thread_id,
             manager_plan.id,
@@ -3173,60 +3727,70 @@ pub(crate) async fn execute_evolve_fleet_run(
             }
             let candidate_step_config = Value::Object(step_cfg);
 
-            // Stage isolated immutable candidate revision in Foundry when allowlisted.
-            let mut candidate_revision_str = format!(
-                "evolve-cand-{}",
-                &compute_artifact_digest(&candidate_step_config)[..12]
-            );
-            let mut staged_in_foundry = false;
-            if let Some(stage_tool) = resolve_foundry_tool_on_allowlist(
-                &server,
+            // Fail-closed candidate revision staging in Foundry: never fabricate a local
+            // candidateRevision or emit an approvable proposal when Foundry staging fails.
+            let mut staged_candidate_revision: Option<String> = None;
+            let mut staging_error_msg: Option<String> = None;
+            match resolve_foundry_tool_on_allowlist(
+                server,
                 FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION,
                 "create_workflow_candidate_revision",
             ) {
-                let base_rev_json = run
-                    .target
-                    .base_revision
-                    .parse::<u64>()
-                    .map(|n| json!(n))
-                    .unwrap_or_else(|_| json!(run.target.base_revision));
-                let stage_args = json!({
-                    "workflowId": run.target.workflow_id,
-                    "baseRevision": base_rev_json,
-                    "candidateStepConfig": candidate_step_config,
-                    "sourceRef": format!("evolve-run:{}", run.id),
-                });
-                match invoke_foundry_mcp_tool(
-                    state,
-                    &server,
-                    stage_tool,
-                    stage_args,
-                    Some(run.session_id),
-                )
-                .await
-                {
-                    Ok(stage_resp) => {
-                        if let Some(rev) = stage_resp
-                            .get("candidateRevision")
-                            .or_else(|| stage_resp.get("candidate_revision"))
-                            .and_then(|v| parse_revision_value(v, "candidateRevision").ok())
-                        {
-                            candidate_revision_str = rev;
-                            staged_in_foundry = true;
+                None => {
+                    staging_error_msg = Some(format!(
+                        "Fail-closed candidate staging block: MCP server '{}' tool_allowlist does not permit '{}' or 'create_workflow_candidate_revision'",
+                        server.name, FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION
+                    ));
+                }
+                Some(stage_tool) => {
+                    let base_rev_json = run
+                        .target
+                        .base_revision
+                        .parse::<u64>()
+                        .map(|n| json!(n))
+                        .unwrap_or_else(|_| json!(run.target.base_revision));
+                    let stage_args = json!({
+                        "workflowId": run.target.workflow_id,
+                        "baseRevision": base_rev_json,
+                        "candidateStepConfig": candidate_step_config,
+                        "sourceRef": format!("evolve-run:{}", run.id),
+                    });
+                    match invoke_foundry_mcp_tool(
+                        state,
+                        server,
+                        stage_tool,
+                        stage_args,
+                        Some(run.session_id),
+                    )
+                    .await
+                    {
+                        Ok(stage_resp) => {
+                            if let Some(rev) = stage_resp
+                                .get("candidateRevision")
+                                .or_else(|| stage_resp.get("candidate_revision"))
+                                .and_then(|v| parse_revision_value(v, "candidateRevision").ok())
+                            {
+                                staged_candidate_revision = Some(rev);
+                            } else {
+                                staging_error_msg = Some(
+                                    "Fail-closed candidate staging block: Foundry create_workflow_candidate_revision response omitted a valid candidateRevision"
+                                        .to_string(),
+                                );
+                            }
                         }
-                    }
-                    Err(err) if is_stale_base_error_message(&err.message) => {
-                        stopped_due_to_stale_base = true;
-                        loop_stop_reason = Some(format!(
-                            "stale_base while staging candidate revision: {}",
-                            err.message
-                        ));
-                    }
-                    Err(err) => {
-                        all_limitations.push(format!(
-                            "Foundry candidate revision staging returned error (carrying local candidate digest): {}",
-                            err.message
-                        ));
+                        Err(err) if is_stale_base_error_message(&err.message) => {
+                            stopped_due_to_stale_base = true;
+                            loop_stop_reason = Some(format!(
+                                "stale_base while staging candidate revision: {}",
+                                err.message
+                            ));
+                        }
+                        Err(err) => {
+                            staging_error_msg = Some(format!(
+                                "Fail-closed candidate staging block: Foundry create_workflow_candidate_revision failed: {}",
+                                err.message
+                            ));
+                        }
                     }
                 }
             }
@@ -3244,7 +3808,49 @@ pub(crate) async fn execute_evolve_fleet_run(
                     json!({ "stale_base": true }),
                 )
                 .await?;
+            } else if let Some(err_msg) = staging_error_msg {
+                stopped_due_to_staging_failure = true;
+                loop_stop_reason = Some(err_msg.clone());
+                all_limitations.push(err_msg.clone());
+                record_insight(
+                    state,
+                    run.id,
+                    Some(prop_node.id),
+                    run.current_iteration.max(1),
+                    "staging_failed",
+                    "Candidate revision staging failed closed",
+                    err_msg.clone(),
+                    "error",
+                    json!({
+                        "workflow_id": run.target.workflow_id,
+                        "base_revision": run.target.base_revision,
+                    }),
+                )
+                .await?;
+                run.evidence_summary = Some(json!({
+                    "overall_passed": false,
+                    "evolve_run_id": run.id,
+                    "workflow_id": run.target.workflow_id,
+                    "base_revision": run.target.base_revision,
+                    "stop_reason": err_msg,
+                    "limitations": all_limitations,
+                    "trial_receipt_ids": trial_receipt_ids,
+                    "trial_receipt_digests": trial_receipt_digests,
+                }));
+                finish_specialist_node(
+                    state,
+                    prop_node,
+                    prop_thread,
+                    prop_handoff,
+                    "failed",
+                    err_msg,
+                    json!({ "proposal_emitted": false, "staged_in_foundry": false }),
+                )
+                .await?;
             } else {
+                let candidate_revision_str = staged_candidate_revision
+                    .expect("staged_candidate_revision must exist when staging succeeded");
+                let staged_in_foundry = true;
                 let mut artifact_obj = Map::new();
                 artifact_obj.insert("kind".to_string(), json!("workflow_revision"));
                 artifact_obj.insert("workflowId".to_string(), json!(run.target.workflow_id));
@@ -3550,6 +4156,10 @@ pub(crate) async fn execute_evolve_fleet_run(
     if stopped_due_to_stale_base {
         run.status = "stale_base".to_string();
         run.stop_reason = loop_stop_reason.or_else(|| Some("stale_base".to_string()));
+    } else if stopped_due_to_staging_failure {
+        run.status = "failed".to_string();
+        run.stop_reason = loop_stop_reason.or_else(|| Some("candidate_staging_failed".to_string()));
+        run.completed_at = Some(now);
     } else if created_proposal_id.is_some() && best_scoring.is_some() {
         run.status = "proposal_ready".to_string();
         run.stop_reason = loop_stop_reason.or_else(|| Some("proposal_ready".to_string()));
@@ -3568,11 +4178,12 @@ pub(crate) async fn execute_evolve_fleet_run(
         run.completed_at = Some(now);
     }
 
-    orchestrator_node.status = match run.status.as_str() {
-        "proposal_ready" | "completed_no_improvement" => "completed".to_string(),
-        "stale_base" | "budget_exhausted" => "blocked".to_string(),
-        _ => "failed".to_string(),
+    let final_thread_status = match run.status.as_str() {
+        "proposal_ready" | "completed_no_improvement" => "completed",
+        "stale_base" | "budget_exhausted" => "blocked",
+        _ => "failed",
     };
+    orchestrator_node.status = final_thread_status.to_string();
     orchestrator_node.summary = run.stop_reason.clone();
     orchestrator_node.metrics = json!({
         "iterations_completed": run.current_iteration,
@@ -3582,7 +4193,14 @@ pub(crate) async fn execute_evolve_fleet_run(
         "proposal_id": run.fde_proposal_id,
     });
     orchestrator_node.completed_at = Some(now);
-    let _ = state.update_evolve_fleet_node(orchestrator_node).await?;
+    let _ = state
+        .update_evolve_fleet_node(orchestrator_node.clone())
+        .await?;
+    if let Some(pt_id) = primary_thread_id {
+        let _ = state
+            .update_session_thread_status(pt_id, final_thread_status)
+            .await;
+    }
 
     let _ = state
         .update_manager_agent_plan_review(
@@ -3603,7 +4221,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         )
         .await;
 
-    run = state.update_evolve_fleet_run(run).await?;
+    *run = state.update_evolve_fleet_run(run.clone()).await?;
     let _ = state
         .append_event(
             "system",
@@ -3641,7 +4259,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         ))
         .await?;
 
-    build_evolve_fleet_run_detail(state, principal, run).await
+    build_evolve_fleet_run_detail(state, principal, run.clone()).await
 }
 
 pub(crate) async fn resume_evolve_fleet_run(
@@ -3650,6 +4268,7 @@ pub(crate) async fn resume_evolve_fleet_run(
     run_id: Uuid,
     input: ResumeEvolveFleetRunRequest,
 ) -> Result<EvolveFleetRunDetail, AppError> {
+    let resumer = validate_human_requester_subject(&principal.subject_id)?;
     let instructions = input.instructions.trim();
     if instructions.is_empty()
         || instructions.len() > 4000
@@ -3663,11 +4282,45 @@ pub(crate) async fn resume_evolve_fleet_run(
     }
 
     let mut run = state.get_evolve_fleet_run(run_id).await?;
+    if !resumer.eq_ignore_ascii_case(run.created_by.trim()) {
+        return Err(AppError::forbidden(format!(
+            "four-eyes policy violation: only run requester '{}' may resume evolve fleet run {}",
+            run.created_by, run.id
+        )));
+    }
     if matches!(run.status.as_str(), "running" | "applied" | "cancelled") {
         return Err(AppError::conflict(format!(
             "evolve fleet run in status '{}' cannot be resumed",
             run.status
         )));
+    }
+    if run.resume_instructions.len() >= crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS as usize {
+        return Err(AppError::bad_request(format!(
+            "evolve fleet run cannot exceed {} resume instructions",
+            crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS
+        )));
+    }
+
+    let extra_iters = input.max_additional_iterations.unwrap_or(2);
+    if !(1..=crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS).contains(&extra_iters) {
+        return Err(AppError::bad_request(format!(
+            "max_additional_iterations must be between 1 and {}",
+            crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS
+        )));
+    }
+    if run.current_iteration >= crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS {
+        return Err(AppError::bad_request(format!(
+            "evolve fleet run has already reached hard max_iterations limit ({})",
+            crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS
+        )));
+    }
+
+    if let Some(extra_spend) = input.additional_spend_usd
+        && (!extra_spend.is_finite() || extra_spend <= 0.0 || extra_spend > 500.0)
+    {
+        return Err(AppError::bad_request(
+            "additional_spend_usd must be finite and in (0, 500]",
+        ));
     }
 
     let mut rebased_from = None;
@@ -3679,10 +4332,9 @@ pub(crate) async fn resume_evolve_fleet_run(
         rebased_from = Some(run.target.base_revision.clone());
         rebased_to = Some(new_base.clone());
         run.target.base_revision = new_base.clone();
-        // Reset stale baseline/candidate/proposal pointers while preserving eval dataset, insights & artifacts!
+        // Reset stale baseline/candidate pointers while preserving eval dataset, insights & artifacts!
         run.baseline_metrics = None;
         run.best_candidate = None;
-        run.fde_proposal_id = None;
         record_insight(
             state,
             run.id,
@@ -3694,13 +4346,13 @@ pub(crate) async fn resume_evolve_fleet_run(
                 "Rebased from revision {} to {} per human Resume instruction by '{}'.",
                 rebased_from.as_deref().unwrap_or("unknown"),
                 new_base,
-                principal.subject_id
+                resumer
             ),
             "info",
             json!({
                 "rebased_from_revision": rebased_from,
                 "rebased_to_revision": new_base,
-                "requested_by": principal.subject_id,
+                "requested_by": resumer,
             }),
         )
         .await?;
@@ -3710,25 +4362,41 @@ pub(crate) async fn resume_evolve_fleet_run(
         ));
     }
 
-    let extra_iters = input.max_additional_iterations.unwrap_or(2);
-    if !(1..=20).contains(&extra_iters) {
-        return Err(AppError::bad_request(
-            "max_additional_iterations must be between 1 and 20",
-        ));
+    // Always cancel/supersede any active prior proposal when resuming (both rebase and non-rebase)
+    // so orphaned approvable proposals cannot coexist with a resumed pass.
+    if let Some(prev_proposal_id) = run.fde_proposal_id.take() {
+        let now = Utc::now();
+        let _ = state
+            .transition_fde_proposal(
+                prev_proposal_id,
+                &["awaiting_human_approval", "approved", "blocked_by_gate"],
+                crate::FdeProposalTransitionUpdate {
+                    new_status: "cancelled".to_string(),
+                    cancelled_by: Some(resumer.clone()),
+                    cancelled_at: Some(now),
+                    cancel_reason: Some(format!(
+                        "superseded by evolve fleet run {} resume #{}",
+                        run.id,
+                        run.resume_count + 1
+                    )),
+                    updated_at: now,
+                    ..Default::default()
+                },
+            )
+            .await;
     }
+
     if run.current_iteration >= run.limits.max_iterations {
-        run.limits.max_iterations = (run.current_iteration + extra_iters).min(50);
+        run.limits.max_iterations =
+            (run.current_iteration + extra_iters).min(crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS);
     } else if input.max_additional_iterations.is_some() {
-        run.limits.max_iterations = (run.limits.max_iterations + extra_iters).min(50);
+        run.limits.max_iterations =
+            (run.limits.max_iterations + extra_iters).min(crate::MAX_EVOLVE_FLEET_MAX_ITERATIONS);
     }
 
     if let Some(extra_spend) = input.additional_spend_usd {
-        if !extra_spend.is_finite() || extra_spend <= 0.0 || extra_spend > 500.0 {
-            return Err(AppError::bad_request(
-                "additional_spend_usd must be finite and in (0, 500]",
-            ));
-        }
-        run.limits.max_spend_usd = (run.limits.max_spend_usd + extra_spend).min(1000.0);
+        run.limits.max_spend_usd =
+            (run.limits.max_spend_usd + extra_spend).min(crate::MAX_EVOLVE_FLEET_MAX_SPEND_USD);
     }
 
     run.resume_count += 1;
@@ -3737,30 +4405,43 @@ pub(crate) async fn resume_evolve_fleet_run(
         instructions: instructions.to_string(),
         rebased_from_revision: rebased_from.clone(),
         rebased_to_revision: rebased_to.clone(),
-        requested_by: principal.subject_id.clone(),
+        requested_by: resumer.clone(),
         created_at: Utc::now(),
     };
     run.resume_instructions.push(resume_entry);
-    run.brief = format!(
+    let appended_brief = format!(
         "{}\n\n[Resume #{} by {}]: {}",
         run.brief.trim_end(),
         run.resume_count,
-        principal.subject_id,
+        resumer,
         instructions
     );
+    if appended_brief.len() <= MAX_EVOLVE_BRIEF_BYTES {
+        run.brief = appended_brief;
+    } else {
+        let mut truncated = appended_brief
+            .chars()
+            .take(MAX_EVOLVE_BRIEF_BYTES.saturating_sub(3))
+            .collect::<String>();
+        truncated.push_str("...");
+        run.brief = truncated;
+    }
     run.status = "created".to_string();
     run.stop_reason = None;
     run.completed_at = None;
     run = state.update_evolve_fleet_run(run).await?;
 
+    // Emit a non-triggering event type so Postgres trigger 0077 does not enqueue a split-brain
+    // session_loop_job concurrently with synchronous resume/execute.
     let _ = state
         .append_event(
-            "user",
+            "system",
             None,
             run.session_id,
-            "user.message",
+            "evolve_fleet.resume_requested",
             json!({
-                "message": instructions,
+                "instructions": instructions,
+                "requested_by": resumer,
                 "evolve_resume_sequence": run.resume_count,
                 "rebased_from_revision": rebased_from,
                 "rebased_to_revision": rebased_to,
@@ -3778,7 +4459,7 @@ pub(crate) async fn resume_evolve_fleet_run(
             json!({
                 "run_id": run.id,
                 "resume_count": run.resume_count,
-                "requested_by": principal.subject_id,
+                "requested_by": resumer,
                 "rebased_from_revision": rebased_from,
                 "rebased_to_revision": rebased_to,
             }),
@@ -3792,7 +4473,8 @@ pub(crate) async fn resume_evolve_fleet_run(
             run.id,
             ExecuteEvolveFleetRunRequest {
                 max_iterations_this_call: Some(extra_iters),
-                additional_instructions: Some(instructions.to_string()),
+                // Instructions were already appended to run.resume_instructions; do not duplicate them.
+                additional_instructions: None,
                 candidate_overrides: Vec::new(),
             },
         )

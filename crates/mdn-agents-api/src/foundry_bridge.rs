@@ -4681,12 +4681,15 @@ fn extract_artifact_nonempty_str(artifact: Option<&Value>, keys: &[&str]) -> Opt
 
 fn revision_value_to_string(value: &Value) -> Option<String> {
     if let Some(n) = value.as_u64() {
+        if n == 0 {
+            return None;
+        }
         return Some(n.to_string());
     }
     value
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
         .map(ToString::to_string)
 }
 
@@ -4759,6 +4762,15 @@ pub(crate) async fn synthesize_fde_change_proposal(
         }
         None => (None, None),
     };
+    let is_evolve_workflow_proposal = validated_mode == Some("evolve")
+        || validated_artifact
+            .as_ref()
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str)
+            == Some("workflow_revision");
+    if is_evolve_workflow_proposal {
+        crate::validate_human_requester_subject(&principal.subject_id)?;
+    }
     let validated_diff_summary = input
         .diff_summary
         .as_ref()
@@ -5073,13 +5085,100 @@ pub(crate) async fn synthesize_fde_change_proposal(
     let evolve_result_json = match evolve_result {
         Some(ref res) => Some(serde_json::to_value(res)?),
         None => {
-            if let Some(ref supplied) = input.evolve_result {
+            if is_evolve_workflow_proposal {
+                match input.evolve_result.as_ref() {
+                    Some(supplied) => {
+                        if !supplied.is_object() {
+                            return Err(AppError::bad_request(
+                                "evolve_result must be a JSON object",
+                            ));
+                        }
+                        let supplied_passed =
+                            supplied.get("overall_passed").and_then(Value::as_bool) == Some(true);
+                        if !supplied_passed {
+                            blocking_reasons.push(
+                                "evolve workflow_revision evidence did not pass verification"
+                                    .to_string(),
+                            );
+                        } else {
+                            // Fail closed: require client-supplied workflow_revision evidence to match
+                            // an actual passing server-side evolve_fleet_run in the same tenant/team/server.
+                            let run_id_opt = supplied
+                                .get("evolve_run_id")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    validated_artifact
+                                        .as_ref()
+                                        .and_then(|a| a.get("evolveRunId"))
+                                        .and_then(Value::as_str)
+                                })
+                                .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+                            let artifact_wf = extract_artifact_nonempty_str(
+                                validated_artifact.as_ref(),
+                                &["workflowId", "workflow_id"],
+                            );
+                            let artifact_base = extract_artifact_revision_str(
+                                validated_artifact.as_ref(),
+                                &["baseRevision", "base_revision"],
+                            );
+                            let mut verified_server_run = false;
+                            if let Some(run_id) = run_id_opt
+                                && let Ok(fleet_run) = state.get_evolve_fleet_run(run_id).await
+                                && fleet_run.team_id == server.team_id
+                                && fleet_run.target.mcp_server_id == server.id
+                                && artifact_wf
+                                    .as_deref()
+                                    .is_none_or(|wf| wf == fleet_run.target.workflow_id)
+                                && artifact_base
+                                    .as_deref()
+                                    .is_none_or(|rev| rev == fleet_run.target.base_revision)
+                                && let Some(ref server_ev) = fleet_run.evidence_summary
+                                && server_ev.get("overall_passed").and_then(Value::as_bool)
+                                    == Some(true)
+                            {
+                                let server_digests: Vec<&str> = server_ev
+                                    .get("trial_receipt_digests")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                let supplied_digests: Vec<&str> = supplied
+                                    .get("trial_receipt_digests")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter().filter_map(Value::as_str).collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                if !server_digests.is_empty() && supplied_digests == server_digests
+                                {
+                                    verified_server_run = true;
+                                }
+                            }
+                            if !verified_server_run {
+                                blocking_reasons.push(
+                                    "workflow_revision evolve_result could not be verified against a passing server-side evolve_fleet_run"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Some(supplied.clone())
+                    }
+                    None => {
+                        blocking_reasons.push(
+                            "workflow_revision proposal requires verified evolve_result evidence"
+                                .to_string(),
+                        );
+                        None
+                    }
+                }
+            } else if let Some(ref supplied) = input.evolve_result {
                 if !supplied.is_object() {
                     return Err(AppError::bad_request("evolve_result must be a JSON object"));
                 }
-                if supplied.get("overall_passed") == Some(&json!(false)) {
+                if supplied.get("overall_passed").and_then(Value::as_bool) != Some(true) {
                     blocking_reasons.push(
-                        "evolve workflow_revision evidence did not pass verification".to_string(),
+                        "supplied evolve_result did not report overall_passed=true".to_string(),
                     );
                 }
                 Some(supplied.clone())
@@ -5784,20 +5883,20 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
     let input_base_revision = input
         .base_revision
         .as_ref()
-        .and_then(revision_value_to_string)
-        .map(|raw| validate_foundry_bounded_text(&raw, "base_revision", 128))
+        .filter(|v| !v.is_null())
+        .map(|raw| crate::parse_revision_value(raw, "base_revision"))
         .transpose()?;
     let input_candidate_revision = input
         .candidate_revision
         .as_ref()
-        .and_then(revision_value_to_string)
-        .map(|raw| validate_foundry_bounded_text(&raw, "candidate_revision", 128))
+        .filter(|v| !v.is_null())
+        .map(|raw| crate::parse_revision_value(raw, "candidate_revision"))
         .transpose()?;
     let input_published_revision = input
         .published_revision
         .as_ref()
-        .and_then(revision_value_to_string)
-        .map(|raw| validate_foundry_bounded_text(&raw, "published_revision", 128))
+        .filter(|v| !v.is_null())
+        .map(|raw| crate::parse_revision_value(raw, "published_revision"))
         .transpose()?;
     let input_failure_reason = input
         .failure_reason
@@ -5987,45 +6086,86 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
                 &["installation_id", "installationId"],
             )
         });
-    let workflow_id = input_workflow_id
-        .or_else(|| {
-            extract_json_nonempty_str(input.result.as_ref(), &["workflow_id", "workflowId"])
-        })
-        .or_else(|| {
-            extract_artifact_nonempty_str(
-                proposal.artifact.as_ref(),
-                &["workflow_id", "workflowId"],
-            )
-        });
-    let base_revision = input_base_revision
-        .or_else(|| {
-            extract_json_revision_str(input.result.as_ref(), &["base_revision", "baseRevision"])
-        })
-        .or_else(|| {
-            extract_artifact_revision_str(
-                proposal.artifact.as_ref(),
-                &["base_revision", "baseRevision"],
-            )
-        });
-    let candidate_revision = input_candidate_revision
-        .or_else(|| {
-            extract_json_revision_str(
-                input.result.as_ref(),
-                &["candidate_revision", "candidateRevision"],
-            )
-        })
-        .or_else(|| {
-            extract_artifact_revision_str(
-                proposal.artifact.as_ref(),
-                &["candidate_revision", "candidateRevision"],
-            )
-        });
+    let is_workflow_revision = artifact_kind.as_deref() == Some("workflow_revision");
+    let artifact_workflow_id =
+        extract_artifact_nonempty_str(proposal.artifact.as_ref(), &["workflow_id", "workflowId"]);
+    let artifact_base_revision = extract_artifact_revision_str(
+        proposal.artifact.as_ref(),
+        &["base_revision", "baseRevision"],
+    );
+    let artifact_candidate_revision = extract_artifact_revision_str(
+        proposal.artifact.as_ref(),
+        &["candidate_revision", "candidateRevision"],
+    );
+    let supplied_workflow_id = input_workflow_id.or_else(|| {
+        extract_json_nonempty_str(input.result.as_ref(), &["workflow_id", "workflowId"])
+    });
+    let supplied_base_revision = input_base_revision.or_else(|| {
+        extract_json_revision_str(input.result.as_ref(), &["base_revision", "baseRevision"])
+    });
+    let supplied_candidate_revision = input_candidate_revision.or_else(|| {
+        extract_json_revision_str(
+            input.result.as_ref(),
+            &["candidate_revision", "candidateRevision"],
+        )
+    });
     let published_revision = input_published_revision.or_else(|| {
         extract_json_revision_str(
             input.result.as_ref(),
             &["published_revision", "publishedRevision", "revision"],
         )
     });
+    if is_workflow_revision {
+        if let (Some(expected), Some(actual)) = (
+            artifact_workflow_id.as_deref(),
+            supplied_workflow_id.as_deref(),
+        ) && expected != actual
+        {
+            return Err(AppError::conflict(format!(
+                "apply-receipt workflow_id '{actual}' does not match approved workflow_revision artifact workflowId '{expected}'"
+            )));
+        }
+        if let (Some(expected), Some(actual)) = (
+            artifact_base_revision.as_deref(),
+            supplied_base_revision.as_deref(),
+        ) && expected != actual
+        {
+            return Err(AppError::conflict(format!(
+                "apply-receipt base_revision '{actual}' does not match approved workflow_revision artifact baseRevision '{expected}'"
+            )));
+        }
+        if let (Some(expected), Some(actual)) = (
+            artifact_candidate_revision.as_deref(),
+            supplied_candidate_revision.as_deref(),
+        ) && expected != actual
+        {
+            return Err(AppError::conflict(format!(
+                "apply-receipt candidate_revision '{actual}' does not match approved workflow_revision artifact candidateRevision '{expected}'"
+            )));
+        }
+        if outcome == "applied" {
+            let Some(ref pub_rev) = published_revision else {
+                return Err(AppError::bad_request(
+                    "workflow_revision apply-receipt with outcome 'applied' requires published_revision",
+                ));
+            };
+            if artifact_base_revision.as_deref() == Some(pub_rev.as_str()) {
+                return Err(AppError::conflict(format!(
+                    "workflow_revision apply-receipt published_revision '{pub_rev}' cannot equal baseRevision"
+                )));
+            }
+            if let Some(ref expected_cand) = artifact_candidate_revision
+                && pub_rev != expected_cand
+            {
+                return Err(AppError::conflict(format!(
+                    "workflow_revision apply-receipt published_revision '{pub_rev}' does not match approved candidateRevision '{expected_cand}'"
+                )));
+            }
+        }
+    }
+    let workflow_id = supplied_workflow_id.or(artifact_workflow_id);
+    let base_revision = supplied_base_revision.or(artifact_base_revision);
+    let candidate_revision = supplied_candidate_revision.or(artifact_candidate_revision);
     let extracted_failure_reason = input_failure_reason.or_else(|| {
         extract_json_nonempty_str(
             input.result.as_ref(),
@@ -6081,8 +6221,15 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         "error": validated_error,
     });
 
+    let (next_run_status, run_stop_reason) =
+        crate::store_evolve_fleet::compute_evolve_fleet_apply_sync_fields(
+            &outcome,
+            is_stale_base,
+            published_revision.as_deref(),
+            effective_failure_reason.as_deref(),
+        );
     let updated = state
-        .transition_fde_proposal(
+        .transition_fde_proposal_with_evolve_sync(
             id,
             &["approved"],
             FdeProposalTransitionUpdate {
@@ -6093,17 +6240,7 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
                 updated_at: now,
                 ..Default::default()
             },
-        )
-        .await?;
-
-    state
-        .sync_evolve_fleet_run_from_apply_receipt(
-            updated.id,
-            &outcome,
-            is_stale_base,
-            published_revision.as_deref(),
-            effective_failure_reason.as_deref(),
-            now,
+            Some((next_run_status, &run_stop_reason)),
         )
         .await?;
 

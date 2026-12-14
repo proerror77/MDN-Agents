@@ -1321,16 +1321,569 @@ async fn evolve_fleet_rbac_cancel_and_aip_evolve_pack_manifest_validation() {
 }
 
 #[tokio::test]
+async fn workflow_pack_aip_evolve_stages_agents_and_materializes_pinned_skills() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    let pack_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/aip-evolve");
+    let manifest_path = std::fs::canonicalize(pack_dir.join("package.yaml"))
+        .expect("canonicalize packs/aip-evolve/package.yaml")
+        .display()
+        .to_string();
+
+    // Verify connector production_readiness contract per packs/AGENTS.md
+    let connector_yaml = fs::read_to_string(pack_dir.join("connectors/foundry_ontology_mcp.yaml"))
+        .expect("read foundry_ontology_mcp.yaml");
+    let connector_val: serde_yaml::Value =
+        serde_yaml::from_str(&connector_yaml).expect("parse connector yaml");
+    let conn = &connector_val["connectors"][0];
+    assert_eq!(
+        conn["production_readiness"]["required_evidence_class"].as_str(),
+        Some("customer_grade")
+    );
+    assert_eq!(
+        conn["production_readiness"]["fail_closed_without_evidence"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        conn["production_readiness"]["token_lifecycle"]["required"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        conn["production_readiness"]["approval_commit_boundary"]["required"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        conn["production_readiness"]["secret_redaction"]["required"].as_bool(),
+        Some(true)
+    );
+
+    let report: workflow_pack::WorkflowPackValidationReport = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-packs/validate",
+            json!({ "manifest_path": manifest_path }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(report.pack_id, "aip-evolve");
+    assert_eq!(report.agent_count, 7);
+
+    let installed: WorkflowPackInstallation = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-packs/install",
+            json!({ "manifest_path": manifest_path }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(installed.pack_id, "aip-evolve");
+    assert_eq!(installed.status, "installed");
+
+    let staged: WorkflowPackInstallation = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-packs/installations/{}/stage", installed.id),
+            json!({ "reason": "verify aip-evolve skill materialization" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(staged.status, "staged");
+
+    let bindings: Vec<Value> = request_json(
+        app.clone(),
+        Request::builder()
+            .uri(format!(
+                "/api/workflow-packs/installations/{}/bindings",
+                installed.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    for (agent_key, expected_skill_id) in [
+        ("analysis", "evolve-workflow-analysis"),
+        ("test-creation", "evolve-fixture-test-creation"),
+        ("model-swapping", "evolve-model-clearance-selection"),
+        ("prompt-engineering", "evolve-prompt-engineering"),
+        ("evaluation", "evolve-trial-scoring"),
+        ("proposal-writing", "evolve-proposal-writing"),
+    ] {
+        let binding = bindings
+            .iter()
+            .find(|b| b["binding_type"] == json!("agent") && b["binding_key"] == json!(agent_key))
+            .unwrap_or_else(|| panic!("missing staged agent binding for {agent_key}"));
+        let agent_id = Uuid::parse_str(
+            binding["target_id"]
+                .as_str()
+                .expect("staged agent target_id"),
+        )
+        .expect("uuid");
+        let version = state
+            .current_agent_version(agent_id)
+            .await
+            .expect("materialized agent version");
+        assert!(
+            version.skill_ids.iter().any(|s| s == expected_skill_id),
+            "AgentVersion for {agent_key} must pin skill {expected_skill_id}, got {:?}",
+            version.skill_ids
+        );
+        assert!(
+            version.system_prompt.contains(expected_skill_id),
+            "AgentVersion system_prompt for {agent_key} must embed pinned skill {expected_skill_id}"
+        );
+        let skills_meta = version
+            .runtime_config
+            .pointer("/workflow_pack/skills")
+            .and_then(Value::as_array)
+            .expect("runtime_config.workflow_pack.skills");
+        assert!(
+            skills_meta
+                .iter()
+                .any(|s| s.get("id").and_then(Value::as_str) == Some(expected_skill_id)),
+            "runtime_config.workflow_pack.skills for {agent_key} must record {expected_skill_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evolve_fleet_security_four_eyes_clearance_rbac_and_fail_closed_guards() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let (foundry_addr, foundry_state, handle) = spawn_mock_evolve_foundry(3, true, "normal").await;
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let (team, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
+    let alice_headers = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "alice-requester"),
+    ];
+    let bob_admin_headers = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "bob-approver"),
+    ];
+    let bob_approver_headers = [
+        ("x-mdn-agents-roles", "approver"),
+        ("x-mdn-agents-subject", "bob-approver"),
+    ];
+
+    // P0-3: Operator cannot create an evolve fleet run (admin-only governance)
+    let (op_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": { "mcp_server_id": server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "Cut cost" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }] }
+            }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("x-mdn-agents-subject", "op-1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(op_st, StatusCode::FORBIDDEN);
+
+    // P0-3: Negative validation.count on 'suite' is rejected (no usize::MAX wrap)
+    let (neg_cnt_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": { "mcp_server_id": server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "Cut cost" },
+                "validation": { "kind": "suite", "dataset_id": Uuid::new_v4(), "count": -1 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }] }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(neg_cnt_st, StatusCode::BAD_REQUEST);
+
+    // Create a prompt-only run as alice-requester (allowed_models = [])
+    let prompt_only_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": { "mcp_server_id": server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "improve_eval_score", "text": "Prompt only" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": {
+                    "allowed_models": [],
+                    "allowed_prompt_fields": ["systemPrompt"],
+                    "max_iterations": 2,
+                    "max_cases": 5,
+                    "max_spend_usd": 3.0
+                }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    let run_id = Uuid::parse_str(prompt_only_run["id"].as_str().unwrap()).unwrap();
+    let sess_id = Uuid::parse_str(prompt_only_run["session_id"].as_str().unwrap()).unwrap();
+
+    // P1-5: Run creation does NOT emit user.message (prevents Postgres trigger split-brain)
+    let init_events = state.list_events(sess_id).await.unwrap();
+    assert!(
+        !init_events.iter().any(|e| e.event_type == "user.message"),
+        "evolve fleet run creation must not emit user.message"
+    );
+
+    // P0-1: Another subject (bob-approver, even with Admin role) CANNOT execute or resume Alice's run
+    let (hijack_exec_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{run_id}/execute"),
+            json!({}),
+            &bob_admin_headers,
+        ),
+    )
+    .await;
+    assert_eq!(hijack_exec_st, StatusCode::FORBIDDEN);
+
+    let (hijack_res_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{run_id}/resume"),
+            json!({ "instructions": "Injected by approver" }),
+            &bob_admin_headers,
+        ),
+    )
+    .await;
+    assert_eq!(hijack_res_st, StatusCode::FORBIDDEN);
+
+    // P0-2: candidate_overrides model bypass on prompt-only run, noToolReminder bypass, and 'baseline' collision all rejected with 400
+    for bad_override in [
+        json!({ "candidate_overrides": [{ "name": "c1", "model": { "provider": "deepseek", "name": "deepseek-flash" } }] }),
+        json!({ "candidate_overrides": [{ "name": "c1", "noToolReminder": "injected" }] }),
+        json!({ "candidate_overrides": [{ "name": "baseline", "systemPrompt": "collide" }] }),
+    ] {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/evolve/runs/{run_id}/execute"),
+                bad_override,
+                &alice_headers,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // Execute prompt-only run as Alice -> baseline model (deepseek/deepseek-chat) MUST be clearance-checked!
+    let (exec_st, detail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{run_id}/execute"),
+            json!({}),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(exec_st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["run"]["status"], json!("proposal_ready"));
+    let first_prop_id = detail["proposal"]["id"].as_str().unwrap().to_string();
+    let first_prop_digest = detail["proposal"]["artifact_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let calls = foundry_state.calls.lock().await;
+        assert!(
+            calls.iter().any(|(t, a)| {
+                t == "ontology_check_model_clearance"
+                    && a.get("provider").and_then(Value::as_str) == Some("deepseek")
+                    && a.get("model").and_then(Value::as_str) == Some("deepseek-chat")
+            }),
+            "baseline model deepseek/deepseek-chat must be explicitly clearance-checked"
+        );
+    }
+
+    // P1-2: Non-rebase resume cancels/supersedes prior proposal so two approvable proposals never coexist
+    let (res_st, resumed) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{run_id}/resume"),
+            json!({ "instructions": "Refine tone", "auto_execute": false }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(res_st, StatusCode::OK, "{resumed}");
+    assert!(resumed["run"]["fde_proposal_id"].is_null());
+    let prev_prop = state
+        .get_fde_proposal(Uuid::parse_str(&first_prop_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(prev_prop.status, "cancelled");
+    let post_resume_events = state.list_events(sess_id).await.unwrap();
+    assert!(
+        !post_resume_events
+            .iter()
+            .any(|e| e.event_type == "user.message"),
+        "evolve fleet resume must not emit user.message"
+    );
+
+    // P1-2: Apply-receipt validation (missing published_revision -> 400, mismatch -> 409)
+    let (exec2_st, detail2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{run_id}/execute"),
+            json!({}),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(exec2_st, StatusCode::OK, "{detail2}");
+    let prop2_id = detail2["proposal"]["id"].as_str().unwrap().to_string();
+    let prop2_digest = detail2["proposal"]["artifact_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (ap_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop2_id}/approve"),
+            json!({}),
+            &bob_approver_headers,
+        ),
+    )
+    .await;
+    assert_eq!(ap_st, StatusCode::OK);
+
+    let (no_pub_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop2_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": prop2_digest,
+                "outcome": "applied"
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(no_pub_st, StatusCode::BAD_REQUEST);
+
+    let (bad_wf_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop2_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": prop2_digest,
+                "outcome": "applied",
+                "workflow_id": "WrongWorkflow",
+                "published_revision": 4
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(bad_wf_st, StatusCode::CONFLICT);
+
+    let (same_base_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop2_id}/apply-receipt"),
+            json!({
+                "expected_artifact_digest": prop2_digest,
+                "outcome": "applied",
+                "published_revision": 3
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(same_base_st, StatusCode::CONFLICT);
+
+    // P1-1: Client-forged evolve_result on POST /api/fde/proposals with run_impact_evolve: false fails closed
+    let (forged_st, forged_prop) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/fde/proposals",
+            json!({
+                "mcp_server_id": server.id,
+                "title": "Forged workflow revision",
+                "goal": "Forge passing evolve_result",
+                "mode": "evolve",
+                "run_impact_evolve": false,
+                "query": { "resource_rids": [] },
+                "input_samples": {},
+                "generated_changes": {},
+                "artifact": {
+                    "kind": "workflow_revision",
+                    "workflowId": "OutreachFollowUpProposalWorkflow",
+                    "baseRevision": 3,
+                    "candidateRevision": 4,
+                    "candidateStepConfig": { "stepId": "proposal" }
+                },
+                "evolve_result": { "overall_passed": true }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(forged_st, StatusCode::OK, "{forged_prop}");
+    assert_eq!(
+        forged_prop["status"],
+        json!("blocked_by_gate"),
+        "client-forged workflow_revision evolve_result must fail closed to blocked_by_gate"
+    );
+
+    // P1-3: Missing create_workflow_candidate_revision allowlist fails closed (never fabricates candidateRevision)
+    let restricted_server: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "mdn-foundry-evolve-no-stage",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "pinned_ontology": "MDNCompany"
+                },
+                "tool_allowlist": [
+                    "ontology_inspect_workflow_revisions",
+                    "ontology_check_model_clearance",
+                    "ontology_trial_workflow_step"
+                ],
+                "status": "active"
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    let no_stage_run: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/runs",
+            json!({
+                "target": { "mcp_server_id": restricted_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "Cut cost" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+            }),
+            &alice_headers,
+        ),
+    )
+    .await;
+    let no_stage_id = no_stage_run["id"].as_str().unwrap();
+    let (ns_st, ns_detail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{no_stage_id}/execute"),
+            json!({}),
+            &alice_headers,
+        ),
+    )
+    .await;
+    assert_eq!(ns_st, StatusCode::OK, "{ns_detail}");
+    assert_eq!(ns_detail["run"]["status"], json!("failed"));
+    assert!(ns_detail["run"]["fde_proposal_id"].is_null());
+    assert!(ns_detail["proposal"].is_null());
+
+    // P1-3: Broken baseline (0 completed cases) must never declare a winning candidate
+    let broken_base_receipt = json!({
+        "receiptId": "rcpt-broken-base",
+        "receiptDigest": "a".repeat(64),
+        "variants": [
+            { "name": "baseline", "isBaseline": true },
+            { "name": "cand-1", "isBaseline": false }
+        ],
+        "results": [
+            { "caseName": "c1", "variantName": "baseline", "status": "blocked", "blockedReason": "egress_denied", "latencyMs": 100.0, "costUsd": 0.0 },
+            { "caseName": "c1", "variantName": "cand-1", "status": "completed", "validation": { "passed": true }, "latencyMs": 100.0, "costUsd": 0.01 }
+        ]
+    });
+    let goal = EvolveFleetGoal {
+        kind: "improve_eval_score".to_string(),
+        text: "Improve".to_string(),
+        target_model: None,
+    };
+    let scored_broken = score_foundry_trial_receipt_tool(
+        &broken_base_receipt,
+        &goal,
+        &default_constraints_for_goal(&goal),
+    )
+    .expect("score broken baseline");
+    assert!(
+        scored_broken.winning_variant_name.is_none(),
+        "0-completed baseline must never produce a winning candidate"
+    );
+
+    // P2-2: MemoryStore validates insight severity matching Postgres CHECK constraint
+    let bad_sev = state
+        .create_evolve_fleet_insight(EvolveFleetInsight {
+            id: Uuid::new_v4(),
+            tenant_id: state.current_tenant_id(),
+            run_id,
+            node_id: None,
+            iteration: 1,
+            category: "test".to_string(),
+            title: "Bad sev".to_string(),
+            detail: "Invalid".to_string(),
+            severity: "critical".to_string(),
+            evidence_ref: json!({}),
+            created_at: Utc::now(),
+        })
+        .await;
+    assert!(bad_sev.is_err());
+
+    let _ = first_prop_digest;
+    handle.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
+    use sqlx::Executor;
+
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
     let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL").unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let bootstrap_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
         .connect(&database_url)
         .await
         .unwrap();
-    run_migrations(&pool).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    run_migrations(&bootstrap_pool).await.unwrap();
+    run_migrations(&bootstrap_pool).await.unwrap();
 
     for table in [
         "evolve_fleet_runs",
@@ -1344,10 +1897,319 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
              WHERE relname = $1",
         )
         .bind(table)
-        .fetch_one(&pool)
+        .fetch_one(&bootstrap_pool)
         .await
         .unwrap();
         assert!(rls_enabled, "{table} must have ENABLE ROW LEVEL SECURITY");
         assert!(rls_forced, "{table} must have FORCE ROW LEVEL SECURITY");
     }
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    for (tid, label) in [(tenant_a, "a"), (tenant_b, "b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tid)
+            .bind(format!("PG Evolve Fleet Tenant {label}"))
+            .bind(format!("pg-evolve-fleet-{label}-{}", tid.simple()))
+            .execute(&bootstrap_pool)
+            .await
+            .expect("insert tenant");
+    }
+
+    let rls_role = format!(
+        "evolve_fleet_rls_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let rls_pass = "rls_test_pass_123";
+    bootstrap_pool
+        .execute(
+            format!(
+                "CREATE ROLE {rls_role} LOGIN PASSWORD '{rls_pass}' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;"
+            )
+            .as_str(),
+        )
+        .await
+        .expect("create NOBYPASSRLS role");
+    bootstrap_pool
+        .execute(
+            format!(
+                "GRANT USAGE ON SCHEMA public TO {rls_role};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {rls_role};"
+            )
+            .as_str(),
+        )
+        .await
+        .expect("grant permissions");
+
+    let mut parsed_url = reqwest::Url::parse(&database_url).expect("parse postgres url");
+    parsed_url.set_username(&rls_role).expect("set user");
+    parsed_url
+        .set_password(Some(rls_pass))
+        .expect("set password");
+    let rls_url = parsed_url.to_string();
+
+    let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_a}'");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |connection, _| {
+            let tenant_setting = tenant_setting.clone();
+            Box::pin(async move {
+                connection.execute(tenant_setting.as_str()).await?;
+                Ok(())
+            })
+        })
+        .before_acquire(move |connection, _| {
+            Box::pin(async move {
+                let active_tenant = current_request_tenant_id(tenant_a);
+                connection
+                    .execute(format!("SET mandoforge.tenant_id = '{active_tenant}'").as_str())
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect(&rls_url)
+        .await
+        .expect("connect NOBYPASSRLS pool");
+
+    let (foundry_addr, _foundry_state, foundry_handle) =
+        spawn_mock_evolve_foundry(3, true, "normal").await;
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_a);
+    state.tenant_id = tenant_a;
+    state.tenant_runtime_mode = TenantRuntimeMode::TenantRouted;
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let tenant_req =
+        |method: &str, uri: &str, tid: Uuid, role: &str, subject: &str, body: Value| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-mdn-agents-tenant-id", tid.to_string())
+                .header("x-mdn-agents-roles", role)
+                .header("x-mdn-agents-subject", subject)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+    // Provision org/team/provider/mcp in tenant A
+    let org_a: Organization = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/organizations",
+            tenant_a,
+            "admin",
+            "admin-a",
+            json!({ "name": "Org A", "slug": format!("org-a-{}", &Uuid::new_v4().to_string()[..8]) }),
+        ),
+    )
+    .await;
+    let team_a: Team = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/organizations/{}/teams", org_a.id),
+            tenant_a,
+            "admin",
+            "admin-a",
+            json!({ "name": "Team A", "slug": format!("team-a-{}", &Uuid::new_v4().to_string()[..8]) }),
+        ),
+    )
+    .await;
+    let (grant_st, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/teams/{}/provider-access", team_a.id),
+            tenant_a,
+            "admin",
+            "admin-a",
+            json!({ "provider_name": "deepseek", "model_allowlist": ["deepseek-chat", "deepseek-flash"] }),
+        ),
+    )
+    .await;
+    assert_eq!(grant_st, StatusCode::OK);
+    let (mem_st, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/organizations/{}/memberships", org_a.id),
+            tenant_a,
+            "admin",
+            "admin-a",
+            json!({ "user_id": "approver-a", "role": "approver", "team_id": team_a.id }),
+        ),
+    )
+    .await;
+    assert_eq!(mem_st, StatusCode::OK);
+    let server_a: McpServerRecord = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team_a.id),
+            tenant_a,
+            "admin",
+            "admin-a",
+            json!({
+                "name": "foundry-a",
+                "transport": "streamable_http",
+                "config": { "endpoint": format!("http://{foundry_addr}/mcp"), "pinned_ontology": "MDNCompany" },
+                "tool_allowlist": [
+                    "ontology_inspect_workflow_revisions",
+                    "ontology_check_model_clearance",
+                    "ontology_trial_workflow_step",
+                    "ontology_create_workflow_candidate_revision"
+                ],
+                "status": "active"
+            }),
+        ),
+    )
+    .await;
+
+    // Create + execute run in tenant A over real Postgres NOBYPASSRLS
+    let run_a: Value = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            "/api/evolve/runs",
+            tenant_a,
+            "admin",
+            "alice-a",
+            json!({
+                "target": { "mcp_server_id": server_a.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                "goal": { "kind": "reduce_cost", "text": "Cut cost on PG" },
+                "validation": { "kind": "representative_cases", "count": 2 },
+                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+            }),
+        ),
+    )
+    .await;
+    let run_a_id = Uuid::parse_str(run_a["id"].as_str().unwrap()).unwrap();
+    let sess_a_id = Uuid::parse_str(run_a["session_id"].as_str().unwrap()).unwrap();
+
+    // P1-5: Verify zero split-brain session_loop_jobs created by Postgres trigger 0077
+    let loop_job_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_loop_jobs WHERE tenant_id = $1 AND session_id = $2",
+    )
+    .bind(tenant_a)
+    .bind(sess_a_id)
+    .fetch_one(&bootstrap_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        loop_job_count, 0,
+        "creating an evolve fleet run must not enqueue split-brain session_loop_jobs"
+    );
+
+    let detail_a: Value = request_json(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/evolve/runs/{run_a_id}/execute"),
+            tenant_a,
+            "admin",
+            "alice-a",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(detail_a["run"]["status"], json!("proposal_ready"));
+    assert!(!detail_a["nodes"].as_array().unwrap().is_empty());
+    assert!(!detail_a["insights"].as_array().unwrap().is_empty());
+    assert!(!detail_a["artifacts"].as_array().unwrap().is_empty());
+
+    // Cross-tenant isolation: Tenant B CANNOT see Tenant A's run, nodes, insights, or artifacts
+    let (get_b_st, _) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/evolve/runs/{run_a_id}"))
+            .header("x-mdn-agents-tenant-id", tenant_b.to_string())
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "admin-b")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(get_b_st, StatusCode::NOT_FOUND);
+
+    // Direct SQL under NOBYPASSRLS role scoped to tenant_b sees 0 rows in all 4 tables
+    let mut conn_b = pool.acquire().await.unwrap();
+    conn_b
+        .execute(format!("SET mandoforge.tenant_id = '{tenant_b}'").as_str())
+        .await
+        .unwrap();
+    for table in [
+        "evolve_fleet_runs",
+        "evolve_fleet_nodes",
+        "evolve_fleet_insights",
+        "evolve_fleet_artifacts",
+    ] {
+        let visible_count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&mut *conn_b)
+            .await
+            .unwrap();
+        assert_eq!(
+            visible_count, 0,
+            "NOBYPASSRLS tenant_b must see 0 rows in {table}"
+        );
+    }
+
+    // Approve + apply-receipt atomically updates both fde_proposals and evolve_fleet_runs
+    let prop_id = detail_a["proposal"]["id"].as_str().unwrap();
+    let prop_digest = detail_a["proposal"]["artifact_digest"].as_str().unwrap();
+    let (ap_st, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/approve"),
+            tenant_a,
+            "approver",
+            "approver-a",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(ap_st, StatusCode::OK);
+    let (apply_st, _) = request_value(
+        app.clone(),
+        tenant_req(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/apply-receipt"),
+            tenant_a,
+            "admin",
+            "alice-a",
+            json!({
+                "expected_artifact_digest": prop_digest,
+                "outcome": "applied",
+                "published_revision": 4
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(apply_st, StatusCode::OK);
+    let run_after: Value = request_json(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/evolve/runs/{run_a_id}"))
+            .header("x-mdn-agents-tenant-id", tenant_a.to_string())
+            .header("x-mdn-agents-roles", "admin")
+            .header("x-mdn-agents-subject", "alice-a")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(run_after["run"]["status"], json!("applied"));
+
+    foundry_handle.abort();
+    drop(conn_b);
+    pool.close().await;
+    let _ = bootstrap_pool
+        .execute(format!("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {rls_role}; REVOKE USAGE ON SCHEMA public FROM {rls_role}; DROP ROLE IF EXISTS {rls_role};").as_str())
+        .await;
 }
