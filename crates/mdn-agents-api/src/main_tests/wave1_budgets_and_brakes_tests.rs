@@ -1859,6 +1859,48 @@ async fn harness_context_reserves_the_full_rendered_prompt_wrapper() {
 
 #[tokio::test]
 async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallback_pricing() {
+    assert_stored_pricing(None, "gpt-5.5-mini", 10_000, 25_000, false).await;
+}
+
+#[tokio::test]
+async fn r2_model_pricing_and_incomplete_rates_enforce_all_session_budgets() {
+    let models = json!({"per_request_cents": 0.0, "models": {
+        "gpt-5.5": {"per_1k_prompt_tokens_cents": 0.30, "per_1k_completion_tokens_cents": 1.20}
+    }});
+    // The pinned model takes precedence even when the provider default has a price.
+    assert_stored_pricing(Some(models.clone()), "gpt-5.5", 10_000, 90_000, true).await;
+    for pricing in [
+        models,
+        json!({"per_request_cents": 0.0}),
+        json!({"per_1k_prompt_tokens_cents": 0.0}),
+        json!({"per_1k_prompt_tokens_cents": 0.0, "per_1k_completion_tokens_cents": 0.0}),
+    ] {
+        assert_stored_pricing(Some(pricing), "gpt-5.5-mini", 10_000, 25_000, false).await;
+    }
+    let partial = json!({"per_1k_prompt_tokens_cents": 0.5});
+    assert_stored_pricing(Some(partial.clone()), "gpt-5.5-mini", 0, 15_000, false).await;
+    assert_stored_pricing(Some(partial), "gpt-5.5-mini", 10_000, 65_000, false).await;
+    // Merge model overrides per field, including an intentional free dimension.
+    assert_stored_pricing(
+        Some(json!({
+            "per_1k_prompt_tokens_cents": 0.5, "per_1k_completion_tokens_cents": 1.0,
+            "models": {"gpt-5.5-mini": {"per_1k_prompt_tokens_cents": 0.0}}
+        })),
+        "gpt-5.5-mini",
+        10_000,
+        50_000,
+        true,
+    )
+    .await;
+}
+
+async fn assert_stored_pricing(
+    pricing: Option<Value>,
+    model: &str,
+    prompt_tokens: i64,
+    expected_micros: i64,
+    configured: bool,
+) {
     let _lock = env_lock().lock().expect("env lock");
     let _runtime_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
     let _key = EnvVarGuard::set("MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY", "synthetic-key");
@@ -1867,14 +1909,14 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
     let response_body = json!({
         "choices": [{
             "message": {
-                "content": "unpriced provider turn",
+                "content": "stored provider turn",
                 "tool_calls": []
             }
         }],
         "usage": {
-            "prompt_tokens": 10_000,
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": 5_000,
-            "total_tokens": 15_000
+            "total_tokens": prompt_tokens + 5_000
         }
     });
     let (addr, server) =
@@ -1882,40 +1924,45 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
 
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.seed_demo_agent().await.expect("seed demo agent");
-    // Register stored openai_compatible provider WITHOUT config.pricing.
+    let mut config = json!({"api_key_env": "MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY"});
+    if let Some(pricing) = pricing {
+        config["pricing"] = pricing;
+    }
     state
         .create_provider(CreateProviderRecord {
             provider_type: "openai_compatible".to_string(),
             name: "openai-compatible".to_string(),
             base_url: Some(format!("http://{addr}")),
             default_model: Some("gpt-5.5".to_string()),
-            config: json!({
-                "api_key_env": "MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY"
-            }),
+            config,
         })
         .await
-        .expect("create unpriced stored provider");
+        .expect("create stored provider");
     let mut policy = PolicyConfig::default();
     policy.defaults.max_cost_usd_micros = 1;
     state
         .activate_runtime_policy(Uuid::new_v4(), policy, 100)
         .await;
     let app = build_router(state.clone());
-    let agent = state
-        .list_agents()
-        .await
-        .expect("agents")
-        .into_iter()
-        .next()
-        .expect("seeded agent");
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Pricing test agent", "provider": "openai-compatible", "model": model,
+                "tools": ["file.read"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
 
-    // 1. Standalone session (PROBE_1A_STANDALONE):
-    // Conservative fallback charges 10*0.1 + 5*0.3 = 2.5 cents = 25_000 micros > 1.
     let standalone = state
         .create_session(CreateSession {
             agent_id: agent.id,
             environment_id: None,
-            title: "p0-1 standalone unpriced".to_string(),
+            title: "standalone pricing".to_string(),
             message: Some("run standalone".to_string()),
         })
         .await
@@ -1925,7 +1972,7 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
         .expect("job 1");
     let err1 = run_session_loop(&state, &job1)
         .await
-        .expect_err("standalone unpriced provider must enforce conservative cost cap");
+        .expect_err("standalone provider must enforce cost cap");
     assert_eq!(err1.status, StatusCode::FORBIDDEN);
     assert!(err1.message.contains("session cost budget exceeded"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1936,7 +1983,7 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
         .expect("job 2");
     let err2 = run_session_loop(&state, &job2)
         .await
-        .expect_err("standalone turn 2 must be blocked pre-flight by prior conservative cost");
+        .expect_err("standalone turn 2 must be blocked pre-flight by prior provider cost");
     assert_eq!(err2.status, StatusCode::FORBIDDEN);
     assert!(
         err2.message
@@ -1944,7 +1991,7 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // 2. Default-budget workflow (PROBE_1A_WORKFLOW):
+    // Default-budget workflows charge the same resolved rates to the grant.
     let wf_default: Value = request_json(
         app.clone(),
         json_request_with_headers(
@@ -1984,7 +2031,7 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
         .expect("wf job 1");
     let wf_err1 = run_session_loop(&state, &wf_job1)
         .await
-        .expect_err("default-budget workflow must charge conservative fallback and exceed cap");
+        .expect_err("default-budget workflow must debit cost and exceed cap");
     assert_eq!(wf_err1.status, StatusCode::FORBIDDEN);
     assert!(
         wf_err1
@@ -1993,10 +2040,7 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let grant_after = state.get_task_grant(grant_id).await.unwrap();
-    assert_eq!(
-        grant_after.cost_usd_micros_used, 25_000,
-        "conservative fallback pricing must debit 25_000 micros for 10k prompt + 5k completion"
-    );
+    assert_eq!(grant_after.cost_usd_micros_used, expected_micros);
 
     let wf_job2 = enqueue_session_loop(&state, run.primary_session_id, None, "wf turn 2")
         .await
@@ -2007,7 +2051,7 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
     assert_eq!(wf_err2.status, StatusCode::FORBIDDEN);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    // 3. Explicit-budget workflow still fails closed pre-flight when provider has no explicit pricing.
+    // Explicit budgets reject incomplete rates before a request is sent.
     let wf_explicit: Value = request_json(
         app.clone(),
         json_request_with_headers(
@@ -2019,7 +2063,7 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
                 "default_agent_id": agent.id,
                 "handoff_rules": {
                     "root_task_grant": {
-                        "max_cost_usd_micros": 100_000
+                        "max_cost_usd_micros": 1
                     }
                 },
                 "release_state": "released"
@@ -2038,23 +2082,46 @@ async fn p0_1_stored_unpriced_openai_compatible_provider_uses_conservative_fallb
         ),
     )
     .await;
-    let exp_job = enqueue_session_loop(
-        &state,
-        run_explicit.primary_session_id,
-        None,
-        "explicit budget turn",
-    )
-    .await
-    .expect("explicit job");
-    let exp_err = run_session_loop(&state, &exp_job)
+    let explicit_id = run_explicit.root_task_grant_id.unwrap();
+    for turn in 1..=2 {
+        let job = enqueue_session_loop(
+            &state,
+            run_explicit.primary_session_id,
+            None,
+            "explicit turn",
+        )
         .await
-        .expect_err("explicit cost budget requires explicit stored provider pricing");
-    assert_eq!(exp_err.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        exp_err.message,
-        "task grant cost budget requires a stored provider with pricing"
+        .unwrap();
+        let err = run_session_loop(&state, &job).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        if !configured {
+            assert_eq!(
+                err.message,
+                "task grant cost budget requires a stored provider with pricing"
+            );
+        } else if turn == 1 {
+            assert_eq!(
+                err.message,
+                "task grant cost budget exceeded by provider response"
+            );
+        }
+        assert_eq!(
+            state
+                .get_task_grant(explicit_id)
+                .await
+                .unwrap()
+                .cost_usd_micros_used,
+            if configured { expected_micros } else { 0 }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(configured));
+    }
+    assert!(
+        captured
+            .lock()
+            .await
+            .iter()
+            .all(|body| body["model"] == model)
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
     server.abort();
 }
 
@@ -2205,6 +2272,8 @@ async fn p1_2_negative_provider_pricing_rejected_and_token_exceeded_debits_grant
         json!({"per_request_cents": 10.0, "per_1k_prompt_tokens_cents": -1.0}),
         json!({"per_1k_completion_tokens_cents": -0.01}),
         json!({"models": {"gpt-5.5": {"per_1k_prompt_tokens_cents": -0.5}}}),
+        json!({"models": {"valid": {"per_request_cents": 1.0}, "unused": {"per_request_cents": -1}}}),
+        json!({"models": {"unused": {"per_1k_completion_tokens_cents": "NaN"}}}),
         json!("not-an-object"),
     ] {
         let (status, body) = request_value(
@@ -3416,4 +3485,184 @@ async fn postgres_p1_1_p1_5_p2_4_session_loop_fencing_http_expiry_and_step_evide
         .await
         .expect_err("Postgres snapshot lock must reject stale update when artifact_ids changed");
     assert_eq!(conflict.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn r2_token_only_daily_budget_rejects_exact_limit() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "Daily token budget".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let provider = state
+        .create_provider(CreateProviderRecord {
+            name: agent.provider,
+            provider_type: "openai_compatible".into(),
+            base_url: Some("http://example.invalid".into()),
+            default_model: Some("standard".into()),
+            config: json!({
+                "budget": {"daily_cost_limit_cents": 1.0},
+                "pricing": {
+                    "per_1k_completion_tokens_cents": 2.0,
+                    "models": {
+                        "standard": {"per_1k_prompt_tokens_cents": 1.0},
+                        "premium": {"per_1k_prompt_tokens_cents": 2.0}
+                    }
+                }
+            }),
+        })
+        .await
+        .unwrap();
+    // Older events use the provider default. Later events retain their own model.
+    for (model, prompt_tokens) in [(None, 500), (Some("premium"), 250)] {
+        crate::session_loop_runtime::enforce_provider_budget(&state, &provider)
+            .await
+            .unwrap();
+        state
+            .append_event(
+                "agent",
+                None,
+                session.id,
+                "llm.response",
+                json!({
+                    "provider": provider.name, "model": model,
+                    "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 0}
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let used = crate::session_loop_runtime::provider_estimated_cost_cents_since(
+        &state,
+        &provider,
+        session.created_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(used, 1.0);
+    let error = crate::session_loop_runtime::enforce_provider_budget(&state, &provider)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::FORBIDDEN);
+    assert!(error.message.contains("daily cost budget"));
+}
+
+#[tokio::test]
+async fn r2_child_response_over_parent_budget_stops_before_plan_and_tools() {
+    let _lock = env_lock().lock().unwrap();
+    let _runtime_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let primary = state.list_agents().await.unwrap().remove(0);
+    state
+        .create_provider(CreateProviderRecord {
+            name: primary.provider,
+            provider_type: "mock".into(),
+            base_url: None,
+            default_model: None,
+            config: json!({"pricing": {"per_request_cents": 1.0}}),
+        })
+        .await
+        .unwrap();
+    let app = build_router(state.clone());
+    let specialist: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Budget specialist", "kind": "specialist", "agent_role": "specialist",
+                "provider": "openai-compatible", "model": "gpt-5.5-mini", "tools": ["file.read"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let version = state.get_agent_version(specialist.id, 1).await.unwrap();
+    let definition: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Parent budget", "entrypoint": "parent-budget", "default_agent_id": primary.id,
+                "step_graph": {"steps": [{
+                    "key": "specialist", "type": "agent", "agent_id": specialist.id,
+                    "agent_version_id": version.id, "start": true
+                }]},
+                "handoff_rules": {"root_task_grant": {"max_cost_usd_micros": 20_000}},
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    ).await;
+    let run: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": definition.id}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let root = run.root_task_grant_id.unwrap();
+    let step = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let child = step.task_grant_id.unwrap();
+    let session = step.session_id.unwrap();
+    assert_ne!(session, run.primary_session_id);
+    state.add_task_grant_cost(root, 15_000).await.unwrap();
+    let job = enqueue_session_loop(&state, session, None, "child turn")
+        .await
+        .unwrap();
+    let error = run_session_loop(&state, &job).await.unwrap_err();
+    assert_eq!(error.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        error.message,
+        "task grant cost budget exceeded by provider response"
+    );
+    let leaf = state.get_task_grant(child).await.unwrap();
+    assert_eq!(leaf.parent_grant_id, Some(root));
+    assert_eq!(leaf.cost_usd_micros_used, 10_000);
+    assert!(leaf.cost_usd_micros_used < leaf.max_cost_usd_micros.unwrap());
+    assert_eq!(
+        state
+            .get_task_grant(root)
+            .await
+            .unwrap()
+            .cost_usd_micros_used,
+        25_000
+    );
+    let events = state.list_events(session).await.unwrap();
+    assert!(events.iter().any(|e| {
+        e.event_type == "llm.response"
+            && e.payload["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "task_grant.denied"
+                && e.payload["task_grant_id"] == json!(root))
+    );
+    assert!(!events.iter().any(|e| e.event_type == "agent.plan"));
+    assert!(
+        state
+            .list_tool_calls(Some(session))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

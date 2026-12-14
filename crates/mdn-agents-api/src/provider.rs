@@ -93,6 +93,10 @@ pub(crate) struct ProviderTokenUsage {
 pub(crate) trait ProviderClient: Send + Sync {
     fn name(&self) -> &'static str;
 
+    fn model(&self) -> Option<&str> {
+        None
+    }
+
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError>;
 }
 
@@ -713,6 +717,10 @@ pub(crate) fn render_harness_system_prompt(prompt: &str) -> String {
 impl ProviderClient for OpenAiCompatibleProviderClient {
     fn name(&self) -> &'static str {
         "openai-compatible-http"
+    }
+
+    fn model(&self) -> Option<&str> {
+        Some(&self.model)
     }
 
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
