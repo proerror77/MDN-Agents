@@ -800,10 +800,18 @@ pub(crate) async fn check_foundry_model_clearance(
     args.insert("provider".to_string(), json!(provider));
     args.insert("model".to_string(), json!(model));
     if let Some(raw_cls) = classification {
-        let cls_val = serde_json::from_str::<Value>(raw_cls)
-            .ok()
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({ "sensitivity": raw_cls }));
+        let cls_val = match serde_json::from_str::<Value>(raw_cls) {
+            Ok(Value::Object(mut obj)) => {
+                if let Some(sens) = obj.get("sensitivity").and_then(Value::as_str) {
+                    obj.insert(
+                        "sensitivity".to_string(),
+                        json!(sens.trim().to_ascii_uppercase()),
+                    );
+                }
+                Value::Object(obj)
+            }
+            _ => json!({ "sensitivity": raw_cls.trim().to_ascii_uppercase() }),
+        };
         args.insert("classification".to_string(), cls_val);
     }
     if let Some(tt) = target_type {
@@ -1311,19 +1319,19 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             });
         let configuration_digest = meta
             .and_then(|m| {
-                m.get("configurationDigest")
-                    .or_else(|| m.get("configuration_digest"))
-                    .or_else(|| m.get("configDigest"))
+                m.get("configDigest")
                     .or_else(|| m.get("config_digest"))
+                    .or_else(|| m.get("configurationDigest"))
+                    .or_else(|| m.get("configuration_digest"))
                     .and_then(Value::as_str)
                     .and_then(strip_sha256_prefix)
             })
             .or_else(|| {
                 rows.iter().find_map(|r| {
-                    r.get("configurationDigest")
-                        .or_else(|| r.get("configuration_digest"))
-                        .or_else(|| r.get("configDigest"))
+                    r.get("configDigest")
                         .or_else(|| r.get("config_digest"))
+                        .or_else(|| r.get("configurationDigest"))
+                        .or_else(|| r.get("configuration_digest"))
                         .and_then(Value::as_str)
                         .and_then(strip_sha256_prefix)
                 })
@@ -2472,16 +2480,16 @@ async fn inspect_workflow_baseline(
         .and_then(Value::as_str)
         .and_then(strip_sha256_prefix);
     let base_configuration_digest = resp
-        .get("publishedConfigurationDigest")
-        .or_else(|| resp.get("published_configuration_digest"))
-        .or_else(|| resp.get("publishedConfigDigest"))
+        .get("publishedConfigDigest")
         .or_else(|| resp.get("published_config_digest"))
-        .or_else(|| resp.pointer("/snapshot/configurationDigest"))
-        .or_else(|| resp.pointer("/snapshot/configuration_digest"))
         .or_else(|| resp.pointer("/snapshot/configDigest"))
         .or_else(|| resp.pointer("/snapshot/config_digest"))
-        .or_else(|| resp.get("configurationDigest"))
         .or_else(|| resp.get("configDigest"))
+        .or_else(|| resp.get("publishedConfigurationDigest"))
+        .or_else(|| resp.get("published_configuration_digest"))
+        .or_else(|| resp.pointer("/snapshot/configurationDigest"))
+        .or_else(|| resp.pointer("/snapshot/configuration_digest"))
+        .or_else(|| resp.get("configurationDigest"))
         .and_then(Value::as_str)
         .and_then(strip_sha256_prefix);
 
@@ -3822,6 +3830,7 @@ async fn execute_evolve_fleet_run_body(
     let mut trial_receipt_ids: Vec<String> = run.foundry_receipt_id.iter().cloned().collect();
     let mut trial_receipt_digests: Vec<String> =
         run.foundry_receipt_digest.iter().cloned().collect();
+    let mut pinned_foundry_snapshot_digest: Option<String> = None;
     let mut all_limitations: Vec<String> = Vec::new();
     let mut stopped_due_to_budget = false;
     let mut stopped_due_to_stale_base = false;
@@ -4750,24 +4759,34 @@ async fn execute_evolve_fleet_run_body(
             .map(|n| json!(n))
             .unwrap_or_else(|_| json!(run.target.base_revision));
         let mut dataset_snapshot_obj = Map::new();
-        dataset_snapshot_obj.insert("snapshotDigest".to_string(), json!(dataset_snapshot_digest));
+        if let Some(ref pinned_digest) = pinned_foundry_snapshot_digest {
+            dataset_snapshot_obj.insert("snapshotDigest".to_string(), json!(pinned_digest));
+        }
         if let Some((set_uuid, _)) =
             parse_foundry_object_set_spec(run.validation.object_set.as_deref())
         {
             dataset_snapshot_obj.insert("objectSetId".to_string(), json!(set_uuid));
         }
-        let trial_request = json!({
-            "workflowId": run.target.workflow_id,
-            "baseRevision": base_rev_json,
-            "variants": trial_variants,
-            "cases": fixture_cases,
-            "datasetSnapshot": Value::Object(dataset_snapshot_obj),
-            "budget": {
+        let mut trial_request_obj = Map::new();
+        trial_request_obj.insert("workflowId".to_string(), json!(run.target.workflow_id));
+        trial_request_obj.insert("baseRevision".to_string(), base_rev_json);
+        trial_request_obj.insert("variants".to_string(), json!(trial_variants));
+        trial_request_obj.insert("cases".to_string(), json!(fixture_cases));
+        if !dataset_snapshot_obj.is_empty() {
+            trial_request_obj.insert(
+                "datasetSnapshot".to_string(),
+                Value::Object(dataset_snapshot_obj),
+            );
+        }
+        trial_request_obj.insert(
+            "budget".to_string(),
+            json!({
                 "maxCalls": max_calls,
                 "maxCostUsd": remaining_spend,
                 "maxConcurrency": 4,
-            }
-        });
+            }),
+        );
+        let trial_request = Value::Object(trial_request_obj);
 
         let trial_receipt = match invoke_foundry_mcp_tool(
             state,
@@ -4890,6 +4909,15 @@ async fn execute_evolve_fleet_run_body(
         }
         if !trial_receipt_digests.contains(&verified_receipt.receipt_digest) {
             trial_receipt_digests.push(verified_receipt.receipt_digest.clone());
+        }
+        if let Some(foundry_ds_digest) = trial_receipt
+            .pointer("/datasetSnapshot/digest")
+            .or_else(|| trial_receipt.pointer("/dataset_snapshot/digest"))
+            .and_then(Value::as_str)
+            .and_then(strip_sha256_prefix)
+        {
+            pinned_foundry_snapshot_digest = Some(foundry_ds_digest.clone());
+            run.dataset_snapshot_digest = Some(foundry_ds_digest);
         }
         run.foundry_receipt_id = Some(verified_receipt.receipt_id.clone());
         run.foundry_receipt_digest = Some(verified_receipt.receipt_digest.clone());
@@ -5360,11 +5388,11 @@ async fn execute_evolve_fleet_run_body(
                                         .and_then(Value::as_str)
                                         .and_then(strip_sha256_prefix);
                                     staged_config_digest = stage_resp
-                                        .get("configurationDigest")
-                                        .or_else(|| stage_resp.get("configuration_digest"))
-                                        .or_else(|| stage_resp.get("configDigest"))
+                                        .get("configDigest")
                                         .or_else(|| stage_resp.get("config_digest"))
                                         .or_else(|| stage_resp.get("candidateConfigDigest"))
+                                        .or_else(|| stage_resp.get("configurationDigest"))
+                                        .or_else(|| stage_resp.get("configuration_digest"))
                                         .and_then(Value::as_str)
                                         .and_then(strip_sha256_prefix);
 
@@ -5470,12 +5498,12 @@ async fn execute_evolve_fleet_run_body(
                                         .and_then(Value::as_str)
                                         .and_then(strip_sha256_prefix);
                                     let rb_cfg_digest = rb
-                                        .pointer("/snapshot/configurationDigest")
-                                        .or_else(|| rb.pointer("/snapshot/configuration_digest"))
-                                        .or_else(|| rb.pointer("/snapshot/configDigest"))
+                                        .pointer("/snapshot/configDigest")
                                         .or_else(|| rb.pointer("/snapshot/config_digest"))
-                                        .or_else(|| rb.get("configurationDigest"))
                                         .or_else(|| rb.get("configDigest"))
+                                        .or_else(|| rb.pointer("/snapshot/configurationDigest"))
+                                        .or_else(|| rb.pointer("/snapshot/configuration_digest"))
+                                        .or_else(|| rb.get("configurationDigest"))
                                         .and_then(Value::as_str)
                                         .and_then(strip_sha256_prefix);
 

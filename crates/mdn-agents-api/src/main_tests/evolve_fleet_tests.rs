@@ -62,10 +62,8 @@ async fn mock_evolve_foundry_mcp(
             let payload = match tool_name.as_str() {
                 "ontology_inspect_workflow_revisions" => {
                     let pub_rev = *state.published_revision.lock().await;
-                    let req_rev = args
-                        .get("revision")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(pub_rev);
+                    let explicit_req_rev = args.get("revision").and_then(Value::as_u64);
+                    let req_rev = explicit_req_rev.unwrap_or(pub_rev);
                     let mode = state.trial_mode.lock().await.clone();
                     let staged_map = state.staged_revisions.lock().await;
                     let (pub_body_digest, pub_cfg_digest) = staged_map
@@ -79,23 +77,42 @@ async fn mock_evolve_foundry_mcp(
                     if mode == "stage_readback_mismatch" && req_rev > pub_rev {
                         snap_body_digest = "0".repeat(64);
                     }
-                    json!({
+                    // Mirror real MDN-Foundry inspect_workflow_revisions:
+                    // - When `revision` is omitted (as in verify-apply), return `revisions[]` with
+                    //   bodyDigest/configDigest and no top-level publishedBodyDigest/snapshot.
+                    // - When `revision` is specified, return `snapshot` with canonical `configDigest`
+                    //   and distinct llm-only `configurationDigest` to verify configDigest precedence.
+                    let mut revisions = vec![json!({
+                        "revision": pub_rev,
+                        "bodyDigest": pub_body_digest,
+                        "configDigest": pub_cfg_digest,
+                    })];
+                    for (&rev, (bd, cd)) in staged_map.iter() {
+                        if rev != pub_rev {
+                            revisions.push(json!({
+                                "revision": rev,
+                                "bodyDigest": bd,
+                                "configDigest": cd,
+                            }));
+                        }
+                    }
+                    let mut out = json!({
                         "workflowId": args["workflowId"],
                         "ontology": "MDNCompany",
                         "release": "rel-company-v20",
                         "name": "OutreachFollowUpProposalWorkflow",
                         "draftRevision": pub_rev.max(req_rev),
                         "publishedRevision": pub_rev,
-                        "publishedBodyDigest": pub_body_digest,
-                        "publishedConfigDigest": pub_cfg_digest,
-                        "publishedConfigurationDigest": pub_cfg_digest,
                         "publishedRelease": "rel-company-v20",
                         "publishedTarget": { "targetType": "CustomerLead" },
-                        "snapshot": {
+                        "revisions": revisions
+                    });
+                    if explicit_req_rev.is_some() {
+                        out["snapshot"] = json!({
                             "revision": req_rev,
                             "bodyDigest": snap_body_digest,
                             "configDigest": snap_cfg_digest,
-                            "configurationDigest": snap_cfg_digest,
+                            "configurationDigest": if req_rev == pub_rev { snap_cfg_digest } else { "8".repeat(64) },
                             "body": {
                                 "proposal": {
                                     "name": "outreach_proposal",
@@ -107,8 +124,9 @@ async fn mock_evolve_foundry_mcp(
                                 },
                                 "steps": []
                             }
-                        }
-                    })
+                        });
+                    }
+                    out
                 }
                 "ontology_evaluation_cases_from_set" => {
                     // Enforce Foundry's strict schema: { set: uuid, parameter: name, limit: 1..=8 }
@@ -278,7 +296,7 @@ async fn mock_evolve_foundry_mcp(
                             "isBaseline": is_base,
                             "effectiveModel": eff_model,
                             "configDigest": var_cfg_digest,
-                            "configurationDigest": var_cfg_digest,
+                            "configurationDigest": if is_base { var_cfg_digest } else { "8".repeat(64) },
                             "bodyDigest": var_body_digest,
                             "totalCases": cases.len(),
                             "completedCases": completed,
@@ -410,7 +428,7 @@ async fn mock_evolve_foundry_mcp(
                         "candidateRevision": cand_rev,
                         "bodyDigest": body_digest,
                         "configDigest": cfg_digest,
-                        "configurationDigest": cfg_digest,
+                        "configurationDigest": "8".repeat(64),
                         "targetType": "CustomerLead",
                         "release": "rel-company-v20",
                         "source": "evolve_candidate"
@@ -772,8 +790,40 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
             trial_pos < receipt_readback_pos,
             "ontology_get_trial_workflow_receipt must verify receipt right after ontology_trial_workflow_step"
         );
+        // Verify Foundry clearance sensitivity is uppercased for Foundry sensitivitySchema!
+        assert_eq!(
+            calls[clearance_pos]
+                .1
+                .pointer("/classification/sensitivity"),
+            Some(&json!("CONFIDENTIAL")),
+            "check_model_clearance must uppercase classification.sensitivity for Foundry sensitivitySchema"
+        );
         // Verify Foundry trialBudgetSchema maxCostUsd <= 100 clamp & maxCalls >= 1
         let trial_args = &calls[trial_pos].1;
+        // Iteration 1 must NOT send local EvalCase hash as datasetSnapshot.snapshotDigest;
+        // it sends objectSetId and pins Foundry's authoritative receipt.datasetSnapshot.digest for iter 2+!
+        assert_eq!(
+            trial_args.pointer("/datasetSnapshot/objectSetId"),
+            Some(&json!(object_set_uuid))
+        );
+        assert!(
+            trial_args
+                .pointer("/datasetSnapshot/snapshotDigest")
+                .is_none(),
+            "iteration 1 must not assert local EvalCase hash as Foundry datasetSnapshot.snapshotDigest: {trial_args}"
+        );
+        let second_trial_args = calls
+            .iter()
+            .skip(trial_pos + 1)
+            .find(|(t, _)| t == "ontology_trial_workflow_step")
+            .map(|(_, a)| a);
+        if let Some(iter2_args) = second_trial_args {
+            assert_eq!(
+                iter2_args.pointer("/datasetSnapshot/snapshotDigest"),
+                Some(&json!("7".repeat(64))),
+                "iteration 2+ must pin Foundry's authoritative datasetSnapshot.digest"
+            );
+        }
         let sent_max_cost = trial_args
             .pointer("/budget/maxCostUsd")
             .and_then(Value::as_f64)
@@ -882,7 +932,12 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     // Closed-loop Findings #6, #7, #8: Unified FleetRun -> DatasetSnapshot -> EvalRun -> CaseTrial -> FoundryReceipt -> CandidateRevision chain!
     assert_eq!(detail["run"]["candidate_stage_status"], json!("verified"));
     let ds_digest = detail["run"]["dataset_snapshot_digest"].as_str().unwrap();
-    assert_eq!(ds_digest.len(), 64);
+    assert_eq!(ds_digest, "7".repeat(64));
+    assert_eq!(
+        detail["proposal"]["artifact"]["candidateConfigDigest"],
+        json!("b".repeat(64)),
+        "canonical configDigest must take precedence over llm-only configurationDigest"
+    );
     let base_eval_id =
         Uuid::parse_str(detail["run"]["baseline_eval_run_id"].as_str().unwrap()).unwrap();
     let cand_eval_id =
@@ -1057,6 +1112,10 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     assert_eq!(
         applied["execution_receipt"]["verified_published_revision"],
         json!("4")
+    );
+    assert_eq!(
+        applied["execution_receipt"]["verified_published_digest"],
+        json!("f".repeat(64))
     );
     assert_eq!(
         applied["execution_receipt"]["published_revision"],

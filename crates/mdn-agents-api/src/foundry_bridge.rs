@@ -6433,28 +6433,28 @@ async fn verify_workflow_revision_apply_readback(
     let expected_config_digest = extract_artifact_nonempty_str(
         proposal.artifact.as_ref(),
         &[
-            "candidateConfigurationDigest",
-            "candidate_configuration_digest",
             "candidateConfigDigest",
             "candidate_config_digest",
             "expectedConfigDigest",
             "expected_config_digest",
-            "configurationDigest",
-            "configuration_digest",
             "configDigest",
             "config_digest",
+            "candidateConfigurationDigest",
+            "candidate_configuration_digest",
+            "configurationDigest",
+            "configuration_digest",
         ],
     )
     .or_else(|| {
         extract_json_nonempty_str(
             proposal.evolve_result.as_ref(),
             &[
-                "candidate_configuration_digest",
-                "candidateConfigurationDigest",
                 "candidate_config_digest",
                 "candidateConfigDigest",
                 "config_digest",
                 "configDigest",
+                "candidate_configuration_digest",
+                "candidateConfigurationDigest",
             ],
         )
     })
@@ -6503,33 +6503,87 @@ async fn verify_workflow_revision_apply_readback(
         Some(&inspect_resp.result),
         &["publishedRevision", "published_revision"],
     );
-    let live_published_body_digest = inspect_resp
+    let published_revision_entry = live_published_revision.as_deref().and_then(|pub_rev| {
+        inspect_resp
+            .result
+            .get("revisions")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().find(|row| {
+                    extract_json_revision_str(Some(row), &["revision"]).as_deref() == Some(pub_rev)
+                })
+            })
+    });
+    let mut live_published_body_digest = inspect_resp
         .result
         .get("publishedBodyDigest")
         .or_else(|| inspect_resp.result.get("published_body_digest"))
         .or_else(|| inspect_resp.result.pointer("/snapshot/bodyDigest"))
         .or_else(|| inspect_resp.result.pointer("/snapshot/body_digest"))
+        .or_else(|| {
+            published_revision_entry
+                .and_then(|r| r.get("bodyDigest").or_else(|| r.get("body_digest")))
+        })
         .or_else(|| inspect_resp.result.get("bodyDigest"))
         .and_then(Value::as_str)
         .and_then(crate::strip_sha256_prefix);
-    let live_published_config_digest = inspect_resp
+    let mut live_published_config_digest = inspect_resp
         .result
-        .get("publishedConfigurationDigest")
-        .or_else(|| inspect_resp.result.get("published_configuration_digest"))
-        .or_else(|| inspect_resp.result.get("publishedConfigDigest"))
+        .get("publishedConfigDigest")
         .or_else(|| inspect_resp.result.get("published_config_digest"))
+        .or_else(|| inspect_resp.result.pointer("/snapshot/configDigest"))
+        .or_else(|| inspect_resp.result.pointer("/snapshot/config_digest"))
+        .or_else(|| {
+            published_revision_entry
+                .and_then(|r| r.get("configDigest").or_else(|| r.get("config_digest")))
+        })
+        .or_else(|| inspect_resp.result.get("configDigest"))
+        .or_else(|| inspect_resp.result.get("publishedConfigurationDigest"))
+        .or_else(|| inspect_resp.result.get("published_configuration_digest"))
         .or_else(|| inspect_resp.result.pointer("/snapshot/configurationDigest"))
         .or_else(|| {
             inspect_resp
                 .result
                 .pointer("/snapshot/configuration_digest")
         })
-        .or_else(|| inspect_resp.result.pointer("/snapshot/configDigest"))
-        .or_else(|| inspect_resp.result.pointer("/snapshot/config_digest"))
         .or_else(|| inspect_resp.result.get("configurationDigest"))
-        .or_else(|| inspect_resp.result.get("configDigest"))
         .and_then(Value::as_str)
         .and_then(crate::strip_sha256_prefix);
+    // If live_published_revision fell outside the default revisions page and no snapshot was
+    // returned, fetch that exact published revision snapshot so bodyDigest/configDigest readback
+    // stays authoritative against real MDN-Foundry inspect_workflow_revisions.
+    if (live_published_body_digest.is_none() || live_published_config_digest.is_none())
+        && let Some(pub_rev_num) = live_published_revision
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+        && let Ok(snap_cfg) = validate_governed_foundry_server(&server, inspect_tool)
+        && let Ok(snap_resp) = call_streamable_http_mcp_tool(
+            snap_cfg,
+            inspect_tool,
+            &json!({ "workflowId": workflow_id, "revision": pub_rev_num }),
+            bearer_token,
+            &trace,
+        )
+        .await
+    {
+        if live_published_body_digest.is_none() {
+            live_published_body_digest = snap_resp
+                .result
+                .pointer("/snapshot/bodyDigest")
+                .or_else(|| snap_resp.result.pointer("/snapshot/body_digest"))
+                .and_then(Value::as_str)
+                .and_then(crate::strip_sha256_prefix);
+        }
+        if live_published_config_digest.is_none() {
+            live_published_config_digest = snap_resp
+                .result
+                .pointer("/snapshot/configDigest")
+                .or_else(|| snap_resp.result.pointer("/snapshot/config_digest"))
+                .or_else(|| snap_resp.result.pointer("/snapshot/configurationDigest"))
+                .and_then(Value::as_str)
+                .and_then(crate::strip_sha256_prefix);
+        }
+    }
     let verified_digest_for_receipt = live_published_body_digest
         .clone()
         .or_else(|| live_published_config_digest.clone());
