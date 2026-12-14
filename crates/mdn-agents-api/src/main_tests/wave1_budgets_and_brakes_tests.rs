@@ -1945,8 +1945,9 @@ async fn assert_stored_pricing(
         })
         .await
         .expect("create stored provider");
+    let default_max_cost_usd_micros = per_request_micros.max(1);
     let mut policy = PolicyConfig::default();
-    policy.defaults.max_cost_usd_micros = per_request_micros.max(1);
+    policy.defaults.max_cost_usd_micros = default_max_cost_usd_micros;
     state
         .activate_runtime_policy(Uuid::new_v4(), policy, 100)
         .await;
@@ -2031,7 +2032,7 @@ async fn assert_stored_pricing(
             .await
             .unwrap()
             .max_cost_usd_micros,
-        Some(1)
+        Some(default_max_cost_usd_micros)
     );
     let wf_job1 = enqueue_session_loop(&state, run.primary_session_id, None, "wf turn 1")
         .await
