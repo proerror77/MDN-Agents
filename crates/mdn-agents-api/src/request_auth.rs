@@ -44,7 +44,7 @@ pub(crate) async fn tenant_context_middleware(
     request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    let tenant_id = resolve_request_tenant_id(&state, &headers)?;
+    let tenant_id = resolve_request_tenant_id_for_path(&state, &headers, request.uri().path())?;
     Ok(REQUEST_TENANT_ID.scope(tenant_id, next.run(request)).await)
 }
 

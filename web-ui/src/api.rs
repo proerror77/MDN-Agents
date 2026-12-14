@@ -73,6 +73,14 @@ pub struct Session {
     #[serde(default)]
     pub environment_id: Option<String>,
     #[serde(default)]
+    pub agent_version_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub origin_ref: Option<String>,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub status: String,

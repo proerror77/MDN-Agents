@@ -505,6 +505,7 @@ pub(crate) async fn create_evolve_fleet_run(
             Some("evolve".to_string()),
             Some(server.id),
             target.target_ontology.clone(),
+            crate::types::session::SessionOrigin::api(),
         )
         .await?;
     let _ = state
@@ -1734,6 +1735,8 @@ async fn dispatch_specialist_node(
             intent: intent.to_string(),
             payload,
             schema_version: "evolve_fleet_handoff.v1".to_string(),
+            result_schema: None,
+            completion: None,
             risk_level: risk_level.to_string(),
             approval_required: is_proposal_writing,
             semantic_scopes: json!({

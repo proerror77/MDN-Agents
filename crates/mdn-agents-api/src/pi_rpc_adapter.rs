@@ -314,6 +314,13 @@ async fn run_pi_rpc_turn(
             "pi runtime adapter requires Forge Governance Bridge credentials before launch",
         ));
     }
+    crate::budget_ledger_runtime::enforce_external_runtime_budget_gate(
+        state,
+        ctx.session_id,
+        &runtime_type,
+        None,
+    )
+    .await?;
 
     let task_grant = state.get_task_grant(ctx.task_grant_id).await?;
     let scoped_tools =

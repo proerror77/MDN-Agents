@@ -96,11 +96,38 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0096_evolve_jobs.sql"));
     assert!(names.contains(&"0097_evolve_release_identity_and_readback.sql"));
     assert!(names.contains(&"0098_evolve_compute_ml_loop.sql"));
+    assert!(names.contains(&"0099_execution_jobs_retry_backoff.sql"));
+    assert!(names.contains(&"0100_unified_budget_ledger.sql"));
+    assert!(names.contains(&"0101_agent_handoff_completion_and_assignment_digest.sql"));
+    assert!(names.contains(&"0102_session_origin.sql"));
+    assert!(names.contains(&"0103_aip_eval_platform.sql"));
     assert!(names.contains(&"0104_aip_evolve_fleet.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
     );
+}
+
+#[test]
+fn aip_eval_platform_migration_enforces_rls_and_constraints() {
+    let migration = include_str!("../../../../db/migrations/0103_aip_eval_platform.sql");
+    assert!(migration.contains("ALTER COLUMN agent_id DROP NOT NULL"));
+    assert!(migration.contains("ALTER COLUMN agent_version_id DROP NOT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS target_kind"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS target_ref"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS trials_per_case"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS max_cost_usd"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS aggregate_stats"));
+    assert!(migration.contains("chk_eval_runs_target_kind"));
+    assert!(migration.contains("'foundry_workflow_revision'"));
+    assert!(migration.contains("'foundry_function'"));
+    assert!(migration.contains("'model_config'"));
+    assert!(migration.contains("chk_eval_runs_trials_per_case"));
+    assert!(migration.contains("chk_eval_runs_max_cost_usd"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS eval_run_case_trials"));
+    assert!(migration.contains("ALTER TABLE eval_run_case_trials ENABLE ROW LEVEL SECURITY"));
+    assert!(migration.contains("ALTER TABLE eval_run_case_trials FORCE ROW LEVEL SECURITY"));
+    assert!(migration.contains("CREATE POLICY tenant_isolation_eval_run_case_trials"));
 }
 
 #[test]
@@ -208,6 +235,38 @@ fn evolve_compute_ml_loop_migration_enforces_polymorphic_checks_four_eyes_and_rl
     assert!(migration.contains("ALTER TABLE evolve_compute_releases ENABLE ROW LEVEL SECURITY"));
     assert!(migration.contains("ALTER TABLE evolve_compute_releases FORCE ROW LEVEL SECURITY"));
     assert!(migration.contains("tenant_isolation_evolve_compute_releases"));
+}
+
+#[test]
+fn unified_budget_ledger_migration_enforces_five_levels_conservative_hold_immutability_and_rls() {
+    let migration = include_str!("../../../../db/migrations/0100_unified_budget_ledger.sql");
+    for table in [
+        "budget_policies",
+        "budget_buckets",
+        "budget_kill_switches",
+        "budget_reservations",
+        "budget_ledger_entries",
+    ] {
+        assert!(migration.contains(&format!("CREATE TABLE IF NOT EXISTS {table}")));
+        assert!(migration.contains(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")));
+        assert!(migration.contains(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY")));
+        assert!(migration.contains(&format!("tenant_isolation_{table}")));
+    }
+    assert!(migration.contains("VALUES ('global', NULL, 0, 'global', 'global')"));
+    assert!(migration.contains(
+        "CHECK (status IN ('reserved', 'dispatched', 'held_unknown', 'expired_held_unknown', 'settled'))"
+    ));
+    assert!(migration.contains("CHECK (lease_ttl_seconds BETWEEN 10 AND 3600)"));
+    assert!(migration.contains(
+        "CONSTRAINT uq_budget_reservations_tenant_idempotency UNIQUE (tenant_id, idempotency_key)"
+    ));
+    assert!(migration.contains("trg_budget_ledger_entries_immutable"));
+    assert!(migration.contains("budget_ledger_entries rows are immutable"));
+    assert!(migration.contains("created_by_subject"));
+    assert!(migration.contains("created_by_principal_kind"));
+    assert!(migration.contains("provider_request_id_bound BOOLEAN NOT NULL DEFAULT FALSE"));
+    assert!(migration.contains("chk_budget_reservations_provider_request_id_bound"));
+    assert!(migration.contains("mandoforge_is_platform_admin"));
 }
 
 #[test]
@@ -1359,7 +1418,9 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0090_fde_proposals.sql"),
         include_str!("../../../../db/migrations/0096_evolve_jobs.sql"),
         include_str!("../../../../db/migrations/0098_evolve_compute_ml_loop.sql"),
-        include_str!("../../../../db/migrations/0108_aip_evolve_fleet.sql"),
+        include_str!("../../../../db/migrations/0100_unified_budget_ledger.sql"),
+        include_str!("../../../../db/migrations/0103_aip_eval_platform.sql"),
+        include_str!("../../../../db/migrations/0104_aip_evolve_fleet.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));
@@ -1609,12 +1670,12 @@ fn migration_0095_blocked_loop_scoping_and_ontology_assistant_is_additive_and_id
 }
 
 #[test]
-fn migration_0108_aip_evolve_fleet_enforces_rls_constraints_and_canonical_fde_modes() {
-    let migration = include_str!("../../../../db/migrations/0108_aip_evolve_fleet.sql");
+fn migration_0104_aip_evolve_fleet_enforces_rls_constraints_and_canonical_fde_modes() {
+    let migration = include_str!("../../../../db/migrations/0104_aip_evolve_fleet.sql");
     for mode in CANONICAL_FDE_MODE_IDS {
         assert!(
             migration.contains(&format!("'{mode}'")),
-            "migration 0108 must allow canonical FDE mode {mode}"
+            "migration 0104 must allow canonical FDE mode {mode}"
         );
     }
     for table in [
@@ -3183,4 +3244,147 @@ async fn postgres_blocked_complete_task_has_zero_runaway_loops_and_isolates_scop
     assert_eq!(prop_arr[0]["id"], json!(personal_prop_id));
 
     provider_handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_migration_0099_to_0100_upgrade_and_empty_db_clean_apply() -> Result<()> {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let empty_db = format!("mdn_mig_empty_{}", &suffix[..12]);
+    let upgrade_db = format!("mdn_mig_0099_{}", &suffix[..12]);
+
+    sqlx::query(&format!("CREATE DATABASE {empty_db}"))
+        .execute(&admin_pool)
+        .await?;
+    sqlx::query(&format!("CREATE DATABASE {upgrade_db}"))
+        .execute(&admin_pool)
+        .await?;
+
+    let expected_0100_checksum = db_bootstrap::migration_checksum(include_str!(
+        "../../../../db/migrations/0100_unified_budget_ledger.sql"
+    ));
+
+    let outcome: Result<()> = async {
+        // 1. Clean empty DB -> apply all migrations (0001..0100), verify idempotency & checksum.
+        let empty_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(PgConnectOptions::from_str(&database_url)?.database(&empty_db))
+            .await?;
+        let empty_res: Result<()> = async {
+            run_migrations(&empty_pool).await?;
+            run_migrations(&empty_pool).await?;
+            verify_migrations_applied(&empty_pool, TenantRuntimeMode::SingleRuntimeTenant).await?;
+
+            let checksum: String = sqlx::query_scalar(
+                "SELECT checksum FROM schema_migrations WHERE filename = '0100_unified_budget_ledger.sql'",
+            )
+            .fetch_one(&empty_pool)
+            .await?;
+            anyhow::ensure!(
+                checksum == expected_0100_checksum,
+                "empty DB 0100 checksum mismatch: {checksum} != {expected_0100_checksum}"
+            );
+            let col_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = 'budget_reservations'
+                      AND column_name = 'provider_request_id_bound'
+                )",
+            )
+            .fetch_one(&empty_pool)
+            .await?;
+            anyhow::ensure!(col_exists, "provider_request_id_bound column missing on empty DB");
+            Ok(())
+        }
+        .await;
+        empty_pool.close().await;
+        empty_res?;
+
+        // 2. Existing DB at 0099 (#126 baseline) -> upgrade cleanly to 0100, verify idempotency & checksum.
+        let upgrade_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(PgConnectOptions::from_str(&database_url)?.database(&upgrade_db))
+            .await?;
+        let upgrade_res: Result<()> = async {
+            let all_paths = migration_paths().await?;
+            let up_to_0099: Vec<_> = all_paths
+                .iter()
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name <= "0099_execution_jobs_retry_backoff.sql")
+                })
+                .cloned()
+                .collect();
+            anyhow::ensure!(
+                up_to_0099
+                    .last()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("0099_execution_jobs_retry_backoff.sql"),
+                "expected 0099 baseline as last pre-upgrade migration"
+            );
+            run_migrations_from_paths(&upgrade_pool, up_to_0099).await?;
+
+            let has_0100_before: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE filename = '0100_unified_budget_ledger.sql')",
+            )
+            .fetch_one(&upgrade_pool)
+            .await?;
+            anyhow::ensure!(!has_0100_before);
+
+            run_migrations(&upgrade_pool).await?;
+            run_migrations(&upgrade_pool).await?;
+            verify_migrations_applied(&upgrade_pool, TenantRuntimeMode::SingleRuntimeTenant)
+                .await?;
+
+            let checksum: String = sqlx::query_scalar(
+                "SELECT checksum FROM schema_migrations WHERE filename = '0100_unified_budget_ledger.sql'",
+            )
+            .fetch_one(&upgrade_pool)
+            .await?;
+            anyhow::ensure!(checksum == expected_0100_checksum);
+
+            let check_constraint_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'budget_reservations'::regclass
+                      AND conname = 'chk_budget_reservations_provider_request_id_bound'
+                      AND convalidated = TRUE
+                )",
+            )
+            .fetch_one(&upgrade_pool)
+            .await?;
+            anyhow::ensure!(
+                check_constraint_exists,
+                "chk_budget_reservations_provider_request_id_bound constraint missing after 0099->0100 upgrade"
+            );
+            Ok(())
+        }
+        .await;
+        upgrade_pool.close().await;
+        upgrade_res?;
+
+        Ok(())
+    }
+    .await;
+
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {empty_db} WITH (FORCE)"))
+        .execute(&admin_pool)
+        .await;
+    let _ = sqlx::query(&format!(
+        "DROP DATABASE IF EXISTS {upgrade_db} WITH (FORCE)"
+    ))
+    .execute(&admin_pool)
+    .await;
+    admin_pool.close().await;
+    outcome
 }

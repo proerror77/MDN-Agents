@@ -13,6 +13,10 @@ pub(crate) struct AgentHandoffEvent {
     pub(crate) intent: String,
     pub(crate) payload: Value,
     pub(crate) schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) result_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completion: Option<AgentHandoffCompletion>,
     pub(crate) risk_level: String,
     pub(crate) approval_required: bool,
     pub(crate) semantic_scopes: Value,
@@ -27,7 +31,28 @@ pub(crate) struct AgentHandoffEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AgentHandoffCompletion {
+    pub(crate) result: Option<Value>,
+    pub(crate) reason: Option<String>,
+    pub(crate) subject_id: Option<String>,
+    pub(crate) assignment_id: Option<Uuid>,
+    pub(crate) specialist_session_id: Option<Uuid>,
+    pub(crate) source_tool_call_id: Option<Uuid>,
+    pub(crate) artifacts: Vec<HandoffArtifact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HandoffArtifact {
+    pub(crate) specialist_artifact_id: Uuid,
+    pub(crate) parent_artifact_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentHandoffAssignment {
+    #[serde(skip)]
+    pub(crate) request_digest: Option<String>,
+    #[serde(skip)]
+    pub(crate) initial_message: Option<String>,
     pub(crate) id: Uuid,
     pub(crate) agent_handoff_event_id: Uuid,
     pub(crate) manager_plan_id: Uuid,
@@ -112,6 +137,8 @@ pub(crate) struct CreateAgentHandoffEvent {
 #[derive(Debug, Deserialize)]
 pub(crate) struct TransitionAgentHandoffEvent {
     #[serde(default)]
+    pub(crate) result: Option<Value>,
+    #[serde(default)]
     pub(crate) reason: Option<String>,
 }
 
@@ -123,7 +150,7 @@ pub(crate) struct EscalateAgentHandoffEvent {
     pub(crate) status: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct CreateAgentHandoffAssignment {
     #[serde(default)]
     pub(crate) specialist_session_id: Option<Uuid>,
