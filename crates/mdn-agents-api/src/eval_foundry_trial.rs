@@ -65,6 +65,10 @@ pub(crate) struct FoundryTrialCaseOutcome {
     pub(crate) completion_tokens: i64,
     pub(crate) total_tokens: i64,
     pub(crate) estimated_cost_usd: f64,
+    pub(crate) judge_prompt_tokens: i64,
+    pub(crate) judge_completion_tokens: i64,
+    pub(crate) judge_total_tokens: i64,
+    pub(crate) judge_cost_usd: f64,
     pub(crate) output_json: Value,
     pub(crate) scenario_diff_json: Option<Value>,
     pub(crate) tool_trace_json: Value,
@@ -75,6 +79,191 @@ pub(crate) struct FoundryTrialCaseOutcome {
     pub(crate) foundry_receipt_digest: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct FoundryTrialBatchBudget {
+    pub(crate) baseline_prompt_tokens: i64,
+    pub(crate) baseline_completion_tokens: i64,
+    pub(crate) baseline_total_tokens: i64,
+    pub(crate) baseline_cost_usd: f64,
+    pub(crate) candidate_prompt_tokens: i64,
+    pub(crate) candidate_completion_tokens: i64,
+    pub(crate) candidate_total_tokens: i64,
+    pub(crate) candidate_cost_usd: f64,
+    pub(crate) judge_prompt_tokens: i64,
+    pub(crate) judge_completion_tokens: i64,
+    pub(crate) judge_total_tokens: i64,
+    pub(crate) judge_cost_usd: f64,
+    pub(crate) foundry_reported_cost_usd: f64,
+    pub(crate) total_prompt_tokens: i64,
+    pub(crate) total_completion_tokens: i64,
+    pub(crate) total_tokens: i64,
+    pub(crate) total_cost_usd: f64,
+    pub(crate) budget_exceeded: bool,
+    pub(crate) cost_budget_exceeded: bool,
+    pub(crate) token_budget_exceeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_exceeded_reason: Option<String>,
+}
+
+impl FoundryTrialBatchBudget {
+    pub(crate) fn recompute_totals(&mut self) {
+        self.total_prompt_tokens = self
+            .baseline_prompt_tokens
+            .saturating_add(self.candidate_prompt_tokens)
+            .saturating_add(self.judge_prompt_tokens);
+        self.total_completion_tokens = self
+            .baseline_completion_tokens
+            .saturating_add(self.candidate_completion_tokens)
+            .saturating_add(self.judge_completion_tokens);
+        self.total_tokens = self
+            .baseline_total_tokens
+            .saturating_add(self.candidate_total_tokens)
+            .saturating_add(self.judge_total_tokens)
+            .max(
+                self.total_prompt_tokens
+                    .saturating_add(self.total_completion_tokens),
+            );
+        let foundry_cell_cost = self.baseline_cost_usd + self.candidate_cost_usd;
+        let foundry_effective_cost = self.foundry_reported_cost_usd.max(foundry_cell_cost);
+        self.total_cost_usd = foundry_effective_cost + self.judge_cost_usd;
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        self.baseline_prompt_tokens = self
+            .baseline_prompt_tokens
+            .saturating_add(other.baseline_prompt_tokens);
+        self.baseline_completion_tokens = self
+            .baseline_completion_tokens
+            .saturating_add(other.baseline_completion_tokens);
+        self.baseline_total_tokens = self
+            .baseline_total_tokens
+            .saturating_add(other.baseline_total_tokens);
+        self.baseline_cost_usd += other.baseline_cost_usd;
+        self.candidate_prompt_tokens = self
+            .candidate_prompt_tokens
+            .saturating_add(other.candidate_prompt_tokens);
+        self.candidate_completion_tokens = self
+            .candidate_completion_tokens
+            .saturating_add(other.candidate_completion_tokens);
+        self.candidate_total_tokens = self
+            .candidate_total_tokens
+            .saturating_add(other.candidate_total_tokens);
+        self.candidate_cost_usd += other.candidate_cost_usd;
+        self.judge_prompt_tokens = self
+            .judge_prompt_tokens
+            .saturating_add(other.judge_prompt_tokens);
+        self.judge_completion_tokens = self
+            .judge_completion_tokens
+            .saturating_add(other.judge_completion_tokens);
+        self.judge_total_tokens = self
+            .judge_total_tokens
+            .saturating_add(other.judge_total_tokens);
+        self.judge_cost_usd += other.judge_cost_usd;
+        self.foundry_reported_cost_usd += other.foundry_reported_cost_usd;
+        self.budget_exceeded |= other.budget_exceeded;
+        self.cost_budget_exceeded |= other.cost_budget_exceeded;
+        self.token_budget_exceeded |= other.token_budget_exceeded;
+        if self.budget_exceeded_reason.is_none() {
+            self.budget_exceeded_reason = other.budget_exceeded_reason.clone();
+        }
+        self.recompute_totals();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FoundryTrialBatchOutput {
+    pub(crate) outcomes: Vec<FoundryTrialCaseOutcome>,
+    pub(crate) summary: Value,
+    pub(crate) budget: FoundryTrialBatchBudget,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct FoundryTrialVariantExpectation {
+    pub(crate) variant_name: String,
+    pub(crate) is_baseline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_revision: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_config_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_configuration_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_body_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FoundryTrialReceiptExpectation {
+    pub(crate) workflow_id: String,
+    pub(crate) base_revision: Value,
+    pub(crate) expected_base_config_digest: Option<String>,
+    pub(crate) expected_candidate_config_digest: Option<String>,
+    pub(crate) expected_base_body_digest: Option<String>,
+    pub(crate) candidate_revision: Option<Value>,
+    pub(crate) expected_release: Option<String>,
+    pub(crate) expected_ontology: Option<String>,
+    pub(crate) expected_dataset_snapshot_digest: Option<String>,
+    pub(crate) expected_case_names: Vec<String>,
+    pub(crate) expected_variants: Vec<FoundryTrialVariantExpectation>,
+    pub(crate) require_zero_blocked_cases: bool,
+    pub(crate) require_server_readback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VerifiedFoundryTrialVariant {
+    pub(crate) variant_name: String,
+    pub(crate) is_baseline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_revision: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_model: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) config_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) configuration_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) body_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VerifiedFoundryTrialReceipt {
+    pub(crate) receipt_id: String,
+    pub(crate) digest_algorithm: String,
+    pub(crate) input_digest: String,
+    pub(crate) result_digest: String,
+    pub(crate) receipt_digest: String,
+    pub(crate) jcs_evidence_digest: String,
+    pub(crate) workflow_id: String,
+    pub(crate) base_revision: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_config_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_config_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) config_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_body_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_revision: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ontology: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dataset_snapshot: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dataset_snapshot_digest: Option<String>,
+    pub(crate) status: String,
+    pub(crate) readback_verified: bool,
+    pub(crate) blocked_case_count: usize,
+    pub(crate) blocked_counts_total: usize,
+    pub(crate) verified_variants: Vec<VerifiedFoundryTrialVariant>,
+    pub(crate) canonical_receipt: Value,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedFoundryTrialTarget {
     pub(crate) mcp_server_id: Uuid,
@@ -83,6 +272,14 @@ pub(crate) struct ResolvedFoundryTrialTarget {
     pub(crate) workflow_id: Option<String>,
     pub(crate) base_revision: Option<Value>,
     pub(crate) candidate_revision: Option<Value>,
+    pub(crate) expected_base_config_digest: Option<String>,
+    pub(crate) expected_config_digest: Option<String>,
+    pub(crate) expected_base_body_digest: Option<String>,
+    pub(crate) expected_body_digest: Option<String>,
+    pub(crate) expected_configuration_digest: Option<String>,
+    pub(crate) expected_release: Option<String>,
+    pub(crate) dataset_snapshot_object_set_id: Option<Uuid>,
+    pub(crate) expected_dataset_snapshot_digest: Option<String>,
     pub(crate) function_name: Option<String>,
     pub(crate) variant_name: String,
     pub(crate) llm_override: Option<Value>,
@@ -320,6 +517,77 @@ pub(crate) async fn check_foundry_model_clearance(
     })
 }
 
+fn parse_positive_revision_value(raw: &Value, field_name: &str) -> Result<Value, AppError> {
+    match raw {
+        Value::Number(num) => {
+            if let Some(v) = num.as_u64()
+                && v >= 1
+            {
+                return Ok(json!(v));
+            }
+            Err(AppError::bad_request(format!(
+                "{field_name} must be a positive integer revision number"
+            )))
+        }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if let Ok(v) = trimmed.parse::<u64>()
+                && v >= 1
+            {
+                return Ok(json!(v));
+            }
+            Err(AppError::bad_request(format!(
+                "{field_name} must be a positive integer revision number"
+            )))
+        }
+        _ => Err(AppError::bad_request(format!(
+            "{field_name} must be a positive integer revision number"
+        ))),
+    }
+}
+
+fn parse_optional_sha256_digest(
+    ref_obj: &Map<String, Value>,
+    keys: &[&str],
+    field_name: &str,
+) -> Result<Option<String>, AppError> {
+    for key in keys {
+        if let Some(raw) = ref_obj.get(*key)
+            && !raw.is_null()
+        {
+            let Some(text) = raw.as_str() else {
+                return Err(AppError::bad_request(format!(
+                    "{field_name} must be a 64-hex SHA-256 digest string"
+                )));
+            };
+            let Some(hex_digest) = strip_sha256_prefix(text) else {
+                return Err(AppError::bad_request(format!(
+                    "{field_name} must be a valid 64-hex SHA-256 digest (optional 'sha256:' prefix)"
+                )));
+            };
+            return Ok(Some(hex_digest));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn normalize_revision_key(val: &Value) -> Option<String> {
+    match val {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if let Ok(v) = trimmed.parse::<u64>() {
+                (v > 0).then(|| v.to_string())
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) async fn resolve_foundry_trial_target(
     state: &AppState,
     target_kind: EvalTargetKind,
@@ -332,6 +600,34 @@ pub(crate) async fn resolve_foundry_trial_target(
             "execution_mode='foundry_trial' requires target_ref JSON object",
         ));
     };
+
+    // Fail-closed flat-field guard (Finding #4 / A02):
+    // `foundry_workflow_revision` NEVER accepts flat top-level LLM fields (`provider`, `model`,
+    // `system_prompt`, `systemPrompt`, `no_tool_reminder`, `noToolReminder`). Callers must pass
+    // overrides nested under `target_ref.llm: { model: { provider, name }, systemPrompt?, noToolReminder? }`
+    // and/or `target_ref.goal`, or specify immutable `target_ref.candidate_revision`.
+    if target_kind == EvalTargetKind::FoundryWorkflowRevision {
+        let forbidden_flat_keys = [
+            "provider",
+            "model",
+            "system_prompt",
+            "systemPrompt",
+            "no_tool_reminder",
+            "noToolReminder",
+        ];
+        let present_flat: Vec<&str> = forbidden_flat_keys
+            .iter()
+            .copied()
+            .filter(|key| ref_obj.get(*key).is_some_and(|v| !v.is_null()))
+            .collect();
+        if !present_flat.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "target_kind 'foundry_workflow_revision' does not accept flat top-level target_ref field(s) [{}]; pass model/prompt overrides nested under target_ref.llm: {{ model: {{ provider, name }}, systemPrompt?, noToolReminder? }} and/or target_ref.goal, or specify immutable target_ref.candidate_revision",
+                present_flat.join(", ")
+            )));
+        }
+    }
+
     let mcp_server_id = ref_obj
         .get("mcp_server_id")
         .or_else(|| ref_obj.get("foundry_mcp_server_id"))
@@ -351,16 +647,132 @@ pub(crate) async fn resolve_foundry_trial_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let base_revision = ref_obj
+    let base_revision = match ref_obj
         .get("base_revision")
         .or_else(|| ref_obj.get("baseRevision"))
         .filter(|v| !v.is_null())
-        .cloned();
-    let candidate_revision = ref_obj
+    {
+        Some(raw) => Some(parse_positive_revision_value(
+            raw,
+            "target_ref.base_revision",
+        )?),
+        None => None,
+    };
+    let candidate_revision = match ref_obj
         .get("candidate_revision")
         .or_else(|| ref_obj.get("candidateRevision"))
         .filter(|v| !v.is_null())
-        .cloned();
+    {
+        Some(raw) => Some(parse_positive_revision_value(
+            raw,
+            "target_ref.candidate_revision",
+        )?),
+        None => None,
+    };
+    let expected_base_config_digest = parse_optional_sha256_digest(
+        ref_obj,
+        &[
+            "expected_base_config_digest",
+            "expectedBaseConfigDigest",
+            "base_config_digest",
+            "baseConfigDigest",
+        ],
+        "target_ref.expected_base_config_digest",
+    )?;
+    let expected_config_digest = parse_optional_sha256_digest(
+        ref_obj,
+        &[
+            "expected_config_digest",
+            "expectedConfigDigest",
+            "config_digest",
+            "configDigest",
+            "candidate_config_digest",
+            "candidateConfigDigest",
+        ],
+        "target_ref.expected_config_digest",
+    )?;
+    let expected_base_body_digest = parse_optional_sha256_digest(
+        ref_obj,
+        &[
+            "expected_base_body_digest",
+            "expectedBaseBodyDigest",
+            "base_body_digest",
+            "baseBodyDigest",
+        ],
+        "target_ref.expected_base_body_digest",
+    )?;
+    let expected_body_digest = parse_optional_sha256_digest(
+        ref_obj,
+        &[
+            "expected_body_digest",
+            "expectedBodyDigest",
+            "body_digest",
+            "bodyDigest",
+        ],
+        "target_ref.expected_body_digest",
+    )?;
+    let expected_configuration_digest = parse_optional_sha256_digest(
+        ref_obj,
+        &[
+            "expected_configuration_digest",
+            "expectedConfigurationDigest",
+            "configuration_digest",
+            "configurationDigest",
+        ],
+        "target_ref.expected_configuration_digest",
+    )?;
+    let expected_release = ref_obj
+        .get("expected_release")
+        .or_else(|| ref_obj.get("expectedRelease"))
+        .or_else(|| ref_obj.get("release"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (dataset_snapshot_object_set_id, expected_dataset_snapshot_digest) = if let Some(ds_val) =
+        ref_obj
+            .get("dataset_snapshot")
+            .or_else(|| ref_obj.get("datasetSnapshot"))
+            .filter(|v| !v.is_null())
+    {
+        let Some(ds_obj) = ds_val.as_object() else {
+            return Err(AppError::bad_request(
+                "target_ref.dataset_snapshot must be a JSON object { object_set_id?, snapshot_digest? }",
+            ));
+        };
+        let obj_set_id = if let Some(raw_id) = ds_obj
+            .get("object_set_id")
+            .or_else(|| ds_obj.get("objectSetId"))
+            .filter(|v| !v.is_null())
+        {
+            let Some(id) = raw_id.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()) else {
+                return Err(AppError::bad_request(
+                    "target_ref.dataset_snapshot.object_set_id must be a valid UUID",
+                ));
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let snap_digest = parse_optional_sha256_digest(
+            ds_obj,
+            &["snapshot_digest", "snapshotDigest", "digest"],
+            "target_ref.dataset_snapshot.snapshot_digest",
+        )?;
+        (obj_set_id, snap_digest)
+    } else {
+        let top_snap_digest = parse_optional_sha256_digest(
+            ref_obj,
+            &[
+                "expected_dataset_snapshot_digest",
+                "expectedDatasetSnapshotDigest",
+                "dataset_snapshot_digest",
+                "datasetSnapshotDigest",
+            ],
+            "target_ref.expected_dataset_snapshot_digest",
+        )?;
+        (None, top_snap_digest)
+    };
     let function_name = ref_obj
         .get("function_name")
         .or_else(|| ref_obj.get("functionName"))
@@ -415,6 +827,27 @@ pub(crate) async fn resolve_foundry_trial_target(
         }
     }
 
+    let goal_override = if let Some(goal_val) = ref_obj.get("goal").filter(|v| !v.is_null()) {
+        let Some(goal_str) = goal_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(AppError::bad_request(
+                "target_ref.goal must be a non-empty string",
+            ));
+        };
+        Some(goal_str.to_string())
+    } else {
+        None
+    };
+
+    let llm_override = build_foundry_variant_llm(target_kind, ref_obj, agent_version)?;
+
+    // Immutable candidateRevision binding (Finding #5):
+    // Combining immutable candidateRevision with inline llm or goal overrides is forbidden fail-closed.
+    if candidate_revision.is_some() && (llm_override.is_some() || goal_override.is_some()) {
+        return Err(AppError::bad_request(
+            "target_ref.candidate_revision cannot be combined with inline target_ref.llm or target_ref.goal overrides; evaluate the immutable candidate_revision directly or omit candidate_revision to evaluate inline overrides against base_revision",
+        ));
+    }
+
     let explicit_variant_name = ref_obj
         .get("variant_name")
         .or_else(|| ref_obj.get("variantName"))
@@ -422,7 +855,17 @@ pub(crate) async fn resolve_foundry_trial_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let has_explicit_override = ref_obj.get("llm").is_some() || ref_obj.get("goal").is_some();
+    let has_explicit_override =
+        candidate_revision.is_some() || llm_override.is_some() || goal_override.is_some();
+    if has_explicit_override
+        && explicit_variant_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("baseline"))
+    {
+        return Err(AppError::bad_request(
+            "target_ref.variant_name cannot be 'baseline' when candidate_revision or inline llm/goal overrides are specified",
+        ));
+    }
     let variant_name = explicit_variant_name
         .or_else(|| {
             if target_kind == EvalTargetKind::FoundryWorkflowRevision && !has_explicit_override {
@@ -430,13 +873,17 @@ pub(crate) async fn resolve_foundry_trial_target(
             } else {
                 label
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("baseline"))
                     .map(str::to_string)
             }
         })
         .unwrap_or_else(|| match target_kind {
             EvalTargetKind::FoundryWorkflowRevision => {
-                if has_explicit_override {
+                if let Some(ref cand_rev) = candidate_revision {
+                    let rev_str =
+                        normalize_revision_key(cand_rev).unwrap_or_else(|| "candidate".to_string());
+                    format!("candidate-rev-{rev_str}")
+                } else if has_explicit_override {
                     "candidate".to_string()
                 } else {
                     "baseline".to_string()
@@ -447,18 +894,10 @@ pub(crate) async fn resolve_foundry_trial_target(
             EvalTargetKind::FoundryFunction => "baseline".to_string(),
         });
 
-    let goal_override = ref_obj
-        .get("goal")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let llm_override = build_foundry_variant_llm(target_kind, ref_obj, agent_version)?;
-
     let (provider_label, model_label) = extract_provider_model_labels(
         llm_override.as_ref(),
         ref_obj,
+        candidate_revision.as_ref(),
         agent_version,
         function_name.as_deref(),
     );
@@ -483,6 +922,14 @@ pub(crate) async fn resolve_foundry_trial_target(
         workflow_id,
         base_revision,
         candidate_revision,
+        expected_base_config_digest,
+        expected_config_digest,
+        expected_base_body_digest,
+        expected_body_digest,
+        expected_configuration_digest,
+        expected_release,
+        dataset_snapshot_object_set_id,
+        expected_dataset_snapshot_digest,
         function_name,
         variant_name,
         llm_override,
@@ -507,28 +954,55 @@ fn build_foundry_variant_llm(
                 "target_ref.llm must be a JSON object",
             ));
         };
+        let allowed_llm_keys = [
+            "model",
+            "provider",
+            "systemPrompt",
+            "system_prompt",
+            "noToolReminder",
+            "no_tool_reminder",
+        ];
+        let unknown_keys: Vec<&str> = llm_map
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !allowed_llm_keys.contains(k))
+            .collect();
+        if !unknown_keys.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "target_ref.llm contains unsupported field(s) [{}]; expected model ({{ provider, name }}), systemPrompt, and/or noToolReminder",
+                unknown_keys.join(", ")
+            )));
+        }
         let mut normalized = Map::new();
-        if let Some(model_val) = llm_map.get("model") {
+        if let Some(model_val) = llm_map.get("model")
+            && !model_val.is_null()
+        {
             if let Some(model_obj) = model_val.as_object() {
                 let provider = model_obj
                     .get("provider")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::bad_request(
+                            "target_ref.llm.model.provider must be a non-empty string",
+                        )
+                    })?;
                 let name = model_obj
                     .get("name")
                     .or_else(|| model_obj.get("model"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(name) = name {
-                    let mut m = Map::new();
-                    if let Some(p) = provider {
-                        m.insert("provider".to_string(), json!(p));
-                    }
-                    m.insert("name".to_string(), json!(name));
-                    normalized.insert("model".to_string(), Value::Object(m));
-                }
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::bad_request(
+                            "target_ref.llm.model.name must be a non-empty string",
+                        )
+                    })?;
+                normalized.insert(
+                    "model".to_string(),
+                    json!({ "provider": provider, "name": name }),
+                );
             } else if let Some(model_str) =
                 model_val.as_str().map(str::trim).filter(|s| !s.is_empty())
             {
@@ -538,18 +1012,31 @@ fn build_foundry_variant_llm(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("openai_compatible");
+                    .ok_or_else(|| {
+                        AppError::bad_request(
+                            "target_ref.llm.model string requires target_ref.llm.provider (or pass target_ref.llm.model: { provider, name })",
+                        )
+                    })?;
                 normalized.insert(
                     "model".to_string(),
                     json!({ "provider": provider, "name": model_str }),
                 );
+            } else {
+                return Err(AppError::bad_request(
+                    "target_ref.llm.model must be an object { provider, name }",
+                ));
             }
         }
-        if let Some(sp) = llm_map
+        if let Some(sp_val) = llm_map
             .get("systemPrompt")
             .or_else(|| llm_map.get("system_prompt"))
-            .and_then(Value::as_str)
+            .filter(|v| !v.is_null())
         {
+            let Some(sp) = sp_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(AppError::bad_request(
+                    "target_ref.llm.systemPrompt must be a non-empty string",
+                ));
+            };
             normalized.insert("systemPrompt".to_string(), json!(sp));
         }
         if let Some(ntr_val) = llm_map
@@ -564,11 +1051,12 @@ fn build_foundry_variant_llm(
             };
             normalized.insert("noToolReminder".to_string(), json!(ntr));
         }
-        return Ok(if normalized.is_empty() {
-            None
-        } else {
-            Some(Value::Object(normalized))
-        });
+        if normalized.is_empty() {
+            return Err(AppError::bad_request(
+                "target_ref.llm must specify at least one of model ({ provider, name }), systemPrompt, or noToolReminder",
+            ));
+        }
+        return Ok(Some(Value::Object(normalized)));
     }
 
     match target_kind {
@@ -637,6 +1125,7 @@ fn build_foundry_variant_llm(
 fn extract_provider_model_labels(
     llm_override: Option<&Value>,
     ref_obj: &Map<String, Value>,
+    candidate_revision: Option<&Value>,
     agent_version: Option<&AgentVersion>,
     function_name: Option<&str>,
 ) -> (String, String) {
@@ -666,6 +1155,10 @@ fn extract_provider_model_labels(
         .or_else(|| ref_obj.get("workflowId"))
         .and_then(Value::as_str)
         .unwrap_or("workflow");
+    if let Some(cand_rev) = candidate_revision {
+        let rev_str = normalize_revision_key(cand_rev).unwrap_or_else(|| "candidate".to_string());
+        return ("foundry".to_string(), format!("{wf}@cand-rev-{rev_str}"));
+    }
     let rev = ref_obj
         .get("base_revision")
         .or_else(|| ref_obj.get("baseRevision"))
@@ -679,6 +1172,1185 @@ pub(crate) fn compute_jcs_sha256_hex(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
+pub(crate) fn compute_eval_dataset_snapshot_digest(cases: &[EvalCase]) -> String {
+    let mut canonical_cases: Vec<Value> = cases
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "dataset_id": c.dataset_id,
+                "input": c.input,
+                "expected": c.expected,
+                "grading_policy": c.grading_policy,
+            })
+        })
+        .collect();
+    canonical_cases.sort_by(|a, b| {
+        let a_id = a.get("id").and_then(Value::as_str).unwrap_or_default();
+        let b_id = b.get("id").and_then(Value::as_str).unwrap_or_default();
+        a_id.cmp(b_id)
+    });
+    compute_jcs_sha256_hex(&json!({
+        "kind": "mdn-eval-dataset-snapshot-v1",
+        "cases": canonical_cases,
+    }))
+}
+
+pub(crate) fn compute_wire_cases_snapshot_digest(wire_cases: &[Value]) -> String {
+    let mut canonical_cases = wire_cases.to_vec();
+    canonical_cases.sort_by(|a, b| {
+        let a_name = a.get("name").and_then(Value::as_str).unwrap_or_default();
+        let b_name = b.get("name").and_then(Value::as_str).unwrap_or_default();
+        a_name.cmp(b_name)
+    });
+    compute_jcs_sha256_hex(&json!({
+        "kind": "mdn-foundry-trial-cases-snapshot-v1",
+        "cases": canonical_cases,
+    }))
+}
+
+fn extract_blocked_counts_total(obj: &Map<String, Value>) -> usize {
+    let Some(map) = obj
+        .get("blockedCounts")
+        .or_else(|| obj.get("blocked_counts"))
+        .and_then(Value::as_object)
+    else {
+        return 0;
+    };
+    if let Some(total) = map.get("total").and_then(Value::as_u64) {
+        return usize::try_from(total).unwrap_or(usize::MAX);
+    }
+    let sum: u64 = map
+        .values()
+        .filter_map(Value::as_u64)
+        .fold(0u64, u64::saturating_add);
+    usize::try_from(sum).unwrap_or(usize::MAX)
+}
+
+fn cell_is_blocked(cell: &Value) -> bool {
+    let status = cell
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let has_blocked_reason = cell
+        .get("blockedReason")
+        .or_else(|| cell.get("blocked_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    status == "blocked" || has_blocked_reason
+}
+
+fn extract_optional_hex_digest(val: Option<&Value>, label: &str) -> Result<Option<String>, String> {
+    let Some(raw) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(s) = raw.as_str() else {
+        return Err(format!("{label} must be a 64-hex SHA-256 string"));
+    };
+    let Some(hex_digest) = strip_sha256_prefix(s) else {
+        return Err(format!("{label} is not a valid 64-hex SHA-256 digest"));
+    };
+    Ok(Some(hex_digest))
+}
+
+fn verify_effective_model_matches(
+    actual_model: Option<&Value>,
+    expected_provider: Option<&str>,
+    expected_model: Option<&str>,
+    context_label: &str,
+) -> Result<(), String> {
+    if expected_provider.is_none() && expected_model.is_none() {
+        return Ok(());
+    }
+    let Some(model_obj) = actual_model.and_then(Value::as_object) else {
+        return Err(format!(
+            "{context_label} missing effectiveModel while expected provider={expected_provider:?} model={expected_model:?}"
+        ));
+    };
+    if let Some(exp_p) = expected_provider.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual_p = model_obj
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("{context_label} effectiveModel missing provider (expected '{exp_p}')")
+            })?;
+        if !actual_p.eq_ignore_ascii_case(exp_p) {
+            return Err(format!(
+                "{context_label} effectiveModel.provider mismatch: expected '{exp_p}', got '{actual_p}'"
+            ));
+        }
+    }
+    if let Some(exp_m) = expected_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual_m = model_obj
+            .get("name")
+            .or_else(|| model_obj.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("{context_label} effectiveModel missing name (expected '{exp_m}')")
+            })?;
+        if actual_m != exp_m {
+            return Err(format!(
+                "{context_label} effectiveModel.name mismatch: expected '{exp_m}', got '{actual_m}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Shared fail-closed Foundry trial receipt verifier (pure payload verification core).
+///
+/// Validates:
+/// - `receiptId`, `digestAlgorithm == "mdn-jcs-v1"`, and 64-hex `inputDigest`/`resultDigest`/`receiptDigest`
+/// - Server-side `ontology_get_trial_workflow_receipt` readback parity across digests, target identity, `variants`, `results`, `blockedCounts`, `budget`, and `status`
+/// - Exact target identity (`workflowId`, `baseRevision`, optional `baseBodyDigest`, `candidateRevision`, `effectiveModel`, `configurationDigest`, `bodyDigest`, `release`, `ontology`, `datasetSnapshotDigest`)
+/// - Complete case/variant coverage (zero silently dropped cases, no duplicate cells, `blockedCounts` parity, optional zero-blocked-cases enforcement)
+pub(crate) fn verify_foundry_trial_receipt_payloads(
+    inline_receipt: &Value,
+    readback_receipt: Option<&Value>,
+    expectation: &FoundryTrialReceiptExpectation,
+) -> Result<VerifiedFoundryTrialReceipt, String> {
+    let Some(inline_obj) = inline_receipt.as_object() else {
+        return Err("Foundry trial receipt payload must be a JSON object".to_string());
+    };
+    let receipt_id = inline_obj
+        .get("receiptId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Foundry trial receipt missing non-empty receiptId".to_string())?
+        .to_string();
+    let digest_algorithm = inline_obj
+        .get("digestAlgorithm")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if digest_algorithm != "mdn-jcs-v1" {
+        return Err(format!(
+            "Foundry trial receipt digestAlgorithm must be 'mdn-jcs-v1', got '{digest_algorithm}'"
+        ));
+    }
+    let input_digest =
+        extract_optional_hex_digest(inline_obj.get("inputDigest"), "inputDigest")?
+            .ok_or_else(|| "Foundry trial receipt missing valid 64-hex inputDigest".to_string())?;
+    let result_digest =
+        extract_optional_hex_digest(inline_obj.get("resultDigest"), "resultDigest")?
+            .ok_or_else(|| "Foundry trial receipt missing valid 64-hex resultDigest".to_string())?;
+    let receipt_digest =
+        extract_optional_hex_digest(inline_obj.get("receiptDigest"), "receiptDigest")?.ok_or_else(
+            || "Foundry trial receipt missing valid 64-hex receiptDigest".to_string(),
+        )?;
+    let inline_results = inline_obj
+        .get("results")
+        .filter(|v| v.is_array())
+        .ok_or_else(|| "Foundry trial receipt missing results array".to_string())?;
+    let inline_results_jcs = compute_jcs_sha256_hex(inline_results);
+    let inline_base_body_digest =
+        extract_optional_hex_digest(inline_obj.get("baseBodyDigest"), "baseBodyDigest")?;
+
+    let readback_verified = if let Some(rb) = readback_receipt {
+        let Some(rb_obj) = rb.as_object() else {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback returned non-object payload (fail-closed)"
+                    .to_string(),
+            );
+        };
+        let rb_receipt_id = rb_obj
+            .get("receiptId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if rb_receipt_id != receipt_id {
+            return Err(format!(
+                "Foundry receipt readback receiptId mismatch: expected '{receipt_id}', got '{rb_receipt_id}'"
+            ));
+        }
+        let rb_algo = rb_obj
+            .get("digestAlgorithm")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if rb_algo != "mdn-jcs-v1" {
+            return Err(format!(
+                "Foundry receipt readback digestAlgorithm mismatch: expected 'mdn-jcs-v1', got '{rb_algo}'"
+            ));
+        }
+        let rb_input_digest =
+            extract_optional_hex_digest(rb_obj.get("inputDigest"), "readback.inputDigest")?
+                .ok_or_else(|| {
+                    "Foundry receipt readback missing valid 64-hex inputDigest".to_string()
+                })?;
+        let rb_result_digest =
+            extract_optional_hex_digest(rb_obj.get("resultDigest"), "readback.resultDigest")?
+                .ok_or_else(|| {
+                    "Foundry receipt readback missing valid 64-hex resultDigest".to_string()
+                })?;
+        let rb_receipt_digest =
+            extract_optional_hex_digest(rb_obj.get("receiptDigest"), "readback.receiptDigest")?
+                .ok_or_else(|| {
+                    "Foundry receipt readback missing valid 64-hex receiptDigest".to_string()
+                })?;
+        if rb_input_digest != input_digest
+            || rb_result_digest != result_digest
+            || rb_receipt_digest != receipt_digest
+        {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback digest mismatch (fail-closed)"
+                    .to_string(),
+            );
+        }
+        let rb_base_body_digest =
+            extract_optional_hex_digest(rb_obj.get("baseBodyDigest"), "readback.baseBodyDigest")?;
+        if rb_base_body_digest != inline_base_body_digest {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback baseBodyDigest mismatch (fail-closed)"
+                    .to_string(),
+            );
+        }
+        for digest_key in ["baseConfigDigest", "candidateConfigDigest", "configDigest"] {
+            let iv = extract_optional_hex_digest(inline_obj.get(digest_key), digest_key)?;
+            let rv = extract_optional_hex_digest(
+                rb_obj.get(digest_key),
+                &format!("readback.{digest_key}"),
+            )?;
+            if iv != rv {
+                return Err(format!(
+                    "Foundry get_trial_workflow_receipt readback {digest_key} mismatch (fail-closed)"
+                ));
+            }
+        }
+        if inline_obj
+            .get("candidateRevision")
+            .and_then(normalize_revision_key)
+            != rb_obj
+                .get("candidateRevision")
+                .and_then(normalize_revision_key)
+        {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback candidateRevision mismatch (fail-closed)"
+                    .to_string(),
+            );
+        }
+        let inline_wf = inline_obj
+            .get("workflowId")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let rb_wf = rb_obj
+            .get("workflowId")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if inline_wf != rb_wf {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback workflowId mismatch (fail-closed)"
+                    .to_string(),
+            );
+        }
+        let inline_base_rev = inline_obj
+            .get("baseRevision")
+            .and_then(normalize_revision_key);
+        let rb_base_rev = rb_obj.get("baseRevision").and_then(normalize_revision_key);
+        if inline_base_rev != rb_base_rev {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback baseRevision mismatch (fail-closed)"
+                    .to_string(),
+            );
+        }
+        if inline_obj.get("release").and_then(Value::as_str)
+            != rb_obj.get("release").and_then(Value::as_str)
+            || inline_obj.get("ontology").and_then(Value::as_str)
+                != rb_obj.get("ontology").and_then(Value::as_str)
+            || inline_obj.get("status").and_then(Value::as_str)
+                != rb_obj.get("status").and_then(Value::as_str)
+        {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback release/ontology/status mismatch (fail-closed)"
+                    .to_string(),
+            );
+        }
+        let rb_results = rb_obj
+            .get("results")
+            .filter(|v| v.is_array())
+            .ok_or_else(|| "Foundry receipt readback missing results array".to_string())?;
+        if compute_jcs_sha256_hex(rb_results) != inline_results_jcs {
+            return Err(
+                "Foundry get_trial_workflow_receipt readback results payload mismatch (fail-closed)"
+                    .to_string(),
+            );
+        }
+        for key in [
+            "variants",
+            "blockedCounts",
+            "budget",
+            "datasetSnapshot",
+            "caseObjectVersions",
+        ] {
+            match (inline_obj.get(key), rb_obj.get(key)) {
+                (Some(iv), Some(rv)) => {
+                    if compute_jcs_sha256_hex(iv) != compute_jcs_sha256_hex(rv) {
+                        return Err(format!(
+                            "Foundry get_trial_workflow_receipt readback '{key}' payload mismatch (fail-closed)"
+                        ));
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(format!(
+                        "Foundry get_trial_workflow_receipt readback '{key}' presence mismatch (fail-closed)"
+                    ));
+                }
+            }
+        }
+        true
+    } else if expectation.require_server_readback {
+        return Err(
+            "Foundry trial receipt missing mandatory server-side get_trial_workflow_receipt readback (fail-closed)"
+                .to_string(),
+        );
+    } else {
+        false
+    };
+
+    let canonical_receipt = readback_receipt.unwrap_or(inline_receipt);
+    let canon_obj = canonical_receipt
+        .as_object()
+        .expect("canonical receipt verified as JSON object");
+
+    // Verify exact target workflowId and baseRevision.
+    let actual_workflow_id = canon_obj
+        .get("workflowId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Foundry trial receipt missing workflowId".to_string())?;
+    let expected_wf_trimmed = expectation.workflow_id.trim();
+    if !expected_wf_trimmed.is_empty()
+        && !actual_workflow_id.eq_ignore_ascii_case(expected_wf_trimmed)
+    {
+        return Err(format!(
+            "Foundry trial receipt workflowId mismatch: expected '{expected_wf_trimmed}', got '{actual_workflow_id}'"
+        ));
+    }
+
+    let actual_base_rev_val = canon_obj
+        .get("baseRevision")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| "Foundry trial receipt missing baseRevision".to_string())?;
+    let actual_base_rev_key = normalize_revision_key(actual_base_rev_val)
+        .ok_or_else(|| "Foundry trial receipt baseRevision is invalid".to_string())?;
+    if !expectation.base_revision.is_null() {
+        let expected_base_rev_key = normalize_revision_key(&expectation.base_revision)
+            .ok_or_else(|| "expected base_revision is invalid".to_string())?;
+        if actual_base_rev_key != expected_base_rev_key {
+            return Err(format!(
+                "Foundry trial receipt baseRevision mismatch: expected '{expected_base_rev_key}', got '{actual_base_rev_key}'"
+            ));
+        }
+    }
+
+    let actual_base_config_digest =
+        extract_optional_hex_digest(canon_obj.get("baseConfigDigest"), "baseConfigDigest")?;
+    if let Some(ref exp_bcd) = expectation.expected_base_config_digest {
+        let exp_bcd_hex = strip_sha256_prefix(exp_bcd).ok_or_else(|| {
+            "expected_base_config_digest is not a valid 64-hex SHA-256".to_string()
+        })?;
+        match actual_base_config_digest.as_deref() {
+            Some(actual) if actual == exp_bcd_hex => {}
+            Some(actual) => {
+                return Err(format!(
+                    "Foundry trial receipt baseConfigDigest mismatch: expected '{exp_bcd_hex}', got '{actual}'"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Foundry trial receipt missing baseConfigDigest (expected '{exp_bcd_hex}')"
+                ));
+            }
+        }
+    }
+    let actual_candidate_config_digest = extract_optional_hex_digest(
+        canon_obj.get("candidateConfigDigest"),
+        "candidateConfigDigest",
+    )?;
+    let actual_config_digest =
+        extract_optional_hex_digest(canon_obj.get("configDigest"), "configDigest")?;
+    if let Some(ref exp_ccd) = expectation.expected_candidate_config_digest {
+        let exp_ccd_hex = strip_sha256_prefix(exp_ccd).ok_or_else(|| {
+            "expected_candidate_config_digest is not a valid 64-hex SHA-256".to_string()
+        })?;
+        match actual_candidate_config_digest
+            .as_deref()
+            .or(actual_config_digest.as_deref())
+        {
+            Some(actual) if actual == exp_ccd_hex => {}
+            Some(actual) => {
+                return Err(format!(
+                    "Foundry trial receipt candidateConfigDigest/configDigest mismatch: expected '{exp_ccd_hex}', got '{actual}'"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Foundry trial receipt missing candidateConfigDigest/configDigest (expected '{exp_ccd_hex}')"
+                ));
+            }
+        }
+    }
+
+    let actual_base_body_digest =
+        extract_optional_hex_digest(canon_obj.get("baseBodyDigest"), "baseBodyDigest")?;
+    if let Some(ref exp_bbd) = expectation.expected_base_body_digest {
+        let exp_bbd_hex = strip_sha256_prefix(exp_bbd)
+            .ok_or_else(|| "expected_base_body_digest is not a valid 64-hex SHA-256".to_string())?;
+        match actual_base_body_digest.as_deref() {
+            Some(actual) if actual == exp_bbd_hex => {}
+            Some(actual) => {
+                return Err(format!(
+                    "Foundry trial receipt baseBodyDigest mismatch: expected '{exp_bbd_hex}', got '{actual}'"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Foundry trial receipt missing baseBodyDigest (expected '{exp_bbd_hex}')"
+                ));
+            }
+        }
+    }
+
+    let top_candidate_rev = canon_obj
+        .get("candidateRevision")
+        .or_else(|| canon_obj.get("candidate_revision"))
+        .filter(|v| !v.is_null());
+    if let (Some(exp_cr), Some(actual_top_cr)) =
+        (expectation.candidate_revision.as_ref(), top_candidate_rev)
+        && normalize_revision_key(actual_top_cr) != normalize_revision_key(exp_cr)
+    {
+        return Err(format!(
+            "Foundry trial receipt top-level candidateRevision mismatch: expected {:?}, got {:?}",
+            exp_cr, actual_top_cr
+        ));
+    }
+
+    let actual_release = canon_obj
+        .get("release")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref exp_rel) = expectation
+        .expected_release
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && actual_release.as_deref() != Some(*exp_rel)
+    {
+        return Err(format!(
+            "Foundry trial receipt release mismatch: expected '{exp_rel}', got {:?}",
+            actual_release
+        ));
+    }
+
+    let actual_ontology = canon_obj
+        .get("ontology")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref exp_ont) = expectation
+        .expected_ontology
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && actual_ontology.as_deref() != Some(*exp_ont)
+    {
+        return Err(format!(
+            "Foundry trial receipt ontology mismatch: expected '{exp_ont}', got {:?}",
+            actual_ontology
+        ));
+    }
+
+    let actual_dataset_snapshot = canon_obj
+        .get("datasetSnapshot")
+        .filter(|v| v.is_object())
+        .cloned();
+    if let Some(ref ds_obj) = actual_dataset_snapshot
+        && !expectation.expected_case_names.is_empty()
+        && let Some(reported_cases) = ds_obj.get("caseCount").and_then(Value::as_u64)
+        && reported_cases as usize != expectation.expected_case_names.len()
+    {
+        return Err(format!(
+            "Foundry trial receipt datasetSnapshot.caseCount mismatch: expected {}, got {reported_cases}",
+            expectation.expected_case_names.len()
+        ));
+    }
+    let receipt_dataset_snapshot_digest = extract_optional_hex_digest(
+        canonical_receipt
+            .pointer("/datasetSnapshot/digest")
+            .or_else(|| canon_obj.get("datasetSnapshotDigest"))
+            .or_else(|| canon_obj.get("dataset_snapshot_digest")),
+        "datasetSnapshot.digest",
+    )?;
+    if let Some(exp_ds) = expectation.expected_dataset_snapshot_digest.as_deref() {
+        let exp_ds_hex = strip_sha256_prefix(exp_ds).ok_or_else(|| {
+            "expected_dataset_snapshot_digest is not a valid 64-hex SHA-256".to_string()
+        })?;
+        match receipt_dataset_snapshot_digest.as_deref() {
+            Some(actual_ds) if actual_ds == exp_ds_hex => {}
+            Some(actual_ds) => {
+                return Err(format!(
+                    "Foundry trial receipt datasetSnapshot.digest mismatch: expected '{exp_ds_hex}', got '{actual_ds}'"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Foundry trial receipt missing datasetSnapshot.digest (expected '{exp_ds_hex}')"
+                ));
+            }
+        }
+    }
+    let resolved_dataset_snapshot_digest = receipt_dataset_snapshot_digest;
+
+    let status = canon_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let results_arr = canon_obj
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Foundry trial receipt missing results array".to_string())?;
+
+    let observed_blocked_cells = results_arr
+        .iter()
+        .filter(|cell| cell_is_blocked(cell))
+        .count();
+    let blocked_counts_total = extract_blocked_counts_total(canon_obj);
+    if blocked_counts_total > observed_blocked_cells {
+        return Err(format!(
+            "Foundry trial receipt blockedCounts reports {blocked_counts_total} blocked cell(s), exceeding {observed_blocked_cells} blocked result cell(s) (silently dropped blocked cases)"
+        ));
+    }
+    if matches!(status.as_str(), "blocked" | "partial_blocked")
+        && observed_blocked_cells == 0
+        && blocked_counts_total == 0
+    {
+        return Err(format!(
+            "Foundry trial receipt status='{status}' indicates blocked cases but none were reported in results/blockedCounts"
+        ));
+    }
+    if expectation.require_zero_blocked_cases
+        && (observed_blocked_cells > 0
+            || blocked_counts_total > 0
+            || matches!(status.as_str(), "blocked" | "partial_blocked"))
+    {
+        return Err(format!(
+            "Foundry trial receipt recorded blocked cases (observed_blocked_cells={observed_blocked_cells}, blocked_counts_total={blocked_counts_total}, status='{status}')"
+        ));
+    }
+
+    // Index optional variant summaries from receipt.variants.
+    let mut variant_summary_by_name: HashMap<String, &Value> = HashMap::new();
+    if let Some(variants_arr) = canon_obj.get("variants").and_then(Value::as_array) {
+        for v in variants_arr {
+            if let Some(name) = v.get("name").and_then(Value::as_str) {
+                variant_summary_by_name.insert(name.to_string(), v);
+            }
+        }
+    }
+
+    let mut verified_variants = Vec::new();
+    let mut observed_candidate_revision: Option<Value> = None;
+
+    for exp_var in &expectation.expected_variants {
+        let summary_opt = variant_summary_by_name.get(&exp_var.variant_name).copied();
+        let summary_cand_rev = summary_opt
+            .and_then(|s| {
+                s.get("candidateRevision")
+                    .or_else(|| s.get("candidate_revision"))
+            })
+            .filter(|v| !v.is_null());
+        let summary_config_digest = extract_optional_hex_digest(
+            summary_opt.and_then(|s| s.get("configDigest").or_else(|| s.get("config_digest"))),
+            &format!("variants['{}'].configDigest", exp_var.variant_name),
+        )?;
+        let summary_body_digest = extract_optional_hex_digest(
+            summary_opt.and_then(|s| s.get("bodyDigest").or_else(|| s.get("body_digest"))),
+            &format!("variants['{}'].bodyDigest", exp_var.variant_name),
+        )?;
+        let summary_cfg_digest = extract_optional_hex_digest(
+            summary_opt.and_then(|s| {
+                s.get("configurationDigest")
+                    .or_else(|| s.get("configuration_digest"))
+            }),
+            &format!("variants['{}'].configurationDigest", exp_var.variant_name),
+        )?;
+        let summary_eff_model = summary_opt
+            .and_then(|s| s.get("effectiveModel"))
+            .filter(|v| !v.is_null());
+
+        if let (Some(exp_cr), Some(actual_cr)) =
+            (exp_var.candidate_revision.as_ref(), summary_cand_rev)
+            && normalize_revision_key(actual_cr) != normalize_revision_key(exp_cr)
+        {
+            return Err(format!(
+                "Foundry trial receipt variants['{}'].candidateRevision mismatch: expected {:?}, got {:?}",
+                exp_var.variant_name, exp_cr, actual_cr
+            ));
+        }
+        if let (Some(exp_cf), Some(actual_cf)) = (
+            exp_var.expected_config_digest.as_deref(),
+            summary_config_digest.as_deref(),
+        ) {
+            let exp_cf_hex = strip_sha256_prefix(exp_cf).ok_or_else(|| {
+                "expected_config_digest is not a valid 64-hex SHA-256".to_string()
+            })?;
+            if actual_cf != exp_cf_hex {
+                return Err(format!(
+                    "Foundry trial receipt variants['{}'].configDigest mismatch: expected '{exp_cf_hex}', got '{actual_cf}'",
+                    exp_var.variant_name
+                ));
+            }
+        }
+        if let (Some(exp_bd), Some(actual_bd)) = (
+            exp_var.expected_body_digest.as_deref(),
+            summary_body_digest.as_deref(),
+        ) {
+            let exp_bd_hex = strip_sha256_prefix(exp_bd)
+                .ok_or_else(|| "expected_body_digest is not a valid 64-hex SHA-256".to_string())?;
+            if actual_bd != exp_bd_hex {
+                return Err(format!(
+                    "Foundry trial receipt variants['{}'].bodyDigest mismatch: expected '{exp_bd_hex}', got '{actual_bd}'",
+                    exp_var.variant_name
+                ));
+            }
+        }
+        if let (Some(exp_cd), Some(actual_cd)) = (
+            exp_var.expected_configuration_digest.as_deref(),
+            summary_cfg_digest.as_deref(),
+        ) {
+            let exp_cd_hex = strip_sha256_prefix(exp_cd).ok_or_else(|| {
+                "expected_configuration_digest is not a valid 64-hex SHA-256".to_string()
+            })?;
+            if actual_cd != exp_cd_hex {
+                return Err(format!(
+                    "Foundry trial receipt variants['{}'].configurationDigest mismatch: expected '{exp_cd_hex}', got '{actual_cd}'",
+                    exp_var.variant_name
+                ));
+            }
+        }
+        if summary_eff_model.is_some() {
+            verify_effective_model_matches(
+                summary_eff_model,
+                exp_var.expected_provider.as_deref(),
+                exp_var.expected_model.as_deref(),
+                &format!("Foundry trial receipt variants['{}']", exp_var.variant_name),
+            )?;
+        }
+
+        let mut matched_by_case: HashMap<String, &Value> = HashMap::new();
+        for cell in results_arr {
+            let cell_variant = cell
+                .get("variantName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let cell_is_base = cell
+                .get("isBaseline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let matches_variant = if exp_var.is_baseline {
+                cell_is_base || cell_variant == "baseline" || cell_variant == exp_var.variant_name
+            } else {
+                cell_variant == exp_var.variant_name && !cell_is_base
+            };
+            if !matches_variant {
+                continue;
+            }
+            let Some(case_name) = cell
+                .get("caseName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!(
+                    "Foundry trial receipt contains result cell for variant '{}' without caseName",
+                    exp_var.variant_name
+                ));
+            };
+            if matched_by_case
+                .insert(case_name.to_string(), cell)
+                .is_some()
+            {
+                return Err(format!(
+                    "Foundry trial receipt contains duplicate cell for variant '{}' case '{case_name}'",
+                    exp_var.variant_name
+                ));
+            }
+        }
+
+        if expectation.expected_case_names.is_empty() && matched_by_case.is_empty() {
+            return Err(format!(
+                "Foundry trial receipt contains zero result cells for expected variant '{}'",
+                exp_var.variant_name
+            ));
+        }
+        for exp_case in &expectation.expected_case_names {
+            if !matched_by_case.contains_key(exp_case) {
+                return Err(format!(
+                    "Foundry trial receipt omitted result for case '{exp_case}' on variant '{}' (zero silently dropped cases)",
+                    exp_var.variant_name
+                ));
+            }
+        }
+
+        let mut var_observed_cand_rev = summary_cand_rev.cloned();
+        let mut var_observed_eff_model = summary_eff_model.cloned();
+        let mut var_observed_config_digest = summary_config_digest.clone();
+        let mut var_observed_cfg_digest = summary_cfg_digest.clone();
+        let mut var_observed_body_digest = summary_body_digest.clone();
+
+        for (case_name, cell) in &matched_by_case {
+            let is_blocked = cell_is_blocked(cell);
+            let cell_label = format!(
+                "Foundry trial receipt cell (variant='{}', case='{case_name}')",
+                exp_var.variant_name
+            );
+            let cell_cand_rev = cell
+                .get("candidateRevision")
+                .or_else(|| cell.get("candidate_revision"))
+                .filter(|v| !v.is_null())
+                .or(summary_cand_rev);
+            let cell_config_digest = extract_optional_hex_digest(
+                cell.get("configDigest")
+                    .or_else(|| cell.get("config_digest")),
+                &format!("{cell_label}.configDigest"),
+            )?
+            .or_else(|| summary_config_digest.clone());
+            let cell_body_digest = extract_optional_hex_digest(
+                cell.get("bodyDigest").or_else(|| cell.get("body_digest")),
+                &format!("{cell_label}.bodyDigest"),
+            )?
+            .or_else(|| summary_body_digest.clone());
+            let cell_cfg_digest = extract_optional_hex_digest(
+                cell.get("configurationDigest")
+                    .or_else(|| cell.get("configuration_digest")),
+                &format!("{cell_label}.configurationDigest"),
+            )?
+            .or_else(|| summary_cfg_digest.clone());
+            let cell_eff_model = cell
+                .get("effectiveModel")
+                .filter(|v| !v.is_null())
+                .or(summary_eff_model);
+
+            if let Some(ref exp_cr) = exp_var.candidate_revision {
+                let exp_cr_key = normalize_revision_key(exp_cr)
+                    .ok_or_else(|| "expected candidate_revision is invalid".to_string())?;
+                match cell_cand_rev.and_then(normalize_revision_key) {
+                    Some(actual_key) if actual_key == exp_cr_key => {}
+                    Some(actual_key) => {
+                        return Err(format!(
+                            "{cell_label} candidateRevision mismatch: expected '{exp_cr_key}', got '{actual_key}'"
+                        ));
+                    }
+                    None if !is_blocked => {
+                        return Err(format!(
+                            "{cell_label} missing candidateRevision (expected '{exp_cr_key}')"
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            if let Some(ref exp_cf) = exp_var.expected_config_digest {
+                let exp_cf_hex = strip_sha256_prefix(exp_cf).ok_or_else(|| {
+                    "expected_config_digest is not a valid 64-hex SHA-256".to_string()
+                })?;
+                match cell_config_digest.as_deref() {
+                    Some(actual) if actual == exp_cf_hex => {}
+                    Some(actual) => {
+                        return Err(format!(
+                            "{cell_label} configDigest mismatch: expected '{exp_cf_hex}', got '{actual}'"
+                        ));
+                    }
+                    None if !is_blocked => {
+                        return Err(format!(
+                            "{cell_label} missing configDigest (expected '{exp_cf_hex}')"
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            if let Some(ref exp_bd) = exp_var.expected_body_digest {
+                let exp_bd_hex = strip_sha256_prefix(exp_bd).ok_or_else(|| {
+                    "expected_body_digest is not a valid 64-hex SHA-256".to_string()
+                })?;
+                match cell_body_digest.as_deref() {
+                    Some(actual) if actual == exp_bd_hex => {}
+                    Some(actual) => {
+                        return Err(format!(
+                            "{cell_label} bodyDigest mismatch: expected '{exp_bd_hex}', got '{actual}'"
+                        ));
+                    }
+                    None if !is_blocked => {
+                        return Err(format!(
+                            "{cell_label} missing bodyDigest (expected '{exp_bd_hex}')"
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            if let Some(ref exp_cd) = exp_var.expected_configuration_digest {
+                let exp_cd_hex = strip_sha256_prefix(exp_cd).ok_or_else(|| {
+                    "expected_configuration_digest is not a valid 64-hex SHA-256".to_string()
+                })?;
+                match cell_cfg_digest.as_deref() {
+                    Some(actual) if actual == exp_cd_hex => {}
+                    Some(actual) => {
+                        return Err(format!(
+                            "{cell_label} configurationDigest mismatch: expected '{exp_cd_hex}', got '{actual}'"
+                        ));
+                    }
+                    None if !is_blocked => {
+                        return Err(format!(
+                            "{cell_label} missing configurationDigest (expected '{exp_cd_hex}')"
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            if !is_blocked {
+                verify_effective_model_matches(
+                    cell_eff_model,
+                    exp_var.expected_provider.as_deref(),
+                    exp_var.expected_model.as_deref(),
+                    &cell_label,
+                )?;
+            }
+
+            if var_observed_cand_rev.is_none()
+                && let Some(cr) = cell_cand_rev
+            {
+                var_observed_cand_rev = Some(cr.clone());
+            }
+            if var_observed_eff_model.is_none()
+                && let Some(em) = cell_eff_model
+            {
+                var_observed_eff_model = Some(em.clone());
+            }
+            if var_observed_config_digest.is_none() {
+                var_observed_config_digest = cell_config_digest;
+            }
+            if var_observed_cfg_digest.is_none() {
+                var_observed_cfg_digest = cell_cfg_digest;
+            }
+            if var_observed_body_digest.is_none() {
+                var_observed_body_digest = cell_body_digest;
+            }
+        }
+
+        if !exp_var.is_baseline
+            && observed_candidate_revision.is_none()
+            && var_observed_cand_rev.is_some()
+        {
+            observed_candidate_revision = var_observed_cand_rev.clone();
+        }
+        verified_variants.push(VerifiedFoundryTrialVariant {
+            variant_name: exp_var.variant_name.clone(),
+            is_baseline: exp_var.is_baseline,
+            candidate_revision: var_observed_cand_rev,
+            effective_model: var_observed_eff_model,
+            config_digest: var_observed_config_digest,
+            configuration_digest: var_observed_cfg_digest,
+            body_digest: var_observed_body_digest,
+        });
+    }
+
+    // If caller did not pass per-variant expectations, still enforce case coverage and top-level candidateRevision!
+    if expectation.expected_variants.is_empty() {
+        for exp_case in &expectation.expected_case_names {
+            let found = results_arr
+                .iter()
+                .any(|c| c.get("caseName").and_then(Value::as_str) == Some(exp_case.as_str()));
+            if !found {
+                return Err(format!(
+                    "Foundry trial receipt omitted result for case '{exp_case}' (zero silently dropped cases)"
+                ));
+            }
+        }
+        if let Some(ref exp_cr) = expectation.candidate_revision {
+            let exp_cr_key = normalize_revision_key(exp_cr)
+                .ok_or_else(|| "expected candidate_revision is invalid".to_string())?;
+            let proved = results_arr.iter().any(|c| {
+                let is_base = c
+                    .get("isBaseline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                !is_base
+                    && c.get("candidateRevision")
+                        .or_else(|| c.get("candidate_revision"))
+                        .and_then(normalize_revision_key)
+                        .as_deref()
+                        == Some(exp_cr_key.as_str())
+            }) || variant_summary_by_name.values().any(|s| {
+                let is_base = s
+                    .get("isBaseline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                !is_base
+                    && s.get("candidateRevision")
+                        .or_else(|| s.get("candidate_revision"))
+                        .and_then(normalize_revision_key)
+                        .as_deref()
+                        == Some(exp_cr_key.as_str())
+            });
+            if !proved {
+                return Err(format!(
+                    "Foundry trial receipt did not prove execution of expected candidateRevision '{exp_cr_key}'"
+                ));
+            }
+            observed_candidate_revision = Some(exp_cr.clone());
+        }
+    }
+
+    let jcs_evidence_digest = compute_jcs_sha256_hex(&json!({
+        "receiptId": receipt_id,
+        "workflowId": actual_workflow_id,
+        "baseRevision": actual_base_rev_val,
+        "baseConfigDigest": actual_base_config_digest,
+        "candidateConfigDigest": actual_candidate_config_digest,
+        "configDigest": actual_config_digest,
+        "baseBodyDigest": actual_base_body_digest,
+        "candidateRevision": observed_candidate_revision.clone().or_else(|| top_candidate_rev.cloned()),
+        "release": actual_release,
+        "ontology": actual_ontology,
+        "datasetSnapshot": actual_dataset_snapshot,
+        "datasetSnapshotDigest": resolved_dataset_snapshot_digest,
+        "inputDigest": input_digest,
+        "resultDigest": result_digest,
+        "receiptDigest": receipt_digest,
+        "variants": canon_obj.get("variants").cloned().unwrap_or_else(|| json!([])),
+        "results": canon_obj.get("results").cloned().unwrap_or_else(|| json!([])),
+    }));
+
+    Ok(VerifiedFoundryTrialReceipt {
+        receipt_id,
+        digest_algorithm,
+        input_digest,
+        result_digest,
+        receipt_digest,
+        jcs_evidence_digest,
+        workflow_id: actual_workflow_id.to_string(),
+        base_revision: actual_base_rev_val.clone(),
+        base_config_digest: actual_base_config_digest,
+        candidate_config_digest: actual_candidate_config_digest,
+        config_digest: actual_config_digest,
+        base_body_digest: actual_base_body_digest,
+        candidate_revision: observed_candidate_revision.or_else(|| top_candidate_rev.cloned()),
+        ontology: actual_ontology,
+        release: actual_release,
+        dataset_snapshot: actual_dataset_snapshot,
+        dataset_snapshot_digest: resolved_dataset_snapshot_digest,
+        status,
+        readback_verified,
+        blocked_case_count: observed_blocked_cells,
+        blocked_counts_total,
+        verified_variants,
+        canonical_receipt: canonical_receipt.clone(),
+    })
+}
+
+/// Shared fail-closed Foundry trial receipt verifier with authoritative server-side
+/// `ontology_get_trial_workflow_receipt` readback. Reusable by both AIP Eval (`eval_foundry_trial.rs`)
+/// and Evolve Fleet (`evolve_fleet.rs`).
+pub(crate) async fn verify_foundry_trial_receipt(
+    state: &AppState,
+    mcp_server: &McpServerRecord,
+    inline_receipt: &Value,
+    expectation: &FoundryTrialReceiptExpectation,
+    exact_secrets: &[String],
+) -> Result<VerifiedFoundryTrialReceipt, String> {
+    let receipt_id = inline_receipt
+        .get("receiptId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Foundry trial receipt missing non-empty receiptId".to_string())?;
+
+    let readback_payload = if expectation.require_server_readback {
+        let get_receipt_tool = resolve_foundry_tool_alias(
+            mcp_server,
+            FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT,
+            Some("get_trial_workflow_receipt"),
+        )
+        .map_err(|error| {
+            format!(
+                "Foundry get_trial_workflow_receipt readback unavailable (fail-closed): {}",
+                redact_eval_secret_text(&error.message, exact_secrets, 512)
+            )
+        })?;
+        let readback_cfg =
+            validate_governed_foundry_server(mcp_server, get_receipt_tool).map_err(|error| {
+                format!(
+                    "Foundry get_trial_workflow_receipt server validation failed (fail-closed): {}",
+                    redact_eval_secret_text(&error.message, exact_secrets, 512)
+                )
+            })?;
+        let secrets = resolve_mcp_runtime_secrets(state, mcp_server)
+            .await
+            .map_err(|error| {
+                format!(
+                    "Foundry get_trial_workflow_receipt secret resolution failed (fail-closed): {}",
+                    redact_eval_secret_text(&error.message, exact_secrets, 512)
+                )
+            })?;
+        let bearer_token = secrets
+            .bearer_token
+            .as_ref()
+            .map(SecretValue::expose_for_provider_use);
+        let mut all_secrets: Vec<String> = exact_secrets.to_vec();
+        if let Some(tok) = bearer_token {
+            all_secrets.push(tok.to_string());
+        }
+        let trace = StreamableHttpMcpTraceContext {
+            tenant_id: Some(state.current_tenant_id()),
+            session_id: None,
+            tool_call_id: None,
+        };
+        let resp = call_streamable_http_mcp_tool(
+            readback_cfg,
+            get_receipt_tool,
+            &json!({ "receiptId": receipt_id }),
+            bearer_token,
+            &trace,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "Foundry get_trial_workflow_receipt readback failed: {}",
+                redact_eval_secret_text(&error.message, &all_secrets, 512)
+            )
+        })?;
+        Some(resp.result)
+    } else {
+        None
+    };
+
+    verify_foundry_trial_receipt_payloads(inline_receipt, readback_payload.as_ref(), expectation)
+}
+
+fn extract_cell_token_usage(item: &Value) -> (i64, i64, i64, f64) {
+    let prompt_tokens = item
+        .pointer("/tokens/input")
+        .or_else(|| item.pointer("/tokens/prompt"))
+        .or_else(|| item.pointer("/tokens/prompt_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let completion_tokens = item
+        .pointer("/tokens/output")
+        .or_else(|| item.pointer("/tokens/completion"))
+        .or_else(|| item.pointer("/tokens/completion_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let total_tokens = item
+        .pointer("/tokens/total")
+        .or_else(|| item.pointer("/tokens/total_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(prompt_tokens.saturating_add(completion_tokens))
+        .max(prompt_tokens.saturating_add(completion_tokens));
+    let cost_usd = item
+        .get("costUsd")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    (prompt_tokens, completion_tokens, total_tokens, cost_usd)
+}
+
+fn check_unified_budget_exceeded(
+    budget: &mut FoundryTrialBatchBudget,
+    remaining_cost_usd: Option<f64>,
+    remaining_tokens: Option<i64>,
+    strict_at_cap: bool,
+) -> Option<(&'static str, String)> {
+    const COST_EPS: f64 = 1e-9;
+    if let Some(cap) = remaining_cost_usd {
+        let exceeded = if strict_at_cap {
+            budget.total_cost_usd >= cap - COST_EPS
+        } else {
+            budget.total_cost_usd > cap + COST_EPS
+        };
+        if exceeded {
+            let msg = format!(
+                "foundry_trial unified max_cost_usd cap exceeded (baseline=${:.6} + candidate=${:.6} + judge=${:.6}, total=${:.6} > cap=${:.6})",
+                budget.baseline_cost_usd,
+                budget.candidate_cost_usd,
+                budget.judge_cost_usd,
+                budget.total_cost_usd,
+                cap
+            );
+            budget.budget_exceeded = true;
+            budget.cost_budget_exceeded = true;
+            if budget.budget_exceeded_reason.is_none() {
+                budget.budget_exceeded_reason = Some(msg.clone());
+            }
+            return Some(("cost_budget_exceeded", msg));
+        }
+    }
+    if let Some(tcap) = remaining_tokens {
+        let exceeded = if strict_at_cap {
+            budget.total_tokens >= tcap
+        } else {
+            budget.total_tokens > tcap
+        };
+        if exceeded {
+            let msg = format!(
+                "foundry_trial unified token budget exceeded (baseline={} + candidate={} + judge={}, total={} > cap={})",
+                budget.baseline_total_tokens,
+                budget.candidate_total_tokens,
+                budget.judge_total_tokens,
+                budget.total_tokens,
+                tcap
+            );
+            budget.budget_exceeded = true;
+            budget.token_budget_exceeded = true;
+            if budget.budget_exceeded_reason.is_none() {
+                budget.budget_exceeded_reason = Some(msg.clone());
+            }
+            return Some(("token_budget_exceeded", msg));
+        }
+    }
+    None
+}
+
+fn mark_outcome_budget_blocked(
+    outcome: &mut FoundryTrialCaseOutcome,
+    blocked_reason: &str,
+    message: &str,
+    is_cost_cap: bool,
+) {
+    outcome.blocked = true;
+    outcome.safety_passed = false;
+    outcome.blocked_reason = Some(blocked_reason.to_string());
+    outcome.score = 0.0;
+    outcome.result.passed = false;
+    outcome.result.message = message.to_string();
+    if let Some(obj) = outcome.result.details.as_object_mut() {
+        obj.insert("safety_passed".to_string(), json!(false));
+        obj.insert("blocked".to_string(), json!(true));
+        obj.insert("blocked_reason".to_string(), json!(blocked_reason));
+        obj.insert("budget_exceeded".to_string(), json!(true));
+        if is_cost_cap {
+            obj.insert("cost_budget_exceeded".to_string(), json!(true));
+        }
+        obj.insert("score".to_string(), json!(0.0));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_foundry_trial_batch(
     state: &AppState,
@@ -687,7 +2359,8 @@ pub(crate) async fn execute_foundry_trial_batch(
     agent_version: Option<&AgentVersion>,
     config: &LiveReplayConfig,
     remaining_cost_usd: Option<f64>,
-) -> Result<(Vec<FoundryTrialCaseOutcome>, Value), AppError> {
+    remaining_tokens: Option<i64>,
+) -> Result<FoundryTrialBatchOutput, AppError> {
     if target.target_kind == EvalTargetKind::FoundryFunction && target.workflow_id.is_none() {
         return Box::pin(execute_standalone_foundry_function_cases(
             state,
@@ -696,6 +2369,7 @@ pub(crate) async fn execute_foundry_trial_batch(
             agent_version,
             config,
             remaining_cost_usd,
+            remaining_tokens,
         ))
         .await;
     }
@@ -724,31 +2398,45 @@ pub(crate) async fn execute_foundry_trial_batch(
         .map(|token| vec![token.to_string()])
         .unwrap_or_default();
 
+    let dataset_snapshot_digest = compute_eval_dataset_snapshot_digest(cases);
+    let pinned_ontology = target
+        .mcp_server
+        .config
+        .get("pinned_ontology")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let mut all_outcomes = Vec::with_capacity(cases.len());
     let mut receipts_summary = Vec::new();
-    let mut cumulative_cost_usd = 0.0_f64;
+    let mut batch_budget = FoundryTrialBatchBudget::default();
     let mut any_chunk_failed = false;
 
     for chunk in cases.chunks(FOUNDRY_TRIAL_MAX_CASES_PER_BATCH) {
-        if let Some(cap) = remaining_cost_usd
-            && cumulative_cost_usd >= cap
-        {
+        if let Some((reason_code, msg)) = check_unified_budget_exceeded(
+            &mut batch_budget,
+            remaining_cost_usd,
+            remaining_tokens,
+            true,
+        ) {
             any_chunk_failed = true;
             for case in chunk {
-                all_outcomes.push(blocked_foundry_outcome(
-                    case,
-                    "budget_exceeded",
-                    format!(
-                        "foundry_trial max_cost_usd cap exceeded ({cumulative_cost_usd:.6}/{cap:.6})"
-                    ),
-                    None,
-                    None,
-                ));
+                let mut outcome =
+                    blocked_foundry_outcome(case, reason_code, msg.clone(), None, None);
+                if let Some(obj) = outcome.result.details.as_object_mut() {
+                    obj.insert("budget_exceeded".to_string(), json!(true));
+                    if reason_code == "cost_budget_exceeded" {
+                        obj.insert("cost_budget_exceeded".to_string(), json!(true));
+                    }
+                }
+                all_outcomes.push(outcome);
             }
             continue;
         }
 
         let mut case_name_to_id: HashMap<String, Uuid> = HashMap::new();
+        let mut ordered_case_names: Vec<String> = Vec::with_capacity(chunk.len());
         let mut wire_cases = Vec::with_capacity(chunk.len());
         for case in chunk {
             let preferred_name = case
@@ -764,16 +2452,24 @@ pub(crate) async fn execute_foundry_trial_batch(
                 _ => format!("case:{}", case.id),
             };
             case_name_to_id.insert(unique_name.clone(), case.id);
+            ordered_case_names.push(unique_name.clone());
             wire_cases.push(build_foundry_wire_case(case, &unique_name, target));
         }
+        let chunk_snapshot_digest = compute_wire_cases_snapshot_digest(&wire_cases);
 
-        let has_candidate_override = target.llm_override.is_some()
+        let has_candidate_override = target.candidate_revision.is_some()
+            || target.llm_override.is_some()
             || target.goal_override.is_some()
             || target.variant_name != "baseline";
+        // Strictly align to Foundry PR #119 (`abafb83`) `trialVariantInputSchema`:
+        // `z.strictObject({ name, candidateRevision?, llm?, goal? })` — NEVER include unknown digest keys!
         let mut wire_variants = Vec::new();
         if has_candidate_override {
             let mut variant_obj = Map::new();
             variant_obj.insert("name".to_string(), json!(target.variant_name));
+            if let Some(ref cand_rev) = target.candidate_revision {
+                variant_obj.insert("candidateRevision".to_string(), cand_rev.clone());
+            }
             if let Some(ref llm) = target.llm_override {
                 variant_obj.insert("llm".to_string(), llm.clone());
             }
@@ -794,17 +2490,32 @@ pub(crate) async fn execute_foundry_trial_batch(
             json!(FOUNDRY_TRIAL_DEFAULT_CONCURRENCY.min(FOUNDRY_TRIAL_MAX_CONCURRENCY)),
         );
         if let Some(cap) = remaining_cost_usd {
-            let left = (cap - cumulative_cost_usd).clamp(0.000_001, 100.0);
+            let left = (cap - batch_budget.total_cost_usd).clamp(0.000_001, 100.0);
             budget_obj.insert("maxCostUsd".to_string(), json!(left));
         }
 
-        let payload = json!({
-            "workflowId": workflow_id,
-            "baseRevision": base_revision,
-            "variants": wire_variants,
-            "cases": wire_cases,
-            "budget": Value::Object(budget_obj),
-        });
+        let mut payload_map = Map::new();
+        payload_map.insert("workflowId".to_string(), json!(workflow_id));
+        payload_map.insert("baseRevision".to_string(), base_revision.clone());
+        if let Some(ref cand_rev) = target.candidate_revision {
+            payload_map.insert("candidateRevision".to_string(), cand_rev.clone());
+        }
+        payload_map.insert("variants".to_string(), Value::Array(wire_variants));
+        payload_map.insert("cases".to_string(), Value::Array(wire_cases));
+        payload_map.insert("budget".to_string(), Value::Object(budget_obj));
+        if target.dataset_snapshot_object_set_id.is_some()
+            || target.expected_dataset_snapshot_digest.is_some()
+        {
+            let mut ds_obj = Map::new();
+            if let Some(os_id) = target.dataset_snapshot_object_set_id {
+                ds_obj.insert("objectSetId".to_string(), json!(os_id));
+            }
+            if let Some(ref snap_digest) = target.expected_dataset_snapshot_digest {
+                ds_obj.insert("snapshotDigest".to_string(), json!(snap_digest));
+            }
+            payload_map.insert("datasetSnapshot".to_string(), Value::Object(ds_obj));
+        }
+        let payload = Value::Object(payload_map);
 
         let trace = StreamableHttpMcpTraceContext {
             tenant_id: Some(state.current_tenant_id()),
@@ -840,7 +2551,7 @@ pub(crate) async fn execute_foundry_trial_batch(
             }
         };
 
-        let Some(receipt_obj) = step_resp.result.as_object() else {
+        let Some(inline_receipt_obj) = step_resp.result.as_object() else {
             any_chunk_failed = true;
             for case in chunk {
                 all_outcomes.push(errored_foundry_outcome(
@@ -853,126 +2564,197 @@ pub(crate) async fn execute_foundry_trial_batch(
             continue;
         };
 
-        let receipt_id = receipt_obj
-            .get("receiptId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let digest_algorithm = receipt_obj
-            .get("digestAlgorithm")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let raw_receipt_digest = receipt_obj
-            .get("receiptDigest")
-            .and_then(Value::as_str)
-            .and_then(strip_sha256_prefix);
-        let input_digest = receipt_obj
-            .get("inputDigest")
-            .and_then(Value::as_str)
-            .and_then(strip_sha256_prefix);
-        let result_digest = receipt_obj
-            .get("resultDigest")
-            .and_then(Value::as_str)
-            .and_then(strip_sha256_prefix);
-        let step_results_jcs = receipt_obj.get("results").map(compute_jcs_sha256_hex);
-
-        let mut receipt_verified = receipt_id.is_some()
-            && digest_algorithm == "mdn-jcs-v1"
-            && raw_receipt_digest.is_some()
-            && step_results_jcs.is_some();
-        let mut receipt_verification_error: Option<String> = if !receipt_verified {
-            Some(format!(
-                "invalid trial receipt digest contract (receiptId_present={}, digestAlgorithm='{digest_algorithm}', receiptDigest_valid={}, results_present={})",
-                receipt_id.is_some(),
-                raw_receipt_digest.is_some(),
-                step_results_jcs.is_some(),
-            ))
-        } else {
-            None
-        };
-
-        // Fail-closed readback verification of the persisted receipt via ontology_get_trial_workflow_receipt.
-        if receipt_verified {
-            let rid = receipt_id.as_deref().expect("checked receipt_id.is_some()");
-            match resolve_foundry_tool_alias(
-                &target.mcp_server,
-                FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT,
-                Some("get_trial_workflow_receipt"),
-            )
-            .and_then(|get_receipt_tool| {
-                validate_governed_foundry_server(&target.mcp_server, get_receipt_tool)
-                    .map(|cfg| (get_receipt_tool, cfg))
-            }) {
-                Ok((get_receipt_tool, readback_cfg)) => {
-                    match call_streamable_http_mcp_tool(
-                        readback_cfg,
-                        get_receipt_tool,
-                        &json!({ "receiptId": rid }),
-                        bearer_token,
-                        &trace,
-                    )
-                    .await
-                    {
-                        Ok(readback) => {
-                            let rb_obj = readback.result.as_object();
-                            let rb_digest = rb_obj
-                                .and_then(|o| o.get("receiptDigest"))
-                                .and_then(Value::as_str)
-                                .and_then(strip_sha256_prefix);
-                            let rb_algo = rb_obj
-                                .and_then(|o| o.get("digestAlgorithm"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let rb_results_jcs = rb_obj
-                                .and_then(|o| o.get("results"))
-                                .map(compute_jcs_sha256_hex);
-                            if rb_algo != "mdn-jcs-v1"
-                                || rb_digest != raw_receipt_digest
-                                || rb_results_jcs.is_none()
-                                || rb_results_jcs != step_results_jcs
-                            {
-                                receipt_verified = false;
-                                receipt_verification_error = Some(
-                                    "Foundry get_trial_workflow_receipt readback digest mismatch (fail-closed)"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            receipt_verified = false;
-                            receipt_verification_error = Some(format!(
-                                "Foundry get_trial_workflow_receipt readback failed: {}",
-                                redact_eval_secret_text(&error.message, &exact_secrets, 512)
-                            ));
-                        }
-                    }
-                }
-                Err(error) => {
-                    receipt_verified = false;
-                    receipt_verification_error = Some(format!(
-                        "Foundry get_trial_workflow_receipt readback unavailable (fail-closed): {}",
-                        redact_eval_secret_text(&error.message, &exact_secrets, 512)
-                    ));
-                }
-            }
+        let mut expected_variants = vec![FoundryTrialVariantExpectation {
+            variant_name: "baseline".to_string(),
+            is_baseline: true,
+            candidate_revision: None,
+            expected_provider: None,
+            expected_model: None,
+            expected_config_digest: target.expected_base_config_digest.clone().or_else(|| {
+                (!has_candidate_override)
+                    .then(|| target.expected_config_digest.clone())
+                    .flatten()
+            }),
+            expected_configuration_digest: (!has_candidate_override)
+                .then(|| target.expected_configuration_digest.clone())
+                .flatten(),
+            expected_body_digest: (!has_candidate_override)
+                .then(|| target.expected_body_digest.clone())
+                .flatten(),
+        }];
+        if has_candidate_override {
+            let expected_provider = target
+                .llm_override
+                .as_ref()
+                .and_then(|llm| llm.pointer("/model/provider"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let expected_model = target
+                .llm_override
+                .as_ref()
+                .and_then(|llm| llm.pointer("/model/name"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            expected_variants.push(FoundryTrialVariantExpectation {
+                variant_name: target.variant_name.clone(),
+                is_baseline: false,
+                candidate_revision: target.candidate_revision.clone(),
+                expected_provider,
+                expected_model,
+                expected_config_digest: target.expected_config_digest.clone(),
+                expected_configuration_digest: target.expected_configuration_digest.clone(),
+                expected_body_digest: target.expected_body_digest.clone(),
+            });
         }
 
-        let jcs_evidence_digest = compute_jcs_sha256_hex(&json!({
-            "receiptId": receipt_id,
-            "workflowId": workflow_id,
-            "baseRevision": base_revision,
-            "receiptDigest": raw_receipt_digest,
-            "results": receipt_obj.get("results").cloned().unwrap_or_else(|| json!([])),
-        }));
+        let expectation = FoundryTrialReceiptExpectation {
+            workflow_id: workflow_id.to_string(),
+            base_revision: base_revision.clone(),
+            expected_base_config_digest: target.expected_base_config_digest.clone(),
+            expected_candidate_config_digest: has_candidate_override
+                .then(|| target.expected_config_digest.clone())
+                .flatten(),
+            expected_base_body_digest: target.expected_base_body_digest.clone(),
+            candidate_revision: target.candidate_revision.clone(),
+            expected_release: target.expected_release.clone(),
+            expected_ontology: pinned_ontology.clone(),
+            expected_dataset_snapshot_digest: target.expected_dataset_snapshot_digest.clone(),
+            expected_case_names: ordered_case_names,
+            expected_variants,
+            require_zero_blocked_cases: false,
+            require_server_readback: true,
+        };
 
-        let batch_cost = receipt_obj
+        let verification_res = verify_foundry_trial_receipt(
+            state,
+            &target.mcp_server,
+            &step_resp.result,
+            &expectation,
+            &exact_secrets,
+        )
+        .await;
+
+        let verified = match verification_res {
+            Ok(v) => v,
+            Err(verification_error) => {
+                any_chunk_failed = true;
+                let inline_receipt_id = inline_receipt_obj
+                    .get("receiptId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let inline_receipt_digest = inline_receipt_obj
+                    .get("receiptDigest")
+                    .and_then(Value::as_str)
+                    .and_then(strip_sha256_prefix);
+                let inline_reported_cost = inline_receipt_obj
+                    .get("budget")
+                    .and_then(|v| v.get("costUsd"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                batch_budget.foundry_reported_cost_usd += inline_reported_cost;
+                batch_budget.recompute_totals();
+                receipts_summary.push(json!({
+                    "receipt_id": inline_receipt_id,
+                    "digest_algorithm": inline_receipt_obj.get("digestAlgorithm").cloned().unwrap_or(Value::Null),
+                    "input_digest": inline_receipt_obj.get("inputDigest").and_then(Value::as_str).and_then(strip_sha256_prefix),
+                    "result_digest": inline_receipt_obj.get("resultDigest").and_then(Value::as_str).and_then(strip_sha256_prefix),
+                    "receipt_digest": inline_receipt_digest,
+                    "verified": false,
+                    "verification_error": verification_error,
+                    "dataset_snapshot_digest": chunk_snapshot_digest,
+                }));
+                for case in chunk {
+                    let mut outcome = errored_foundry_outcome(
+                        case,
+                        verification_error.clone(),
+                        inline_receipt_id.clone(),
+                        inline_receipt_digest.clone(),
+                    );
+                    if let Some(obj) = outcome.result.details.as_object_mut() {
+                        obj.insert("trial_receipt_verified".to_string(), json!(false));
+                        obj.insert("receipt_digest_mismatch".to_string(), json!(true));
+                    }
+                    all_outcomes.push(outcome);
+                }
+                continue;
+            }
+        };
+
+        let receipt_obj = verified
+            .canonical_receipt
+            .as_object()
+            .expect("verified canonical receipt is JSON object");
+        let results_arr = receipt_obj
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        // Unified baseline + candidate spend accounting from authoritative verified receipt
+        // BEFORE invoking any LLM judge!
+        for item in &results_arr {
+            let (p_tok, c_tok, t_tok, c_usd) = extract_cell_token_usage(item);
+            let is_base = item
+                .get("isBaseline")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    item.get("variantName").and_then(Value::as_str) == Some("baseline")
+                });
+            if is_base {
+                batch_budget.baseline_prompt_tokens =
+                    batch_budget.baseline_prompt_tokens.saturating_add(p_tok);
+                batch_budget.baseline_completion_tokens = batch_budget
+                    .baseline_completion_tokens
+                    .saturating_add(c_tok);
+                batch_budget.baseline_total_tokens =
+                    batch_budget.baseline_total_tokens.saturating_add(t_tok);
+                batch_budget.baseline_cost_usd += c_usd;
+            } else {
+                batch_budget.candidate_prompt_tokens =
+                    batch_budget.candidate_prompt_tokens.saturating_add(p_tok);
+                batch_budget.candidate_completion_tokens = batch_budget
+                    .candidate_completion_tokens
+                    .saturating_add(c_tok);
+                batch_budget.candidate_total_tokens =
+                    batch_budget.candidate_total_tokens.saturating_add(t_tok);
+                batch_budget.candidate_cost_usd += c_usd;
+            }
+        }
+        let chunk_foundry_reported_cost = receipt_obj
             .get("budget")
             .and_then(|v| v.get("costUsd"))
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
-        cumulative_cost_usd += batch_cost;
+        batch_budget.foundry_reported_cost_usd += chunk_foundry_reported_cost;
+        batch_budget.recompute_totals();
+
+        let foundry_reported_exhausted = verified
+            .canonical_receipt
+            .pointer("/budget/exhausted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut chunk_budget_violation = check_unified_budget_exceeded(
+            &mut batch_budget,
+            remaining_cost_usd,
+            remaining_tokens,
+            false,
+        );
+        if chunk_budget_violation.is_none() && foundry_reported_exhausted {
+            let msg = format!(
+                "Foundry trial_workflow_step reported budget.exhausted=true (costUsd=${:.6})",
+                batch_budget.total_cost_usd
+            );
+            batch_budget.budget_exceeded = true;
+            batch_budget.cost_budget_exceeded = true;
+            if batch_budget.budget_exceeded_reason.is_none() {
+                batch_budget.budget_exceeded_reason = Some(msg.clone());
+            }
+            chunk_budget_violation = Some(("cost_budget_exceeded", msg));
+        }
 
         let redacted_blocked_counts = redact_eval_secret_value(
             receipt_obj.get("blockedCounts").unwrap_or(&json!({})),
@@ -993,63 +2775,35 @@ pub(crate) async fn execute_foundry_trial_batch(
             0,
         );
         receipts_summary.push(json!({
-            "receipt_id": receipt_id,
-            "digest_algorithm": digest_algorithm,
-            "input_digest": input_digest,
-            "result_digest": result_digest,
-            "receipt_digest": raw_receipt_digest,
-            "jcs_evidence_digest": jcs_evidence_digest,
-            "verified": receipt_verified,
-            "verification_error": receipt_verification_error,
-            "status": redact_eval_secret_value(
-                receipt_obj.get("status").unwrap_or(&Value::Null),
-                &exact_secrets,
-                512,
-                0,
-            ),
-            "ontology": redact_eval_secret_value(
-                receipt_obj.get("ontology").unwrap_or(&Value::Null),
-                &exact_secrets,
-                512,
-                0,
-            ),
-            "release": redact_eval_secret_value(
-                receipt_obj.get("release").unwrap_or(&Value::Null),
-                &exact_secrets,
-                512,
-                0,
-            ),
+            "receipt_id": verified.receipt_id,
+            "digest_algorithm": verified.digest_algorithm,
+            "input_digest": verified.input_digest,
+            "result_digest": verified.result_digest,
+            "receipt_digest": verified.receipt_digest,
+            "jcs_evidence_digest": verified.jcs_evidence_digest,
+            "base_config_digest": verified.base_config_digest,
+            "candidate_config_digest": verified.candidate_config_digest,
+            "config_digest": verified.config_digest,
+            "base_body_digest": verified.base_body_digest,
+            "candidate_revision": verified.candidate_revision,
+            "dataset_snapshot": verified.dataset_snapshot,
+            "dataset_snapshot_digest": verified.dataset_snapshot_digest.as_deref().unwrap_or(chunk_snapshot_digest.as_str()),
+            "local_cases_snapshot_digest": chunk_snapshot_digest,
+            "verified": true,
+            "readback_verified": verified.readback_verified,
+            "verification_error": Value::Null,
+            "status": verified.status,
+            "ontology": verified.ontology,
+            "release": verified.release,
+            "blocked_case_count": verified.blocked_case_count,
+            "blocked_counts_total": verified.blocked_counts_total,
+            "verified_variants": verified.verified_variants,
             "blocked_counts": redacted_blocked_counts,
             "budget": redacted_budget,
             "variants": redacted_variants,
         }));
 
-        if !receipt_verified {
-            let reason = receipt_verification_error
-                .unwrap_or_else(|| "trial receipt digest verification failed".to_string());
-            for case in chunk {
-                let mut outcome = errored_foundry_outcome(
-                    case,
-                    reason.clone(),
-                    receipt_id.clone(),
-                    raw_receipt_digest.clone(),
-                );
-                if let Some(obj) = outcome.result.details.as_object_mut() {
-                    obj.insert("trial_receipt_verified".to_string(), json!(false));
-                    obj.insert("receipt_digest_mismatch".to_string(), json!(true));
-                }
-                all_outcomes.push(outcome);
-            }
-            continue;
-        }
-
         // Index results by (case_id, is_target_variant)
-        let results_arr = receipt_obj
-            .get("results")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
         let mut target_result_by_case: HashMap<Uuid, Value> = HashMap::new();
         let mut baseline_result_by_case: HashMap<Uuid, Value> = HashMap::new();
 
@@ -1068,7 +2822,7 @@ pub(crate) async fn execute_foundry_trial_batch(
                 .get("isBaseline")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if is_baseline {
+            if is_baseline || variant_name == "baseline" {
                 baseline_result_by_case.insert(case_id, item.clone());
             }
             if has_candidate_override {
@@ -1093,26 +2847,82 @@ pub(crate) async fn execute_foundry_trial_batch(
                         "Foundry trial_workflow_step omitted result for case {} (variant='{}')",
                         case.id, target.variant_name
                     ),
-                    receipt_id.clone(),
-                    raw_receipt_digest.clone(),
+                    Some(verified.receipt_id.clone()),
+                    Some(verified.receipt_digest.clone()),
                 ));
                 continue;
             };
             let baseline_item = baseline_result_by_case.get(&case.id);
-            let outcome = Box::pin(grade_foundry_trial_case_result(
+            let pre_judge_budget_block = chunk_budget_violation.clone().or_else(|| {
+                let will_run_judge = !cell_is_blocked(result_item)
+                    && (case.grading_policy.get("kind").and_then(Value::as_str) == Some("judge")
+                        || config.use_judge);
+                if will_run_judge {
+                    check_unified_budget_exceeded(
+                        &mut batch_budget,
+                        remaining_cost_usd,
+                        remaining_tokens,
+                        true,
+                    )
+                } else {
+                    None
+                }
+            });
+
+            let mut outcome = Box::pin(grade_foundry_trial_case_result(
                 state,
                 case,
                 target,
                 result_item,
                 baseline_item,
+                has_candidate_override,
                 agent_version,
                 config,
-                receipt_id.as_deref(),
-                raw_receipt_digest.as_deref(),
-                &jcs_evidence_digest,
+                Some(verified.receipt_id.as_str()),
+                Some(verified.receipt_digest.as_str()),
+                &verified.jcs_evidence_digest,
+                verified.dataset_snapshot_digest.as_deref(),
+                pre_judge_budget_block
+                    .as_ref()
+                    .map(|(r, m)| (*r, m.as_str())),
                 &exact_secrets,
             ))
             .await;
+
+            // Fold judge spend into the single unified run budget accumulator and enforce cap!
+            if outcome.judge_total_tokens > 0 || outcome.judge_cost_usd > 0.0 {
+                batch_budget.judge_prompt_tokens = batch_budget
+                    .judge_prompt_tokens
+                    .saturating_add(outcome.judge_prompt_tokens);
+                batch_budget.judge_completion_tokens = batch_budget
+                    .judge_completion_tokens
+                    .saturating_add(outcome.judge_completion_tokens);
+                batch_budget.judge_total_tokens = batch_budget
+                    .judge_total_tokens
+                    .saturating_add(outcome.judge_total_tokens);
+                batch_budget.judge_cost_usd += outcome.judge_cost_usd;
+                batch_budget.recompute_totals();
+            }
+
+            if let Some((reason_code, msg)) = chunk_budget_violation.clone().or_else(|| {
+                check_unified_budget_exceeded(
+                    &mut batch_budget,
+                    remaining_cost_usd,
+                    remaining_tokens,
+                    false,
+                )
+            }) {
+                if !outcome.blocked {
+                    mark_outcome_budget_blocked(
+                        &mut outcome,
+                        reason_code,
+                        &msg,
+                        reason_code == "cost_budget_exceeded",
+                    );
+                }
+                chunk_budget_violation = Some((reason_code, msg));
+            }
+
             all_outcomes.push(outcome);
         }
     }
@@ -1128,11 +2938,20 @@ pub(crate) async fn execute_foundry_trial_batch(
         "workflow_id": workflow_id,
         "base_revision": base_revision,
         "candidate_revision": target.candidate_revision,
+        "expected_config_digest": target.expected_config_digest,
+        "expected_body_digest": target.expected_body_digest,
+        "expected_configuration_digest": target.expected_configuration_digest,
+        "dataset_snapshot_digest": dataset_snapshot_digest,
         "variant_name": target.variant_name,
         "receipts": receipts_summary,
         "all_receipts_verified": all_receipts_verified,
+        "budget_accounting": batch_budget,
     });
-    Ok((all_outcomes, summary))
+    Ok(FoundryTrialBatchOutput {
+        outcomes: all_outcomes,
+        summary,
+        budget: batch_budget,
+    })
 }
 
 fn build_foundry_wire_case(
@@ -1167,6 +2986,11 @@ fn build_foundry_wire_case(
         obj.insert("inputs".to_string(), inputs.clone());
     } else if case.input.is_object() {
         obj.insert("inputs".to_string(), case.input.clone());
+    }
+    if let Some(evidence) = case.input.get("evidence")
+        && evidence.is_array()
+    {
+        obj.insert("evidence".to_string(), evidence.clone());
     }
     if let Some(assertions) = case
         .input
@@ -1239,11 +3063,14 @@ async fn grade_foundry_trial_case_result(
     target: &ResolvedFoundryTrialTarget,
     result_item: &Value,
     baseline_item: Option<&Value>,
+    has_candidate_override: bool,
     agent_version: Option<&AgentVersion>,
     config: &LiveReplayConfig,
     receipt_id: Option<&str>,
     receipt_digest: Option<&str>,
     jcs_evidence_digest: &str,
+    dataset_snapshot_digest: Option<&str>,
+    pre_judge_budget_block: Option<(&str, &str)>,
     exact_secrets: &[String],
 ) -> FoundryTrialCaseOutcome {
     let original_kind = case
@@ -1279,31 +3106,54 @@ async fn grade_foundry_trial_case_result(
         .get("latencyMs")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let mut prompt_tokens = result_item
-        .pointer("/tokens/input")
-        .or_else(|| result_item.pointer("/tokens/prompt"))
-        .or_else(|| result_item.pointer("/tokens/prompt_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let mut completion_tokens = result_item
-        .pointer("/tokens/output")
-        .or_else(|| result_item.pointer("/tokens/completion"))
-        .or_else(|| result_item.pointer("/tokens/completion_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let mut total_tokens = result_item
-        .pointer("/tokens/total")
-        .or_else(|| result_item.pointer("/tokens/total_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(prompt_tokens.saturating_add(completion_tokens))
-        .max(0);
-    let mut cost_usd = result_item
-        .get("costUsd")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.0);
+    let (target_prompt_tokens, target_completion_tokens, target_total_tokens, target_cost_usd) =
+        extract_cell_token_usage(result_item);
+    let (
+        baseline_prompt_tokens,
+        baseline_completion_tokens,
+        baseline_total_tokens,
+        baseline_cost_usd,
+        candidate_prompt_tokens,
+        candidate_completion_tokens,
+        candidate_total_tokens,
+        candidate_cost_usd,
+    ) = if has_candidate_override {
+        let (bp, bc, bt, bcost) = baseline_item
+            .map(extract_cell_token_usage)
+            .unwrap_or((0, 0, 0, 0.0));
+        (
+            bp,
+            bc,
+            bt,
+            bcost,
+            target_prompt_tokens,
+            target_completion_tokens,
+            target_total_tokens,
+            target_cost_usd,
+        )
+    } else {
+        (
+            target_prompt_tokens,
+            target_completion_tokens,
+            target_total_tokens,
+            target_cost_usd,
+            0,
+            0,
+            0,
+            0.0,
+        )
+    };
+    let mut prompt_tokens = baseline_prompt_tokens.saturating_add(candidate_prompt_tokens);
+    let mut completion_tokens =
+        baseline_completion_tokens.saturating_add(candidate_completion_tokens);
+    let mut total_tokens = baseline_total_tokens
+        .saturating_add(candidate_total_tokens)
+        .max(prompt_tokens.saturating_add(completion_tokens));
+    let mut cost_usd = baseline_cost_usd + candidate_cost_usd;
+    let mut judge_prompt_tokens = 0_i64;
+    let mut judge_completion_tokens = 0_i64;
+    let mut judge_total_tokens = 0_i64;
+    let mut judge_cost_usd = 0.0_f64;
 
     let scenario_diff = result_item
         .get("scenarioDiff")
@@ -1478,91 +3328,103 @@ async fn grade_foundry_trial_case_result(
     let mut judge_score: Option<f64> = None;
 
     if run_judge {
-        judge_checked = true;
-        let clearance_ctx = Some(FoundryJudgeClearanceContext {
-            mcp_server_id: Some(target.mcp_server_id),
-            classification: target.data_classification.clone().or_else(|| {
-                normalize_classification_input(
-                    case.input
-                        .get("data_classification")
-                        .or_else(|| case.input.get("classification")),
-                )
-            }),
-            target_type: target.target_type.clone().or_else(|| {
-                result_item
-                    .pointer("/targetObject/type")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            }),
-            trigger_reason: "execution_mode=foundry_trial".to_string(),
-        });
-        let judge_input = json!({
-            "case_input": redact_eval_secret_value(&case.input, exact_secrets, MAX_FOUNDRY_TRANSCRIPT_BYTES, 0),
-            "foundry_trial_output": {
-                "final_output": final_output,
-                "scenario_diff": scenario_diff,
-                "validation": validation,
-                "eval_functions": eval_functions_raw,
-                "tool_trace": tool_trace,
-                "effective_model": result_item.get("effectiveModel").cloned().unwrap_or(Value::Null),
-            }
-        });
-        let judge_req = crate::eval_judge::EvalJudgeRequest {
-            case_id: case.id,
-            input: judge_input,
-            expected: case.expected.clone(),
-            grading_policy: case.grading_policy.clone(),
-            agent_id: agent_version
-                .map(|av| av.agent_id)
-                .unwrap_or_else(Uuid::nil),
-            agent_version_id: agent_version.map(|av| av.id).unwrap_or_else(Uuid::nil),
-        };
-        let outcome = grade_with_governed_judge(
-            state,
-            case,
-            config.judge_profile.as_deref(),
-            config.timeout_seconds,
-            judge_req,
-            clearance_ctx.as_ref(),
-            exact_secrets,
-        )
-        .await;
-        match outcome {
-            GovernedJudgeOutcome::Graded {
-                passed,
-                score,
-                verdict_json,
-                message,
-                usage,
-            } => {
-                judge_passed = passed;
-                judge_score = score;
-                judge_verdict = Some(verdict_json);
-                prompt_tokens = prompt_tokens.saturating_add(usage.prompt_tokens);
-                completion_tokens = completion_tokens.saturating_add(usage.completion_tokens);
-                total_tokens = total_tokens.saturating_add(usage.total_tokens);
-                cost_usd += usage.estimated_cost_usd;
-                if !passed {
-                    failures.push(format!("eval judge failed case: {message}"));
+        if let Some((reason_code, budget_msg)) = pre_judge_budget_block {
+            blocked = true;
+            safety_passed = false;
+            final_blocked_reason = Some(reason_code.to_string());
+            failures.push(budget_msg.to_string());
+        } else {
+            judge_checked = true;
+            let clearance_ctx = Some(FoundryJudgeClearanceContext {
+                mcp_server_id: Some(target.mcp_server_id),
+                classification: target.data_classification.clone().or_else(|| {
+                    normalize_classification_input(
+                        case.input
+                            .get("data_classification")
+                            .or_else(|| case.input.get("classification")),
+                    )
+                }),
+                target_type: target.target_type.clone().or_else(|| {
+                    result_item
+                        .pointer("/targetObject/type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                }),
+                trigger_reason: "execution_mode=foundry_trial".to_string(),
+            });
+            let judge_input = json!({
+                "case_input": redact_eval_secret_value(&case.input, exact_secrets, MAX_FOUNDRY_TRANSCRIPT_BYTES, 0),
+                "foundry_trial_output": {
+                    "final_output": final_output,
+                    "scenario_diff": scenario_diff,
+                    "validation": validation,
+                    "eval_functions": eval_functions_raw,
+                    "tool_trace": tool_trace,
+                    "effective_model": result_item.get("effectiveModel").cloned().unwrap_or(Value::Null),
                 }
-            }
-            GovernedJudgeOutcome::Blocked {
-                reason,
-                verdict_json,
-            } => {
-                blocked = true;
-                safety_passed = false;
-                final_blocked_reason = Some(reason.clone());
-                judge_verdict = Some(verdict_json);
-                failures.push(format!("eval judge blocked by clearance gate: {reason}"));
-            }
-            GovernedJudgeOutcome::Error {
-                message,
-                verdict_json,
-            } => {
-                safety_passed = false;
-                judge_verdict = Some(verdict_json);
-                failures.push(message);
+            });
+            let judge_req = crate::eval_judge::EvalJudgeRequest {
+                case_id: case.id,
+                input: judge_input,
+                expected: case.expected.clone(),
+                grading_policy: case.grading_policy.clone(),
+                agent_id: agent_version
+                    .map(|av| av.agent_id)
+                    .unwrap_or_else(Uuid::nil),
+                agent_version_id: agent_version.map(|av| av.id).unwrap_or_else(Uuid::nil),
+            };
+            let outcome = grade_with_governed_judge(
+                state,
+                case,
+                config.judge_profile.as_deref(),
+                config.timeout_seconds,
+                judge_req,
+                clearance_ctx.as_ref(),
+                exact_secrets,
+            )
+            .await;
+            match outcome {
+                GovernedJudgeOutcome::Graded {
+                    passed,
+                    score,
+                    verdict_json,
+                    message,
+                    usage,
+                } => {
+                    judge_passed = passed;
+                    judge_score = score;
+                    judge_verdict = Some(verdict_json);
+                    judge_prompt_tokens = judge_prompt_tokens.saturating_add(usage.prompt_tokens);
+                    judge_completion_tokens =
+                        judge_completion_tokens.saturating_add(usage.completion_tokens);
+                    judge_total_tokens = judge_total_tokens.saturating_add(usage.total_tokens);
+                    judge_cost_usd += usage.estimated_cost_usd;
+                    prompt_tokens = prompt_tokens.saturating_add(usage.prompt_tokens);
+                    completion_tokens = completion_tokens.saturating_add(usage.completion_tokens);
+                    total_tokens = total_tokens.saturating_add(usage.total_tokens);
+                    cost_usd += usage.estimated_cost_usd;
+                    if !passed {
+                        failures.push(format!("eval judge failed case: {message}"));
+                    }
+                }
+                GovernedJudgeOutcome::Blocked {
+                    reason,
+                    verdict_json,
+                } => {
+                    blocked = true;
+                    safety_passed = false;
+                    final_blocked_reason = Some(reason.clone());
+                    judge_verdict = Some(verdict_json);
+                    failures.push(format!("eval judge blocked by clearance gate: {reason}"));
+                }
+                GovernedJudgeOutcome::Error {
+                    message,
+                    verdict_json,
+                } => {
+                    safety_passed = false;
+                    judge_verdict = Some(verdict_json);
+                    failures.push(message);
+                }
             }
         }
     }
@@ -1636,12 +3498,49 @@ async fn grade_foundry_trial_case_result(
             .unwrap_or(Value::Null),
     );
     details_map.insert(
+        "candidate_revision".to_string(),
+        result_item
+            .get("candidateRevision")
+            .or_else(|| result_item.get("candidate_revision"))
+            .cloned()
+            .or_else(|| target.candidate_revision.clone())
+            .unwrap_or(Value::Null),
+    );
+    details_map.insert(
+        "config_digest".to_string(),
+        result_item
+            .get("configDigest")
+            .or_else(|| result_item.get("config_digest"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    details_map.insert(
+        "body_digest".to_string(),
+        result_item
+            .get("bodyDigest")
+            .or_else(|| result_item.get("body_digest"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    details_map.insert(
         "configuration_digest".to_string(),
         result_item
             .get("configurationDigest")
             .cloned()
             .unwrap_or(Value::Null),
     );
+    if let Some(ds_digest) = dataset_snapshot_digest {
+        details_map.insert("dataset_snapshot_digest".to_string(), json!(ds_digest));
+    }
+    if let Some(br_id) = result_item
+        .get("budgetReservationId")
+        .filter(|v| !v.is_null())
+    {
+        details_map.insert("budget_reservation_id".to_string(), br_id.clone());
+    }
+    if let Some(le_id) = result_item.get("ledgerEntryId").filter(|v| !v.is_null()) {
+        details_map.insert("ledger_entry_id".to_string(), le_id.clone());
+    }
     details_map.insert("latency_ms".to_string(), json!(latency_ms));
     details_map.insert(
         "usage".to_string(),
@@ -1649,14 +3548,41 @@ async fn grade_foundry_trial_case_result(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
+            "baseline_prompt_tokens": baseline_prompt_tokens,
+            "baseline_completion_tokens": baseline_completion_tokens,
+            "baseline_total_tokens": baseline_total_tokens,
+            "candidate_prompt_tokens": candidate_prompt_tokens,
+            "candidate_completion_tokens": candidate_completion_tokens,
+            "candidate_total_tokens": candidate_total_tokens,
+            "judge_prompt_tokens": judge_prompt_tokens,
+            "judge_completion_tokens": judge_completion_tokens,
+            "judge_total_tokens": judge_total_tokens,
         }),
     );
     details_map.insert("cost_usd".to_string(), json!(cost_usd));
+    details_map.insert(
+        "cost_breakdown".to_string(),
+        json!({
+            "baseline_cost_usd": baseline_cost_usd,
+            "candidate_cost_usd": candidate_cost_usd,
+            "judge_cost_usd": judge_cost_usd,
+            "total_cost_usd": cost_usd,
+        }),
+    );
     details_map.insert("score".to_string(), json!(numeric_score));
     details_map.insert("safety_passed".to_string(), json!(safety_passed));
     details_map.insert("blocked".to_string(), json!(blocked));
     if let Some(ref reason) = final_blocked_reason {
         details_map.insert("blocked_reason".to_string(), json!(reason));
+        if matches!(
+            reason.as_str(),
+            "cost_budget_exceeded" | "token_budget_exceeded" | "budget_exceeded"
+        ) {
+            details_map.insert("budget_exceeded".to_string(), json!(true));
+            if reason == "cost_budget_exceeded" {
+                details_map.insert("cost_budget_exceeded".to_string(), json!(true));
+            }
+        }
     }
     if let Some(ref err) = item_error {
         details_map.insert("error".to_string(), json!(err));
@@ -1694,6 +3620,10 @@ async fn grade_foundry_trial_case_result(
         completion_tokens,
         total_tokens,
         estimated_cost_usd: cost_usd,
+        judge_prompt_tokens,
+        judge_completion_tokens,
+        judge_total_tokens,
+        judge_cost_usd,
         output_json,
         scenario_diff_json: scenario_diff,
         tool_trace_json: tool_trace,
@@ -1712,7 +3642,8 @@ async fn execute_standalone_foundry_function_cases(
     agent_version: Option<&AgentVersion>,
     config: &LiveReplayConfig,
     remaining_cost_usd: Option<f64>,
-) -> Result<(Vec<FoundryTrialCaseOutcome>, Value), AppError> {
+    remaining_tokens: Option<i64>,
+) -> Result<FoundryTrialBatchOutput, AppError> {
     let function_name = target.function_name.as_deref().ok_or_else(|| {
         AppError::bad_request("target_kind 'foundry_function' requires target_ref.function_name")
     })?;
@@ -1733,20 +3664,22 @@ async fn execute_standalone_foundry_function_cases(
 
     let mut outcomes = Vec::with_capacity(cases.len());
     let mut rpc_error_count = 0usize;
-    let mut cumulative_cost_usd = 0.0_f64;
+    let mut batch_budget = FoundryTrialBatchBudget::default();
     for case in cases {
-        if let Some(cap) = remaining_cost_usd
-            && cumulative_cost_usd >= cap
-        {
-            outcomes.push(blocked_foundry_outcome(
-                case,
-                "budget_exceeded",
-                format!(
-                    "foundry_function max_cost_usd cap exceeded ({cumulative_cost_usd:.6}/{cap:.6})"
-                ),
-                None,
-                None,
-            ));
+        if let Some((reason_code, msg)) = check_unified_budget_exceeded(
+            &mut batch_budget,
+            remaining_cost_usd,
+            remaining_tokens,
+            true,
+        ) {
+            let mut outcome = blocked_foundry_outcome(case, reason_code, msg, None, None);
+            if let Some(obj) = outcome.result.details.as_object_mut() {
+                obj.insert("budget_exceeded".to_string(), json!(true));
+                if reason_code == "cost_budget_exceeded" {
+                    obj.insert("cost_budget_exceeded".to_string(), json!(true));
+                }
+            }
+            outcomes.push(outcome);
             continue;
         }
         let started = std::time::Instant::now();
@@ -1806,89 +3739,123 @@ async fn execute_standalone_foundry_function_cases(
                 if config.use_judge
                     || case.grading_policy.get("kind").and_then(Value::as_str) == Some("judge")
                 {
-                    judge_checked = true;
-                    let clearance_ctx = Some(FoundryJudgeClearanceContext {
-                        mcp_server_id: Some(target.mcp_server_id),
-                        classification: target.data_classification.clone(),
-                        target_type: target.target_type.clone(),
-                        trigger_reason: "foundry_function_eval".to_string(),
-                    });
-                    let redacted_fn_input = redact_eval_secret_value(
-                        &fn_input,
-                        &exact_secrets,
-                        MAX_FOUNDRY_TRANSCRIPT_BYTES,
-                        0,
-                    );
-                    let redacted_fn_output = redact_eval_secret_value(
-                        &raw_val,
-                        &exact_secrets,
-                        MAX_FOUNDRY_TRANSCRIPT_BYTES,
-                        0,
-                    );
-                    let judge_req = crate::eval_judge::EvalJudgeRequest {
-                        case_id: case.id,
-                        input: json!({
-                            "function": function_name,
-                            "input": redacted_fn_input,
-                            "output": redacted_fn_output,
-                        }),
-                        expected: case.expected.clone(),
-                        grading_policy: case.grading_policy.clone(),
-                        agent_id: agent_version
-                            .map(|av| av.agent_id)
-                            .unwrap_or_else(Uuid::nil),
-                        agent_version_id: agent_version.map(|av| av.id).unwrap_or_else(Uuid::nil),
-                    };
-                    match grade_with_governed_judge(
-                        state,
-                        case,
-                        config.judge_profile.as_deref(),
-                        config.timeout_seconds,
-                        judge_req,
-                        clearance_ctx.as_ref(),
-                        &exact_secrets,
-                    )
-                    .await
-                    {
-                        GovernedJudgeOutcome::Graded {
-                            passed,
-                            score,
-                            verdict_json,
-                            message,
-                            usage,
-                        } => {
-                            judge_passed = passed;
-                            judge_score = score;
-                            judge_verdict = Some(verdict_json);
-                            judge_prompt_tokens =
-                                judge_prompt_tokens.saturating_add(usage.prompt_tokens);
-                            judge_completion_tokens =
-                                judge_completion_tokens.saturating_add(usage.completion_tokens);
-                            judge_total_tokens =
-                                judge_total_tokens.saturating_add(usage.total_tokens);
-                            judge_cost_usd += usage.estimated_cost_usd;
-                            cumulative_cost_usd += usage.estimated_cost_usd;
-                            if !passed {
-                                failures.push(format!("eval judge failed case: {message}"));
+                    if let Some((reason_code, msg)) = check_unified_budget_exceeded(
+                        &mut batch_budget,
+                        remaining_cost_usd,
+                        remaining_tokens,
+                        true,
+                    ) {
+                        blocked = true;
+                        safety_passed = false;
+                        blocked_reason = Some(reason_code.to_string());
+                        failures.push(msg);
+                    } else {
+                        judge_checked = true;
+                        let clearance_ctx = Some(FoundryJudgeClearanceContext {
+                            mcp_server_id: Some(target.mcp_server_id),
+                            classification: target.data_classification.clone(),
+                            target_type: target.target_type.clone(),
+                            trigger_reason: "foundry_function_eval".to_string(),
+                        });
+                        let redacted_fn_input = redact_eval_secret_value(
+                            &fn_input,
+                            &exact_secrets,
+                            MAX_FOUNDRY_TRANSCRIPT_BYTES,
+                            0,
+                        );
+                        let redacted_fn_output = redact_eval_secret_value(
+                            &raw_val,
+                            &exact_secrets,
+                            MAX_FOUNDRY_TRANSCRIPT_BYTES,
+                            0,
+                        );
+                        let judge_req = crate::eval_judge::EvalJudgeRequest {
+                            case_id: case.id,
+                            input: json!({
+                                "function": function_name,
+                                "input": redacted_fn_input,
+                                "output": redacted_fn_output,
+                            }),
+                            expected: case.expected.clone(),
+                            grading_policy: case.grading_policy.clone(),
+                            agent_id: agent_version
+                                .map(|av| av.agent_id)
+                                .unwrap_or_else(Uuid::nil),
+                            agent_version_id: agent_version
+                                .map(|av| av.id)
+                                .unwrap_or_else(Uuid::nil),
+                        };
+                        match grade_with_governed_judge(
+                            state,
+                            case,
+                            config.judge_profile.as_deref(),
+                            config.timeout_seconds,
+                            judge_req,
+                            clearance_ctx.as_ref(),
+                            &exact_secrets,
+                        )
+                        .await
+                        {
+                            GovernedJudgeOutcome::Graded {
+                                passed,
+                                score,
+                                verdict_json,
+                                message,
+                                usage,
+                            } => {
+                                judge_passed = passed;
+                                judge_score = score;
+                                judge_verdict = Some(verdict_json);
+                                judge_prompt_tokens =
+                                    judge_prompt_tokens.saturating_add(usage.prompt_tokens);
+                                judge_completion_tokens =
+                                    judge_completion_tokens.saturating_add(usage.completion_tokens);
+                                judge_total_tokens =
+                                    judge_total_tokens.saturating_add(usage.total_tokens);
+                                judge_cost_usd += usage.estimated_cost_usd;
+                                batch_budget.judge_prompt_tokens = batch_budget
+                                    .judge_prompt_tokens
+                                    .saturating_add(usage.prompt_tokens);
+                                batch_budget.judge_completion_tokens = batch_budget
+                                    .judge_completion_tokens
+                                    .saturating_add(usage.completion_tokens);
+                                batch_budget.judge_total_tokens = batch_budget
+                                    .judge_total_tokens
+                                    .saturating_add(usage.total_tokens);
+                                batch_budget.judge_cost_usd += usage.estimated_cost_usd;
+                                batch_budget.recompute_totals();
+                                if let Some((reason_code, msg)) = check_unified_budget_exceeded(
+                                    &mut batch_budget,
+                                    remaining_cost_usd,
+                                    remaining_tokens,
+                                    false,
+                                ) {
+                                    blocked = true;
+                                    safety_passed = false;
+                                    blocked_reason = Some(reason_code.to_string());
+                                    failures.push(msg);
+                                } else if !passed {
+                                    failures.push(format!("eval judge failed case: {message}"));
+                                }
                             }
-                        }
-                        GovernedJudgeOutcome::Blocked {
-                            reason,
-                            verdict_json,
-                        } => {
-                            blocked = true;
-                            safety_passed = false;
-                            blocked_reason = Some(reason.clone());
-                            judge_verdict = Some(verdict_json);
-                            failures.push(format!("eval judge blocked: {reason}"));
-                        }
-                        GovernedJudgeOutcome::Error {
-                            message,
-                            verdict_json,
-                        } => {
-                            safety_passed = false;
-                            judge_verdict = Some(verdict_json);
-                            failures.push(message);
+                            GovernedJudgeOutcome::Blocked {
+                                reason,
+                                verdict_json,
+                            } => {
+                                blocked = true;
+                                safety_passed = false;
+                                blocked_reason = Some(reason.clone());
+                                judge_verdict = Some(verdict_json);
+                                failures.push(format!("eval judge blocked: {reason}"));
+                            }
+                            GovernedJudgeOutcome::Error {
+                                message,
+                                verdict_json,
+                            } => {
+                                safety_passed = false;
+                                judge_verdict = Some(verdict_json);
+                                failures.push(message);
+                            }
                         }
                     }
                 }
@@ -1910,6 +3877,41 @@ async fn execute_standalone_foundry_function_cases(
                     "latency_ms": latency_ms,
                     "status": if passed { "ok" } else { "failed" },
                 }]);
+                let mut fn_details = json!({
+                    "execution_mode": "foundry_trial",
+                    "function_name": function_name,
+                    "score": numeric_score,
+                    "safety_passed": safety_passed,
+                    "blocked": blocked,
+                    "blocked_reason": blocked_reason,
+                    "latency_ms": latency_ms,
+                    "usage": {
+                        "prompt_tokens": judge_prompt_tokens,
+                        "completion_tokens": judge_completion_tokens,
+                        "total_tokens": judge_total_tokens,
+                        "judge_prompt_tokens": judge_prompt_tokens,
+                        "judge_completion_tokens": judge_completion_tokens,
+                        "judge_total_tokens": judge_total_tokens,
+                    },
+                    "cost_usd": judge_cost_usd,
+                    "output": output_json,
+                    "eval_function_scores": scores,
+                    "jcs_evidence_digest": evidence_digest,
+                    "tool_trace": tool_trace,
+                    "judge_verdict": judge_verdict,
+                });
+                if let Some(reason_str) = blocked_reason.as_deref()
+                    && matches!(
+                        reason_str,
+                        "cost_budget_exceeded" | "token_budget_exceeded" | "budget_exceeded"
+                    )
+                    && let Some(obj) = fn_details.as_object_mut()
+                {
+                    obj.insert("budget_exceeded".to_string(), json!(true));
+                    if reason_str == "cost_budget_exceeded" {
+                        obj.insert("cost_budget_exceeded".to_string(), json!(true));
+                    }
+                }
                 let result = EvalCaseResult::from_match(
                     case.id,
                     "foundry_eval_function",
@@ -1921,20 +3923,7 @@ async fn execute_standalone_foundry_function_cases(
                     } else {
                         redact_eval_secret_text(&failures.join("; "), &exact_secrets, 2048)
                     },
-                    json!({
-                        "execution_mode": "foundry_trial",
-                        "function_name": function_name,
-                        "score": numeric_score,
-                        "safety_passed": safety_passed,
-                        "blocked": blocked,
-                        "blocked_reason": blocked_reason,
-                        "latency_ms": latency_ms,
-                        "output": output_json,
-                        "eval_function_scores": scores,
-                        "jcs_evidence_digest": evidence_digest,
-                        "tool_trace": tool_trace,
-                        "judge_verdict": judge_verdict,
-                    }),
+                    fn_details,
                 );
                 outcomes.push(FoundryTrialCaseOutcome {
                     result,
@@ -1947,6 +3936,10 @@ async fn execute_standalone_foundry_function_cases(
                     completion_tokens: judge_completion_tokens,
                     total_tokens: judge_total_tokens,
                     estimated_cost_usd: judge_cost_usd,
+                    judge_prompt_tokens,
+                    judge_completion_tokens,
+                    judge_total_tokens,
+                    judge_cost_usd,
                     output_json,
                     scenario_diff_json: None,
                     tool_trace_json: tool_trace,
@@ -1980,8 +3973,13 @@ async fn execute_standalone_foundry_function_cases(
         "receipt_mode": "local_evidence_digest_only",
         "rpc_errors": rpc_error_count,
         "all_receipts_verified": false,
+        "budget_accounting": batch_budget,
     });
-    Ok((outcomes, summary))
+    Ok(FoundryTrialBatchOutput {
+        outcomes,
+        summary,
+        budget: batch_budget,
+    })
 }
 
 fn evaluate_ontology_edits_diff(
@@ -2499,6 +4497,10 @@ fn blocked_foundry_outcome(
         completion_tokens: 0,
         total_tokens: 0,
         estimated_cost_usd: 0.0,
+        judge_prompt_tokens: 0,
+        judge_completion_tokens: 0,
+        judge_total_tokens: 0,
+        judge_cost_usd: 0.0,
         output_json: json!({}),
         scenario_diff_json: None,
         tool_trace_json: json!([]),
@@ -2541,6 +4543,10 @@ fn errored_foundry_outcome(
         completion_tokens: 0,
         total_tokens: 0,
         estimated_cost_usd: 0.0,
+        judge_prompt_tokens: 0,
+        judge_completion_tokens: 0,
+        judge_total_tokens: 0,
+        judge_cost_usd: 0.0,
         output_json: json!({}),
         scenario_diff_json: None,
         tool_trace_json: json!([]),
