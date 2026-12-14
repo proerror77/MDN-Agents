@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["foundry_ontology_mcp"],
+  "properties": {
+    "foundry_ontology_mcp": {
+      "type": "object",
+      "required": ["target_ontology", "mcp_server_binding"],
+      "properties": {
+        "target_ontology": { "type": "string", "minLength": 1 },
+        "mcp_server_binding": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

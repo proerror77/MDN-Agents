@@ -1,0 +1,20 @@
+id: profile-onboarding
+entry_agent: analysis
+outputs:
+  - company
+  - department
+  - approval-matrix
+  - connector-map
+  - risk-policy
+  - output-style
+steps:
+  - agent: analysis
+    task: inspect target Ontology MCP binding, cleared models, and workflow definitions
+  - agent: test-creation
+    handoff_intent: normalize-evolve-onboarding
+    task: normalize Ontology binding, spend caps, and approval roles into pack profiles
+  - agent: proposal-writing
+    handoff_intent: draft-evolve-onboarding-profiles
+    task: draft versioned onboarding profiles for Ontology AIP Evolve installation
+approval:
+  required_before_release: true

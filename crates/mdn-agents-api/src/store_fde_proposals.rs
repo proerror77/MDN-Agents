@@ -431,69 +431,98 @@ impl AppState {
         allowed_from_statuses: &[&str],
         update: FdeProposalTransitionUpdate,
     ) -> Result<FdeProposalRecord, AppError> {
+        self.transition_fde_proposal_with_evolve_sync(id, allowed_from_statuses, update, None)
+            .await
+    }
+
+    pub(crate) async fn transition_fde_proposal_with_evolve_sync(
+        &self,
+        id: Uuid,
+        allowed_from_statuses: &[&str],
+        update: FdeProposalTransitionUpdate,
+        evolve_sync: Option<(&str, &str)>,
+    ) -> Result<FdeProposalRecord, AppError> {
         let tenant_id = self.current_tenant_id();
         let target_status = validate_fde_proposal_status(&update.new_status)?;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut guard = inner.write().await;
-                let existing = guard
-                    .fde_proposals
-                    .get_mut(&id)
-                    .filter(|p| p.tenant_id == tenant_id)
-                    .ok_or_else(|| AppError::not_found("FDE proposal not found"))?;
-                if !allowed_from_statuses.contains(&existing.status.as_str()) {
-                    return Err(AppError::conflict(format!(
-                        "FDE proposal in status '{}' cannot transition to '{}'",
-                        existing.status, target_status
-                    )));
-                }
-                existing.status = target_status;
-                if update.approved_by.is_some() {
-                    existing.approved_by = update.approved_by;
-                }
-                if update.approved_at.is_some() {
-                    existing.approved_at = update.approved_at;
-                }
-                if update.approval_comment.is_some() {
-                    existing.approval_comment = update.approval_comment;
-                }
-                if update.rejected_by.is_some() {
-                    existing.rejected_by = update.rejected_by;
-                }
-                if update.rejected_at.is_some() {
-                    existing.rejected_at = update.rejected_at;
-                }
-                if update.rejection_reason.is_some() {
-                    existing.rejection_reason = update.rejection_reason;
-                }
-                if update.cancelled_by.is_some() {
-                    existing.cancelled_by = update.cancelled_by;
-                }
-                if update.cancelled_at.is_some() {
-                    existing.cancelled_at = update.cancelled_at;
-                }
-                if update.cancel_reason.is_some() {
-                    existing.cancel_reason = update.cancel_reason;
-                }
-                if update.delivery_readback.is_some() {
-                    existing.delivery_readback = update.delivery_readback;
-                }
-                if update.execution_receipt.is_some() {
-                    if existing.execution_receipt.is_some() {
+                let updated = {
+                    let existing = guard
+                        .fde_proposals
+                        .get_mut(&id)
+                        .filter(|p| p.tenant_id == tenant_id)
+                        .ok_or_else(|| AppError::not_found("FDE proposal not found"))?;
+                    if !allowed_from_statuses.contains(&existing.status.as_str()) {
+                        return Err(AppError::conflict(format!(
+                            "FDE proposal in status '{}' cannot transition to '{}'",
+                            existing.status, target_status
+                        )));
+                    }
+                    if update.execution_receipt.is_some() && existing.execution_receipt.is_some() {
                         return Err(AppError::conflict(
                             "FDE proposal already has an immutable execution_receipt",
                         ));
                     }
-                    existing.execution_receipt = update.execution_receipt;
+                    existing.status = target_status;
+                    if update.approved_by.is_some() {
+                        existing.approved_by = update.approved_by;
+                    }
+                    if update.approved_at.is_some() {
+                        existing.approved_at = update.approved_at;
+                    }
+                    if update.approval_comment.is_some() {
+                        existing.approval_comment = update.approval_comment;
+                    }
+                    if update.rejected_by.is_some() {
+                        existing.rejected_by = update.rejected_by;
+                    }
+                    if update.rejected_at.is_some() {
+                        existing.rejected_at = update.rejected_at;
+                    }
+                    if update.rejection_reason.is_some() {
+                        existing.rejection_reason = update.rejection_reason;
+                    }
+                    if update.cancelled_by.is_some() {
+                        existing.cancelled_by = update.cancelled_by;
+                    }
+                    if update.cancelled_at.is_some() {
+                        existing.cancelled_at = update.cancelled_at;
+                    }
+                    if update.cancel_reason.is_some() {
+                        existing.cancel_reason = update.cancel_reason;
+                    }
+                    if update.delivery_readback.is_some() {
+                        existing.delivery_readback = update.delivery_readback;
+                    }
+                    if update.execution_receipt.is_some() {
+                        existing.execution_receipt = update.execution_receipt;
+                    }
+                    if update.applied_by.is_some() {
+                        existing.applied_by = update.applied_by;
+                    }
+                    if update.applied_at.is_some() {
+                        existing.applied_at = update.applied_at;
+                    }
+                    existing.updated_at = update.updated_at;
+                    existing.clone()
+                };
+                if let Some((next_run_status, stop_reason)) = evolve_sync {
+                    for run in guard.evolve_fleet_runs.values_mut() {
+                        if run.tenant_id == tenant_id
+                            && run.fde_proposal_id == Some(updated.id)
+                            && !matches!(run.status.as_str(), "cancelled" | "applied")
+                        {
+                            run.status = next_run_status.to_string();
+                            run.stop_reason = Some(stop_reason.to_string());
+                            run.updated_at = update.updated_at;
+                            if next_run_status == "applied" {
+                                run.completed_at = Some(update.updated_at);
+                            }
+                        }
+                    }
                 }
-                if update.applied_by.is_some() {
-                    existing.applied_by = update.applied_by;
-                }
-                if update.applied_at.is_some() {
-                    existing.applied_at = update.applied_at;
-                }
-                existing.updated_at = update.updated_at;
-                Ok(existing.clone())
+                Ok(updated)
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
@@ -601,6 +630,25 @@ impl AppState {
                     .fetch_one(&mut *tx)
                     .await?;
                 let updated = fde_proposal_from_row(updated_row)?;
+                if let Some((next_run_status, stop_reason)) = evolve_sync {
+                    sqlx::query(
+                        "UPDATE evolve_fleet_runs
+                         SET status = $3,
+                             stop_reason = $4,
+                             updated_at = $5,
+                             completed_at = CASE WHEN $3 = 'applied' THEN $5 ELSE completed_at END
+                         WHERE tenant_id = $1
+                           AND fde_proposal_id = $2
+                           AND status NOT IN ('cancelled', 'applied')",
+                    )
+                    .bind(tenant_id)
+                    .bind(updated.id)
+                    .bind(next_run_status)
+                    .bind(stop_reason)
+                    .bind(update.updated_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
                 Ok(updated)
             }

@@ -9,6 +9,7 @@ pub(crate) mod codex_app_server;
 pub(crate) mod collaboration;
 pub(crate) mod deployment;
 pub(crate) mod eval;
+pub(crate) mod evolve_fleet;
 pub(crate) mod execution_jobs;
 pub(crate) mod foundry;
 pub(crate) mod github;

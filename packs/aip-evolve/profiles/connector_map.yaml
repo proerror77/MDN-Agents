@@ -1,0 +1,6 @@
+foundry_ontology_mcp:
+  connector_id: foundry-ontology-mcp
+  binding_scope: per_ontology
+  target_ontology: "${TARGET_ONTOLOGY}"
+  mcp_server_binding: "${FOUNDRY_MCP_SERVER_ID}"
+  workbench_gate_visible_when_installed: true

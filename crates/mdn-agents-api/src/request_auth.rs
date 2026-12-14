@@ -982,6 +982,13 @@ async fn resource_scope(
                 }
             }
         }
+        "evolve_fleet_run" => {
+            let run = state.get_evolve_fleet_run(resource_id).await?;
+            Ok(ResourceScope::TeamProject {
+                team_id: Some(run.team_id),
+                project_id: None,
+            })
+        }
         "evolve_compute_release" => {
             let release = state.get_evolve_compute_release(resource_id).await?;
             let resolved_team = match release.team_id {

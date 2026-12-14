@@ -73,6 +73,7 @@ mod eval_live_replay;
 mod eval_runtime;
 mod evolve_compute_ml;
 mod evolve_engine;
+mod evolve_fleet;
 mod execution;
 mod execution_queue;
 mod fde_modes;
@@ -135,6 +136,7 @@ mod store_entities;
 mod store_environments;
 mod store_eval;
 mod store_events;
+mod store_evolve_fleet;
 mod store_evolve_jobs;
 mod store_fde_proposals;
 mod store_foundry_dependencies;
@@ -218,6 +220,7 @@ use eval_judge::{EvalJudgeRequest, EvalJudgeResponse, ReservedEvalJudgeClient};
 pub(crate) use eval_runtime::*;
 pub(crate) use evolve_compute_ml::*;
 pub(crate) use evolve_engine::*;
+pub(crate) use evolve_fleet::*;
 use execution::{
     AgentCliExecutionOptions, AgentCliRequest, AgentCliStreamingOutcome, ExecutionWorker,
     ExecutionWorkerOutcome, InlineExecutionWorker, QueueBackedExecutionWorker, claim_execution_job,
@@ -428,6 +431,7 @@ pub(crate) use types::eval::{
     VerifyEvalEvolveProposal, default_eval_target_kind_string, default_evolve_delivery_mode_string,
     default_evolve_round_state_string, default_evolve_target_kind_string,
 };
+pub(crate) use types::evolve_fleet::*;
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{
     CreateMcpServerRecord, McpServerDeploymentReadiness, McpServerDeploymentValidationRun,
@@ -771,6 +775,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         handlers::packs::router,
         handlers::github::router,
         handlers::eval::router,
+        handlers::evolve_fleet::router,
         handlers::foundry::router,
         handlers::budget_ledger::router,
         handlers::usage::router,

@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mdn-agents.dev/packs/aip-evolve/schemas/evolve_run_input.schema.json",
+  "title": "AIP Evolve Run Input",
+  "type": "object",
+  "required": ["target", "goal", "validation", "limits"],
+  "properties": {
+    "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+    "target": {
+      "type": "object",
+      "required": ["mcp_server_id", "workflow_id", "base_revision"],
+      "properties": {
+        "mcp_server_id": { "type": "string", "format": "uuid" },
+        "workflow_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "base_revision": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "integer", "minimum": 1 }] },
+        "step_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "target_ontology": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "goal": {
+      "type": "object",
+      "required": ["kind", "text"],
+      "properties": {
+        "kind": { "enum": ["migrate_model", "reduce_cost", "reduce_latency", "improve_eval_score", "custom"] },
+        "text": { "type": "string", "maxLength": 2000 },
+        "target_model": {
+          "type": "object",
+          "required": ["provider", "name"],
+          "properties": {
+            "provider": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["suite", "representative_cases"] },
+        "dataset_id": { "type": "string", "format": "uuid" },
+        "object_set": { "type": "string" },
+        "count": { "type": "integer", "minimum": 1, "maximum": 50 }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "required": ["allowed_models", "allowed_prompt_fields", "max_iterations", "max_cases", "max_spend_usd"],
+      "properties": {
+        "allowed_models": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["provider", "name"],
+            "properties": {
+              "provider": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "allowed_prompt_fields": {
+          "type": "array",
+          "items": { "enum": ["systemPrompt", "goal"] }
+        },
+        "max_iterations": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "max_cases": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "max_spend_usd": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 }
+      }
+    },
+    "brief": { "type": "string", "maxLength": 8000 },
+    "data_classification": { "type": "string", "maxLength": 128 }
+  }
+}

@@ -1,0 +1,14 @@
+risk_tiers:
+  high:
+    approval_required: true
+    approver_role: approver
+    four_eyes_required: true
+    requester_cannot_self_approve: true
+    creator_must_be_human_requester: true
+apply_policy:
+  required_foundry_permission: manage_definition
+  verify_artifact_digest_algorithm: mdn-jcs-v1
+  stale_base_behavior: fail_closed_execution_failed
+external_writes:
+  default: blocked
+  auto_publish: false

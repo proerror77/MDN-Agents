@@ -6848,7 +6848,7 @@ async fn fde_modes_registry_and_foundry_fde_agent_profile_preset() {
     assert_eq!(body["version"], json!("fde-modes-v1"));
     assert_eq!(body["default_mode"], json!("exploration"));
     let modes = body["modes"].as_array().expect("modes array");
-    assert_eq!(modes.len(), 7);
+    assert_eq!(modes.len(), 8);
     let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
     assert_eq!(
         ids,
@@ -6859,7 +6859,8 @@ async fn fde_modes_registry_and_foundry_fde_agent_profile_preset() {
             "exploration",
             "functions_editing",
             "workshop_builder",
-            "ontology_assistant"
+            "ontology_assistant",
+            "evolve"
         ]
     );
     for mode in modes {
@@ -8110,7 +8111,7 @@ async fn fde_p2_modes_registry_and_session_contracts_for_functions_editing_and_w
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let modes = body["modes"].as_array().expect("modes array");
-    assert_eq!(modes.len(), 7);
+    assert_eq!(modes.len(), 8);
     for mode in modes {
         assert_eq!(mode["status"], json!("active"), "mode={mode}");
         assert_eq!(mode["sandbox_only"], json!(true), "mode={mode}");
@@ -8823,7 +8824,7 @@ async fn fde_ontology_assistant_mode_registry_session_context_and_runtime_tool_g
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["default_mode"], json!("exploration"));
     let modes = body["modes"].as_array().expect("modes array");
-    assert_eq!(modes.len(), 7);
+    assert_eq!(modes.len(), 8);
     let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
     assert_eq!(
         ids,
@@ -8835,6 +8836,7 @@ async fn fde_ontology_assistant_mode_registry_session_context_and_runtime_tool_g
             "functions_editing",
             "workshop_builder",
             "ontology_assistant",
+            "evolve",
         ]
     );
     let oa_mode = modes
