@@ -1280,6 +1280,7 @@ impl AppState {
             .await
     }
 
+    #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) async fn create_session_with_mode(
         &self,

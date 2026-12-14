@@ -54,6 +54,16 @@ WITH candidates AS (
     WHERE specialist.created_at >= event.created_at
       AND specialist.id <> source.id
       AND specialist.fde_mode IS NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM workflow_step_runs AS other_step
+          WHERE other_step.tenant_id = assignment.tenant_id
+            AND other_step.session_id = assignment.specialist_session_id
+            AND (
+                other_step.handoff_id IS DISTINCT FROM assignment.agent_handoff_event_id
+                OR other_step.step_type <> 'handoff'
+            )
+      )
       AND (
           SELECT count(*)
           FROM agent_handoff_assignments AS all_assignments

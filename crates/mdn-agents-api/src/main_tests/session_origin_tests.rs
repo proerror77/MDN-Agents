@@ -258,6 +258,7 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
         wf_handoff_new,
         wf_handoff_reused,
         multi_handoff,
+        fde_handoff,
     ] = std::array::from_fn(|_| Uuid::new_v4());
     for id in [
         primary,
@@ -271,10 +272,11 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
         wf_handoff_new,
         wf_handoff_reused,
         multi_handoff,
+        fde_handoff,
     ] {
-        sqlx::query("INSERT INTO sessions (id, tenant_id, agent_id, title, status, created_at)
-                     VALUES ($1, $2, $3, 'Legacy', 'idle',
-                         now() + CASE WHEN $1 IN ($4, $5, $6, $7) THEN interval '1 minute' ELSE interval '-1 minute' END)")
+        sqlx::query("INSERT INTO sessions (id, tenant_id, agent_id, title, status, fde_mode, created_at)
+                     VALUES ($1, $2, $3, 'Legacy', 'idle', CASE WHEN $1 = $8 THEN 'ontology_assistant' ELSE NULL END,
+                         now() + CASE WHEN $1 IN ($4, $5, $6, $7, $8) THEN interval '1 minute' ELSE interval '-1 minute' END)")
             .bind(id)
             .bind(tenant)
             .bind(agent.id)
@@ -282,6 +284,7 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
             .bind(ambiguous)
             .bind(wf_handoff_new)
             .bind(multi_handoff)
+            .bind(fde_handoff)
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -339,6 +342,7 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
         ambiguous,
         wf_handoff_new,
         wf_handoff_reused,
+        fde_handoff,
     ] {
         let event = Uuid::new_v4();
         sqlx::query(
@@ -421,6 +425,7 @@ async fn postgres_session_origin_backfills_legacy_rows_and_preserves_tenant_visi
         (wf_handoff_new, "handoff", Some(source)),
         (wf_handoff_reused, "unknown", None),
         (multi_handoff, "unknown", None),
+        (fde_handoff, "unknown", None),
         (reused, "api", None),
         (ambiguous, "unknown", None),
         (unrelated, "unknown", None),
@@ -610,12 +615,28 @@ async fn session_origin_filters_respect_non_admin_team_scope() {
     .await;
     let team_a_id = Uuid::parse_str(team_a["id"].as_str().unwrap()).unwrap();
     let team_b_id = Uuid::parse_str(team_b["id"].as_str().unwrap()).unwrap();
+    for team_id in [team_a_id, team_b_id] {
+        let _: ProviderAccess = request_json(
+            app.clone(),
+            request(
+                "POST",
+                &format!("/api/teams/{team_id}/provider-access"),
+                json!({"provider_name": "mock", "model_allowlist": ["mock"]}),
+            ),
+        )
+        .await;
+    }
     let agent_a: Agent = request_json(
         app.clone(),
         request(
             "POST",
             "/api/agents",
-            json!({"name": "Team A Agent", "provider": "mock", "team_id": team_a_id}),
+            json!({
+                "name": "Team A Agent",
+                "provider": "mock",
+                "model": "mock",
+                "team_id": team_a_id
+            }),
         ),
     )
     .await;
@@ -624,13 +645,19 @@ async fn session_origin_filters_respect_non_admin_team_scope() {
         request(
             "POST",
             "/api/agents",
-            json!({"name": "Team B Agent", "provider": "mock", "team_id": team_b_id}),
+            json!({
+                "name": "Team B Agent",
+                "provider": "mock",
+                "model": "mock",
+                "team_id": team_b_id
+            }),
         ),
     )
     .await;
     let session_a = create_api_session(&app, agent_a.id).await;
-    let _session_b = create_api_session(&app, agent_b.id).await;
+    let session_b = create_api_session(&app, agent_b.id).await;
     let version_a = session_a["agent_version_id"].as_str().unwrap();
+    let version_b = session_b["agent_version_id"].as_str().unwrap();
 
     let _: Value = request_json(
         app.clone(),
@@ -662,7 +689,38 @@ async fn session_origin_filters_respect_non_admin_team_scope() {
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].id.to_string(), session_a["id"].as_str().unwrap());
 
-    let cross_team: Vec<Session> = request_json(
+    let unscoped_visible: Vec<Session> = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "GET",
+            "/api/sessions?origin=api&limit=10",
+            Value::Null,
+            viewer_headers,
+        ),
+    )
+    .await;
+    assert_eq!(unscoped_visible.len(), 1);
+    assert_eq!(
+        unscoped_visible[0].id.to_string(),
+        session_a["id"].as_str().unwrap()
+    );
+
+    let cross_team_version: Vec<Session> = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "GET",
+            &format!("/api/sessions?origin=api&agent_version_id={version_b}&limit=10"),
+            Value::Null,
+            viewer_headers,
+        ),
+    )
+    .await;
+    assert!(
+        cross_team_version.is_empty(),
+        "team-a viewer must not read team-b sessions via agent_version_id filter"
+    );
+
+    let (status, _) = request_value(
         app.clone(),
         json_request_with_headers(
             "GET",
@@ -672,8 +730,9 @@ async fn session_origin_filters_respect_non_admin_team_scope() {
         ),
     )
     .await;
-    assert!(
-        cross_team.is_empty(),
-        "team-a viewer must not read team-b sessions through origin filters"
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "team-a viewer must be forbidden from querying team-b agent_id directly"
     );
 }
