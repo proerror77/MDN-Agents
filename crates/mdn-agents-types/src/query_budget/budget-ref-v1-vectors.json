@@ -23,5 +23,10 @@
   {"name": "lease-expiry-zero", "field": "lease_expires_at_unix_ms", "value": 0, "valid": false},
   {"name": "deadline-zero", "field": "deadline_unix_ms", "value": 0, "valid": false},
   {"name": "unsafe-deadline", "field": "deadline_unix_ms", "value": 9007199254740992, "valid": false},
-  {"name": "uppercase-digest", "field": "intent_fingerprint", "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "valid": false}
+  {"name": "uppercase-digest", "field": "intent_fingerprint", "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "valid": false},
+  {"name": "uppercase-uuid", "field": "tenant_id", "value": "00000000-0000-4000-8000-00000000000A", "valid": false},
+  {"name": "unhyphenated-uuid", "field": "operation_id", "value": "00000000000040008000000000000005", "valid": false},
+  {"name": "braced-uuid", "field": "attempt_id", "value": "{00000000-0000-4000-8000-000000000006}", "valid": false},
+  {"name": "urn-uuid", "field": "lease_id", "value": "urn:uuid:00000000-0000-4000-8000-000000000007", "valid": false},
+  {"name": "byte-array-uuid", "field": "root_grant_id", "value": [0,0,0,0,0,0,64,0,128,0,0,0,0,0,0,3], "valid": false}
 ]
