@@ -85,6 +85,20 @@ All three repositories evolved independently and therefore contain overlapping p
 | **7. Unified Cross-Repo CandidateBundle, Palantir-Aligned Multi-Mode AI FDE (P0–P2) & Operational Readiness** | **Implemented (Phase 10 + `v0.2.1` PR `#110` + `v0.3.0` PRs `#112`–`#114`); Verified Live (`local_live_three_repo_e2e`, `customer_grade: false`)** | MDN Foundry `v0.19.0` provides governed `ComputeRegistry`, `CandidateBundle` `externalArtifacts` + `diff_candidate_bundles`, Rust `eigos-kernel`, commercial sealed-bundle / Ed25519 license gate, and Palantir-aligned AI FDE Workbench (P0–P2: multi-mode drawer, structured diff review, anti-TOCTOU four-eyes governed apply, Functions Editing sandbox loop, and Workshop Builder live preview). MDN Agents `v0.3.0` exposes `POST /api/eval/foundry-unified-bundle`, `GET /api/fde/modes` (6 canonical FDE modes + `foundry_fde` profile + active `functions_editing` and `workshop_builder` mode contracts with fail-closed `wasm_function` / `workshop_view` validation), and persisted proposal-only AI FDE orchestration (`GET/POST /api/fde/proposals`, `GET /api/fde/proposals/{id}`, `/approve`, `/reject`, `/continue`, `/cancel`, plus constant-time anti-TOCTOU `POST /api/fde/proposals/{id}/apply-receipt` backed by migrations `0093_fde_modes_and_proposal_artifacts.sql` and `0094_fde_proposal_apply_receipts.sql` with server-side canonical SHA-256 `artifact_digest` and four-eyes audit chain — always leaving active Foundry ontology releases unchanged until governed apply). `web-ui/src/views/workflows.rs` renders `PersistedFdeProposalsPanel` with XSS-safe mode pills, structured diff viewer, artifact cards, applied receipt chips, status filters, `matched_targets`, chronological `audit_history`, and explicit four-eyes approval guards (`viewer_subject_id`, `viewer_can_approve`, `viewer_approval_block_reason`). Operational readiness includes native unauthenticated `GET /readyz` (Postgres `SELECT 1` + `schema_migrations` + Vault `/v1/sys/health` & `/v1/auth/token/lookup-self`, wired into `deploy/k8s/api.yaml` `readinessProbe`) and in-process Vault token reload / AppRole renewal on `403`/`401` (`crates/mdn-agents-api/src/secrets.rs`). |
 | **8. Customer-Grade Enterprise Drills** | **Open Enterprise Track** | Customer-grade production OIDC, HSM/KMS, SIEM, and multi-tenant target-environment drills remain open and are tracked separately from `local_live_three_repo_e2e` (`customer_grade: false`). |
 
+### Canonical JSON contract (`mdn-jcs-v1`)
+
+Every digest or signature that another repository recomputes is taken over RFC 8785 (JCS) canonical JSON: object keys sorted by UTF-16 code units, numbers formatted like ECMAScript `Number::toString`, and strings escaped like `JSON.stringify`. This covers AI FDE proposal `artifact_digest`, release envelopes, license payloads and fleet reports.
+
+`contracts/canonical-json/mdn-jcs-v1.json` holds the conformance vectors. The file is byte-identical in all three repositories, and each implementation is tested against every vector:
+
+| Repository | Implementations |
+| --- | --- |
+| MDN Agents | `crates/mdn-agents-api/src/canonical_json.rs` (`jcs_string`), `scripts/pack-apollo-release.mjs` (`canonicalJson`) |
+| MDN Foundry | `packages/core/canonical-json.ts` (`jcsCanonicalJson`), used by the AI FDE artifact digest, the workbench drawer and the license gate |
+| MDN Apollo | `fleet-report.mjs` (`canonicalJson`), `adapters/agents-descriptor.mjs` (`canonicalJsonString`), `spoke-rs/src/crypto.rs` (`canonical_json`) |
+
+Change the contract only by adding a new version, with new vectors, in all three repositories. Internal identities that are recomputed against persisted values keep their own versioned serialization and are outside this contract: MDN Agents `compute_agent_version_digest` (`mdn-agents-evolve-candidate-v1`) and MDN Foundry `packages/core/identity.ts` `canonical()`.
+
 ---
 
 ## 4. Configuring MDN Foundry as a MDN Agents `streamable_http` MCP Server
