@@ -661,11 +661,9 @@ impl AppState {
         crate::validate_task_grant_budgets(&child_grant)?;
         let now = Utc::now();
         let tenant_id = self.current_tenant_id();
-        let fallback_defaults = self.policy_defaults_for_task_grant(&child_grant).await?;
         let lineage_defaults = self
             .policy_defaults_for_task_grant_lineage(parent_grant_id)
-            .await
-            .unwrap_or_default();
+            .await?;
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -675,7 +673,6 @@ impl AppState {
                         parent_grant_id,
                         now,
                         &lineage_defaults,
-                        &fallback_defaults,
                     )?;
                 crate::ensure_child_task_grant_within_parent_with_defaults(
                     &parent,
@@ -696,7 +693,6 @@ impl AppState {
                         parent_grant_id,
                         now,
                         &lineage_defaults,
-                        &fallback_defaults,
                     )
                     .await?
                     {
