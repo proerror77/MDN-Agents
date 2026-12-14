@@ -1860,6 +1860,7 @@ fn build_eval_run_request(
         max_live_total_tokens: exec_cfg.max_live_total_tokens,
         use_judge: exec_cfg.use_judge,
         judge_profile: exec_cfg.judge_profile.clone(),
+        ..Default::default()
     }
 }
 

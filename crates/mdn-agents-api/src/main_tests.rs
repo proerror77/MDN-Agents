@@ -64,6 +64,8 @@ mod approval_notification_controller_tests;
 mod codex_app_server_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
+#[path = "main_tests/eval_aip_platform_tests.rs"]
+mod eval_aip_platform_tests;
 #[path = "main_tests/eval_evolve_tests.rs"]
 mod eval_evolve_tests;
 #[path = "main_tests/evolve_compute_ml_tests.rs"]
