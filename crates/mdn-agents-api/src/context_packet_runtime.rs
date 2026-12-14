@@ -3792,7 +3792,9 @@ pub(crate) async fn execute_tool_invocation_with_id(
         && !semantic_context_gate_blocked
         && name == "mcp.call"
     {
-        if let Ok(mcp_req) = serde_json::from_value::<McpCallRequest>(input.args.clone()) {
+        if let Ok(mcp_req) = serde_json::from_value::<McpCallRequest>(input.args.clone())
+            && crate::mcp_gateway::is_ontology_write_action_tool(&mcp_req.tool)
+        {
             let scoped_server = state
                 .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
                 .await?;

@@ -6656,7 +6656,14 @@ fn build_runtime_adapter_turn_metadata(
             let next_status = runtime_adapter_status(adapter_event_type, &event.event);
             let is_generic_stream_end =
                 matches!(adapter_event_type, "message_stop" | "stream_end" | "done");
-            if !(is_generic_stream_end && metadata.status.as_deref() == Some("failed")) {
+            let existing_is_non_completed_terminal = metadata.status.as_deref().is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "failed" | "error" | "failure" | "cancelled" | "interrupted"
+                )
+            });
+            let next_is_completed = next_status.as_deref() == Some("completed");
+            if !(is_generic_stream_end && existing_is_non_completed_terminal && next_is_completed) {
                 metadata.status = next_status;
             }
         }
@@ -6969,8 +6976,6 @@ fn runtime_adapter_status(adapter_event_type: &str, event: &Value) -> Option<Str
                         "failed" | "failure" | "error" => Some("failed".to_string()),
                         _ => None,
                     })
-            } else if matches!(adapter_event_type, "message_stop" | "stream_end" | "done") {
-                Some("completed".to_string())
             } else if let Some(reason) = event
                 .get("finish_reason")
                 .or_else(|| event.get("stop_reason"))
@@ -6979,9 +6984,13 @@ fn runtime_adapter_status(adapter_event_type: &str, event: &Value) -> Option<Str
             {
                 match reason {
                     "stop" | "end_turn" | "completed" | "length" => Some("completed".to_string()),
-                    "error" | "failed" => Some("failed".to_string()),
+                    "error" | "failed" | "failure" => Some("failed".to_string()),
+                    "cancelled" | "canceled" => Some("cancelled".to_string()),
+                    "interrupted" => Some("interrupted".to_string()),
                     _ => None,
                 }
+            } else if matches!(adapter_event_type, "message_stop" | "stream_end" | "done") {
+                Some("completed".to_string())
             } else {
                 None
             }
@@ -7069,14 +7078,19 @@ fn streaming_messages_json_tool_calls(adapter_event_type: &str, event: &Value) -
                                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                                 .unwrap_or_else(|| raw_args.clone());
                             tool_call
-                                .insert("args".to_string(), redact_runtime_adapter_event(&parsed));
+                                .insert("args".to_string(), redact_runtime_adapter_event(parsed));
                         }
                     } else {
                         if let Some(name) = item.get("name").or_else(|| item.get("tool")) {
                             tool_call.insert("tool".to_string(), name.clone());
                         }
-                        if let Some(args) = item.get("args").or_else(|| item.get("arguments")) {
-                            tool_call.insert("args".to_string(), args.clone());
+                        if let Some(raw_args) = item.get("args").or_else(|| item.get("arguments")) {
+                            let parsed = raw_args
+                                .as_str()
+                                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                                .unwrap_or_else(|| raw_args.clone());
+                            tool_call
+                                .insert("args".to_string(), redact_runtime_adapter_event(parsed));
                         }
                     }
                     Value::Object(tool_call)

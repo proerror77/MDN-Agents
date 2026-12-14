@@ -2340,3 +2340,266 @@ printf '{{"role":"assistant","content":"Grok delegated workflow step complete.",
     assert_eq!(projected_turns[0].duration_ms, Some(275));
     assert!(projected_turns[0].final_artifact_id.is_some());
 }
+
+#[tokio::test]
+async fn core_gaps_hardening_regressions_guard_tools_grok_argv_redaction_and_upsert_parity() {
+    // 1. All 4 Ontology write action tools are guarded by ONTOLOGY_WRITE_ACTION_TOOLS.
+    for tool in [
+        "apply_ontology_action",
+        "complete_with_action",
+        "execute_ontology_action",
+        "ontology_apply_action_batch",
+    ] {
+        assert!(
+            crate::mcp_gateway::is_ontology_write_action_tool(tool),
+            "expected {tool} to be guarded by ontology_read_guard"
+        );
+    }
+
+    // 2. grok_cli_launch_args blocks split-token smuggling, flag smuggling, kebab bypass,
+    //    non-streaming-messages-json overrides, and mid-list/inline prompt flags.
+    let base_args: Vec<String> = vec![
+        "--output-format".to_string(),
+        "streaming-messages-json".to_string(),
+        "-p".to_string(),
+    ];
+    for (label, defaults, req_args) in [
+        (
+            "split-token bypass across default_args + request_args",
+            vec![
+                "--output-format".to_string(),
+                "streaming-messages-json".to_string(),
+                "--permission-mode".to_string(),
+                "-p".to_string(),
+            ],
+            vec!["bypassPermissions".to_string()],
+        ),
+        (
+            "flag smuggling after --output-format",
+            base_args.clone(),
+            vec!["--output-format".to_string(), "--yolo".to_string()],
+        ),
+        (
+            "flag smuggling after --permission-mode",
+            base_args.clone(),
+            vec![
+                "--permission-mode".to_string(),
+                "--always-approve".to_string(),
+            ],
+        ),
+        (
+            "kebab-case bypass-permissions",
+            base_args.clone(),
+            vec![
+                "--permission-mode".to_string(),
+                "bypass-permissions".to_string(),
+            ],
+        ),
+        (
+            "override --output-format to text",
+            base_args.clone(),
+            vec!["--output-format".to_string(), "text".to_string()],
+        ),
+        (
+            "mid-list -p flag",
+            base_args.clone(),
+            vec![
+                "-p".to_string(),
+                "--model".to_string(),
+                "grok-3".to_string(),
+            ],
+        ),
+        (
+            "inline --single=prompt",
+            base_args,
+            vec!["--single=injected".to_string()],
+        ),
+    ] {
+        assert!(
+            crate::agent_runtime_profile_release::grok_cli_launch_args(&defaults, &req_args)
+                .is_err(),
+            "grok_cli_launch_args must reject {label}"
+        );
+    }
+
+    // 3. streaming-messages-json redacts secrets inside stringified JSON tool arguments AND
+    //    trailing done/stream_end does not clobber earlier error/failed status.
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let team = create_core_gaps_team(app.clone(), &state, None, "Hardening", "hardening").await;
+    let agent: Agent = request_json(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/agents")
+            .header("content-type", "application/json")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::from(
+                json!({
+                    "name": "Hardening Agent",
+                    "team_id": team.id,
+                    "provider": "mock",
+                    "model": "mock-1",
+                    "system_prompt": "hardening"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    let session: Session = request_json(
+        app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/sessions")
+            .header("content-type", "application/json")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::from(json!({ "agent_id": agent.id }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    let grok_cfg = crate::execution::AgentCliProfileConfig {
+        command: "grok".to_string(),
+        args: vec![
+            "--output-format".to_string(),
+            "streaming-messages-json".to_string(),
+            "-p".to_string(),
+        ],
+        env: vec![],
+        timeout_seconds: None,
+        remote_computer_required: false,
+        runtime_type: "grok_cli".to_string(),
+        source: crate::execution::AgentCliProfileConfigSource::Managed,
+    };
+    let events = vec![
+        crate::execution::RuntimeAdapterEvent {
+            index: 0,
+            adapter_event_type: "assistant".to_string(),
+            event: json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_secret_1",
+                    "type": "function",
+                    "function": {
+                        "name": "mcp.call",
+                        "arguments": "{\"api_key\":\"sk-top-secret-999\",\"password\":\"hunter2\",\"safe\":\"ok\"}"
+                    }
+                }]
+            }),
+        },
+        crate::execution::RuntimeAdapterEvent {
+            index: 1,
+            adapter_event_type: "assistant".to_string(),
+            event: json!({
+                "role": "assistant",
+                "finish_reason": "error"
+            }),
+        },
+        crate::execution::RuntimeAdapterEvent {
+            index: 2,
+            adapter_event_type: "done".to_string(),
+            event: json!({ "type": "done" }),
+        },
+    ];
+    crate::execution::record_runtime_adapter_turn_metadata(
+        &state,
+        session.id,
+        "grok-hardening",
+        &grok_cfg,
+        &events,
+        &[],
+        None,
+    )
+    .await
+    .expect("record hardening turn");
+
+    let recorded_events = state.list_events(session.id).await.expect("list events");
+    let tool_ev = recorded_events
+        .iter()
+        .find(|e| e.event_type == "runtime.tool_call")
+        .expect("runtime.tool_call event");
+    let serialized = tool_ev.payload.to_string();
+    assert!(
+        !serialized.contains("sk-top-secret-999") && !serialized.contains("hunter2"),
+        "stringified JSON tool secrets must be redacted in runtime.tool_call: {serialized}"
+    );
+    assert_eq!(tool_ev.payload["tool_call"]["args"]["safe"], json!("ok"));
+
+    let turns = state
+        .list_runtime_turns(
+            session.id,
+            &crate::store_runtime_turns::RuntimeTurnListFilter::default(),
+        )
+        .await
+        .expect("list runtime turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(
+        turns[0].status, "failed",
+        "trailing generic 'done' event must not clobber earlier 'failed' turn status"
+    );
+
+    // 4. MemoryStore upsert preserves existing turn_id and duration_ms when incoming values are None.
+    let turn_id = Uuid::new_v4();
+    let now = Utc::now();
+    let first = state
+        .record_runtime_turn_projection(RuntimeTurn {
+            id: turn_id,
+            session_id: session.id,
+            profile: "grok-hardening".to_string(),
+            runtime_type: "grok_cli".to_string(),
+            turn_id: Some("orig-turn-id".to_string()),
+            status: "running".to_string(),
+            resume_handle: None,
+            output_schema: None,
+            output_schema_validation: None,
+            usage: None,
+            timing: None,
+            duration_ms: Some(456),
+            item_count: 1,
+            tool_call_count: 1,
+            recorded_event_count: 2,
+            final_artifact_id: None,
+            started_event_id: None,
+            completed_event_id: None,
+            started_at: Some(now),
+            completed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("insert turn");
+    assert_eq!(first.turn_id.as_deref(), Some("orig-turn-id"));
+    let merged = state
+        .record_runtime_turn_projection(RuntimeTurn {
+            id: turn_id,
+            session_id: Uuid::new_v4(),
+            profile: "should-not-overwrite".to_string(),
+            runtime_type: "codex_cli".to_string(),
+            turn_id: None,
+            status: "completed".to_string(),
+            resume_handle: None,
+            output_schema: None,
+            output_schema_validation: None,
+            usage: None,
+            timing: None,
+            duration_ms: None,
+            item_count: 2,
+            tool_call_count: 1,
+            recorded_event_count: 4,
+            final_artifact_id: None,
+            started_event_id: None,
+            completed_event_id: None,
+            started_at: None,
+            completed_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("upsert turn");
+    assert_eq!(merged.session_id, session.id);
+    assert_eq!(merged.profile, "grok-hardening");
+    assert_eq!(merged.runtime_type, "grok_cli");
+    assert_eq!(merged.turn_id.as_deref(), Some("orig-turn-id"));
+    assert_eq!(merged.duration_ms, Some(456));
+    assert_eq!(merged.status, "completed");
+}

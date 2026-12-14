@@ -230,29 +230,33 @@ pub(crate) fn grok_cli_launch_args(
 
     let mut composed = default_args.to_vec();
     let mut trailing_prompt_flag: Option<String> = None;
-    if composed
-        .last()
-        .is_some_and(|flag| matches!(flag.trim(), "-p" | "--single"))
-    {
-        trailing_prompt_flag = composed.pop();
+    if composed.last().is_some_and(|flag| {
+        let trimmed = flag.trim();
+        trimmed.eq_ignore_ascii_case("-p") || trimmed.eq_ignore_ascii_case("--single")
+    }) {
+        trailing_prompt_flag = composed.pop().map(|flag| flag.trim().to_string());
     }
 
     let mut extra = request_args.to_vec();
-    if extra
-        .last()
-        .is_some_and(|flag| matches!(flag.trim(), "-p" | "--single"))
-    {
-        let extra_flag = extra.pop();
+    if extra.last().is_some_and(|flag| {
+        let trimmed = flag.trim();
+        trimmed.eq_ignore_ascii_case("-p") || trimmed.eq_ignore_ascii_case("--single")
+    }) {
+        let extra_flag = extra.pop().map(|flag| flag.trim().to_string());
         if trailing_prompt_flag.is_none() {
             trailing_prompt_flag = extra_flag;
         }
     }
-    if extra
-        .iter()
-        .any(|flag| matches!(flag.trim(), "-p" | "--single"))
-    {
+    if extra.iter().any(|flag| {
+        let lower = flag.trim().to_ascii_lowercase();
+        lower == "-p"
+            || lower == "--single"
+            || lower.starts_with("-p=")
+            || lower.starts_with("--single=")
+    }) {
         violations.push(
-            "grok_cli request_args cannot contain mid-list -p or --single prompt flags".to_string(),
+            "grok_cli request_args cannot contain mid-list or inline -p / --single prompt flags"
+                .to_string(),
         );
     }
     composed.extend(extra);

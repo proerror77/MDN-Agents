@@ -1,7 +1,8 @@
 //! Issue #39: Ontology-read-before-Action runtime guard.
 //!
 //! Enforces that governed MCP Ontology write actions (`apply_ontology_action`,
-//! `complete_with_action`) cannot execute unless the current session has fresh,
+//! `complete_with_action`, `execute_ontology_action`, `ontology_apply_action_batch`)
+//! cannot execute unless the current session has fresh,
 //! verifiable Ontology read provenance covering the target ontology and object(s)
 //! (`query_ontology` / `execute_ontology` / `ontology_read_object` / fresh
 //! `ContextPacket`), or a server-governed policy override / approved emergency grant.
@@ -485,16 +486,49 @@ fn is_target_id_key(k: &str) -> bool {
     ) {
         return true;
     }
-    (lower.ends_with("id") || lower.ends_with("_id"))
-        && lower.len() > 2
-        && lower != "type_id"
-        && lower != "typeid"
+    if matches!(
+        lower.as_str(),
+        "type_id"
+            | "typeid"
+            | "paid"
+            | "bid"
+            | "grid"
+            | "valid"
+            | "invalid"
+            | "solid"
+            | "liquid"
+            | "rapid"
+            | "acid"
+            | "void"
+            | "fluid"
+            | "hybrid"
+            | "rigid"
+            | "vivid"
+            | "mid"
+            | "aid"
+            | "kid"
+            | "lid"
+    ) {
+        return false;
+    }
+    (lower.ends_with("id") || lower.ends_with("_id")) && lower.len() > 2
 }
 
 fn is_target_id_array_key(k: &str) -> bool {
     let lower = k.to_ascii_lowercase();
-    matches!(lower.as_str(), "ids" | "rids" | "objectids" | "object_ids")
-        || ((lower.ends_with("ids") || lower.ends_with("_ids")) && lower.len() > 3)
+    matches!(
+        lower.as_str(),
+        "ids"
+            | "rids"
+            | "objectids"
+            | "object_ids"
+            | "targets"
+            | "objects"
+            | "primarykeys"
+            | "primary_keys"
+            | "objectkeys"
+            | "object_keys"
+    ) || ((lower.ends_with("ids") || lower.ends_with("_ids")) && lower.len() > 3)
 }
 
 fn collect_target_object_refs(value: &Value, depth: usize, out: &mut BTreeSet<String>) {
@@ -509,6 +543,16 @@ fn collect_target_object_refs(value: &Value, depth: usize, out: &mut BTreeSet<St
                 }
                 if is_target_id_key(k) {
                     push_scalar_target_ref(v, out);
+                    if let Some(items) = v.as_array() {
+                        for item in items.iter().take(64) {
+                            push_scalar_target_ref(item, out);
+                            if item.is_object() || item.is_array() {
+                                collect_target_object_refs(item, depth + 1, out);
+                            }
+                        }
+                    } else if v.is_object() {
+                        collect_target_object_refs(v, depth + 1, out);
+                    }
                     continue;
                 }
                 if is_target_id_array_key(k)
@@ -667,14 +711,13 @@ fn is_valid_non_empty_ontology_read_result(res: &Value) -> bool {
                     return false;
                 }
                 any_non_empty_block = true;
-            } else if let Some(obj) = block.as_object() {
-                if !obj.is_empty()
-                    && (obj.get("data").is_some_and(|v| !v.is_null())
-                        || obj.get("resource").is_some_and(|v| !v.is_null())
-                        || obj.get("json").is_some_and(|v| !v.is_null()))
-                {
-                    any_non_empty_block = true;
-                }
+            } else if let Some(obj) = block.as_object()
+                && !obj.is_empty()
+                && (obj.get("data").is_some_and(|v| !v.is_null())
+                    || obj.get("resource").is_some_and(|v| !v.is_null())
+                    || obj.get("json").is_some_and(|v| !v.is_null()))
+            {
+                any_non_empty_block = true;
             }
         }
         return any_non_empty_block;
@@ -874,18 +917,21 @@ async fn find_fresh_ontology_context_packet(
             let object_matches_ontology = match target_ontology {
                 None => true,
                 Some(expected_ont) => {
-                    let prov_match = obj
+                    let declared_prov = obj
                         .provenance
                         .get("ontology")
                         .or_else(|| obj.provenance.get("target_ontology"))
                         .or_else(|| obj.provenance.get("pinned_ontology"))
                         .and_then(Value::as_str)
-                        .is_some_and(|o| o.trim().eq_ignore_ascii_case(expected_ont));
-                    let uri_segment_match = obj.source_uri.as_deref().is_some_and(|uri| {
-                        uri.split('/')
-                            .any(|seg| seg.trim().eq_ignore_ascii_case(expected_ont))
-                    });
-                    prov_match || uri_segment_match
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match declared_prov {
+                        Some(declared) => declared.eq_ignore_ascii_case(expected_ont),
+                        None => obj.source_uri.as_deref().is_some_and(|uri| {
+                            uri.split('/')
+                                .any(|seg| seg.trim().eq_ignore_ascii_case(expected_ont))
+                        }),
+                    }
                 }
             };
             if !object_matches_ontology {

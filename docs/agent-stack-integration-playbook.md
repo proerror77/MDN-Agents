@@ -1,6 +1,6 @@
 # Agent Stack Cross-Repo Integration & Merge-Order Playbook
 
-- **Baseline audited**: `MDN-Agents` `origin/main` at `530540d7` (latest merged migration: `0098_evolve_compute_ml_loop.sql`)
+- **Baseline audited**: Originally authored against `MDN-Agents` `origin/main` at `530540d7` (`0098_evolve_compute_ml_loop.sql`); migration ledger below reconciled to `origin/main` through `0104_aip_evolve_fleet.sql` plus PR `#137` (`0105_runtime_turns_projection.sql`).
 - **Scope**: Landing all 6 open `MDN-Agents` PRs (`#124`, `#126`, `#127`, `#129`, `#130`, `#131`), target `MDN-Foundry` PRs (`#85`, `#117`), and the parallel Agent Stack / AIP Eval / AIP Evolve swarm branches across `MDN-Agents`, `MDN-Foundry`, and `Forge` (`mdn-foundry/`) without migration collisions, RLS gaps, or cross-repo contract regressions.
 - **Delivery authority rule**: This playbook governs branch integration order and verification checklists. Report `Code`, `CI`, `Review`, `Merge`, `Publish`, `Deploy`, `Runtime`, and `Readback` separately. Do **not** push, merge, publish releases, or execute live company Foundry production cutovers without explicit owner authorization and exact-head approval.
 
@@ -35,17 +35,15 @@
 | Number | Migration File | Owner / PR / Branch | Status |
 | --- | --- | --- | --- |
 | `<= 0098` | `0001_core.sql` .. `0098_evolve_compute_ml_loop.sql` | `origin/main` (`530540d7`) | Merged |
-| `0099` | `0099_execution_jobs_retry_backoff.sql` | Agents PR `#126` | Open (READY) |
-| `0100` | `0100_unified_budget_ledger.sql` | Agents PR `#131` | Open (DRAFT) — **authoritative owner of `0100`** |
-| `0101` | `0101_session_origin.sql` *(renumbered from `0100`)* | Agents PR `#130` | Open (READY) — **must renumber from `0100` before merge** |
-| `0102–0104` | *(reserved free buffer)* | — | Unclaimed |
-| `0105` | `0105_agent_handoff_completion.sql` | Agents PR `#127` | Open (READY) |
-| `0106` | `0106_agent_handoff_assignment_request_digest.sql` | Agents PR `#127` | Open (READY) |
-| `0107` | `0107_aip_eval_platform.sql` | Swarm `feat/aip-eval-platform` (`@eval-backend`) | Collision-free |
-| `0108` | `0108_aip_evolve_fleet.sql` | Swarm `feat/aip-evolve-fleet` (`@evolve-fleet`) | Collision-free |
-| `0109` | `0109_runtime_turns_projection.sql` | Swarm `feat/agent-stack-core-gaps` (`@core-gaps`) | Collision-free |
+| `0099` | `0099_execution_jobs_retry_backoff.sql` | Agents PR `#126` | Merged to `main` |
+| `0100` | `0100_unified_budget_ledger.sql` | Agents PR `#142` (continuation of `#131`) | Merged to `main` |
+| `0101` | `0101_agent_handoff_completion_and_assignment_digest.sql` | Agents PR `#143` (continuation of `#127`) | Merged to `main` |
+| `0102` | `0102_session_origin.sql` | Agents PR `#130` (supersedes `#124`) | Merged to `main` |
+| `0103` | `0103_aip_eval_platform.sql` | Agents PR `#140` (`feat/aip-eval-platform`) | Merged to `main` |
+| `0104` | `0104_aip_evolve_fleet.sql` | Agents PR `#141` (`feat/aip-evolve-fleet`) | Merged to `main` |
+| `0105` | `0105_runtime_turns_projection.sql` | Agents PR `#137` (`feat/agent-stack-core-gaps`) | Ready for merge |
 
-> **Important sequencing note on `0101` vs `0105–0106`**: Because `#127` (`0105`, `0106`) merges before `#130`, any live Postgres database that already migrated to `0106` will still accept `0101_session_origin.sql` cleanly (`db_bootstrap.rs` checks per-filename presence in `schema_migrations` rather than monotonic max version), **or** `#130` may alternatively be renumbered to `0104_session_origin.sql` if preferred — in either case, `0100` collision with `#131` is eliminated and `0107`/`0108`/`0109` remain untouched.
+> **Reconciled numbering note**: During integration, migrations `0099`–`0105` were consolidated into a contiguous, collision-free sequence on `main` (eliminating the earlier `0100` collision and `0105–0109` draft placeholders).
 
 ---
 
