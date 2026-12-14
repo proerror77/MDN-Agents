@@ -3666,3 +3666,560 @@ async fn r2_child_response_over_parent_budget_stops_before_plan_and_tools() {
             .is_empty()
     );
 }
+
+async fn assert_r3_per_request_pricing_case(
+    pricing: Value,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cap_micros: i64,
+    expected_micros: i64,
+    explicit_allowed: bool,
+) {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _runtime_env = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_RUNTIME_ENV");
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY", "synthetic-key");
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let response_body = json!({
+        "choices": [{
+            "message": {
+                "content": "r3 pricing turn",
+                "tool_calls": []
+            }
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        }
+    });
+    let (addr, server) =
+        spawn_mock_openai_server(captured.clone(), calls.clone(), response_body).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    state
+        .create_provider(CreateProviderRecord {
+            provider_type: "openai_compatible".to_string(),
+            name: "openai-compatible".to_string(),
+            base_url: Some(format!("http://{addr}")),
+            default_model: Some("m".to_string()),
+            config: json!({
+                "api_key_env": "MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY",
+                "pricing": pricing
+            }),
+        })
+        .await
+        .expect("create stored provider");
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_cost_usd_micros = cap_micros;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let app = build_router(state.clone());
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "R3 Pricing Agent",
+                "provider": "openai-compatible",
+                "model": "m",
+                "tools": ["file.read"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Standalone session
+    let standalone = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r3 standalone".to_string(),
+            message: Some("run standalone".to_string()),
+        })
+        .await
+        .expect("standalone session");
+    let job1 = enqueue_session_loop(&state, standalone.id, None, "standalone turn 1")
+        .await
+        .expect("job 1");
+    let res1 = run_session_loop(&state, &job1).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    if expected_micros > cap_micros {
+        let err = res1.expect_err("standalone turn exceeding cap must fail");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert!(err.message.contains("session cost budget exceeded"));
+        let job2 = enqueue_session_loop(&state, standalone.id, None, "standalone turn 2")
+            .await
+            .expect("job 2");
+        let err2 = run_session_loop(&state, &job2)
+            .await
+            .expect_err("standalone turn 2 must fail closed pre-flight");
+        assert_eq!(err2.status, StatusCode::FORBIDDEN);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    } else {
+        res1.expect("standalone turn within cap must succeed");
+    }
+
+    // 2. Default-budget workflow
+    let wf_default: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "R3 default workflow",
+                "entrypoint": "r3-default-workflow",
+                "default_agent_id": agent.id,
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run_default: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": wf_default["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let default_grant_id = run_default.root_task_grant_id.expect("default root grant");
+    let wf_job1 = enqueue_session_loop(&state, run_default.primary_session_id, None, "wf turn 1")
+        .await
+        .expect("wf job 1");
+    let wf_res1 = run_session_loop(&state, &wf_job1).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state
+            .get_task_grant(default_grant_id)
+            .await
+            .unwrap()
+            .cost_usd_micros_used,
+        expected_micros
+    );
+    if expected_micros > cap_micros {
+        let wf_err1 = wf_res1.expect_err("default workflow exceeding cap must fail");
+        assert_eq!(wf_err1.status, StatusCode::FORBIDDEN);
+        assert!(
+            wf_err1
+                .message
+                .contains("task grant cost budget exceeded by provider response")
+        );
+        let wf_job2 =
+            enqueue_session_loop(&state, run_default.primary_session_id, None, "wf turn 2")
+                .await
+                .expect("wf job 2");
+        let wf_err2 = run_session_loop(&state, &wf_job2)
+            .await
+            .expect_err("default workflow turn 2 must fail closed pre-flight");
+        assert_eq!(wf_err2.status, StatusCode::FORBIDDEN);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    } else {
+        wf_res1.expect("default workflow within cap must succeed");
+    }
+
+    // 3. Explicit-budget workflow
+    let wf_explicit: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "R3 explicit workflow",
+                "entrypoint": "r3-explicit-workflow",
+                "default_agent_id": agent.id,
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "max_cost_usd_micros": cap_micros
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run_explicit: WorkflowRun = request_json(
+        app,
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": wf_explicit["id"]}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let explicit_grant_id = run_explicit
+        .root_task_grant_id
+        .expect("explicit root grant");
+    let exp_job = enqueue_session_loop(
+        &state,
+        run_explicit.primary_session_id,
+        None,
+        "explicit turn",
+    )
+    .await
+    .expect("explicit job");
+    let exp_res = run_session_loop(&state, &exp_job).await;
+    if !explicit_allowed {
+        let exp_err = exp_res.expect_err("incomplete token pricing must reject explicit preflight");
+        assert_eq!(exp_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            exp_err.message,
+            "task grant cost budget requires a stored provider with pricing"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "explicit preflight rejection must happen before dispatching upstream"
+        );
+        assert_eq!(
+            state
+                .get_task_grant(explicit_grant_id)
+                .await
+                .unwrap()
+                .cost_usd_micros_used,
+            0
+        );
+    } else {
+        exp_res.expect("pure per-request pricing within cap must succeed on explicit workflow");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            state
+                .get_task_grant(explicit_grant_id)
+                .await
+                .unwrap()
+                .cost_usd_micros_used,
+            expected_micros
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn r3_p1_1_positive_per_request_does_not_mask_one_sided_token_pricing() {
+    // 1. Positive per_request_cents + missing completion token rate (exact Round-3 repro):
+    // 1000 prompt @ 0.125c/1k (1_250u) + 5000 completion @ fallback 0.3c/1k (15_000u)
+    // + per_request 0.125c (1_250u) = 17_500u > 5_000u cap; explicit workflow rejects 403 preflight.
+    assert_r3_per_request_pricing_case(
+        json!({
+            "per_request_cents": 0.125,
+            "models": {
+                "m": {"per_1k_prompt_tokens_cents": 0.125}
+            }
+        }),
+        1_000,
+        5_000,
+        5_000,
+        17_500,
+        false,
+    )
+    .await;
+
+    // 2. Positive per_request_cents + missing prompt token rate (symmetric case):
+    // 5000 prompt @ fallback 0.1c/1k (5_000u) + 1000 completion @ 0.125c/1k (1_250u)
+    // + per_request 0.125c (1_250u) = 7_500u > 5_000u cap; explicit workflow rejects 403 preflight.
+    assert_r3_per_request_pricing_case(
+        json!({
+            "per_request_cents": 0.125,
+            "models": {
+                "m": {"per_1k_completion_tokens_cents": 0.125}
+            }
+        }),
+        5_000,
+        1_000,
+        5_000,
+        7_500,
+        false,
+    )
+    .await;
+
+    // 3. Control case: pure per-request pricing (no token rates configured) stays valid and succeeds.
+    // per_request 0.25c = 2_500u <= 5_000u cap across standalone, default, and explicit workflows.
+    assert_r3_per_request_pricing_case(
+        json!({
+            "per_request_cents": 0.25
+        }),
+        1_000,
+        5_000,
+        5_000,
+        2_500,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn r3_p2_1_daily_cost_budget_exact_decimal_limit_blocks_eleventh_call_without_float_drift() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r3 daily decimal exact limit".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let provider = state
+        .create_provider(CreateProviderRecord {
+            name: "decimal-exact-provider".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some("http://example.invalid".into()),
+            default_model: Some("m".into()),
+            config: json!({
+                "budget": {"daily_cost_limit_cents": 1.0},
+                "pricing": {
+                    "models": {
+                        "m": {
+                            "per_1k_prompt_tokens_cents": 0.1,
+                            "per_1k_completion_tokens_cents": 2.0
+                        }
+                    }
+                }
+            }),
+        })
+        .await
+        .unwrap();
+
+    // 10 calls of 1000 prompt tokens @ 0.1c/1k = 1.0c exact (10_000 micros).
+    // IEEE 754 float sum 10 * 0.1 = 0.9999999999999999 would allow an 11th call; fixed-point micros must block it.
+    for call_idx in 0..10 {
+        crate::session_loop_runtime::enforce_provider_budget(&state, &provider)
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "call {} should fit within 1.0c limit: {err:?}",
+                    call_idx + 1
+                )
+            });
+        state
+            .append_event(
+                "agent",
+                None,
+                session.id,
+                "llm.response",
+                json!({
+                    "provider": provider.name,
+                    "model": "m",
+                    "usage": {"prompt_tokens": 1_000, "completion_tokens": 0}
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let used_micros = crate::session_loop_runtime::provider_estimated_cost_usd_micros_since(
+        &state,
+        &provider,
+        session.created_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(used_micros, 10_000);
+    let used_cents = crate::session_loop_runtime::provider_estimated_cost_cents_since(
+        &state,
+        &provider,
+        session.created_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(used_cents, 1.0);
+
+    let err = crate::session_loop_runtime::enforce_provider_budget(&state, &provider)
+        .await
+        .expect_err("11th call at exact 1.0c daily limit must be blocked");
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    assert!(err.message.contains("daily cost budget"));
+
+    // Also verify env-fallback daily cost budget uses the same fixed-point micro-USD accumulation.
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _base_url = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_BASE_URL");
+    let _req_limit = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_DAILY_REQUEST_LIMIT");
+    let _cost_limit = EnvVarGuard::set("MDN_AGENTS_PROVIDER_DAILY_COST_LIMIT_CENTS", "1.0");
+    let _req_price = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS");
+    let _prompt_price = EnvVarGuard::set("MDN_AGENTS_PROVIDER_PER_1K_PROMPT_TOKENS_CENTS", "0.1");
+    let _comp_price = EnvVarGuard::set("MDN_AGENTS_PROVIDER_PER_1K_COMPLETION_TOKENS_CENTS", "2.0");
+    let env_provider = "environment-fallback";
+    for call_idx in 0..10 {
+        crate::session_loop_runtime::enforce_env_fallback_provider_budget(&state, env_provider)
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "env fallback call {} should fit within 1.0c limit: {err:?}",
+                    call_idx + 1
+                )
+            });
+        state
+            .append_event(
+                "agent",
+                None,
+                session.id,
+                "llm.response",
+                json!({
+                    "provider": env_provider,
+                    "model": "m",
+                    "usage": {"prompt_tokens": 1_000, "completion_tokens": 0}
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let env_err =
+        crate::session_loop_runtime::enforce_env_fallback_provider_budget(&state, env_provider)
+            .await
+            .expect_err("11th env-fallback call at exact 1.0c daily limit must be blocked");
+    assert_eq!(env_err.status, StatusCode::FORBIDDEN);
+    assert!(env_err.message.contains("daily cost budget"));
+}
+
+#[tokio::test]
+async fn r3_p2_2_usage_summary_matches_budget_enforcement_for_model_pricing() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r3 usage summary model pricing parity".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let provider = state
+        .create_provider(CreateProviderRecord {
+            name: "model-only-priced-provider".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some("http://example.invalid".into()),
+            default_model: Some("m".into()),
+            config: json!({
+                "budget": {"daily_cost_limit_cents": 1.0},
+                "pricing": {
+                    "models": {
+                        "m": {
+                            "per_1k_prompt_tokens_cents": 0.1,
+                            "per_1k_completion_tokens_cents": 2.0
+                        }
+                    }
+                }
+            }),
+        })
+        .await
+        .unwrap();
+
+    for _ in 0..10 {
+        state
+            .append_event(
+                "agent",
+                None,
+                session.id,
+                "llm.response",
+                json!({
+                    "provider": provider.name,
+                    "model": "m",
+                    "usage": {"prompt_tokens": 1_000, "completion_tokens": 0}
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let enforced_cents = crate::session_loop_runtime::provider_estimated_cost_cents_since(
+        &state,
+        &provider,
+        session.created_at,
+    )
+    .await
+    .unwrap();
+    let summary = crate::usage_summary_runtime::build_usage_summary(&state)
+        .await
+        .unwrap();
+    let provider_usage = &summary.by_provider[&provider.name];
+    let budget_status = summary
+        .provider_budgets
+        .iter()
+        .find(|b| b.provider_name == provider.name)
+        .expect("provider budget status present");
+
+    assert_eq!(enforced_cents, 1.0);
+    assert_eq!(provider_usage.token_cost_cents, enforced_cents);
+    assert_eq!(provider_usage.estimated_cost_cents, enforced_cents);
+    assert_eq!(summary.estimated_provider_cost_cents, enforced_cents);
+    assert_eq!(budget_status.estimated_cost_cents, enforced_cents);
+    assert_eq!(budget_status.cost_budget_used_percent, Some(100.0));
+    assert_eq!(budget_status.status, "critical");
+
+    // Also verify partial pricing fallback parity (per_request + model prompt + conservative completion fallback).
+    let partial_provider = state
+        .create_provider(CreateProviderRecord {
+            name: "partial-priced-provider".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some("http://example.invalid".into()),
+            default_model: Some("m".into()),
+            config: json!({
+                "budget": {"daily_cost_limit_cents": 5.0},
+                "pricing": {
+                    "per_request_cents": 0.125,
+                    "models": {
+                        "m": {"per_1k_prompt_tokens_cents": 0.125}
+                    }
+                }
+            }),
+        })
+        .await
+        .unwrap();
+    state
+        .append_event(
+            "agent",
+            None,
+            session.id,
+            "llm.request",
+            json!({
+                "provider": partial_provider.name,
+                "model": "m"
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .append_event(
+            "agent",
+            None,
+            session.id,
+            "llm.response",
+            json!({
+                "provider": partial_provider.name,
+                "model": "m",
+                "usage": {"prompt_tokens": 1_000, "completion_tokens": 5_000}
+            }),
+        )
+        .await
+        .unwrap();
+
+    let partial_enforced = crate::session_loop_runtime::provider_estimated_cost_cents_since(
+        &state,
+        &partial_provider,
+        session.created_at,
+    )
+    .await
+    .unwrap();
+    let summary_after = crate::usage_summary_runtime::build_usage_summary(&state)
+        .await
+        .unwrap();
+    let partial_usage = &summary_after.by_provider[&partial_provider.name];
+    assert_eq!(partial_enforced, 1.75);
+    assert_eq!(partial_usage.token_cost_cents, 1.625);
+    assert_eq!(partial_usage.estimated_cost_cents, partial_enforced);
+    assert_eq!(summary_after.estimated_provider_cost_cents, 2.75);
+}

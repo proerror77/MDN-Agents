@@ -1720,7 +1720,35 @@ pub(crate) struct ProviderPricing {
 const CONSERVATIVE_FALLBACK_PROMPT_CENTS_PER_1K: f64 = 0.1;
 const CONSERVATIVE_FALLBACK_COMPLETION_CENTS_PER_1K: f64 = 0.3;
 
-fn env_fallback_explicit_pricing() -> Option<ProviderPricing> {
+fn complete_explicit_pricing(rates: ProviderPricing) -> Option<ProviderPricing> {
+    match (
+        rates.per_1k_prompt_tokens_cents,
+        rates.per_1k_completion_tokens_cents,
+    ) {
+        // Pure per-request pricing remains valid; once either token rate is
+        // supplied, both prompt and completion rates are required.
+        (Some(_), None) | (None, Some(_)) => None,
+        (None, None) => (rates.per_request_cents > 0.0).then_some(rates),
+        (Some(prompt), Some(completion)) => {
+            (rates.per_request_cents > 0.0 || prompt > 0.0 || completion > 0.0).then_some(rates)
+        }
+    }
+}
+
+fn fill_conservative_fallback_dimensions(mut rates: ProviderPricing) -> ProviderPricing {
+    let fallback = conservative_fallback_pricing();
+    rates.per_1k_prompt_tokens_cents = rates
+        .per_1k_prompt_tokens_cents
+        .filter(|rate| *rate > 0.0)
+        .or(fallback.per_1k_prompt_tokens_cents);
+    rates.per_1k_completion_tokens_cents = rates
+        .per_1k_completion_tokens_cents
+        .filter(|rate| *rate > 0.0)
+        .or(fallback.per_1k_completion_tokens_cents);
+    rates
+}
+
+fn env_fallback_rates() -> ProviderPricing {
     let per_request = std::env::var("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -1733,14 +1761,15 @@ fn env_fallback_explicit_pricing() -> Option<ProviderPricing> {
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0);
-    if per_request.is_none() && per_1k_prompt.is_none() && per_1k_completion.is_none() {
-        return None;
-    }
-    Some(ProviderPricing {
+    ProviderPricing {
         per_request_cents: per_request.unwrap_or(0.0),
         per_1k_prompt_tokens_cents: per_1k_prompt,
         per_1k_completion_tokens_cents: per_1k_completion,
-    })
+    }
+}
+
+fn env_fallback_explicit_pricing() -> Option<ProviderPricing> {
+    complete_explicit_pricing(env_fallback_rates())
 }
 
 fn conservative_fallback_pricing() -> ProviderPricing {
@@ -1752,7 +1781,8 @@ fn conservative_fallback_pricing() -> ProviderPricing {
 }
 
 fn env_fallback_effective_pricing() -> ProviderPricing {
-    env_fallback_explicit_pricing().unwrap_or_else(conservative_fallback_pricing)
+    let rates = env_fallback_rates();
+    complete_explicit_pricing(rates).unwrap_or_else(|| fill_conservative_fallback_dimensions(rates))
 }
 
 fn validate_pricing_number(value: &Value, field: &str) -> Result<f64, AppError> {
@@ -1836,6 +1866,78 @@ fn validate_provider_pricing(pricing: ProviderPricing) -> Result<(), AppError> {
     Ok(())
 }
 
+pub(crate) const USD_MICROS_PER_CENT: f64 = 10_000.0;
+
+pub(crate) fn cents_to_usd_micros(cents: f64) -> Result<i64, AppError> {
+    if !cents.is_finite() || cents < 0.0 {
+        return Err(AppError::bad_request(
+            "provider pricing produced an invalid cost",
+        ));
+    }
+    if cents == 0.0 {
+        return Ok(0);
+    }
+    let scaled = cents * USD_MICROS_PER_CENT;
+    if !scaled.is_finite() || scaled >= i64::MAX as f64 {
+        return Err(AppError::bad_request("provider pricing exceeds cost range"));
+    }
+    let rounded = scaled.round();
+    let micros = if rounded > 0.0 && (scaled - rounded).abs() <= 1e-11 * scaled {
+        rounded
+    } else {
+        scaled.ceil()
+    };
+    if !micros.is_finite() || micros >= i64::MAX as f64 {
+        return Err(AppError::bad_request("provider pricing exceeds cost range"));
+    }
+    Ok(micros as i64)
+}
+
+pub(crate) fn limit_cents_to_usd_micros(limit_cents: f64) -> u128 {
+    if !limit_cents.is_finite() || limit_cents <= 0.0 {
+        return 0;
+    }
+    let scaled = limit_cents * USD_MICROS_PER_CENT;
+    if !scaled.is_finite() || scaled >= u128::MAX as f64 {
+        return u128::MAX;
+    }
+    let rounded = scaled.round();
+    let micros = if rounded > 0.0 && (scaled - rounded).abs() <= 1e-11 * scaled {
+        rounded
+    } else {
+        scaled.floor()
+    };
+    if !micros.is_finite() || micros <= 0.0 {
+        0
+    } else if micros >= u128::MAX as f64 {
+        u128::MAX
+    } else {
+        micros as u128
+    }
+}
+
+pub(crate) fn usd_micros_to_cents(micros: u128) -> f64 {
+    micros as f64 / USD_MICROS_PER_CENT
+}
+
+pub(crate) fn event_llm_request_cost_usd_micros(
+    pricing: ProviderPricing,
+) -> Result<u128, AppError> {
+    validate_provider_pricing(pricing)?;
+    Ok(cents_to_usd_micros(pricing.per_request_cents)? as u128)
+}
+
+pub(crate) fn event_llm_response_token_cost_usd_micros(
+    pricing: ProviderPricing,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> Result<u128, AppError> {
+    validate_provider_pricing(pricing)?;
+    let token_cents = token_cost_cents(prompt_tokens, pricing.per_1k_prompt_tokens_cents)
+        + token_cost_cents(completion_tokens, pricing.per_1k_completion_tokens_cents);
+    Ok(cents_to_usd_micros(token_cents)? as u128)
+}
+
 pub(crate) fn provider_cost_usd_micros(
     pricing: ProviderPricing,
     usage: Option<&crate::provider::ProviderTokenUsage>,
@@ -1849,25 +1951,16 @@ pub(crate) fn provider_cost_usd_micros(
             pricing.per_1k_completion_tokens_cents,
         );
     }
-    if !cost_cents.is_finite() || cost_cents < 0.0 {
-        return Err(AppError::bad_request(
-            "provider pricing produced an invalid cost",
-        ));
-    }
-    let micros = (cost_cents * 10_000.0).ceil();
-    if !micros.is_finite() || micros >= i64::MAX as f64 {
-        return Err(AppError::bad_request("provider pricing exceeds cost range"));
-    }
-    Ok(micros as i64)
+    cents_to_usd_micros(cost_cents)
 }
 
-async fn env_fallback_estimated_cost_cents_since(
+async fn env_fallback_estimated_cost_usd_micros_since(
     state: &AppState,
     provider_name: &str,
     pricing: ProviderPricing,
     since: DateTime<Utc>,
-) -> Result<f64, AppError> {
-    let mut cost = 0.0;
+) -> Result<u128, AppError> {
+    let mut cost_micros = 0u128;
     for session in state.list_sessions().await? {
         for event in state.list_events(session.id).await? {
             if event.created_at < since {
@@ -1877,7 +1970,8 @@ async fn env_fallback_estimated_cost_cents_since(
                 continue;
             }
             if event.event_type == "llm.request" {
-                cost += pricing.per_request_cents;
+                cost_micros =
+                    cost_micros.saturating_add(event_llm_request_cost_usd_micros(pricing)?);
             }
             if event.event_type == "llm.response" {
                 let prompt_tokens = event
@@ -1892,15 +1986,18 @@ async fn env_fallback_estimated_cost_cents_since(
                     .and_then(|usage| usage.get("completion_tokens"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                cost += token_cost_cents(prompt_tokens, pricing.per_1k_prompt_tokens_cents);
-                cost += token_cost_cents(completion_tokens, pricing.per_1k_completion_tokens_cents);
+                cost_micros = cost_micros.saturating_add(event_llm_response_token_cost_usd_micros(
+                    pricing,
+                    prompt_tokens,
+                    completion_tokens,
+                )?);
             }
         }
     }
-    Ok(cost)
+    Ok(cost_micros)
 }
 
-async fn enforce_env_fallback_provider_budget(
+pub(crate) async fn enforce_env_fallback_provider_budget(
     state: &AppState,
     provider_name: &str,
 ) -> Result<(), AppError> {
@@ -1949,10 +2046,14 @@ async fn enforce_env_fallback_provider_budget(
         .filter(|limit| limit.is_finite() && *limit >= 0.0)
     {
         let pricing = env_fallback_effective_pricing();
-        let used =
-            env_fallback_estimated_cost_cents_since(state, provider_name, pricing, since).await?;
-        let next_request_cost = pricing.per_request_cents;
-        if used >= limit || used + next_request_cost > limit {
+        let used_micros =
+            env_fallback_estimated_cost_usd_micros_since(state, provider_name, pricing, since)
+                .await?;
+        let next_request_micros = event_llm_request_cost_usd_micros(pricing)?;
+        let limit_micros = limit_cents_to_usd_micros(limit);
+        if used_micros >= limit_micros
+            || used_micros.saturating_add(next_request_micros) > limit_micros
+        {
             return Err(AppError::forbidden(format!(
                 "provider {provider_name} exceeded daily cost budget {limit:.2} cents"
             )));
@@ -2019,9 +2120,12 @@ async fn enforce_provider_budget_for_model(
     }
     if let Some(limit) = provider_daily_cost_limit_cents(provider) {
         let pricing = effective_stored_provider_pricing(provider, model)?;
-        let used = provider_estimated_cost_cents_since(state, provider, since).await?;
-        let next_request_cost = pricing.per_request_cents;
-        if used >= limit || used + next_request_cost > limit {
+        let used_micros = provider_estimated_cost_usd_micros_since(state, provider, since).await?;
+        let next_request_micros = event_llm_request_cost_usd_micros(pricing)?;
+        let limit_micros = limit_cents_to_usd_micros(limit);
+        if used_micros >= limit_micros
+            || used_micros.saturating_add(next_request_micros) > limit_micros
+        {
             return Err(AppError::forbidden(format!(
                 "provider {} exceeded daily cost budget {limit:.2} cents",
                 provider.name
@@ -2047,34 +2151,6 @@ pub(crate) fn provider_daily_cost_limit_cents(provider: &ProviderRecord) -> Opti
         .and_then(|budget| budget.get("daily_cost_limit_cents"))
         .and_then(Value::as_f64)
         .filter(|limit| limit.is_finite() && *limit >= 0.0)
-}
-
-pub(crate) fn provider_per_request_cost_cents(provider: &ProviderRecord) -> f64 {
-    provider
-        .config
-        .get("pricing")
-        .and_then(|pricing| pricing.get("per_request_cents"))
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(0.0)
-}
-
-pub(crate) fn provider_prompt_token_price_cents(provider: &ProviderRecord) -> Option<f64> {
-    provider
-        .config
-        .get("pricing")
-        .and_then(|pricing| pricing.get("per_1k_prompt_tokens_cents"))
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-}
-
-pub(crate) fn provider_completion_token_price_cents(provider: &ProviderRecord) -> Option<f64> {
-    provider
-        .config
-        .get("pricing")
-        .and_then(|pricing| pricing.get("per_1k_completion_tokens_cents"))
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
 // Resolve each component independently. A zero override is distinct from an omitted rate.
@@ -2103,36 +2179,63 @@ fn parse_stored_provider_pricing(
     model: Option<&str>,
 ) -> Result<Option<ProviderPricing>, AppError> {
     validate_provider_pricing_config(&provider.config)?;
-    let rates = stored_provider_rates(provider, model);
-    let token_priced = matches!(
-        (rates.per_1k_prompt_tokens_cents, rates.per_1k_completion_tokens_cents),
-        (Some(prompt), Some(completion)) if prompt > 0.0 || completion > 0.0
-    );
-    Ok((rates.per_request_cents > 0.0 || token_priced).then_some(rates))
+    Ok(complete_explicit_pricing(stored_provider_rates(
+        provider, model,
+    )))
 }
 
-fn effective_stored_provider_pricing(
+pub(crate) fn effective_stored_provider_pricing(
     provider: &ProviderRecord,
     model: Option<&str>,
 ) -> Result<ProviderPricing, AppError> {
     if let Some(pricing) = parse_stored_provider_pricing(provider, model)? {
         return Ok(pricing);
     }
-    let mut rates = stored_provider_rates(provider, model);
-    if provider.provider_type != "mock" {
+    let rates = stored_provider_rates(provider, model);
+    let is_mock_type = matches!(
+        provider.provider_type.trim().to_ascii_lowercase().as_str(),
+        "mock" | "mock_openai_compatible"
+    );
+    if !is_mock_type {
         // Incomplete schedules cannot authorize explicit budgets. Keep any known
         // positive rate for default budgets and cover the unpriced dimensions.
-        let fallback = conservative_fallback_pricing();
-        rates.per_1k_prompt_tokens_cents = rates
-            .per_1k_prompt_tokens_cents
-            .filter(|rate| *rate > 0.0)
-            .or(fallback.per_1k_prompt_tokens_cents);
-        rates.per_1k_completion_tokens_cents = rates
-            .per_1k_completion_tokens_cents
-            .filter(|rate| *rate > 0.0)
-            .or(fallback.per_1k_completion_tokens_cents);
+        return Ok(fill_conservative_fallback_dimensions(rates));
     }
     Ok(rates)
+}
+
+pub(crate) fn resolve_stored_provider_event_pricing(
+    provider: &ProviderRecord,
+    event: &SessionEvent,
+    cache: &mut HashMap<(String, Option<String>), ProviderPricing>,
+) -> Result<ProviderPricing, AppError> {
+    let model = event.payload.get("model").and_then(Value::as_str);
+    let key = (provider.name.clone(), model.map(str::to_owned));
+    if let Some(pricing) = cache.get(&key) {
+        return Ok(*pricing);
+    }
+    let pricing = effective_stored_provider_pricing(provider, model)?;
+    cache.insert(key, pricing);
+    Ok(pricing)
+}
+
+pub(crate) fn resolve_usage_event_pricing(
+    provider_name: &str,
+    providers_by_name: &HashMap<&str, &ProviderRecord>,
+    event: &SessionEvent,
+    cache: &mut HashMap<(String, Option<String>), ProviderPricing>,
+) -> Result<Option<ProviderPricing>, AppError> {
+    if let Some(record) = providers_by_name.get(provider_name) {
+        return Ok(Some(resolve_stored_provider_event_pricing(
+            record, event, cache,
+        )?));
+    }
+    if provider_name == ENVIRONMENT_FALLBACK_PROVIDER
+        && event.payload.get("client").and_then(Value::as_str) != Some(MOCK_PROVIDER_CLIENT)
+    {
+        return Ok(Some(env_fallback_effective_pricing()));
+    }
+    Ok(None)
 }
 
 async fn prior_session_cost_usd_micros(
@@ -2183,13 +2286,13 @@ async fn prior_session_cost_usd_micros(
     Ok(cost)
 }
 
-pub(crate) async fn provider_estimated_cost_cents_since(
+pub(crate) async fn provider_estimated_cost_usd_micros_since(
     state: &AppState,
     provider: &ProviderRecord,
     since: DateTime<Utc>,
-) -> Result<f64, AppError> {
+) -> Result<u128, AppError> {
     let mut prices = HashMap::new();
-    let mut cost = 0.0;
+    let mut cost_micros = 0u128;
     for session in state.list_sessions().await? {
         for event in state.list_events(session.id).await? {
             if event.created_at < since {
@@ -2202,15 +2305,10 @@ pub(crate) async fn provider_estimated_cost_cents_since(
             if !matches!(event.event_type.as_str(), "llm.request" | "llm.response") {
                 continue;
             }
-            let model = event.payload["model"].as_str();
-            let pricing = match prices.entry(model.map(str::to_owned)) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    *entry.insert(effective_stored_provider_pricing(provider, model)?)
-                }
-            };
+            let pricing = resolve_stored_provider_event_pricing(provider, &event, &mut prices)?;
             if event.event_type == "llm.request" {
-                cost += pricing.per_request_cents;
+                cost_micros =
+                    cost_micros.saturating_add(event_llm_request_cost_usd_micros(pricing)?);
             }
             if event.event_type == "llm.response" {
                 let prompt_tokens = event
@@ -2225,12 +2323,26 @@ pub(crate) async fn provider_estimated_cost_cents_since(
                     .and_then(|usage| usage.get("completion_tokens"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                cost += token_cost_cents(prompt_tokens, pricing.per_1k_prompt_tokens_cents);
-                cost += token_cost_cents(completion_tokens, pricing.per_1k_completion_tokens_cents);
+                cost_micros = cost_micros.saturating_add(event_llm_response_token_cost_usd_micros(
+                    pricing,
+                    prompt_tokens,
+                    completion_tokens,
+                )?);
             }
         }
     }
-    Ok(cost)
+    Ok(cost_micros)
+}
+
+#[cfg(test)]
+pub(crate) async fn provider_estimated_cost_cents_since(
+    state: &AppState,
+    provider: &ProviderRecord,
+    since: DateTime<Utc>,
+) -> Result<f64, AppError> {
+    Ok(usd_micros_to_cents(
+        provider_estimated_cost_usd_micros_since(state, provider, since).await?,
+    ))
 }
 
 pub(crate) async fn provider_client_from_env_with_budget(
