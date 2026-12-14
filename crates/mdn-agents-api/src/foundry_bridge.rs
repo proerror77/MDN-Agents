@@ -36,6 +36,14 @@ pub(crate) const FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE: &str = "ontology_create_c
 pub(crate) const FOUNDRY_TOOL_LIST_RESOURCES: &str = "ontology_list_resources";
 pub(crate) const FOUNDRY_TOOL_COMPARE_SAMPLE_BUILDS: &str = "ontology_compare_sample_builds";
 pub(crate) const FOUNDRY_TOOL_QUERY_ONTOLOGY: &str = "query_ontology";
+pub(crate) const FOUNDRY_TOOL_CHECK_MODEL_CLEARANCE: &str = "ontology_check_model_clearance";
+pub(crate) const FOUNDRY_TOOL_TRIAL_WORKFLOW_STEP: &str = "ontology_trial_workflow_step";
+pub(crate) const FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS: &str =
+    "ontology_inspect_workflow_revisions";
+pub(crate) const FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION: &str =
+    "ontology_create_workflow_candidate_revision";
+pub(crate) const FOUNDRY_TOOL_EVALUATION_CASES_FROM_SET: &str =
+    "ontology_evaluation_cases_from_set";
 pub(crate) const FOUNDRY_EVALUATOR_KIND_AGENT_EVAL: &str = "agent_eval";
 pub(crate) const FOUNDRY_PROJECTION_KIND: &str = "mdn_foundry_streamable_http";
 pub(crate) const DEFAULT_FOUNDRY_MAX_STALENESS_SECS: u64 = 3600;
@@ -4584,6 +4592,8 @@ pub(crate) struct CreateFdeChangeProposalRequest {
     pub(crate) diff_summary: Option<Value>,
     #[serde(default)]
     pub(crate) verification_receipt: Option<Value>,
+    #[serde(default)]
+    pub(crate) evolve_result: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -4628,6 +4638,16 @@ pub(crate) struct RecordFdeProposalApplyReceiptRequest {
     pub(crate) installation_id: Option<String>,
     #[serde(default)]
     pub(crate) sandbox_tests_passed: Option<Value>,
+    #[serde(default, alias = "workflowId")]
+    pub(crate) workflow_id: Option<String>,
+    #[serde(default, alias = "baseRevision")]
+    pub(crate) base_revision: Option<Value>,
+    #[serde(default, alias = "candidateRevision")]
+    pub(crate) candidate_revision: Option<Value>,
+    #[serde(default, alias = "publishedRevision")]
+    pub(crate) published_revision: Option<Value>,
+    #[serde(default, alias = "failureReason", alias = "reason")]
+    pub(crate) failure_reason: Option<String>,
     #[serde(default)]
     pub(crate) result: Option<Value>,
     #[serde(default)]
@@ -4657,6 +4677,34 @@ fn extract_json_nonempty_str(value: Option<&Value>, keys: &[&str]) -> Option<Str
 fn extract_artifact_nonempty_str(artifact: Option<&Value>, keys: &[&str]) -> Option<String> {
     extract_json_nonempty_str(artifact, keys)
         .or_else(|| extract_json_nonempty_str(artifact.and_then(|v| v.get("spec")), keys))
+}
+
+fn revision_value_to_string(value: &Value) -> Option<String> {
+    if let Some(n) = value.as_u64() {
+        return Some(n.to_string());
+    }
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_json_revision_str(value: Option<&Value>, keys: &[&str]) -> Option<String> {
+    let obj = value?.as_object()?;
+    for key in keys {
+        if let Some(raw) = obj.get(*key)
+            && let Some(parsed) = revision_value_to_string(raw)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn extract_artifact_revision_str(artifact: Option<&Value>, keys: &[&str]) -> Option<String> {
+    extract_json_revision_str(artifact, keys)
+        .or_else(|| extract_json_revision_str(artifact.and_then(|v| v.get("spec")), keys))
 }
 
 fn validate_optional_sandbox_tests_passed(
@@ -5022,6 +5070,25 @@ pub(crate) async fn synthesize_fde_change_proposal(
         evolve_result = Some(res);
     }
 
+    let evolve_result_json = match evolve_result {
+        Some(ref res) => Some(serde_json::to_value(res)?),
+        None => {
+            if let Some(ref supplied) = input.evolve_result {
+                if !supplied.is_object() {
+                    return Err(AppError::bad_request("evolve_result must be a JSON object"));
+                }
+                if supplied.get("overall_passed") == Some(&json!(false)) {
+                    blocking_reasons.push(
+                        "evolve workflow_revision evidence did not pass verification".to_string(),
+                    );
+                }
+                Some(supplied.clone())
+            } else {
+                None
+            }
+        }
+    };
+
     let status = if blocking_reasons.is_empty() {
         "awaiting_human_approval".to_string()
     } else {
@@ -5090,10 +5157,6 @@ pub(crate) async fn synthesize_fde_change_proposal(
 
     let impact_plan_json = serde_json::to_value(&impact_plan)?;
     let unified_bundle_json = unified_bundle
-        .as_ref()
-        .map(serde_json::to_value)
-        .transpose()?;
-    let evolve_result_json = evolve_result
         .as_ref()
         .map(serde_json::to_value)
         .transpose()?;
@@ -5713,6 +5776,34 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         .as_deref()
         .map(|raw| validate_foundry_bounded_text(raw, "installation_id", 128))
         .transpose()?;
+    let input_workflow_id = input
+        .workflow_id
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "workflow_id", 128))
+        .transpose()?;
+    let input_base_revision = input
+        .base_revision
+        .as_ref()
+        .and_then(revision_value_to_string)
+        .map(|raw| validate_foundry_bounded_text(&raw, "base_revision", 128))
+        .transpose()?;
+    let input_candidate_revision = input
+        .candidate_revision
+        .as_ref()
+        .and_then(revision_value_to_string)
+        .map(|raw| validate_foundry_bounded_text(&raw, "candidate_revision", 128))
+        .transpose()?;
+    let input_published_revision = input
+        .published_revision
+        .as_ref()
+        .and_then(revision_value_to_string)
+        .map(|raw| validate_foundry_bounded_text(&raw, "published_revision", 128))
+        .transpose()?;
+    let input_failure_reason = input
+        .failure_reason
+        .as_deref()
+        .map(|raw| validate_foundry_bounded_text(raw, "failure_reason", 128))
+        .transpose()?;
     let sandbox_tests_passed = validate_optional_sandbox_tests_passed(
         input.sandbox_tests_passed.as_ref(),
         input.result.as_ref(),
@@ -5896,6 +5987,65 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
                 &["installation_id", "installationId"],
             )
         });
+    let workflow_id = input_workflow_id
+        .or_else(|| {
+            extract_json_nonempty_str(input.result.as_ref(), &["workflow_id", "workflowId"])
+        })
+        .or_else(|| {
+            extract_artifact_nonempty_str(
+                proposal.artifact.as_ref(),
+                &["workflow_id", "workflowId"],
+            )
+        });
+    let base_revision = input_base_revision
+        .or_else(|| {
+            extract_json_revision_str(input.result.as_ref(), &["base_revision", "baseRevision"])
+        })
+        .or_else(|| {
+            extract_artifact_revision_str(
+                proposal.artifact.as_ref(),
+                &["base_revision", "baseRevision"],
+            )
+        });
+    let candidate_revision = input_candidate_revision
+        .or_else(|| {
+            extract_json_revision_str(
+                input.result.as_ref(),
+                &["candidate_revision", "candidateRevision"],
+            )
+        })
+        .or_else(|| {
+            extract_artifact_revision_str(
+                proposal.artifact.as_ref(),
+                &["candidate_revision", "candidateRevision"],
+            )
+        });
+    let published_revision = input_published_revision.or_else(|| {
+        extract_json_revision_str(
+            input.result.as_ref(),
+            &["published_revision", "publishedRevision", "revision"],
+        )
+    });
+    let extracted_failure_reason = input_failure_reason.or_else(|| {
+        extract_json_nonempty_str(
+            input.result.as_ref(),
+            &["failure_reason", "failureReason", "reason", "code"],
+        )
+    });
+    let is_stale_base = outcome == "execution_failed"
+        && (extracted_failure_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("stale_base"))
+            || validated_error.as_deref().is_some_and(|e| {
+                let lower = e.to_ascii_lowercase();
+                lower.contains("stale_base")
+                    || (lower.contains("base revision") && lower.contains("stale"))
+            }));
+    let effective_failure_reason = if is_stale_base {
+        Some("stale_base".to_string())
+    } else {
+        extracted_failure_reason
+    };
 
     let now = Utc::now();
     let applied_by_owned = applied_by.to_string();
@@ -5912,6 +6062,13 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
         "function_id": function_id,
         "view_id": view_id,
         "installation_id": installation_id,
+        "workflow_id": workflow_id,
+        "base_revision": base_revision,
+        "candidate_revision": candidate_revision,
+        "published_revision": published_revision,
+        "failure_reason": effective_failure_reason,
+        "stale_base": is_stale_base,
+        "rebase_recommended": is_stale_base,
         "sandbox_tests_passed": sandbox_tests_passed,
         "target_ontology": target_ontology,
         "artifact_kind": artifact_kind,
@@ -5936,6 +6093,17 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
                 updated_at: now,
                 ..Default::default()
             },
+        )
+        .await?;
+
+    state
+        .sync_evolve_fleet_run_from_apply_receipt(
+            updated.id,
+            &outcome,
+            is_stale_base,
+            published_revision.as_deref(),
+            effective_failure_reason.as_deref(),
+            now,
         )
         .await?;
 
@@ -5965,6 +6133,12 @@ pub(crate) async fn record_fde_proposal_apply_receipt(
                 "function_id": function_id,
                 "view_id": view_id,
                 "installation_id": installation_id,
+                "workflow_id": workflow_id,
+                "base_revision": base_revision,
+                "candidate_revision": candidate_revision,
+                "published_revision": published_revision,
+                "failure_reason": effective_failure_reason,
+                "stale_base": is_stale_base,
                 "sandbox_tests_passed": sandbox_tests_passed,
                 "created_by": updated.created_by,
                 "approved_by": updated.approved_by,

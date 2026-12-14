@@ -11,6 +11,7 @@ pub(crate) mod context_packet;
 pub(crate) mod defaults;
 pub(crate) mod deployment;
 pub(crate) mod eval;
+pub(crate) mod evolve_fleet;
 pub(crate) mod github;
 pub(crate) mod mcp;
 pub(crate) mod observability;

@@ -68,6 +68,8 @@ mod environment_tests;
 mod eval_evolve_tests;
 #[path = "main_tests/evolve_compute_ml_tests.rs"]
 mod evolve_compute_ml_tests;
+#[path = "main_tests/evolve_fleet_tests.rs"]
+mod evolve_fleet_tests;
 #[path = "main_tests/evolve_jobs_tests.rs"]
 mod evolve_jobs_tests;
 #[path = "main_tests/execution_queue_tests.rs"]

@@ -1,0 +1,31 @@
+connectors:
+  - id: foundry-ontology-mcp
+    type: mcp
+    transport: streamable_http
+    binding_scope: per_ontology
+    required_tools:
+      - ontology_inspect_workflow_revisions
+      - ontology_check_model_clearance
+      - ontology_list_cleared_models
+      - ontology_trial_workflow_step
+      - ontology_get_trial_workflow_receipt
+      - ontology_create_workflow_candidate_revision
+      - ontology_evaluation_cases_from_set
+    forbidden_tools:
+      - ontology_publish_workflow
+      - ontology_publish_workflow_candidate
+      - ontology_merge_branch
+      - ontology_run_pipeline
+      - ontology_activate_solution_upgrade
+    permissions:
+      - ontology.workflow.read
+      - ontology.model.clearance.read
+      - ontology.trial.execute
+      - ontology.candidate.stage
+    writes:
+      enabled: false
+      approval_required: true
+    provenance:
+      required: true
+    prompt_injection_boundary:
+      treat_results_as_data: true

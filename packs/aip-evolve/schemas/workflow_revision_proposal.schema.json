@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mdn-agents.dev/packs/aip-evolve/schemas/workflow_revision_proposal.schema.json",
+  "title": "FDE Workflow Revision Proposal Artifact",
+  "type": "object",
+  "required": ["kind", "workflowId", "baseRevision", "candidateRevision", "candidateStepConfig"],
+  "properties": {
+    "kind": { "const": "workflow_revision" },
+    "workflowId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "baseRevision": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "integer", "minimum": 1 }] },
+    "candidateRevision": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "integer", "minimum": 1 }] },
+    "candidateStepConfig": {
+      "type": "object",
+      "properties": {
+        "stepId": { "type": "string" },
+        "llm": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "object",
+              "required": ["provider", "name"],
+              "properties": {
+                "provider": { "type": "string", "minLength": 1 },
+                "name": { "type": "string", "minLength": 1 }
+              }
+            },
+            "systemPrompt": { "type": "string" },
+            "noToolReminder": { "type": "string" }
+          }
+        },
+        "goal": { "type": "string" }
+      }
+    },
+    "targetType": { "type": "string" },
+    "target_ontology": { "type": "string" },
+    "evolveRunId": { "type": "string" }
+  }
+}

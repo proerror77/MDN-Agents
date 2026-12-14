@@ -261,6 +261,7 @@ async fn plan_workflow_pack_config_wizard(
 fn workflow_pack_marketplace_manifest_paths() -> Vec<String> {
     vec![
         "packs/ai-governance/package.yaml".to_string(),
+        "packs/aip-evolve/package.yaml".to_string(),
         "packs/ecommerce-amazon/package.yaml".to_string(),
         "packs/ecommerce-core/package.yaml".to_string(),
         "packs/ecommerce-taobao/package.yaml".to_string(),

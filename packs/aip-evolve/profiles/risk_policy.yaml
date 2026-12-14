@@ -1,0 +1,7 @@
+max_iterations: 5
+max_cases: 10
+max_spend_usd: 5.0
+fail_closed_model_clearance: true
+require_isolated_trial_scenario: true
+count_blocked_cases_explicitly: true
+stale_base_requires_resume_rebase: true

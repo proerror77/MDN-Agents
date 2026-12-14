@@ -1,0 +1,7 @@
+id: model-swapping
+role: analyzer
+instructions: >-
+  Propose candidate models strictly within limits.allowed_models and verify
+  every candidate through Foundry ontology_check_model_clearance before any data
+  egress. Fail closed when a model is uncleared, unsupported by the installed
+  driver, or when clearance verification fails.

@@ -96,6 +96,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0096_evolve_jobs.sql"));
     assert!(names.contains(&"0097_evolve_release_identity_and_readback.sql"));
     assert!(names.contains(&"0098_evolve_compute_ml_loop.sql"));
+    assert!(names.contains(&"0108_aip_evolve_fleet.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1358,6 +1359,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0090_fde_proposals.sql"),
         include_str!("../../../../db/migrations/0096_evolve_jobs.sql"),
         include_str!("../../../../db/migrations/0098_evolve_compute_ml_loop.sql"),
+        include_str!("../../../../db/migrations/0108_aip_evolve_fleet.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));
@@ -1588,11 +1590,45 @@ fn migration_0095_blocked_loop_scoping_and_ontology_assistant_is_additive_and_id
     assert!(migration.contains("session_status = 'requires_action'"));
     assert!(!migration.contains("'session.goal.blocked'"));
     assert!(!migration.contains("'session.goal.completed'"));
+    for mode in [
+        "data_integration",
+        "ontology_editing",
+        "governance_triage",
+        "exploration",
+        "functions_editing",
+        "workshop_builder",
+        "ontology_assistant",
+    ] {
+        assert!(
+            migration.contains(&format!("'{mode}'")),
+            "migration 0095 must allow historical FDE mode {mode}"
+        );
+    }
+    assert!(!migration.contains("DROP TABLE"));
+    assert!(!migration.contains("DROP COLUMN"));
+}
+
+#[test]
+fn migration_0108_aip_evolve_fleet_enforces_rls_constraints_and_canonical_fde_modes() {
+    let migration = include_str!("../../../../db/migrations/0108_aip_evolve_fleet.sql");
     for mode in CANONICAL_FDE_MODE_IDS {
         assert!(
             migration.contains(&format!("'{mode}'")),
-            "migration 0095 must allow canonical FDE mode {mode}"
+            "migration 0108 must allow canonical FDE mode {mode}"
         );
+    }
+    for table in [
+        "evolve_fleet_runs",
+        "evolve_fleet_nodes",
+        "evolve_fleet_insights",
+        "evolve_fleet_artifacts",
+    ] {
+        assert!(migration.contains(&format!("CREATE TABLE IF NOT EXISTS {table}")));
+        assert!(migration.contains(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;")));
+        assert!(migration.contains(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY;")));
+        assert!(migration.contains(&format!(
+            "CREATE POLICY tenant_isolation_{table} ON {table}"
+        )));
     }
     assert!(!migration.contains("DROP TABLE"));
     assert!(!migration.contains("DROP COLUMN"));
