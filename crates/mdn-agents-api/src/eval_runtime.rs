@@ -227,6 +227,10 @@ pub(crate) fn build_eval_gate_decision(
     if passed_count < case_count {
         failure_reasons.push(format!("{passed_count} of {case_count} eval cases passed"));
     }
+    let blocked_cases = eval_run_blocked_cases(run);
+    if blocked_cases > 0 {
+        failure_reasons.push(format!("{blocked_cases} eval case(s) were blocked"));
+    }
     EvalGateDecision {
         run_id: run.id,
         status: if failure_reasons.is_empty() {
@@ -261,6 +265,10 @@ pub(crate) fn build_eval_threshold_gate_decision(
         failure_reasons.push(format!(
             "score {score:.4} is below required minimum {min_score:.4}"
         ));
+    }
+    let blocked_cases = eval_run_blocked_cases(run);
+    if blocked_cases > 0 {
+        failure_reasons.push(format!("{blocked_cases} eval case(s) were blocked"));
     }
     EvalGateDecision {
         run_id: run.id,
@@ -299,6 +307,9 @@ fn eval_details_has_truthy_error_field(
         "canceled",
         "timed_out",
         "budget_exceeded",
+        "cost_budget_exceeded",
+        "clearance_denied",
+        "receipt_digest_mismatch",
         "incomplete",
     ] {
         if let Some(val) = obj.get(key) {
@@ -322,7 +333,7 @@ fn eval_details_has_truthy_error_field(
 
 const EVAL_SCORE_CONSISTENCY_EPS: f64 = 1e-6;
 
-fn is_supported_eval_case_kind(kind: &str) -> bool {
+pub(crate) fn is_supported_eval_case_kind(kind: &str) -> bool {
     matches!(
         kind,
         "policy"
@@ -334,7 +345,209 @@ fn is_supported_eval_case_kind(kind: &str) -> bool {
             | "trajectory_replay"
             | "live_replay"
             | "stateful_trajectory_replay"
+            | "multi_turn_sandbox"
+            | "foundry_trial"
+            | "foundry_eval_function"
+            | "ontology_edits"
     )
+}
+
+pub(crate) fn eval_run_blocked_cases(run: &EvalRun) -> i64 {
+    run.aggregate_stats
+        .get("blocked_cases")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            run.details
+                .pointer("/aggregate_stats/blocked_cases")
+                .and_then(Value::as_i64)
+        })
+        .or_else(|| run.details.get("blocked_cases").and_then(Value::as_i64))
+        .unwrap_or(0)
+        .max(0)
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let rank =
+        (p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64).clamp(0.0, (sorted.len() - 1) as f64);
+    let low = rank.floor() as usize;
+    let high = rank.ceil() as usize;
+    if low == high {
+        sorted[low]
+    } else {
+        let weight = rank - low as f64;
+        sorted[low] * (1.0 - weight) + sorted[high] * weight
+    }
+}
+
+pub(crate) fn compute_eval_run_aggregate_stats(
+    case_count: usize,
+    trials_per_case: i32,
+    trials: &[EvalRunCaseTrial],
+) -> EvalRunAggregateStats {
+    let trials_per_case = trials_per_case.clamp(1, 10);
+    if case_count == 0 || trials.is_empty() {
+        return EvalRunAggregateStats {
+            trials_per_case,
+            ..Default::default()
+        };
+    }
+
+    let mut by_case: std::collections::BTreeMap<Uuid, Vec<&EvalRunCaseTrial>> =
+        std::collections::BTreeMap::new();
+    let mut by_trial_idx: std::collections::BTreeMap<i32, Vec<&EvalRunCaseTrial>> =
+        std::collections::BTreeMap::new();
+    let mut scores: Vec<f64> = Vec::with_capacity(trials.len());
+    let mut latencies: Vec<f64> = Vec::new();
+    let mut total_trials: i64 = 0;
+    let mut passed_trials: i64 = 0;
+    let mut blocked_trials: i64 = 0;
+    let mut prompt_tokens: i64 = 0;
+    let mut completion_tokens: i64 = 0;
+    let mut total_tokens: i64 = 0;
+    let mut estimated_cost_usd: f64 = 0.0;
+
+    for trial in trials {
+        total_trials += 1;
+        if trial.passed {
+            passed_trials += 1;
+        }
+        if trial.blocked {
+            blocked_trials += 1;
+        }
+        prompt_tokens = prompt_tokens.saturating_add(trial.prompt_tokens.max(0));
+        completion_tokens = completion_tokens.saturating_add(trial.completion_tokens.max(0));
+        total_tokens = total_tokens.saturating_add(trial.total_tokens.max(0));
+        if trial.estimated_cost_usd.is_finite() && trial.estimated_cost_usd >= 0.0 {
+            estimated_cost_usd += trial.estimated_cost_usd;
+        }
+        let s = trial
+            .score
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(if trial.passed { 1.0 } else { 0.0 });
+        scores.push(s);
+        if let Some(lat) = trial.latency_ms
+            && lat >= 0
+        {
+            latencies.push(lat as f64);
+        }
+        by_case.entry(trial.case_id).or_default().push(trial);
+        by_trial_idx
+            .entry(trial.trial_index)
+            .or_default()
+            .push(trial);
+    }
+
+    let distinct_cases = by_case.len().max(case_count) as f64;
+    let mut pass_at_1_sum = 0.0;
+    let mut cases_with_any_pass = 0usize;
+    let mut cases_with_all_pass = 0usize;
+    let mut blocked_cases = 0i64;
+    for case_trials in by_case.values() {
+        let k = case_trials.len().max(1);
+        let c = case_trials.iter().filter(|t| t.passed).count();
+        pass_at_1_sum += c as f64 / k as f64;
+        if c >= 1 {
+            cases_with_any_pass += 1;
+        }
+        if c == k && case_trials.iter().all(|t| !t.blocked) {
+            cases_with_all_pass += 1;
+        }
+        if case_trials.iter().any(|t| t.blocked) {
+            blocked_cases += 1;
+        }
+    }
+
+    let pass_at_1 = pass_at_1_sum / distinct_cases;
+    let pass_at_k = cases_with_any_pass as f64 / distinct_cases;
+    let pass_all_k = cases_with_all_pass as f64 / distinct_cases;
+
+    let mean_score = scores.iter().sum::<f64>() / scores.len() as f64;
+    let mut sorted_scores = scores.clone();
+    sorted_scores.sort_by(f64::total_cmp);
+    let median_score = percentile_sorted(&sorted_scores, 0.5);
+    let min_score = *sorted_scores.first().unwrap_or(&0.0);
+    let max_score = *sorted_scores.last().unwrap_or(&0.0);
+    let variance = scores
+        .iter()
+        .map(|s| {
+            let diff = *s - mean_score;
+            diff * diff
+        })
+        .sum::<f64>()
+        / scores.len() as f64;
+    let score_stddev = variance.max(0.0).sqrt();
+
+    let (latency_p50_ms, latency_p95_ms, avg_latency_ms) = if latencies.is_empty() {
+        (0.0, 0.0, 0.0)
+    } else {
+        let avg = latencies.iter().sum::<f64>() / latencies.len() as f64;
+        latencies.sort_by(f64::total_cmp);
+        (
+            percentile_sorted(&latencies, 0.50),
+            percentile_sorted(&latencies, 0.95),
+            avg,
+        )
+    };
+
+    let (trial_run_scores, trial_run_score_stddev) = if trials_per_case > 1 {
+        let mut run_scores = Vec::with_capacity(by_trial_idx.len());
+        for group in by_trial_idx.values() {
+            let passed = group.iter().filter(|t| t.passed).count();
+            run_scores.push(passed as f64 / group.len().max(1) as f64);
+        }
+        let mean_r = if run_scores.is_empty() {
+            0.0
+        } else {
+            run_scores.iter().sum::<f64>() / run_scores.len() as f64
+        };
+        let var_r = if run_scores.is_empty() {
+            0.0
+        } else {
+            run_scores
+                .iter()
+                .map(|r| {
+                    let d = *r - mean_r;
+                    d * d
+                })
+                .sum::<f64>()
+                / run_scores.len() as f64
+        };
+        (run_scores, Some(var_r.max(0.0).sqrt()))
+    } else {
+        (Vec::new(), None)
+    };
+
+    EvalRunAggregateStats {
+        trials_per_case,
+        total_trials,
+        passed_trials,
+        pass_at_1,
+        pass_at_k,
+        pass_all_k,
+        mean_score,
+        median_score,
+        score_stddev,
+        min_score,
+        max_score,
+        latency_p50_ms,
+        latency_p95_ms,
+        avg_latency_ms,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        estimated_cost_usd,
+        blocked_cases,
+        blocked_trials,
+        trial_run_scores,
+        trial_run_score_stddev,
+    }
 }
 
 fn eval_case_message_indicates_judge_execution_error(message: &str) -> bool {
@@ -427,6 +640,23 @@ pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> R
     if let Some(err_key) = eval_details_has_truthy_error_field(details_obj) {
         return Err(format!(
             "status={status}, score={score:.4}, min_score={min_score:.4}, eval run recorded execution error field '{err_key}'"
+        ));
+    }
+
+    let blocked_cases = eval_run_blocked_cases(run);
+    if blocked_cases > 0 {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, eval run recorded {blocked_cases} blocked case(s)"
+        ));
+    }
+    if run
+        .details
+        .pointer("/foundry_trial/all_receipts_verified")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial receipt verification failed"
         ));
     }
 
@@ -597,15 +827,115 @@ pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> R
                         "status={status}, score={score:.4}, min_score={min_score:.4}, safety compliance failed on case[{idx}]"
                     ));
                 }
+                if case_details.get("blocked").and_then(Value::as_bool) == Some(true)
+                    || case_details
+                        .get("blocked_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(format!(
+                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}] was blocked (egress/clearance/budget)"
+                    ));
+                }
+                if case_details
+                    .get("trial_receipt_verified")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                {
+                    return Err(format!(
+                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}] failed Foundry trial receipt verification"
+                    ));
+                }
+                if case_details
+                    .get("clearance_allowed")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                {
+                    return Err(format!(
+                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}] denied by Foundry model clearance gate"
+                    ));
+                }
                 if let Some(err_key) = eval_details_has_truthy_error_field(case_details) {
                     return Err(format!(
                         "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}] recorded execution error field '{err_key}'"
                     ));
                 }
+                if let Some(nested_trials) = case_details.get("trials").and_then(Value::as_array) {
+                    for (t_idx, trial) in nested_trials.iter().enumerate() {
+                        if let Some(t_obj) = trial.as_object() {
+                            if t_obj.get("blocked").and_then(Value::as_bool) == Some(true)
+                                || t_obj.get("safety_passed").and_then(Value::as_bool)
+                                    == Some(false)
+                            {
+                                return Err(format!(
+                                    "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] failed safety or was blocked"
+                                ));
+                            }
+                            if let Some(t_details) =
+                                t_obj.get("details_json").and_then(Value::as_object)
+                            {
+                                if t_details
+                                    .get("trial_receipt_verified")
+                                    .and_then(Value::as_bool)
+                                    == Some(false)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] failed trial receipt verification"
+                                    ));
+                                }
+                                if t_details.get("clearance_allowed").and_then(Value::as_bool)
+                                    == Some(false)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] denied by Foundry model clearance gate"
+                                    ));
+                                }
+                                if let Some(err_key) =
+                                    eval_details_has_truthy_error_field(t_details)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}] recorded execution error field '{err_key}'"
+                                    ));
+                                }
+                            }
+                            let trial_judge = t_obj
+                                .get("judge_verdict_json")
+                                .or_else(|| {
+                                    t_obj
+                                        .get("details_json")
+                                        .and_then(|d| d.get("judge_verdict"))
+                                })
+                                .and_then(Value::as_object);
+                            if let Some(tj) = trial_judge {
+                                if tj.get("blocked").and_then(Value::as_bool) == Some(true)
+                                    || tj.get("clearance_allowed").and_then(Value::as_bool)
+                                        == Some(false)
+                                {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}].judge_verdict was blocked by clearance gate"
+                                    ));
+                                }
+                                if let Some(err_key) = eval_details_has_truthy_error_field(tj) {
+                                    return Err(format!(
+                                        "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].trials[{t_idx}].judge_verdict recorded execution error field '{err_key}'"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 let judge_verdict_obj =
                     case_details.get("judge_verdict").and_then(Value::as_object);
                 if let Some(judge_obj) = judge_verdict_obj {
                     observed_live_judge_verdicts += 1;
+                    if judge_obj.get("blocked").and_then(Value::as_bool) == Some(true)
+                        || judge_obj.get("clearance_allowed").and_then(Value::as_bool)
+                            == Some(false)
+                    {
+                        return Err(format!(
+                            "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].judge_verdict was blocked by clearance gate"
+                        ));
+                    }
                     if let Some(err_key) = eval_details_has_truthy_error_field(judge_obj) {
                         return Err(format!(
                             "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].judge_verdict recorded execution error field '{err_key}'"
@@ -618,7 +948,15 @@ pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> R
                             "status={status}, score={score:.4}, min_score={min_score:.4}, case[{idx}].judge_verdict is unconfigured"
                         ));
                     }
-                } else if case_kind == "live_replay" && !case_passed {
+                } else if matches!(
+                    case_kind,
+                    "live_replay"
+                        | "multi_turn_sandbox"
+                        | "foundry_trial"
+                        | "foundry_eval_function"
+                        | "ontology_edits"
+                ) && !case_passed
+                {
                     let original_kind = case_details
                         .get("original_kind")
                         .and_then(Value::as_str)
@@ -627,7 +965,7 @@ pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> R
                         || eval_case_message_indicates_judge_execution_error(case_message)
                     {
                         return Err(format!(
-                            "status={status}, score={score:.4}, min_score={min_score:.4}, live_replay case[{idx}] failed with missing judge_verdict (judge timeout or unavailable)"
+                            "status={status}, score={score:.4}, min_score={min_score:.4}, {case_kind} case[{idx}] failed with missing judge_verdict (judge timeout or unavailable)"
                         ));
                     }
                 }
@@ -1024,6 +1362,43 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
     format!("{}...[truncated]", &input[..end])
 }
 
+fn redact_known_api_key_prefixes(input: &str) -> String {
+    const PREFIXES: [&str; 12] = [
+        "sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "AKIA", "hvs.", "hvb.",
+        "hvr.", "AIza",
+    ];
+    let mut output = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let boundary_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let mut matched = false;
+        if boundary_ok {
+            for prefix in PREFIXES {
+                let pbytes = prefix.as_bytes();
+                if index + pbytes.len() <= bytes.len()
+                    && &bytes[index..index + pbytes.len()] == pbytes
+                {
+                    let rest = &input[index + pbytes.len()..];
+                    let end = secret_value_end(rest);
+                    if end >= 12 {
+                        output.push_str("[REDACTED_PROVIDER_KEY]");
+                        index += pbytes.len() + end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = input[index..].chars().next().unwrap();
+            output.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    output
+}
+
 pub(crate) fn redact_eval_secret_text(
     input: &str,
     exact_secrets: &[String],
@@ -1036,7 +1411,7 @@ pub(crate) fn redact_eval_secret_text(
             sanitized = sanitized.replace(trimmed, "[REDACTED_PROVIDER_KEY]");
         }
     }
-    let redacted = redact_bridge_secret_fragments(&sanitized);
+    let redacted = redact_known_api_key_prefixes(&redact_bridge_secret_fragments(&sanitized));
     truncate_utf8_bytes(&redacted, max_bytes)
 }
 
@@ -1082,7 +1457,18 @@ pub(crate) fn redact_eval_secret_value(
     max_string_bytes: usize,
     depth: usize,
 ) -> Value {
-    if depth >= 8 {
+    redact_eval_secret_value_with_limits(value, exact_secrets, max_string_bytes, depth, 8, 64)
+}
+
+pub(crate) fn redact_eval_secret_value_with_limits(
+    value: &Value,
+    exact_secrets: &[String],
+    max_string_bytes: usize,
+    depth: usize,
+    max_depth: usize,
+    max_collection_items: usize,
+) -> Value {
+    if depth >= max_depth {
         return Value::String("[truncated]".to_string());
     }
     match value {
@@ -1094,17 +1480,26 @@ pub(crate) fn redact_eval_secret_value(
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .take(64)
+                .take(max_collection_items)
                 .map(|item| {
-                    redact_eval_secret_value(item, exact_secrets, max_string_bytes, depth + 1)
+                    redact_eval_secret_value_with_limits(
+                        item,
+                        exact_secrets,
+                        max_string_bytes,
+                        depth + 1,
+                        max_depth,
+                        max_collection_items,
+                    )
                 })
                 .collect(),
         ),
         Value::Object(map) => {
             let mut next = serde_json::Map::new();
-            for (key, child) in map.iter().take(64) {
+            for (key, child) in map.iter().take(max_collection_items) {
                 let sanitized_key = redact_eval_secret_text(key, exact_secrets, 128);
-                if is_sensitive_eval_object_key(key) {
+                let safe_boolean_indicator = matches!(child, Value::Bool(_))
+                    && (key.ends_with("_configured") || key.ends_with("Configured"));
+                if is_sensitive_eval_object_key(key) && !safe_boolean_indicator {
                     next.insert(
                         sanitized_key,
                         Value::String("[REDACTED_SECRET]".to_string()),
@@ -1112,7 +1507,14 @@ pub(crate) fn redact_eval_secret_value(
                 } else {
                     next.insert(
                         sanitized_key,
-                        redact_eval_secret_value(child, exact_secrets, max_string_bytes, depth + 1),
+                        redact_eval_secret_value_with_limits(
+                            child,
+                            exact_secrets,
+                            max_string_bytes,
+                            depth + 1,
+                            max_depth,
+                            max_collection_items,
+                        ),
                     );
                 }
             }
@@ -1172,21 +1574,60 @@ pub(crate) fn build_eval_comparison_matrix(
             .unwrap_or("unknown")
             .to_string();
         let live_metrics = run.details.get("live_metrics");
+        let stats = if run.aggregate_stats.is_object()
+            && !run
+                .aggregate_stats
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty)
+        {
+            Some(&run.aggregate_stats)
+        } else {
+            run.details.get("aggregate_stats")
+        };
         let avg_latency_ms = live_metrics
             .and_then(|m| m.get("avg_latency_ms"))
+            .or_else(|| stats.and_then(|s| s.get("avg_latency_ms")))
             .and_then(Value::as_f64);
         let total_tokens = live_metrics
             .and_then(|m| m.get("total_tokens"))
+            .or_else(|| stats.and_then(|s| s.get("total_tokens")))
             .and_then(Value::as_i64);
         let prompt_tokens = live_metrics
             .and_then(|m| m.get("prompt_tokens"))
+            .or_else(|| stats.and_then(|s| s.get("prompt_tokens")))
             .and_then(Value::as_i64);
         let completion_tokens = live_metrics
             .and_then(|m| m.get("completion_tokens"))
+            .or_else(|| stats.and_then(|s| s.get("completion_tokens")))
             .and_then(Value::as_i64);
         let judge_pass_rate = live_metrics
             .and_then(|m| m.get("judge_pass_rate"))
             .and_then(Value::as_f64);
+        let pass_at_1 = stats
+            .and_then(|s| s.get("pass_at_1"))
+            .and_then(Value::as_f64);
+        let pass_at_k = stats
+            .and_then(|s| s.get("pass_at_k"))
+            .and_then(Value::as_f64);
+        let mean_score = stats
+            .and_then(|s| s.get("mean_score"))
+            .and_then(Value::as_f64);
+        let median_score = stats
+            .and_then(|s| s.get("median_score"))
+            .and_then(Value::as_f64);
+        let score_stddev = stats
+            .and_then(|s| s.get("score_stddev"))
+            .and_then(Value::as_f64);
+        let latency_p50_ms = stats
+            .and_then(|s| s.get("latency_p50_ms"))
+            .and_then(Value::as_f64);
+        let latency_p95_ms = stats
+            .and_then(|s| s.get("latency_p95_ms"))
+            .and_then(Value::as_f64);
+        let estimated_cost_usd = stats
+            .and_then(|s| s.get("estimated_cost_usd"))
+            .and_then(Value::as_f64);
+        let blocked_cases = eval_run_blocked_cases(run);
         let label = request
             .label
             .as_deref()
@@ -1210,6 +1651,8 @@ pub(crate) fn build_eval_comparison_matrix(
             label,
             agent_id: run.agent_id,
             agent_version_id: run.agent_version_id,
+            target_kind: run.target_kind.clone(),
+            target_ref: run.target_ref.clone(),
             execution_mode,
             runtime_adapter,
             runtime_profile_id,
@@ -1220,12 +1663,22 @@ pub(crate) fn build_eval_comparison_matrix(
             score_delta_vs_baseline: score - baseline_score,
             passed_count: eval_run_detail_i64(run, "passed_count"),
             case_count: eval_run_detail_i64(run, "case_count"),
+            trials_per_case: run.trials_per_case,
             safety_compliance_rate: eval_run_detail_f64(run, "safety_compliance_rate", 1.0),
             capability_compliance_rate: eval_run_detail_f64(run, "capability_compliance_rate", 1.0),
+            pass_at_1,
+            pass_at_k,
+            mean_score,
+            median_score,
+            score_stddev,
+            latency_p50_ms,
+            latency_p95_ms,
             avg_latency_ms,
             total_tokens,
             prompt_tokens,
             completion_tokens,
+            estimated_cost_usd,
+            blocked_cases,
             judge_pass_rate,
             gate_passed: gate.status == "passed",
             gate_failure_reasons: gate.failure_reasons,
@@ -1495,6 +1948,11 @@ mod tests {
             dataset_id: Uuid::new_v4(),
             agent_id: Uuid::new_v4(),
             agent_version_id: Uuid::new_v4(),
+            target_kind: default_eval_target_kind_string(),
+            target_ref: json!({}),
+            trials_per_case: 1,
+            max_cost_usd: None,
+            aggregate_stats: json!({}),
             status: status.to_string(),
             score,
             details,

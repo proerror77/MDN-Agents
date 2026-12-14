@@ -67,6 +67,7 @@ mod deployment_version;
 mod enterprise_product_readiness;
 mod enterprise_security_readiness;
 mod error;
+mod eval_foundry_trial;
 mod eval_judge;
 mod eval_live_replay;
 mod eval_runtime;
@@ -412,15 +413,19 @@ pub(crate) use types::eval::{
     CompareEvalCandidates, CreateEvalCase, CreateEvalDataset, CreateEvalEvolveProposal,
     CreateEvalJudgeProfile, CreateEvalRun, CreateEvolveJob, DecideEvolveComputeReleaseRequest,
     DraftPolicyRevisionFromEvolveProposal, EvalCase, EvalComparisonEntry, EvalComparisonMatrix,
-    EvalDataset, EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
-    EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun, EvalSuiteBootstrap,
-    EvolveAggregateMetrics, EvolveCaseDiagnostic, EvolveComputeRelease, EvolveConstraints,
-    EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail, EvolveJobRound,
-    EvolveObjective, EvolveTargetKind, IngestMlFeedbackRequest, IngestMlFeedbackResponse,
+    EvalDataset, EvalDatasetMetricsHistory, EvalDatasetMetricsHistoryQuery,
+    EvalDatasetMetricsPoint, EvalDriftDecision, EvalEvolvePolicyRevisionDraft, EvalEvolveProposal,
+    EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun, EvalRunAggregateStats,
+    EvalRunCaseDetail, EvalRunCaseTrace, EvalRunCaseTrial, EvalRunDetail, EvalRunExportQuery,
+    EvalRunTraceStep, EvalRunTracesQuery, EvalRunTracesResponse, EvalSuiteBootstrap,
+    EvalTargetKind, EvolveAggregateMetrics, EvolveCaseDiagnostic, EvolveComputeRelease,
+    EvolveConstraints, EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail,
+    EvolveJobRound, EvolveObjective, EvolveTargetKind, GenerateEvalCasesRequest,
+    GenerateEvalCasesResponse, IngestMlFeedbackRequest, IngestMlFeedbackResponse,
     ObserveEvolveJobLiveRequest, RejectEvalEvolveProposal, ReleaseIdentityReadbackReport,
     ReleaseIdentityStageCheck, RequestEvolveComputeRelease, RequestReleaseFromEvolveProposal,
     RollbackEvolveComputeReleaseRequest, RunEvolveJobRequest, VerifyAgentReleaseReadbackRequest,
-    VerifyEvalEvolveProposal, default_evolve_delivery_mode_string,
+    VerifyEvalEvolveProposal, default_eval_target_kind_string, default_evolve_delivery_mode_string,
     default_evolve_round_state_string, default_evolve_target_kind_string,
 };
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};

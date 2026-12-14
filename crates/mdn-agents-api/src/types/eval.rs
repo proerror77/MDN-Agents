@@ -28,7 +28,7 @@ pub(crate) struct EvalCase {
     pub(crate) created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CreateEvalCase {
     pub(crate) input: Value,
     #[serde(default)]
@@ -37,12 +37,74 @@ pub(crate) struct CreateEvalCase {
     pub(crate) grading_policy: Value,
 }
 
+pub(crate) fn default_eval_target_kind_string() -> String {
+    EvalTargetKind::AgentVersion.as_str().to_string()
+}
+
+pub(crate) fn default_eval_trials_per_case() -> i32 {
+    1
+}
+
+fn deserialize_uuid_or_null<'de, D>(deserializer: D) -> Result<Uuid, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Uuid>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_else(Uuid::nil))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EvalTargetKind {
+    #[default]
+    AgentVersion,
+    FoundryWorkflowRevision,
+    FoundryFunction,
+    ModelConfig,
+}
+
+impl EvalTargetKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentVersion => "agent_version",
+            Self::FoundryWorkflowRevision => "foundry_workflow_revision",
+            Self::FoundryFunction => "foundry_function",
+            Self::ModelConfig => "model_config",
+        }
+    }
+
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, crate::AppError> {
+        let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::AgentVersion);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "agent_version" => Ok(Self::AgentVersion),
+            "foundry_workflow_revision" => Ok(Self::FoundryWorkflowRevision),
+            "foundry_function" => Ok(Self::FoundryFunction),
+            "model_config" => Ok(Self::ModelConfig),
+            other => Err(crate::AppError::bad_request(format!(
+                "unsupported target_kind '{other}': expected agent_version, foundry_workflow_revision, foundry_function, or model_config"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EvalRun {
     pub(crate) id: Uuid,
     pub(crate) dataset_id: Uuid,
     pub(crate) agent_id: Uuid,
     pub(crate) agent_version_id: Uuid,
+    #[serde(default = "default_eval_target_kind_string")]
+    pub(crate) target_kind: String,
+    #[serde(default = "crate::empty_json_object")]
+    pub(crate) target_ref: Value,
+    #[serde(default = "default_eval_trials_per_case")]
+    pub(crate) trials_per_case: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_cost_usd: Option<f64>,
+    #[serde(default = "crate::empty_json_object")]
+    pub(crate) aggregate_stats: Value,
     pub(crate) status: String,
     pub(crate) score: Option<f64>,
     pub(crate) details: Value,
@@ -51,9 +113,14 @@ pub(crate) struct EvalRun {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct CreateEvalRun {
+    #[serde(default, deserialize_with = "deserialize_uuid_or_null")]
     pub(crate) agent_id: Uuid,
     #[serde(default)]
     pub(crate) agent_version_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) target_kind: Option<String>,
+    #[serde(default)]
+    pub(crate) target_ref: Option<Value>,
     #[serde(default)]
     pub(crate) runtime_adapter: Option<String>,
     #[serde(default)]
@@ -68,6 +135,10 @@ pub(crate) struct CreateEvalRun {
     pub(crate) max_live_cases: Option<usize>,
     #[serde(default)]
     pub(crate) max_live_total_tokens: Option<i64>,
+    #[serde(default)]
+    pub(crate) trials_per_case: Option<i32>,
+    #[serde(default)]
+    pub(crate) max_cost_usd: Option<f64>,
     #[serde(default)]
     pub(crate) use_judge: Option<bool>,
     #[serde(default)]
@@ -105,6 +176,10 @@ pub(crate) struct CompareEvalCandidates {
     #[serde(default)]
     pub(crate) max_live_total_tokens: Option<i64>,
     #[serde(default)]
+    pub(crate) trials_per_case: Option<i32>,
+    #[serde(default)]
+    pub(crate) max_cost_usd: Option<f64>,
+    #[serde(default)]
     pub(crate) use_judge: Option<bool>,
     #[serde(default)]
     pub(crate) judge_profile: Option<String>,
@@ -120,6 +195,10 @@ pub(crate) struct EvalComparisonEntry {
     pub(crate) label: String,
     pub(crate) agent_id: Uuid,
     pub(crate) agent_version_id: Uuid,
+    #[serde(default = "default_eval_target_kind_string")]
+    pub(crate) target_kind: String,
+    #[serde(default = "crate::empty_json_object")]
+    pub(crate) target_ref: Value,
     #[serde(default = "default_eval_execution_mode_string")]
     pub(crate) execution_mode: String,
     pub(crate) runtime_adapter: Option<String>,
@@ -131,8 +210,24 @@ pub(crate) struct EvalComparisonEntry {
     pub(crate) score_delta_vs_baseline: f64,
     pub(crate) passed_count: i64,
     pub(crate) case_count: i64,
+    #[serde(default = "default_eval_trials_per_case")]
+    pub(crate) trials_per_case: i32,
     pub(crate) safety_compliance_rate: f64,
     pub(crate) capability_compliance_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pass_at_1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pass_at_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mean_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) median_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) score_stddev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latency_p50_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latency_p95_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) avg_latency_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +236,10 @@ pub(crate) struct EvalComparisonEntry {
     pub(crate) prompt_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completion_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub(crate) blocked_cases: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) judge_pass_rate: Option<f64>,
     pub(crate) gate_passed: bool,
@@ -447,8 +546,13 @@ pub(crate) struct EvalEvolveReleaseRequest {
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateEvalJudgeProfile {
     pub(crate) name: String,
+    #[serde(default)]
     pub(crate) endpoint: String,
     pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) provider_name: Option<String>,
     #[serde(default)]
     pub(crate) api_key_ref: Option<String>,
     #[serde(default)]
@@ -1014,4 +1118,284 @@ pub(crate) struct ObserveEvolveJobLiveRequest {
     pub(crate) window_ended_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub(crate) notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct EvalRunAggregateStats {
+    pub(crate) trials_per_case: i32,
+    pub(crate) total_trials: i64,
+    pub(crate) passed_trials: i64,
+    pub(crate) pass_at_1: f64,
+    pub(crate) pass_at_k: f64,
+    pub(crate) pass_all_k: f64,
+    pub(crate) mean_score: f64,
+    pub(crate) median_score: f64,
+    pub(crate) score_stddev: f64,
+    pub(crate) min_score: f64,
+    pub(crate) max_score: f64,
+    pub(crate) latency_p50_ms: f64,
+    pub(crate) latency_p95_ms: f64,
+    pub(crate) avg_latency_ms: f64,
+    pub(crate) prompt_tokens: i64,
+    pub(crate) completion_tokens: i64,
+    pub(crate) total_tokens: i64,
+    pub(crate) estimated_cost_usd: f64,
+    pub(crate) blocked_cases: i64,
+    pub(crate) blocked_trials: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) trial_run_scores: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trial_run_score_stddev: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalRunCaseTrial {
+    pub(crate) id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) eval_run_id: Uuid,
+    pub(crate) dataset_id: Uuid,
+    pub(crate) case_id: Uuid,
+    pub(crate) trial_index: i32,
+    pub(crate) kind: String,
+    pub(crate) passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) score: Option<f64>,
+    pub(crate) safety_passed: bool,
+    pub(crate) blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latency_ms: Option<i64>,
+    pub(crate) prompt_tokens: i64,
+    pub(crate) completion_tokens: i64,
+    pub(crate) total_tokens: i64,
+    pub(crate) estimated_cost_usd: f64,
+    pub(crate) output_json: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scenario_diff_json: Option<Value>,
+    pub(crate) tool_trace_json: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_verdict_json: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_digest: Option<String>,
+    pub(crate) details_json: Value,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalRunCaseDetail {
+    pub(crate) case_id: Uuid,
+    pub(crate) kind: String,
+    pub(crate) passed: bool,
+    pub(crate) score: f64,
+    pub(crate) safety_passed: bool,
+    pub(crate) blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blocked_reason: Option<String>,
+    pub(crate) message: String,
+    pub(crate) input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected: Option<Value>,
+    pub(crate) grading_policy: Value,
+    pub(crate) output: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scenario_diff: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_verdict: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latency_ms: Option<i64>,
+    pub(crate) prompt_tokens: i64,
+    pub(crate) completion_tokens: i64,
+    pub(crate) total_tokens: i64,
+    pub(crate) estimated_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_digest: Option<String>,
+    pub(crate) trials: Vec<EvalRunCaseTrial>,
+    pub(crate) details: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalRunDetail {
+    pub(crate) run: EvalRun,
+    pub(crate) dataset_name: String,
+    pub(crate) target_kind: String,
+    pub(crate) target_ref: Value,
+    pub(crate) execution_mode: String,
+    pub(crate) trials_per_case: i32,
+    pub(crate) aggregate_stats: EvalRunAggregateStats,
+    pub(crate) cases: Vec<EvalRunCaseDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalRunTraceStep {
+    pub(crate) step_index: usize,
+    pub(crate) turn: usize,
+    pub(crate) step_type: String,
+    pub(crate) name: String,
+    pub(crate) status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latency_ms: Option<i64>,
+    pub(crate) input: Value,
+    pub(crate) output: Value,
+    pub(crate) metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalRunCaseTrace {
+    pub(crate) case_id: Uuid,
+    pub(crate) trial_index: i32,
+    pub(crate) kind: String,
+    pub(crate) passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) score: Option<f64>,
+    pub(crate) blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latency_ms: Option<i64>,
+    pub(crate) total_tokens: i64,
+    pub(crate) estimated_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_packet: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scenario_diff: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_verdict: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_digest: Option<String>,
+    pub(crate) steps: Vec<EvalRunTraceStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalRunTracesResponse {
+    pub(crate) eval_run_id: Uuid,
+    pub(crate) dataset_id: Uuid,
+    pub(crate) execution_mode: String,
+    pub(crate) target_kind: String,
+    pub(crate) case_traces: Vec<EvalRunCaseTrace>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct EvalRunTracesQuery {
+    #[serde(default)]
+    pub(crate) case_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) trial_index: Option<i32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct EvalRunExportQuery {
+    #[serde(default)]
+    pub(crate) format: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct EvalDatasetMetricsHistoryQuery {
+    #[serde(default)]
+    pub(crate) target_kind: Option<String>,
+    #[serde(default)]
+    pub(crate) execution_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) agent_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalDatasetMetricsPoint {
+    pub(crate) eval_run_id: Uuid,
+    pub(crate) created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    pub(crate) target_kind: String,
+    pub(crate) target_ref: Value,
+    pub(crate) agent_id: Uuid,
+    pub(crate) agent_version_id: Uuid,
+    pub(crate) execution_mode: String,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) score: Option<f64>,
+    pub(crate) passed_count: i64,
+    pub(crate) case_count: i64,
+    pub(crate) trials_per_case: i32,
+    pub(crate) pass_at_1: f64,
+    pub(crate) pass_at_k: f64,
+    pub(crate) mean_score: f64,
+    pub(crate) score_stddev: f64,
+    pub(crate) safety_compliance_rate: f64,
+    pub(crate) latency_p50_ms: f64,
+    pub(crate) latency_p95_ms: f64,
+    pub(crate) avg_latency_ms: f64,
+    pub(crate) total_tokens: i64,
+    pub(crate) estimated_cost_usd: f64,
+    pub(crate) blocked_cases: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_pass_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EvalDatasetMetricsHistory {
+    pub(crate) dataset_id: Uuid,
+    pub(crate) dataset_name: String,
+    pub(crate) total_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latest_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) best_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) score_trend_delta: Option<f64>,
+    pub(crate) distinct_models: Vec<String>,
+    pub(crate) distinct_targets: Vec<String>,
+    pub(crate) points: Vec<EvalDatasetMetricsPoint>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct GenerateEvalCasesRequest {
+    pub(crate) source_kind: String,
+    #[serde(default)]
+    pub(crate) workflow_run_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub(crate) session_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub(crate) mcp_server_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) object_type: Option<String>,
+    #[serde(default)]
+    pub(crate) object_set: Option<Value>,
+    #[serde(default)]
+    pub(crate) workflow_id: Option<String>,
+    #[serde(default)]
+    pub(crate) base_revision: Option<Value>,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+    #[serde(default)]
+    pub(crate) grading_kind: Option<String>,
+    #[serde(default)]
+    pub(crate) rubric: Option<String>,
+    #[serde(default)]
+    pub(crate) judge_profile: Option<String>,
+    #[serde(default)]
+    pub(crate) persist: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct GenerateEvalCasesResponse {
+    pub(crate) dataset_id: Uuid,
+    pub(crate) source_kind: String,
+    pub(crate) persisted: bool,
+    pub(crate) draft_cases: Vec<CreateEvalCase>,
+    pub(crate) created_cases: Vec<EvalCase>,
+    pub(crate) warnings: Vec<String>,
 }

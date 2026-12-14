@@ -100,10 +100,33 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0100_unified_budget_ledger.sql"));
     assert!(names.contains(&"0101_agent_handoff_completion_and_assignment_digest.sql"));
     assert!(names.contains(&"0102_session_origin.sql"));
+    assert!(names.contains(&"0103_aip_eval_platform.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
     );
+}
+
+#[test]
+fn aip_eval_platform_migration_enforces_rls_and_constraints() {
+    let migration = include_str!("../../../../db/migrations/0103_aip_eval_platform.sql");
+    assert!(migration.contains("ALTER COLUMN agent_id DROP NOT NULL"));
+    assert!(migration.contains("ALTER COLUMN agent_version_id DROP NOT NULL"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS target_kind"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS target_ref"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS trials_per_case"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS max_cost_usd"));
+    assert!(migration.contains("ADD COLUMN IF NOT EXISTS aggregate_stats"));
+    assert!(migration.contains("chk_eval_runs_target_kind"));
+    assert!(migration.contains("'foundry_workflow_revision'"));
+    assert!(migration.contains("'foundry_function'"));
+    assert!(migration.contains("'model_config'"));
+    assert!(migration.contains("chk_eval_runs_trials_per_case"));
+    assert!(migration.contains("chk_eval_runs_max_cost_usd"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS eval_run_case_trials"));
+    assert!(migration.contains("ALTER TABLE eval_run_case_trials ENABLE ROW LEVEL SECURITY"));
+    assert!(migration.contains("ALTER TABLE eval_run_case_trials FORCE ROW LEVEL SECURITY"));
+    assert!(migration.contains("CREATE POLICY tenant_isolation_eval_run_case_trials"));
 }
 
 #[test]
@@ -1395,6 +1418,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0096_evolve_jobs.sql"),
         include_str!("../../../../db/migrations/0098_evolve_compute_ml_loop.sql"),
         include_str!("../../../../db/migrations/0100_unified_budget_ledger.sql"),
+        include_str!("../../../../db/migrations/0103_aip_eval_platform.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

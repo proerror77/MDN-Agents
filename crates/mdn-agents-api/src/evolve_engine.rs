@@ -2007,6 +2007,7 @@ fn build_eval_run_request(
         max_live_total_tokens: exec_cfg.max_live_total_tokens,
         use_judge: exec_cfg.use_judge,
         judge_profile: exec_cfg.judge_profile.clone(),
+        ..Default::default()
     }
 }
 
@@ -2031,9 +2032,9 @@ async fn run_multi_trial_eval(
             exec_cfg,
         );
         let resolved = state.resolve_eval_run_target(dataset_id, &req).await?;
-        let run = state
-            .create_eval_run_with_resolved_and_cases(dataset_id, resolved, cases)
-            .await?;
+        let run =
+            Box::pin(state.create_eval_run_with_resolved_and_cases(dataset_id, resolved, cases))
+                .await?;
         runs.push(run);
     }
     let metrics = aggregate_trial_eval_runs(&runs, provider_record);

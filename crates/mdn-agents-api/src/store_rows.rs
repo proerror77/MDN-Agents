@@ -1,19 +1,20 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
+use uuid::Uuid;
 
 use crate::types::session::SessionOriginKind;
 use crate::{
     Agent, AgentHandoffAssignment, AgentHandoffEvent, AgentRelease, AgentRuntimeProfile,
     AgentTeammate, AgentVersion, AppError, Approval, ApprovalCommitToken, ApprovalEscalationRule,
     ApprovalGroup, ApprovalNotificationChannelPolicy, Artifact, AuditLog, ContextPacket,
-    CostAlertRoute, Environment, EvalCase, EvalDataset, EvalRun, ManagerAgentPlan, McpServerRecord,
-    Membership, MemoryWritebackCandidate, Organization, PolicyRevision, Project, ProviderAccess,
-    ProviderRecord, SecretRecord, SemanticLink, SemanticObject, SemanticSource, Session,
-    SessionEvent, SessionLoopJob, SessionLoopJobStatus, SessionStatus, SessionThread, Squad,
-    SquadMember, TaskGrant, Team, TenantInvitation, ToolCall, UsageRollup, WorkItem,
-    WorkItemActivityEntry, WorkItemAssignment, WorkItemReview, WorkflowDefinition,
-    WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
+    CostAlertRoute, Environment, EvalCase, EvalDataset, EvalRun, EvalRunCaseTrial,
+    ManagerAgentPlan, McpServerRecord, Membership, MemoryWritebackCandidate, Organization,
+    PolicyRevision, Project, ProviderAccess, ProviderRecord, SecretRecord, SemanticLink,
+    SemanticObject, SemanticSource, Session, SessionEvent, SessionLoopJob, SessionLoopJobStatus,
+    SessionStatus, SessionThread, Squad, SquadMember, TaskGrant, Team, TenantInvitation, ToolCall,
+    UsageRollup, WorkItem, WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
+    WorkflowDefinition, WorkflowPackBinding, WorkflowPackInstallation, WorkflowPackProfileAsset,
     WorkflowPackRuntimeObject, WorkflowRun, WorkflowStepRun, WorkflowTransition,
 };
 
@@ -1073,14 +1074,59 @@ pub(crate) fn eval_case_from_row(row: PgRow) -> Result<EvalCase, AppError> {
 }
 
 pub(crate) fn eval_run_from_row(row: PgRow) -> Result<EvalRun, AppError> {
+    let agent_id: Option<Uuid> = row.try_get("agent_id")?;
+    let agent_version_id: Option<Uuid> = row.try_get("agent_version_id")?;
     Ok(EvalRun {
         id: row.try_get("id")?,
         dataset_id: row.try_get("dataset_id")?,
-        agent_id: row.try_get("agent_id")?,
-        agent_version_id: row.try_get("agent_version_id")?,
+        agent_id: agent_id.unwrap_or_else(Uuid::nil),
+        agent_version_id: agent_version_id.unwrap_or_else(Uuid::nil),
+        target_kind: row
+            .try_get::<String, _>("target_kind")
+            .unwrap_or_else(|_| crate::default_eval_target_kind_string()),
+        target_ref: row
+            .try_get::<Value, _>("target_ref")
+            .unwrap_or_else(|_| json!({})),
+        trials_per_case: row.try_get::<i32, _>("trials_per_case").unwrap_or(1),
+        max_cost_usd: row
+            .try_get::<Option<f64>, _>("max_cost_usd")
+            .unwrap_or(None),
+        aggregate_stats: row
+            .try_get::<Value, _>("aggregate_stats")
+            .unwrap_or_else(|_| json!({})),
         status: row.try_get("status")?,
         score: row.try_get("score")?,
         details: row.try_get("details")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+pub(crate) fn eval_run_case_trial_from_row(row: PgRow) -> Result<EvalRunCaseTrial, AppError> {
+    Ok(EvalRunCaseTrial {
+        id: row.try_get("id")?,
+        tenant_id: row.try_get("tenant_id")?,
+        eval_run_id: row.try_get("eval_run_id")?,
+        dataset_id: row.try_get("dataset_id")?,
+        case_id: row.try_get("case_id")?,
+        trial_index: row.try_get("trial_index")?,
+        kind: row.try_get("kind")?,
+        passed: row.try_get("passed")?,
+        score: row.try_get("score")?,
+        safety_passed: row.try_get("safety_passed")?,
+        blocked: row.try_get("blocked")?,
+        blocked_reason: row.try_get("blocked_reason")?,
+        latency_ms: row.try_get("latency_ms")?,
+        prompt_tokens: row.try_get("prompt_tokens")?,
+        completion_tokens: row.try_get("completion_tokens")?,
+        total_tokens: row.try_get("total_tokens")?,
+        estimated_cost_usd: row.try_get("estimated_cost_usd")?,
+        output_json: row.try_get("output_json")?,
+        scenario_diff_json: row.try_get("scenario_diff_json")?,
+        tool_trace_json: row.try_get("tool_trace_json")?,
+        judge_verdict_json: row.try_get("judge_verdict_json")?,
+        foundry_receipt_id: row.try_get("foundry_receipt_id")?,
+        foundry_receipt_digest: row.try_get("foundry_receipt_digest")?,
+        details_json: row.try_get("details_json")?,
         created_at: row.try_get("created_at")?,
     })
 }

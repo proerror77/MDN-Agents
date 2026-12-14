@@ -455,7 +455,7 @@ async fn memory_budget_ledger_eval_judge_kill_switch_blocks_before_invocation() 
     let judge_calls = Arc::new(AtomicUsize::new(0));
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.eval_judge_config = Some(EvalJudgeConfig {
-        endpoint: "http://127.0.0.1:9999/judge".to_string(),
+        endpoint: "https://judge.example.test/judge".to_string(),
         timeout_seconds: 5,
     });
     state.eval_judge_client = Arc::new(CountableJudgeClient {
@@ -4714,7 +4714,7 @@ async fn memory_budget_ledger_internal_runtime_never_forges_zero_usage_attestati
     let judge_calls = Arc::new(AtomicUsize::new(0));
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.eval_judge_config = Some(EvalJudgeConfig {
-        endpoint: "http://127.0.0.1:9999/judge".to_string(),
+        endpoint: "https://judge.example.test/judge".to_string(),
         timeout_seconds: 5,
     });
     // Judge returns NO usage telemetry and NO provider_request_id.
@@ -5588,7 +5588,7 @@ async fn postgres_budget_ledger_internal_runtime_zero_usage_never_forged_and_unm
             TenantRuntimeMode::SingleRuntimeTenant,
         );
         unmeasured_state.eval_judge_config = Some(EvalJudgeConfig {
-            endpoint: "http://127.0.0.1:9999/judge".to_string(),
+            endpoint: "https://judge.example.test/judge".to_string(),
             timeout_seconds: 5,
         });
         unmeasured_state.eval_judge_client = Arc::new(CountableJudgeClient {
@@ -5670,7 +5670,7 @@ async fn postgres_budget_ledger_internal_runtime_zero_usage_never_forged_and_unm
             TenantRuntimeMode::SingleRuntimeTenant,
         );
         measured_state.eval_judge_config = Some(EvalJudgeConfig {
-            endpoint: "http://127.0.0.1:9999/judge".to_string(),
+            endpoint: "https://judge.example.test/judge".to_string(),
             timeout_seconds: 5,
         });
         measured_state.eval_judge_client = Arc::new(CountableJudgeClient {
