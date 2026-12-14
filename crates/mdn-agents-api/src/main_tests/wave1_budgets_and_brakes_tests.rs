@@ -1924,6 +1924,13 @@ async fn assert_stored_pricing(
 
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.seed_demo_agent().await.expect("seed demo agent");
+    let per_request_micros = pricing
+        .as_ref()
+        .and_then(|value| value.get("per_request_cents"))
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|cents| (cents * 10_000.0).ceil() as i64)
+        .unwrap_or(0);
     let mut config = json!({"api_key_env": "MDN_AGENTS_TEST_UNPRICED_OPENAI_KEY"});
     if let Some(pricing) = pricing {
         config["pricing"] = pricing;
@@ -1939,7 +1946,7 @@ async fn assert_stored_pricing(
         .await
         .expect("create stored provider");
     let mut policy = PolicyConfig::default();
-    policy.defaults.max_cost_usd_micros = 1;
+    policy.defaults.max_cost_usd_micros = per_request_micros.max(1);
     state
         .activate_runtime_policy(Uuid::new_v4(), policy, 100)
         .await;
@@ -4273,6 +4280,27 @@ async fn r3_p1_1_pricing_rejects_partial_token_rates_and_env_zero_or_invalid_spo
     let err = crate::session_loop_runtime::env_fallback_explicit_pricing()
         .expect_err("negative env pricing must fail closed");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    drop(_neg);
+
+    let state = test_state();
+    let _bad_req_limit = EnvVarGuard::set("MDN_AGENTS_PROVIDER_DAILY_REQUEST_LIMIT", "not-a-num");
+    let req_err = crate::session_loop_runtime::enforce_env_fallback_provider_budget(
+        &state,
+        "environment-fallback",
+    )
+    .await
+    .expect_err("malformed daily request limit must fail closed");
+    assert_eq!(req_err.status, StatusCode::BAD_REQUEST);
+    drop(_bad_req_limit);
+
+    let _bad_cost_limit = EnvVarGuard::set("MDN_AGENTS_PROVIDER_DAILY_COST_LIMIT_CENTS", "-1");
+    let cost_err = crate::session_loop_runtime::enforce_env_fallback_provider_budget(
+        &state,
+        "environment-fallback",
+    )
+    .await
+    .expect_err("negative daily cost limit must fail closed");
+    assert_eq!(cost_err.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

@@ -406,48 +406,100 @@ fn enforce_harness_context_byte_budget_measured(
     }
 
     if trimmed_for_total_cap || !truncated_fields.is_empty() || !dropped_history_items.is_empty() {
-        let metadata = json!({
-            "truncated": true,
-            "max_context_bytes": max_bytes,
-            "original_bytes": original_bytes,
-            "truncated_fields": truncated_fields.into_iter().collect::<Vec<_>>(),
-            "dropped_history_items": dropped_history_items,
-        });
-        context.truncation_metadata = Some(metadata);
+        let build_full_metadata = |fields: &BTreeSet<String>, dropped: &BTreeMap<String, usize>| {
+            json!({
+                "truncated": true,
+                "max_context_bytes": max_bytes,
+                "original_bytes": original_bytes,
+                "truncated_fields": fields.iter().cloned().collect::<Vec<_>>(),
+                "dropped_history_items": dropped,
+            })
+        };
+        context.truncation_metadata = Some(build_full_metadata(
+            &truncated_fields,
+            &dropped_history_items,
+        ));
         // Ensure adding truncation_metadata itself never pushes measured bytes over the cap.
         let minimal_metadata = json!({"truncated": true});
+        let mut metadata_minimized = false;
+        let mut metadata_dirty = false;
         while measure_bytes(context) > max_bytes {
             if !context.recent_tool_results.is_empty() {
                 context.recent_tool_results.pop();
+                truncated_fields.insert("recent_tool_results".to_string());
+                *dropped_history_items
+                    .entry("recent_tool_results".to_string())
+                    .or_insert(0) += 1;
+                metadata_dirty = true;
             } else if !context.recent_foundry_changes.is_empty() {
                 context.recent_foundry_changes.pop();
+                truncated_fields.insert("recent_foundry_changes".to_string());
+                *dropped_history_items
+                    .entry("recent_foundry_changes".to_string())
+                    .or_insert(0) += 1;
+                metadata_dirty = true;
             } else if !context.recent_custom_tool_results.is_empty() {
                 context.recent_custom_tool_results.pop();
+                truncated_fields.insert("recent_custom_tool_results".to_string());
+                *dropped_history_items
+                    .entry("recent_custom_tool_results".to_string())
+                    .or_insert(0) += 1;
+                metadata_dirty = true;
             } else if !context.recent_execution_completed.is_empty() {
                 context.recent_execution_completed.pop();
+                truncated_fields.insert("recent_execution_completed".to_string());
+                *dropped_history_items
+                    .entry("recent_execution_completed".to_string())
+                    .or_insert(0) += 1;
+                metadata_dirty = true;
             } else if !context.recent_execution_failed.is_empty() {
                 context.recent_execution_failed.pop();
+                truncated_fields.insert("recent_execution_failed".to_string());
+                *dropped_history_items
+                    .entry("recent_execution_failed".to_string())
+                    .or_insert(0) += 1;
+                metadata_dirty = true;
             } else if !context.recent_goal_events.is_empty() {
                 context.recent_goal_events.pop();
-            } else if let Some(msg) = context.last_user_message.as_ref()
-                && msg.len() > 64
-            {
-                let (bounded, _) = truncate_utf8_str_bytes(msg, msg.len() / 2);
-                context.last_user_message = Some(bounded);
+                truncated_fields.insert("recent_goal_events".to_string());
+                *dropped_history_items
+                    .entry("recent_goal_events".to_string())
+                    .or_insert(0) += 1;
+                metadata_dirty = true;
             } else if context.rendered_context_packet.is_some() {
                 context.rendered_context_packet = None;
+                truncated_fields.insert("rendered_context_packet".to_string());
+                metadata_dirty = true;
             } else if context.latest_goal_event.is_some() {
                 context.latest_goal_event = None;
+                truncated_fields.insert("latest_goal_event".to_string());
+                metadata_dirty = true;
             } else if context.system_prompt.len() > 64 {
                 let (bounded, _) = truncate_utf8_str_bytes(
                     &context.system_prompt,
                     context.system_prompt.len() / 2,
                 );
                 context.system_prompt = bounded;
+                truncated_fields.insert("system_prompt".to_string());
+                metadata_dirty = true;
+            } else if let Some(msg) = context.last_user_message.as_ref()
+                && msg.len() > 64
+            {
+                let (bounded, _) = truncate_utf8_str_bytes(msg, msg.len() / 2);
+                context.last_user_message = Some(bounded);
+                truncated_fields.insert("last_user_message".to_string());
+                metadata_dirty = true;
             } else if context.truncation_metadata.is_some()
                 && context.truncation_metadata.as_ref() != Some(&minimal_metadata)
             {
                 context.truncation_metadata = Some(minimal_metadata.clone());
+                metadata_minimized = true;
+            } else if !context.system_prompt.is_empty() {
+                let (bounded, _) = truncate_utf8_str_bytes(
+                    &context.system_prompt,
+                    context.system_prompt.len() / 2,
+                );
+                context.system_prompt = bounded;
             } else if let Some(msg) = context.last_user_message.as_ref()
                 && !msg.is_empty()
             {
@@ -457,16 +509,23 @@ fn enforce_harness_context_byte_budget_measured(
                 } else {
                     Some(bounded)
                 };
-            } else if !context.system_prompt.is_empty() {
-                let (bounded, _) = truncate_utf8_str_bytes(
-                    &context.system_prompt,
-                    context.system_prompt.len() / 2,
-                );
-                context.system_prompt = bounded;
             } else if context.truncation_metadata.is_some() {
                 context.truncation_metadata = None;
+                metadata_minimized = true;
             } else {
                 break;
+            }
+        }
+        if metadata_dirty && !metadata_minimized && context.truncation_metadata.is_some() {
+            context.truncation_metadata = Some(build_full_metadata(
+                &truncated_fields,
+                &dropped_history_items,
+            ));
+            if measure_bytes(context) > max_bytes {
+                context.truncation_metadata = Some(minimal_metadata);
+                if measure_bytes(context) > max_bytes {
+                    context.truncation_metadata = None;
+                }
             }
         }
     }
