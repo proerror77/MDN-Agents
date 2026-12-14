@@ -24,13 +24,95 @@ pub struct Agent {
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub tool_policy: Value,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
     #[serde(default)]
     pub skill_ids: Vec<String>,
     #[serde(default)]
     pub workflow_pack_ids: Vec<String>,
     #[serde(default)]
+    pub runtime_profile_id: Option<String>,
+    #[serde(default)]
+    pub remote_computer_profile: Value,
+    #[serde(default)]
+    pub semantic_scopes: Value,
+    #[serde(default)]
     pub release_state: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct AgentVersionInfo {
+    pub id: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub version: i32,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub tool_names: Vec<String>,
+    #[serde(default)]
+    pub runtime_config: Value,
+    #[serde(default)]
+    pub approval_policy: Value,
+    #[serde(default)]
+    pub runtime_profile_id: Option<String>,
+    #[serde(default)]
+    pub runtime_profile_snapshot: Value,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    #[serde(default)]
+    pub workflow_pack_ids: Vec<String>,
+    #[serde(default)]
+    pub remote_computer_profile: Value,
+    #[serde(default)]
+    pub semantic_scopes: Value,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct AgentRuntimeProfileInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub runtime_type: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub default_args: Vec<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<i64>,
+    #[serde(default)]
+    pub remote_computer_required: bool,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct ToolDescriptorInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub risk: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 impl Agent {
@@ -71,9 +153,9 @@ pub struct Session {
     #[serde(default)]
     pub agent_id: String,
     #[serde(default)]
-    pub environment_id: Option<String>,
-    #[serde(default)]
     pub agent_version_id: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
@@ -362,6 +444,38 @@ pub struct EvalDatasetInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalAggregateStatsInfo {
+    #[serde(default)]
+    pub total_trials: i64,
+    #[serde(default)]
+    pub pass_at_1: f64,
+    #[serde(default)]
+    pub pass_at_k: f64,
+    #[serde(default)]
+    pub pass_all_k: f64,
+    #[serde(default)]
+    pub mean_score: f64,
+    #[serde(default)]
+    pub median_score: f64,
+    #[serde(default)]
+    pub score_stddev: f64,
+    #[serde(default)]
+    pub min_score: f64,
+    #[serde(default)]
+    pub max_score: f64,
+    #[serde(default)]
+    pub latency_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub latency_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub total_tokens: i64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub blocked_cases: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct EvalRunInfo {
     pub id: String,
     #[serde(default)]
@@ -370,6 +484,16 @@ pub struct EvalRunInfo {
     pub agent_id: String,
     #[serde(default)]
     pub agent_version_id: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target_ref: Value,
+    #[serde(default)]
+    pub trials_per_case: Option<i32>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub aggregate_stats: Option<EvalAggregateStatsInfo>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -381,6 +505,246 @@ pub struct EvalRunInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalRunCaseDetailInfo {
+    #[serde(default)]
+    pub case_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub safety_passed: bool,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub expected: Option<Value>,
+    #[serde(default)]
+    pub grading_policy: Value,
+    #[serde(default)]
+    pub output: Value,
+    #[serde(default)]
+    pub scenario_diff: Option<Value>,
+    #[serde(default)]
+    pub judge_verdict: Option<Value>,
+    #[serde(default)]
+    pub judge_rationale: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub prompt_tokens: Option<i64>,
+    #[serde(default)]
+    pub completion_tokens: Option<i64>,
+    #[serde(default)]
+    pub total_tokens: Option<i64>,
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub foundry_receipt_id: Option<String>,
+    #[serde(default)]
+    pub foundry_receipt_digest: Option<String>,
+    #[serde(default)]
+    pub trials: Vec<Value>,
+    #[serde(default)]
+    pub details: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalRunDetailInfo {
+    #[serde(default)]
+    pub run: EvalRunInfo,
+    #[serde(default)]
+    pub dataset_name: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target_ref: Value,
+    #[serde(default)]
+    pub execution_mode: String,
+    #[serde(default)]
+    pub trials_per_case: i32,
+    #[serde(default)]
+    pub aggregate_stats: Option<EvalAggregateStatsInfo>,
+    #[serde(default)]
+    pub cases: Vec<EvalRunCaseDetailInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalTraceStepInfo {
+    #[serde(default)]
+    pub step_index: usize,
+    #[serde(default)]
+    pub turn: i32,
+    #[serde(default)]
+    pub step_type: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub output: Value,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalCaseTraceInfo {
+    #[serde(default)]
+    pub case_id: String,
+    #[serde(default)]
+    pub trial_index: i32,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub total_tokens: Option<i64>,
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub context_packet: Option<Value>,
+    #[serde(default)]
+    pub scenario_diff: Option<Value>,
+    #[serde(default)]
+    pub judge_verdict: Option<Value>,
+    #[serde(default)]
+    pub foundry_receipt_id: Option<String>,
+    #[serde(default)]
+    pub foundry_receipt_digest: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<EvalTraceStepInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalRunTracesInfo {
+    #[serde(default)]
+    pub eval_run_id: String,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub execution_mode: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub case_traces: Vec<EvalCaseTraceInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalMetricsHistoryPointInfo {
+    #[serde(default)]
+    pub eval_run_id: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target_ref: Value,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_version_id: String,
+    #[serde(default)]
+    pub execution_mode: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub passed_count: i64,
+    #[serde(default)]
+    pub case_count: i64,
+    #[serde(default)]
+    pub trials_per_case: i32,
+    #[serde(default)]
+    pub pass_at_1: Option<f64>,
+    #[serde(default)]
+    pub pass_at_k: Option<f64>,
+    #[serde(default)]
+    pub mean_score: Option<f64>,
+    #[serde(default)]
+    pub score_stddev: Option<f64>,
+    #[serde(default)]
+    pub safety_compliance_rate: Option<f64>,
+    #[serde(default)]
+    pub latency_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub latency_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub avg_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub total_tokens: Option<i64>,
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub blocked_cases: i64,
+    #[serde(default)]
+    pub judge_pass_rate: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalDatasetMetricsHistoryInfo {
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub dataset_name: String,
+    #[serde(default)]
+    pub total_runs: usize,
+    #[serde(default)]
+    pub latest_score: Option<f64>,
+    #[serde(default)]
+    pub best_score: Option<f64>,
+    #[serde(default)]
+    pub score_trend_delta: Option<f64>,
+    #[serde(default)]
+    pub distinct_models: Vec<String>,
+    #[serde(default)]
+    pub distinct_targets: Vec<String>,
+    #[serde(default)]
+    pub points: Vec<EvalMetricsHistoryPointInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct GenerateEvalCasesResponseInfo {
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub persisted: bool,
+    #[serde(default)]
+    pub draft_cases: Vec<Value>,
+    #[serde(default)]
+    pub created_cases: Vec<EvalCaseInfo>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct EvalComparisonEntry {
     pub eval_run_id: String,
     #[serde(default)]
@@ -389,6 +753,10 @@ pub struct EvalComparisonEntry {
     pub agent_id: String,
     #[serde(default)]
     pub agent_version_id: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target_ref: Value,
     #[serde(default)]
     pub execution_mode: String,
     #[serde(default)]
@@ -407,6 +775,28 @@ pub struct EvalComparisonEntry {
     pub passed_count: i64,
     #[serde(default)]
     pub case_count: i64,
+    #[serde(default)]
+    pub trials_per_case: Option<i32>,
+    #[serde(default)]
+    pub pass_at_1: Option<f64>,
+    #[serde(default)]
+    pub pass_at_k: Option<f64>,
+    #[serde(default)]
+    pub mean_score: Option<f64>,
+    #[serde(default)]
+    pub median_score: Option<f64>,
+    #[serde(default)]
+    pub score_stddev: Option<f64>,
+    #[serde(default)]
+    pub latency_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub latency_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub blocked_cases: Option<i64>,
+    #[serde(default)]
+    pub aggregate_stats: Option<EvalAggregateStatsInfo>,
     #[serde(default)]
     pub safety_compliance_rate: f64,
     #[serde(default)]
@@ -456,6 +846,431 @@ pub struct EvalComparisonMatrix {
     pub recommended_eval_run_id: Option<String>,
     #[serde(default)]
     pub entries: Vec<EvalComparisonEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalCaseInfo {
+    pub id: String,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub expected: Option<Value>,
+    #[serde(default)]
+    pub grading_policy: Value,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalSuiteBootstrapInfo {
+    pub dataset: EvalDatasetInfo,
+    #[serde(default)]
+    pub cases: Vec<EvalCaseInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalGateDecisionInfo {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub min_score: f64,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvalDriftDecisionInfo {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub baseline_run_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub score_delta: Option<f64>,
+    #[serde(default)]
+    pub passed_count_delta: Option<i64>,
+    #[serde(default)]
+    pub case_count_delta: Option<i64>,
+    #[serde(default)]
+    pub messages: Vec<String>,
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveJobInfo {
+    pub id: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub baseline_version_id: Option<String>,
+    #[serde(default)]
+    pub eval_suite_id: Option<String>,
+    #[serde(default)]
+    pub holdout_eval_suite_id: Option<String>,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub delivery_mode: String,
+    #[serde(default)]
+    pub constraints_json: Value,
+    #[serde(default)]
+    pub execution_config_json: Value,
+    #[serde(default)]
+    pub allowed_mutation_fields: Vec<String>,
+    #[serde(default)]
+    pub max_rounds: i32,
+    #[serde(default)]
+    pub trials_per_candidate: i32,
+    #[serde(default)]
+    pub max_token_budget: i64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub current_round: i32,
+    #[serde(default)]
+    pub tokens_used: i64,
+    #[serde(default)]
+    pub baseline_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub baseline_aggregate_metrics_json: Option<Value>,
+    #[serde(default)]
+    pub winning_version_id: Option<String>,
+    #[serde(default)]
+    pub winning_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub winning_holdout_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub winning_candidate_digest: Option<String>,
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub post_deploy_observation_json: Option<Value>,
+    #[serde(default)]
+    pub foundry_mcp_server_id: Option<String>,
+    #[serde(default)]
+    pub compute_release_id: Option<String>,
+    #[serde(default)]
+    pub compute_cost_used_usd: f64,
+    #[serde(default)]
+    pub max_compute_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveJobRoundInfo {
+    pub id: String,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub round_number: i32,
+    #[serde(default)]
+    pub candidate_version_id: Option<String>,
+    #[serde(default)]
+    pub candidate_digest: Option<String>,
+    #[serde(default)]
+    pub mutation_summary_json: Value,
+    #[serde(default)]
+    pub aggregate_metrics_json: Value,
+    #[serde(default)]
+    pub constraints_passed: bool,
+    #[serde(default)]
+    pub constraint_violations_json: Value,
+    #[serde(default)]
+    pub objective_delta_vs_baseline: Option<f64>,
+    #[serde(default)]
+    pub selected_as_best: bool,
+    #[serde(default)]
+    pub selection_reason: String,
+    #[serde(default)]
+    pub tokens_used: i64,
+    #[serde(default)]
+    pub round_state: String,
+    #[serde(default)]
+    pub holdout_metrics_json: Option<Value>,
+    #[serde(default)]
+    pub compute_cost_usd: f64,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveComputeReleaseInfo {
+    pub id: String,
+    #[serde(default)]
+    pub evolve_job_id: String,
+    #[serde(default)]
+    pub foundry_mcp_server_id: String,
+    #[serde(default)]
+    pub inference_compute_endpoint_id: String,
+    #[serde(default)]
+    pub training_run_id: String,
+    #[serde(default)]
+    pub model_artifact_id: String,
+    #[serde(default)]
+    pub model_artifact_digest: String,
+    #[serde(default)]
+    pub candidate_bundle_digest: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub delivery_mode: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub active_binding_id: Option<String>,
+    #[serde(default)]
+    pub requested_by: String,
+    #[serde(default)]
+    pub approver_subject: Option<String>,
+    #[serde(default)]
+    pub decision_by: Option<String>,
+    #[serde(default)]
+    pub decision_reason: Option<String>,
+    #[serde(default)]
+    pub promoted_by: Option<String>,
+    #[serde(default)]
+    pub promoted_at: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetRunInfo {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default, alias = "fde_proposal_id")]
+    pub proposal_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub target: Value,
+    #[serde(default)]
+    pub goal: Value,
+    #[serde(default)]
+    pub validation: Value,
+    #[serde(default)]
+    pub limits: Value,
+    #[serde(default)]
+    pub brief: String,
+    #[serde(default)]
+    pub current_iteration: i32,
+    #[serde(default)]
+    pub max_iterations: i32,
+    #[serde(default)]
+    pub total_spend_usd: f64,
+    #[serde(default)]
+    pub max_spend_usd: f64,
+    #[serde(default, alias = "evidence_summary")]
+    pub summary: Value,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl EvolveFleetRunInfo {
+    pub fn effective_max_iterations(&self) -> i32 {
+        self.limits
+            .get("max_iterations")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32)
+            .filter(|v| *v > 0)
+            .unwrap_or(self.max_iterations)
+    }
+
+    pub fn effective_max_spend_usd(&self) -> f64 {
+        self.limits
+            .get("max_spend_usd")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(self.max_spend_usd)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetNodeInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub iteration: i32,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub metrics: Value,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetInsightInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub node_role: String,
+    #[serde(default, alias = "category")]
+    pub kind: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub iteration: i32,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetArtifactInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub node_role: String,
+    #[serde(default, alias = "artifact_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub iteration: i32,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetRunDetailInfo {
+    #[serde(default)]
+    pub run: EvolveFleetRunInfo,
+    #[serde(default)]
+    pub proposal: Option<FdeChangeProposalReceiptInfo>,
+    #[serde(default)]
+    pub nodes: Vec<EvolveFleetNodeInfo>,
+    #[serde(default)]
+    pub insights: Vec<EvolveFleetInsightInfo>,
+    #[serde(default)]
+    pub artifacts: Vec<EvolveFleetArtifactInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetGraphEdgeInfo {
+    #[serde(default, alias = "from_node_id")]
+    pub from: String,
+    #[serde(default, alias = "to_node_id")]
+    pub to: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, alias = "intent")]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetAgentGraphInfo {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub goal: Value,
+    #[serde(default)]
+    pub current_iteration: i32,
+    #[serde(default)]
+    pub max_iterations: i32,
+    #[serde(default)]
+    pub total_spend_usd: f64,
+    #[serde(default)]
+    pub max_spend_usd: f64,
+    #[serde(default)]
+    pub manager_plan: Option<Value>,
+    #[serde(default)]
+    pub threads: Vec<Value>,
+    #[serde(default)]
+    pub nodes: Vec<EvolveFleetNodeInfo>,
+    #[serde(default)]
+    pub edges: Vec<EvolveFleetGraphEdgeInfo>,
+    #[serde(default)]
+    pub insights: Vec<EvolveFleetInsightInfo>,
+    #[serde(default)]
+    pub artifacts: Vec<EvolveFleetArtifactInfo>,
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolvePreviewBriefInfo {
+    #[serde(default)]
+    pub suggested_title: String,
+    #[serde(default)]
+    pub brief: String,
+    #[serde(default)]
+    pub engine_objective: String,
+    #[serde(default)]
+    pub target: Value,
+    #[serde(default)]
+    pub goal: Value,
+    #[serde(default)]
+    pub validation: Value,
+    #[serde(default)]
+    pub limits: Value,
+    #[serde(default)]
+    pub specialists: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveJobDetailInfo {
+    #[serde(flatten)]
+    pub job: EvolveJobInfo,
+    #[serde(default)]
+    pub rounds: Vec<EvolveJobRoundInfo>,
+    #[serde(default)]
+    pub proposal: Option<EvalEvolveProposalInfo>,
+    #[serde(default)]
+    pub compute_release: Option<EvolveComputeReleaseInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -931,6 +1746,8 @@ pub struct FoundryImpactEvolveResultInfo {
     pub policy: Option<String>,
     #[serde(default)]
     pub executed_at: String,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1065,6 +1882,14 @@ pub struct FdeProposalArtifactInfo {
     pub actions: Option<Vec<Value>>,
     #[serde(default)]
     pub installation_id: Option<String>,
+    #[serde(default, alias = "workflowId")]
+    pub workflow_id: Option<String>,
+    #[serde(default, alias = "baseRevision")]
+    pub base_revision: Option<Value>,
+    #[serde(default, alias = "candidateRevision")]
+    pub candidate_revision: Option<Value>,
+    #[serde(default, alias = "candidateStepConfig")]
+    pub candidate_step_config: Option<Value>,
 }
 
 impl FdeProposalArtifactInfo {
@@ -2048,6 +2873,40 @@ pub fn set_admin_token(token: &str) {
     } else {
         storage_set(ADMIN_TOKEN_KEY, token);
     }
+}
+
+pub async fn api_get_text(path: &str) -> Result<String, String> {
+    let mut request = Request::get(path);
+    let token = get_admin_token();
+    if !token.is_empty() {
+        request = request.header("authorization", &format!("Bearer {token}"));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("request failed: {error}"))?;
+    if !response.ok() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("{status}: {body}"));
+    }
+    response
+        .text()
+        .await
+        .map_err(|error| format!("text decode failed: {error}"))
+}
+
+pub fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 pub async fn api_get<T>(path: &str) -> Result<T, String>

@@ -27,8 +27,11 @@ impl UiLang {
 pub(crate) enum View {
     Overview,
     Wizard,
-    Agents,
+    AgentBuilder,
     AgentManager,
+    AipEvals,
+    AipEvolve,
+    Agents,
     Board,
     Workflows,
     Semantic,
@@ -38,11 +41,14 @@ pub(crate) enum View {
 }
 
 impl View {
-    pub(crate) const ALL: [View; 10] = [
+    pub(crate) const ALL: [View; 13] = [
         View::Overview,
         View::Wizard,
-        View::Agents,
+        View::AgentBuilder,
         View::AgentManager,
+        View::AipEvals,
+        View::AipEvolve,
+        View::Agents,
         View::Board,
         View::Workflows,
         View::Semantic,
@@ -51,10 +57,13 @@ impl View {
         View::Settings,
     ];
 
-    pub(crate) const PRIMARY_NAV: [View; 7] = [
+    pub(crate) const PRIMARY_NAV: [View; 10] = [
         View::Overview,
-        View::Agents,
+        View::AgentBuilder,
         View::AgentManager,
+        View::AipEvals,
+        View::AipEvolve,
+        View::Agents,
         View::Workflows,
         View::Semantic,
         View::Packs,
@@ -65,8 +74,11 @@ impl View {
         match self {
             View::Overview => "overview",
             View::Wizard => "wizard",
-            View::Agents => "agents",
+            View::AgentBuilder => "agent-builder",
             View::AgentManager => "agent-manager",
+            View::AipEvals => "aip-evals",
+            View::AipEvolve => "aip-evolve",
+            View::Agents => "agents",
             View::Board => "board",
             View::Workflows => "workflows",
             View::Semantic => "semantic",
@@ -81,8 +93,11 @@ impl View {
             UiLang::En => match self {
                 View::Overview => "Overview",
                 View::Wizard => "Setup",
-                View::Agents => "Managed Agents",
+                View::AgentBuilder => "Agent Builder",
                 View::AgentManager => "Agent Manager",
+                View::AipEvals => "AIP Evals",
+                View::AipEvolve => "AIP Evolve",
+                View::Agents => "Managed Agents",
                 View::Board => "Task Board",
                 View::Workflows => "Runs & Tasks",
                 View::Semantic => "Semantic",
@@ -93,8 +108,11 @@ impl View {
             UiLang::Zh => match self {
                 View::Overview => "总览",
                 View::Wizard => "系统设置",
-                View::Agents => "托管智能体",
+                View::AgentBuilder => "智能体构建器",
                 View::AgentManager => "智能体管理器",
+                View::AipEvals => "AIP 评测",
+                View::AipEvolve => "AIP 演进",
+                View::Agents => "托管智能体",
                 View::Board => "任务板",
                 View::Workflows => "运行与任务",
                 View::Semantic => "语义与记忆",
@@ -110,8 +128,11 @@ impl View {
             UiLang::En => match self {
                 View::Overview => "Overview / 总览",
                 View::Wizard => "Setup / 系统设置",
-                View::Agents => "Managed Agents / 托管智能体",
+                View::AgentBuilder => "Agent Builder / 智能体构建器",
                 View::AgentManager => "Agent Manager / 智能体管理器",
+                View::AipEvals => "AIP Evals Workbench / AIP 评测工作台",
+                View::AipEvolve => "AIP Evolve Console / AIP 演进控制台",
+                View::Agents => "Managed Agents / 托管智能体",
                 View::Board => "Task Board / 任务板",
                 View::Workflows => "Runs & Tasks / 运行与任务",
                 View::Semantic => "Semantic & Memory / 语义与记忆",
@@ -122,8 +143,11 @@ impl View {
             UiLang::Zh => match self {
                 View::Overview => "总览 / Overview",
                 View::Wizard => "系统设置 / Setup",
-                View::Agents => "托管智能体 / Managed Agents",
+                View::AgentBuilder => "智能体构建器 / Agent Builder",
                 View::AgentManager => "智能体管理器 / Agent Manager",
+                View::AipEvals => "AIP 评测工作台 / AIP Evals Workbench",
+                View::AipEvolve => "AIP 演进控制台 / AIP Evolve Console",
+                View::Agents => "托管智能体 / Managed Agents",
                 View::Board => "任务板 / Task Board",
                 View::Workflows => "运行与任务 / Runs & Tasks",
                 View::Semantic => "语义与记忆 / Semantic & Memory",
@@ -134,12 +158,15 @@ impl View {
         }
     }
 
-    fn from_id(value: &str) -> View {
+    pub(crate) fn from_id(value: &str) -> View {
         debug_assert!(Self::ALL.contains(&View::Overview));
         match value {
+            "agent-builder" | "builder" => View::AgentBuilder,
+            "agent-manager" | "manager" => View::AgentManager,
+            "aip-evals" | "evals" => View::AipEvals,
+            "aip-evolve" | "evolve" => View::AipEvolve,
             "managed-agents" | "agents" => View::Agents,
             "runs-tasks" | "runs" | "tasks" | "workflows" => View::Workflows,
-            "agent-manager" => View::AgentManager,
             "board" => View::Board,
             "semantic" | "memory" => View::Semantic,
             "capabilities" | "packs" => View::Packs,
