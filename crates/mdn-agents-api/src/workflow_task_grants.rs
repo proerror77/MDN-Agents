@@ -116,54 +116,69 @@ pub(crate) async fn record_task_grant_issued(
     grant: &TaskGrant,
     primary_session_id: Uuid,
 ) -> Result<(), AppError> {
-    state
-        .append_event(
-            "system",
-            Some(grant.id),
-            primary_session_id,
-            "task_grant.issued",
-            json!({
-                "task_grant_id": grant.id,
-                "workflow_run_id": grant.workflow_run_id,
-                "parent_grant_id": grant.parent_grant_id,
-                "workflow_step_run_id": grant.workflow_step_run_id,
-                "grantee_agent_id": grant.grantee_agent_id,
-                "grantee_session_id": grant.grantee_session_id,
-                "agent_class": grant.agent_class,
-                "risk_level": grant.risk_level,
-                "status": grant.status,
-                "max_turns": grant.max_turns,
-                "max_tool_calls": grant.max_tool_calls,
-                "max_runtime_seconds": grant.max_runtime_seconds,
-                "max_cost_usd_micros": grant.max_cost_usd_micros,
-                "turns_used": grant.turns_used,
-                "tool_calls_used": grant.tool_calls_used,
-                "cost_usd_micros_used": grant.cost_usd_micros_used
-            }),
-        )
-        .await?;
-    state
-        .append_audit_log(new_audit_log(
-            Some(primary_session_id),
-            "system",
-            Some(grant.id),
-            "task_grant.issued",
-            "task_grant",
-            Some(grant.id),
-            json!({
-                "workflow_run_id": grant.workflow_run_id,
-                "parent_grant_id": grant.parent_grant_id,
-                "grantee_agent_id": grant.grantee_agent_id,
-                "grantee_session_id": grant.grantee_session_id,
-                "risk_level": grant.risk_level,
-                "status": grant.status,
-                "max_turns": grant.max_turns,
-                "max_tool_calls": grant.max_tool_calls,
-                "max_runtime_seconds": grant.max_runtime_seconds,
-                "max_cost_usd_micros": grant.max_cost_usd_micros
-            }),
-        ))
-        .await?;
+    let details = json!({
+        "task_grant_id": grant.id,
+        "workflow_run_id": grant.workflow_run_id,
+        "parent_grant_id": grant.parent_grant_id,
+        "workflow_step_run_id": grant.workflow_step_run_id,
+        "grantee_agent_id": grant.grantee_agent_id,
+        "grantee_session_id": grant.grantee_session_id,
+        "agent_class": grant.agent_class,
+        "risk_level": grant.risk_level,
+        "status": grant.status,
+        "max_turns": grant.max_turns,
+        "max_tool_calls": grant.max_tool_calls,
+        "max_runtime_seconds": grant.max_runtime_seconds,
+        "max_cost_usd_micros": grant.max_cost_usd_micros,
+        "turns_used": grant.turns_used,
+        "tool_calls_used": grant.tool_calls_used,
+        "cost_usd_micros_used": grant.cost_usd_micros_used
+    });
+    let mut audit = new_audit_log(
+        Some(primary_session_id),
+        "system",
+        Some(grant.id),
+        "task_grant.issued",
+        "task_grant",
+        Some(grant.id),
+        json!({
+            "workflow_run_id": grant.workflow_run_id,
+            "parent_grant_id": grant.parent_grant_id,
+            "grantee_agent_id": grant.grantee_agent_id,
+            "grantee_session_id": grant.grantee_session_id,
+            "risk_level": grant.risk_level,
+            "status": grant.status,
+            "max_turns": grant.max_turns,
+            "max_tool_calls": grant.max_tool_calls,
+            "max_runtime_seconds": grant.max_runtime_seconds,
+            "max_cost_usd_micros": grant.max_cost_usd_micros
+        }),
+    );
+    if grant.source_handoff_id.is_some() {
+        let event_id = deterministic_record_id(grant.id, "task-grant-issued", &[]);
+        audit.id = deterministic_record_id(event_id, "audit", &[]);
+        state
+            .append_event_once(
+                event_id,
+                "system",
+                Some(grant.id),
+                primary_session_id,
+                "task_grant.issued",
+                details,
+            )
+            .await?;
+    } else {
+        state
+            .append_event(
+                "system",
+                Some(grant.id),
+                primary_session_id,
+                "task_grant.issued",
+                details,
+            )
+            .await?;
+    }
+    state.append_audit_log(audit).await?;
     Ok(())
 }
 
@@ -172,45 +187,60 @@ pub(crate) async fn record_workflow_step_run_created(
     run: &WorkflowRun,
     step: &WorkflowStepRun,
 ) -> Result<(), AppError> {
-    state
-        .append_event(
-            "system",
-            Some(step.id),
-            run.primary_session_id,
-            "workflow.step.created",
-            json!({
-                "workflow_run_id": run.id,
-                "workflow_step_run_id": step.id,
-                "step_key": step.step_key,
-                "step_type": step.step_type,
-                "status": step.status,
-                "scheduled_at": step.scheduled_at,
-                "agent_id": step.agent_id,
-                "session_id": step.session_id,
-                "handoff_id": step.handoff_id,
-                "task_grant_id": step.task_grant_id
-            }),
-        )
-        .await?;
-    state
-        .append_audit_log(new_audit_log(
-            Some(run.primary_session_id),
-            "system",
-            Some(step.id),
-            "workflow_step_run.created",
-            "workflow_step_run",
-            Some(step.id),
-            json!({
-                "workflow_run_id": run.id,
-                "step_key": step.step_key,
-                "step_type": step.step_type,
-                "status": step.status,
-                "scheduled_at": step.scheduled_at,
-                "handoff_id": step.handoff_id,
-                "task_grant_id": step.task_grant_id
-            }),
-        ))
-        .await?;
+    let details = json!({
+        "workflow_run_id": run.id,
+        "workflow_step_run_id": step.id,
+        "step_key": step.step_key,
+        "step_type": step.step_type,
+        "status": step.status,
+        "scheduled_at": step.scheduled_at,
+        "agent_id": step.agent_id,
+        "session_id": step.session_id,
+        "handoff_id": step.handoff_id,
+        "task_grant_id": step.task_grant_id
+    });
+    let mut audit = new_audit_log(
+        Some(run.primary_session_id),
+        "system",
+        Some(step.id),
+        "workflow_step_run.created",
+        "workflow_step_run",
+        Some(step.id),
+        json!({
+            "workflow_run_id": run.id,
+            "step_key": step.step_key,
+            "step_type": step.step_type,
+            "status": step.status,
+            "scheduled_at": step.scheduled_at,
+            "handoff_id": step.handoff_id,
+            "task_grant_id": step.task_grant_id
+        }),
+    );
+    if step.handoff_id.is_some() {
+        let event_id = deterministic_record_id(step.id, "workflow-step-created", &[]);
+        audit.id = deterministic_record_id(event_id, "audit", &[]);
+        state
+            .append_event_once(
+                event_id,
+                "system",
+                Some(step.id),
+                run.primary_session_id,
+                "workflow.step.created",
+                details,
+            )
+            .await?;
+    } else {
+        state
+            .append_event(
+                "system",
+                Some(step.id),
+                run.primary_session_id,
+                "workflow.step.created",
+                details,
+            )
+            .await?;
+    }
+    state.append_audit_log(audit).await?;
     Ok(())
 }
 

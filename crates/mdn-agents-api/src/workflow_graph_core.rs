@@ -748,29 +748,76 @@ pub(crate) fn validate_handoff_payload_schema(
     payload: &Value,
     schema: Option<&Value>,
 ) -> Result<(), AppError> {
+    validate_handoff_json_schema("payload", payload, schema)
+}
+
+pub(crate) const MAX_HANDOFF_RESULT_SCHEMA_BYTES: usize = 64 * 1024;
+
+pub(crate) fn validate_handoff_result_schema_definition(schema: &Value) -> Result<(), AppError> {
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(AppError::bad_request(
+            "handoff result_schema must declare type object",
+        ));
+    }
+    let serialized_len = serde_json::to_string(schema)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if serialized_len > MAX_HANDOFF_RESULT_SCHEMA_BYTES {
+        return Err(AppError::bad_request(format!(
+            "handoff result_schema exceeds maximum size of {MAX_HANDOFF_RESULT_SCHEMA_BYTES} bytes"
+        )));
+    }
+    jsonschema::validator_for(schema).map_err(|error| {
+        AppError::bad_request(format!("invalid handoff result_schema: {error}"))
+    })?;
+    Ok(())
+}
+
+pub(crate) fn validate_handoff_result_schema(
+    result: Option<&Value>,
+    schema: Option<&Value>,
+) -> Result<(), AppError> {
+    validate_handoff_json_schema("result", result.unwrap_or(&Value::Null), schema)
+}
+
+fn validate_handoff_json_schema(
+    subject: &str,
+    payload: &Value,
+    schema: Option<&Value>,
+) -> Result<(), AppError> {
     let Some(schema) = schema else {
         return Ok(());
     };
     if schema.get("type").and_then(Value::as_str) != Some("object") {
-        return Err(AppError::bad_request(
-            "handoff payload_schema must declare type object",
-        ));
+        return Err(AppError::bad_request(format!(
+            "handoff {subject}_schema must declare type object",
+        )));
     }
     let Some(payload_object) = payload.as_object() else {
-        return Err(AppError::bad_request(
-            "handoff payload must be a JSON object",
-        ));
+        return Err(AppError::bad_request(format!(
+            "handoff {subject} must be a JSON object",
+        )));
     };
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
         for key in required.iter().filter_map(Value::as_str) {
             if !payload_object.contains_key(key) {
                 return Err(AppError::bad_request(format!(
-                    "handoff payload missing required field {key}"
+                    "handoff {subject} missing required field {key}"
                 )));
             }
         }
     }
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        let validator = jsonschema::validator_for(schema).map_err(|error| {
+            AppError::bad_request(format!("invalid handoff {subject}_schema: {error}"))
+        })?;
+        validator.validate(payload).map_err(|error| {
+            AppError::bad_request(format!(
+                "handoff {subject} at '{}' does not satisfy {subject}_schema at '{}'",
+                error.instance_path(),
+                error.schema_path(),
+            ))
+        })?;
         return Ok(());
     };
     for (key, property_schema) in properties {
@@ -780,12 +827,12 @@ pub(crate) fn validate_handoff_payload_schema(
         if let Some(allowed_values) = property_schema.get("enum") {
             let allowed_values = allowed_values.as_array().ok_or_else(|| {
                 AppError::bad_request(format!(
-                    "handoff payload_schema enum for field {key} must be an array"
+                    "handoff {subject}_schema enum for field {key} must be an array"
                 ))
             })?;
             if !json_schema_enum_contains(allowed_values, value) {
                 return Err(AppError::bad_request(format!(
-                    "handoff payload field {key} is not an allowed enum value"
+                    "handoff {subject} field {key} is not an allowed enum value"
                 )));
             }
         }
@@ -799,18 +846,29 @@ pub(crate) fn validate_handoff_payload_schema(
             "boolean" => value.is_boolean(),
             "object" => value.is_object(),
             "array" => value.is_array(),
+            "null" => value.is_null(),
             _ => {
                 return Err(AppError::bad_request(format!(
-                    "unsupported handoff payload_schema type {expected_type}"
+                    "unsupported handoff {subject}_schema type {expected_type}"
                 )));
             }
         };
         if !matches_type {
             return Err(AppError::bad_request(format!(
-                "handoff payload field {key} must be {expected_type}"
+                "handoff {subject} field {key} must be {expected_type}"
             )));
         }
     }
+    let validator = jsonschema::validator_for(schema).map_err(|error| {
+        AppError::bad_request(format!("invalid handoff {subject}_schema: {error}"))
+    })?;
+    validator.validate(payload).map_err(|error| {
+        AppError::bad_request(format!(
+            "handoff {subject} at '{}' does not satisfy {subject}_schema at '{}'",
+            error.instance_path(),
+            error.schema_path(),
+        ))
+    })?;
     Ok(())
 }
 

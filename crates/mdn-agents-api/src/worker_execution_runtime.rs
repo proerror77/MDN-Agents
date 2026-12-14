@@ -139,29 +139,43 @@ pub(crate) async fn settle_session_loop_attempt(
     }
     let session = state.get_session(running.session_id).await?;
     let step_id = workflow_step.as_ref().map(|attempt| attempt.step.id);
-    let updated_step = if let Some(attempt) = workflow_step {
-        let refs = diff_session_runtime_refs(
-            attempt.before_refs,
-            &collect_session_runtime_refs(state, session.id).await?,
-        );
-        Some(
-            update_workflow_step_after_worker_session(
-                state,
-                attempt.run,
-                attempt.step,
-                &session,
-                &outcome,
-                worker_id,
-                refs,
-                error_message.clone(),
-                false,
-            )
-            .await?,
-        )
+    let handoff_settlement = if result.is_ok() {
+        finish_specialist_handoff_from_outputs(state, &outcome, worker_id).await?
     } else {
-        reconcile_workflow_steps_after_session_loop_job(state, &session, &outcome, worker_id)
-            .await?;
-        None
+        HandoffSettlement::NotHandoff
+    };
+    let updated_step = match handoff_settlement {
+        HandoffSettlement::Handled(step) => step
+            .map(|step| *step)
+            .or_else(|| workflow_step.map(|attempt| attempt.step.clone())),
+        HandoffSettlement::NotHandoff => {
+            if let Some(attempt) = workflow_step {
+                let refs = diff_session_runtime_refs(
+                    attempt.before_refs,
+                    &collect_session_runtime_refs(state, session.id).await?,
+                );
+                Some(
+                    update_workflow_step_after_worker_session(
+                        state,
+                        attempt.run,
+                        attempt.step,
+                        &session,
+                        &outcome,
+                        worker_id,
+                        refs,
+                        error_message.clone(),
+                        false,
+                    )
+                    .await?,
+                )
+            } else {
+                reconcile_workflow_steps_after_session_loop_job(
+                    state, &session, &outcome, worker_id,
+                )
+                .await?;
+                None
+            }
+        }
     };
     let session = state.get_session(session.id).await?;
     let (job, event_type, mut payload) = match error_message {

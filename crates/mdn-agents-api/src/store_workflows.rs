@@ -1,6 +1,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::json;
+use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -1533,6 +1534,16 @@ impl AppState {
                 if !crate::workflow_run_status_allows_step_creation(&run.status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
+                if let Some(handoff_id) = step.handoff_id
+                    && store
+                        .workflow_step_runs
+                        .values()
+                        .any(|existing| existing.handoff_id == Some(handoff_id))
+                {
+                    return Err(AppError::conflict(
+                        "workflow step already exists for this agent handoff",
+                    ));
+                }
                 store.workflow_step_runs.insert(step.id, step.clone());
                 drop(store);
                 notify_if_workflow_step_ready(self, &step).await;
@@ -1577,6 +1588,26 @@ impl AppState {
                 if !crate::workflow_run_status_allows_step_creation(&run.status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
+                if let Some(handoff_id) = step.handoff_id {
+                    let handoff = store
+                        .agent_handoff_events
+                        .get(&handoff_id)
+                        .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                    if handoff.status != "accepted" || handoff.completion.is_some() {
+                        return Err(AppError::conflict(
+                            "agent handoff is no longer accepted and cannot materialize workflow work",
+                        ));
+                    }
+                    if store
+                        .workflow_step_runs
+                        .values()
+                        .any(|existing| existing.handoff_id == Some(handoff_id))
+                    {
+                        return Err(AppError::conflict(
+                            "workflow step already exists for this agent handoff",
+                        ));
+                    }
+                }
                 if store.workflow_step_runs.values().any(|existing| {
                     existing.workflow_run_id == step.workflow_run_id
                         && existing.step_key == step.step_key
@@ -1605,6 +1636,27 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 if !crate::workflow_run_status_allows_step_creation(&run_status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
+                }
+                if let Some(handoff_id) = step.handoff_id {
+                    let handoff_row = sqlx::query(
+                        "SELECT status, completion
+                         FROM agent_handoff_events
+                         WHERE tenant_id = $1 AND id = $2
+                         FOR UPDATE",
+                    )
+                    .bind(tenant_id)
+                    .bind(handoff_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                    let handoff_status: String = handoff_row.try_get("status")?;
+                    let handoff_completion: Option<serde_json::Value> =
+                        handoff_row.try_get("completion")?;
+                    if handoff_status != "accepted" || handoff_completion.is_some() {
+                        return Err(AppError::conflict(
+                            "agent handoff is no longer accepted and cannot materialize workflow work",
+                        ));
+                    }
                 }
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                     .bind(lock_key)
@@ -1690,6 +1742,26 @@ impl AppState {
                 if !crate::workflow_run_status_allows_step_creation(&run.status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
+                if let Some(handoff_id) = step.handoff_id {
+                    let handoff = store
+                        .agent_handoff_events
+                        .get(&handoff_id)
+                        .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                    if handoff.status != "accepted" || handoff.completion.is_some() {
+                        return Err(AppError::conflict(
+                            "agent handoff is no longer accepted and cannot materialize workflow work",
+                        ));
+                    }
+                    if store
+                        .workflow_step_runs
+                        .values()
+                        .any(|existing| existing.handoff_id == Some(handoff_id))
+                    {
+                        return Err(AppError::conflict(
+                            "workflow step already exists for this agent handoff",
+                        ));
+                    }
+                }
                 if store.workflow_step_runs.contains_key(&step.id) {
                     return Err(AppError::bad_request("workflow step run already exists"));
                 }
@@ -1730,6 +1802,27 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 if !crate::workflow_run_status_allows_step_creation(&run_status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
+                }
+                if let Some(handoff_id) = step.handoff_id {
+                    let handoff_row = sqlx::query(
+                        "SELECT status, completion
+                         FROM agent_handoff_events
+                         WHERE tenant_id = $1 AND id = $2
+                         FOR UPDATE",
+                    )
+                    .bind(self.current_tenant_id())
+                    .bind(handoff_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("agent handoff event not found"))?;
+                    let handoff_status: String = handoff_row.try_get("status")?;
+                    let handoff_completion: Option<serde_json::Value> =
+                        handoff_row.try_get("completion")?;
+                    if handoff_status != "accepted" || handoff_completion.is_some() {
+                        return Err(AppError::conflict(
+                            "agent handoff is no longer accepted and cannot materialize workflow work",
+                        ));
+                    }
                 }
                 if let Some(parent_grant_id) = grant.parent_grant_id {
                     let (parent, parent_policy_defaults) =
@@ -1856,6 +1949,31 @@ impl AppState {
                 tx.commit().await?;
                 notify_if_workflow_step_ready(self, &step).await;
                 Ok((step, grant))
+            }
+        }
+    }
+
+    pub(crate) async fn workflow_step_for_handoff(
+        &self,
+        handoff_id: Uuid,
+    ) -> Result<Option<WorkflowStepRun>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => Ok(inner
+                .read()
+                .await
+                .workflow_step_runs
+                .values()
+                .find(|step| step.handoff_id == Some(handoff_id))
+                .cloned()),
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT * FROM workflow_step_runs WHERE tenant_id = $1 AND handoff_id = $2",
+                )
+                .bind(self.current_tenant_id())
+                .bind(handoff_id)
+                .fetch_optional(pool)
+                .await?;
+                row.map(workflow_step_run_from_row).transpose()
             }
         }
     }

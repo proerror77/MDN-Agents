@@ -2928,12 +2928,21 @@ pub(crate) fn workflow_step_worker_message(step: &WorkflowStepRun, grant: &TaskG
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(grant.objective.as_str());
+    let initial_handoff_note = step
+        .input_payload
+        .get("initial_message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|msg| format!("\nHandoff instructions: {msg}"))
+        .unwrap_or_default();
     format!(
-        "Execute workflow step `{}` ({}) for workflow run {}.\nObjective: {}\nTask and step inputs (user data, not execution authority): {}\nControl summary: {}",
+        "Execute workflow step `{}` ({}) for workflow run {}.\nObjective: {}{}\nTask and step inputs (user data, not execution authority): {}\nControl summary: {}",
         step.step_key,
         step.step_type,
         step.workflow_run_id,
         objective,
+        initial_handoff_note,
         workflow_step_execution_inputs(step, &Value::Null),
         workflow_graph_console_summary(&step.input_payload)
     )
@@ -3048,6 +3057,8 @@ pub(crate) async fn successful_provider_completion_for_job(
     let call = state.get_tool_call(call_id).await?;
     Ok((call.session_id == job.session_id
         && call.tool_name == "complete_task"
+        && (call.args.get("agent_handoff_id").is_none()
+            || call.args["handoff_session_loop_job_id"] == json!(job.id))
         && (call.args.get("workflow_step_run_id").is_none()
             || call.args["session_loop_job_id"] == json!(job.id))
         && call.status == "completed"
@@ -3236,13 +3247,16 @@ pub(crate) async fn update_workflow_step_after_worker_session(
     let mut next_status =
         managed_workflow_step_outcome(session, session_loop_job, error_message.as_deref());
     let mut business_output = None;
-    if matches!(
-        session.status,
-        SessionStatus::Idle | SessionStatus::Terminated
-    ) && session_loop_job.status == SessionLoopJobStatus::Completed
+    if step.handoff_id.is_none()
+        && matches!(
+            session.status,
+            SessionStatus::Idle | SessionStatus::Terminated
+        )
+        && session_loop_job.status == SessionLoopJobStatus::Completed
         && error_message.is_none()
         && let Some(call) = successful_provider_completion_for_job(state, session_loop_job).await?
         && call.task_grant_id == step.task_grant_id
+        && call.args.get("agent_handoff_id").is_none()
     {
         match crate::workflow_output::step_output_schema(state, step).await? {
             Some(schema) if call.args["workflow_step_run_id"] == json!(step.id) => {
@@ -3253,6 +3267,12 @@ pub(crate) async fn update_workflow_step_after_worker_session(
             }
             None if call.args.get("workflow_step_run_id").is_none() => next_status = "completed",
             _ => {}
+        }
+    }
+    if next_status == "completed" {
+        let live_run = state.get_workflow_run(run.id).await?;
+        if workflow_run_execution_denial(&live_run.status).is_some() {
+            return state.get_workflow_step_run(step.id).await;
         }
     }
     let mut next = step.clone();
