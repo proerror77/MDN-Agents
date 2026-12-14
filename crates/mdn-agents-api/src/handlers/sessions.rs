@@ -16,8 +16,9 @@ use uuid::Uuid;
 use crate::{
     AddMessage, AppError, AppState, Artifact, AuditLog, AuthorizationRequest, ContextPacket,
     CreateSessionRequest, Permission, RenderContextPacketRequest, RenderedExecutionContext,
-    SendSessionEvents, Session, SessionEvent, SessionListFilter, SessionThread, StreamEventsQuery,
-    ToolCall, append_incoming_session_event_with_idempotency, append_user_message_event,
+    RuntimeTurn, RuntimeTurnListFilter, SendSessionEvents, Session, SessionEvent,
+    SessionListFilter, SessionThread, StreamEventsQuery, ToolCall,
+    append_incoming_session_event_with_idempotency, append_user_message_event,
     append_user_message_event_with_mode, authorize_collection_request,
     authorize_foundry_change_wake_ingress, authorize_request, authorize_session_run,
     enforce_resource_scope, enqueue_session_loop, ensure_primary_session_thread,
@@ -52,6 +53,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_session_audit_logs),
         )
         .route("/api/sessions/{id}/threads", get(list_session_threads))
+        .route(
+            "/api/sessions/{id}/runtime-turns",
+            get(list_session_runtime_turns),
+        )
         .route(
             "/api/sessions/{id}/context-packet",
             get(get_session_context_packet).post(create_session_context_packet),
@@ -227,6 +232,24 @@ async fn list_session_audit_logs(
 ) -> Result<Json<Vec<AuditLog>>, AppError> {
     authorize_request(&state, &headers, Permission::AuditRead, "session", Some(id)).await?;
     Ok(Json(state.list_audit_logs(Some(id)).await?))
+}
+
+async fn list_session_runtime_turns(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(filter): Query<RuntimeTurnListFilter>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RuntimeTurn>>, AppError> {
+    authorize_request(
+        &state,
+        &headers,
+        Permission::SessionsRead,
+        "session",
+        Some(id),
+    )
+    .await?;
+    state.get_session(id).await?;
+    Ok(Json(state.list_runtime_turns(id, &filter).await?))
 }
 
 async fn list_sessions(

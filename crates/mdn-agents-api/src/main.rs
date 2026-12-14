@@ -86,6 +86,7 @@ mod mcp_gateway;
 mod native_connectors;
 mod observability;
 mod observability_runtime;
+mod ontology_read_guard;
 mod pi_rpc_adapter;
 mod policy;
 mod policy_rollout_runtime;
@@ -150,6 +151,7 @@ mod store_remote_computers;
 mod store_rows;
 mod store_runtime_bridge;
 mod store_runtime_profiles;
+mod store_runtime_turns;
 mod store_secret_records;
 mod store_seed;
 mod store_semantic_kernel;
@@ -183,7 +185,11 @@ mod workflow_step_execution;
 mod workflow_task_grants;
 
 pub(crate) use agent_release_automation::*;
-pub(crate) use agent_runtime_profile_release::evaluate_agent_runtime_profile_release_gate;
+#[cfg(test)]
+pub(crate) use agent_runtime_profile_release::validate_grok_cli_profile_contract;
+pub(crate) use agent_runtime_profile_release::{
+    evaluate_agent_runtime_profile_release_gate, grok_cli_launch_args,
+};
 pub(crate) use approval_runtime::*;
 pub(crate) use artifact_files::{
     artifact_type_from_path, discover_artifact_files, normalize_codex_artifact_path,
@@ -347,6 +353,7 @@ pub(crate) use store_entities::{
     agent_release_enforcement_required, configured_agent_release_environment,
 };
 pub(crate) use store_fde_proposals::*;
+pub(crate) use store_runtime_turns::{RuntimeTurn, RuntimeTurnListFilter};
 pub(crate) use telemetry_events::telemetry_status_for_event;
 pub(crate) use tenant_isolation_runtime::*;
 pub(crate) use types::agent::{

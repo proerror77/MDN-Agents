@@ -81,6 +81,31 @@ const MDN_FOUNDRY_ONTOLOGY_ARG_TOOLS: &[&str] = &[
     "discard_scenario",
 ];
 
+pub(crate) const ONTOLOGY_WRITE_ACTION_TOOLS: &[&str] = &[
+    "apply_ontology_action",
+    "complete_with_action",
+    "execute_ontology_action",
+    "ontology_apply_action_batch",
+];
+
+pub(crate) const ONTOLOGY_READ_PROVENANCE_TOOLS: &[&str] = &[
+    "query_ontology",
+    "execute_ontology",
+    "ontology_read_object",
+    "query_ontology_sql",
+    "ontology_follow_links",
+    "ontology_explore_graph",
+    "ontology_semantic_search",
+];
+
+pub(crate) fn is_ontology_write_action_tool(tool_name: &str) -> bool {
+    ONTOLOGY_WRITE_ACTION_TOOLS.contains(&tool_name.trim())
+}
+
+pub(crate) fn is_ontology_read_provenance_tool(tool_name: &str) -> bool {
+    ONTOLOGY_READ_PROVENANCE_TOOLS.contains(&tool_name.trim())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) struct McpGatewayConfig {

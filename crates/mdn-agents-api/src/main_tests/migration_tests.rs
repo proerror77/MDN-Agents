@@ -102,6 +102,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0102_session_origin.sql"));
     assert!(names.contains(&"0103_aip_eval_platform.sql"));
     assert!(names.contains(&"0104_aip_evolve_fleet.sql"));
+    assert!(names.contains(&"0105_runtime_turns_projection.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -1421,6 +1422,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0100_unified_budget_ledger.sql"),
         include_str!("../../../../db/migrations/0103_aip_eval_platform.sql"),
         include_str!("../../../../db/migrations/0104_aip_evolve_fleet.sql"),
+        include_str!("../../../../db/migrations/0105_runtime_turns_projection.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));
