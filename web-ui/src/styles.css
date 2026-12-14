@@ -3919,6 +3919,17 @@ h2 {
   gap: 6px;
 }
 
+.graph-iteration-bar {
+  margin: 8px 0 4px;
+}
+
+.graph-edge-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
 @media (max-width: 1240px) {
   .builder-three-pane {
     grid-template-columns: minmax(0, 1fr);

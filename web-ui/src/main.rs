@@ -908,6 +908,13 @@ fn App() -> Html {
                                     let mutation_status = mutation_status.clone();
                                     Callback::from(move |message: String| mutation_status.set(message))
                                 }}
+                                on_view={{
+                                    let active_view = active_view.clone();
+                                    Callback::from(move |view: View| {
+                                        persist_active_view(view);
+                                        active_view.set(view);
+                                    })
+                                }}
                             />
                         },
                         View::Agents => html! {
@@ -933,6 +940,13 @@ fn App() -> Html {
                                 lang={*ui_lang}
                                 on_approve_approval={approve_approval.clone()}
                                 on_reject_approval={reject_approval.clone()}
+                                on_view={{
+                                    let active_view = active_view.clone();
+                                    Callback::from(move |view: View| {
+                                        persist_active_view(view);
+                                        active_view.set(view);
+                                    })
+                                }}
                             />
                         },
                         View::Semantic => html! {

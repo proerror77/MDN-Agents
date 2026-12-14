@@ -19,7 +19,7 @@ use crate::api::{
 use crate::components::{
     ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, StatusLogo,
 };
-use crate::state::{ConsoleData, UiLang};
+use crate::state::{ConsoleData, UiLang, View};
 use crate::{board_column, is_active_status, label_or, short_id, status_tone};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -42,6 +42,7 @@ pub(crate) struct WorkflowsProps {
     pub(crate) lang: UiLang,
     pub(crate) on_approve_approval: Callback<String>,
     pub(crate) on_reject_approval: Callback<String>,
+    pub(crate) on_view: Callback<View>,
 }
 
 impl RunsTasksTab {
@@ -142,6 +143,7 @@ pub(crate) fn WorkflowsView(props: &WorkflowsProps) -> Html {
                             lang={lang}
                             on_approve_approval={props.on_approve_approval.clone()}
                             on_reject_approval={props.on_reject_approval.clone()}
+                            on_view={props.on_view.clone()}
                         />
                     },
                     RunsTasksTab::Board => html! {
@@ -162,12 +164,14 @@ pub(crate) fn WorkflowsView(props: &WorkflowsProps) -> Html {
                             lang={lang}
                             on_approve_approval={props.on_approve_approval.clone()}
                             on_reject_approval={props.on_reject_approval.clone()}
+                            on_view={props.on_view.clone()}
                         />
                     },
                     RunsTasksTab::Evolve => html! {
                         <EvalEvolvePanel
                             data={props.data.clone()}
                             lang={lang}
+                            on_view={props.on_view.clone()}
                         />
                     },
                 }
@@ -1689,8 +1693,15 @@ fn WorkflowTemplatesPanel(props: &RunsTasksDataProps) -> Html {
     }
 }
 
+#[derive(Properties, Clone, PartialEq)]
+struct EvalEvolvePanelProps {
+    data: ConsoleData,
+    lang: UiLang,
+    on_view: Callback<View>,
+}
+
 #[component]
-fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
+fn EvalEvolvePanel(props: &EvalEvolvePanelProps) -> Html {
     let lang = props.lang;
     let polling_enabled = use_state(|| true);
     let eval_datasets =
@@ -2780,6 +2791,7 @@ fn EvalEvolvePanel(props: &RunsTasksDataProps) -> Html {
                 agents={props.data.agents.data.clone()}
                 datasets={eval_datasets.data.clone()}
                 lang={lang}
+                on_view={props.on_view.clone()}
             />
         </div>
     }
@@ -2791,6 +2803,7 @@ struct FoundryImpactFdePanelProps {
     agents: Vec<crate::api::Agent>,
     datasets: Vec<EvalDatasetInfo>,
     lang: UiLang,
+    on_view: Callback<View>,
 }
 
 #[component]
@@ -2999,6 +3012,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                     lang={lang}
                     refresh_nonce={*fde_list_refresh_nonce}
                     latest_created={(*fde_receipt).clone()}
+                    on_view={props.on_view.clone()}
                 />
             </div>
         };
@@ -4345,6 +4359,7 @@ fn FoundryImpactFdePanel(props: &FoundryImpactFdePanelProps) -> Html {
                 lang={lang}
                 refresh_nonce={*fde_list_refresh_nonce}
                 latest_created={(*fde_receipt).clone()}
+                on_view={props.on_view.clone()}
             />
         </div>
     }
@@ -4355,6 +4370,7 @@ struct PersistedFdeProposalsPanelProps {
     lang: UiLang,
     refresh_nonce: u64,
     latest_created: Option<FdeChangeProposalReceiptInfo>,
+    on_view: Callback<View>,
 }
 
 #[component]
@@ -4559,10 +4575,26 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                         return;
                     }
                 },
-                "continue" => (
-                    "/api/fde/proposals/{id}/continue".replace("{id}", &pid),
-                    build_fde_continue_body(&continue_note),
-                ),
+                "continue" => {
+                    if selected_detail
+                        .as_ref()
+                        .is_some_and(|d| !fde_proposal_allows_generic_continue(d))
+                    {
+                        action_is_error.set(true);
+                        action_feedback.set(
+                            lang.text(
+                                "workflow_revision proposals cannot use generic /continue; publish via Foundry Gateway and verify readback in AIP Evolve.",
+                                "workflow_revision 提案不可使用通用 /continue；请通过 Foundry Gateway 发布并在 AIP 演进控制台中完成服务端回读验证。",
+                            )
+                            .to_string(),
+                        );
+                        return;
+                    }
+                    (
+                        "/api/fde/proposals/{id}/continue".replace("{id}", &pid),
+                        build_fde_continue_body(&continue_note),
+                    )
+                }
                 "cancel" => (
                     "/api/fde/proposals/{id}/cancel".replace("{id}", &pid),
                     build_fde_cancel_body(&cancel_reason),
@@ -4636,6 +4668,11 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
     let on_reject = make_lifecycle_handler("reject");
     let on_continue = make_lifecycle_handler("continue");
     let on_cancel = make_lifecycle_handler("cancel");
+
+    let on_open_aip_evolve = {
+        let on_view = props.on_view.clone();
+        Callback::from(move |_: MouseEvent| on_view.emit(View::AipEvolve))
+    };
 
     html! {
         <Panel title={lang.text("Persisted AI FDE Proposals Lifecycle & Four-Eyes Review", "持久化 AI FDE 提案生命周期与四眼审批")}>
@@ -4864,6 +4901,7 @@ fn PersistedFdeProposalsPanel(props: &PersistedFdeProposalsPanelProps) -> Html {
                             on_reject,
                             on_continue,
                             on_cancel,
+                            on_open_aip_evolve,
                         ) }
                     }
                 </div>
@@ -5628,6 +5666,14 @@ fn render_fde_diff_summary_details(
     }
 }
 
+pub(crate) fn fde_proposal_allows_generic_continue(detail: &FdeChangeProposalReceiptInfo) -> bool {
+    detail.status == "approved"
+        && !detail
+            .artifact
+            .as_ref()
+            .is_some_and(|a| a.kind.eq_ignore_ascii_case("workflow_revision"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_fde_proposal_detail(
     detail: &FdeChangeProposalReceiptInfo,
@@ -5641,10 +5687,15 @@ fn render_fde_proposal_detail(
     on_reject: Callback<MouseEvent>,
     on_continue: Callback<MouseEvent>,
     on_cancel: Callback<MouseEvent>,
+    on_open_aip_evolve: Callback<MouseEvent>,
 ) -> Html {
     let self_approval_blocked = detail.is_self_approval_blocked();
+    let is_workflow_revision = detail
+        .artifact
+        .as_ref()
+        .is_some_and(|a| a.kind.eq_ignore_ascii_case("workflow_revision"));
     let can_review = detail.status == "awaiting_human_approval";
-    let can_continue = detail.status == "approved";
+    let can_continue = fde_proposal_allows_generic_continue(detail);
     let can_cancel = matches!(
         detail.status.as_str(),
         "blocked_by_gate" | "awaiting_human_approval" | "approved"
@@ -5892,6 +5943,20 @@ fn render_fde_proposal_detail(
                     />
                     <button type="button" onclick={on_continue} disabled={busy}>
                         { lang.text("Continue Approved Proposal", "继续执行已批提案") }
+                    </button>
+                </div>
+            } else if is_workflow_revision
+                && matches!(detail.status.as_str(), "approved" | "awaiting_verification")
+            {
+                <div class="row-actions">
+                    <p class="row-action-note">
+                        { lang.text(
+                            "Generic /continue is disabled for workflow_revision proposals. Publish via Foundry Gateway (manage_definition) and verify publication readback in AIP Evolve.",
+                            "workflow_revision 提案禁用通用 /continue。请通过 Foundry Gateway（manage_definition）发布并在 AIP 演进控制台中完成服务端回读验证。",
+                        ) }
+                    </p>
+                    <button type="button" class="secondary" onclick={on_open_aip_evolve}>
+                        { lang.text("Open AIP Evolve Apply & Verify Flow", "前往 AIP 演进发布与回读验证") }
                     </button>
                 </div>
             }
@@ -6413,6 +6478,26 @@ mod workflow_view_tests {
             Some("pipeline_draft · 0123456789ab")
         );
         assert_eq!(format_fde_artifact_badge(None, None), None);
+
+        // Finding #9 / A16: workflow_revision proposals must never use generic /continue
+        let approved_workflow_rev = FdeChangeProposalReceiptInfo {
+            status: "approved".to_string(),
+            artifact: Some(FdeProposalArtifactInfo {
+                kind: "workflow_revision".to_string(),
+                workflow_id: Some("OutreachWorkflow".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!fde_proposal_allows_generic_continue(
+            &approved_workflow_rev
+        ));
+        let approved_pipeline = FdeChangeProposalReceiptInfo {
+            status: "approved".to_string(),
+            artifact: Some(artifact.clone()),
+            ..Default::default()
+        };
+        assert!(fde_proposal_allows_generic_continue(&approved_pipeline));
 
         let passed = FdeProposalVerificationReceiptInfo {
             status: "passed".to_string(),

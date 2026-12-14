@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
+          components: rustfmt
           targets: wasm32-unknown-unknown
       - uses: actions/cache@v6
         with:
@@ -48,6 +49,10 @@ jobs:
           if ! command -v trunk >/dev/null 2>&1; then
             cargo install trunk --locked --version 0.21.14
           fi
+      - name: Check web UI formatting and unit tests
+        run: |
+          cargo fmt --manifest-path web-ui/Cargo.toml -- --check
+          cargo test --manifest-path web-ui/Cargo.toml --locked
       - name: Build web UI
         run: |
           rm -f web/*.wasm* web/*.js web/*.css
