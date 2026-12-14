@@ -4223,3 +4223,295 @@ async fn r3_p2_2_usage_summary_matches_budget_enforcement_for_model_pricing() {
     assert_eq!(partial_usage.estimated_cost_cents, partial_enforced);
     assert_eq!(summary_after.estimated_provider_cost_cents, 2.75);
 }
+
+#[tokio::test]
+async fn r3_p1_1_pricing_rejects_partial_token_rates_and_env_zero_or_invalid_spoofing() {
+    // 1. Stored provider with per_request_cents > 0 AND only one token rate is incomplete:
+    // it must fail explicit cost grant authorization and fall back conservatively on completion tokens.
+    let partial_pricing = json!({
+        "per_request_cents": 0.01,
+        "per_1k_prompt_tokens_cents": 0.5
+    });
+    // Expected cost for 1000 prompt + 5000 completion tokens (assert_stored_pricing uses 5000 completion tokens)
+    // under default conservative fallback on the unpriced completion dimension:
+    // per_request 0.01c (100u) + prompt 1k*0.5c (5_000u) + conservative completion 5k*0.3c (15_000u) = 20_100u.
+    assert_stored_pricing(Some(partial_pricing), "gpt-5.5", 1_000, 20_100, false).await;
+
+    // 2. Env fallback pricing: all-zero, partial token rate, and invalid/negative values must fail closed.
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _req_zero = EnvVarGuard::set("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS", "0");
+    let _prompt_unset = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_PER_1K_PROMPT_TOKENS_CENTS");
+    let _comp_unset = EnvVarGuard::remove("MDN_AGENTS_PROVIDER_PER_1K_COMPLETION_TOKENS_CENTS");
+    assert!(
+        crate::session_loop_runtime::env_fallback_explicit_pricing()
+            .expect("zero env pricing parses cleanly")
+            .is_none(),
+        "zero env pricing must not authorize explicit budgets"
+    );
+    let eff_zero = crate::session_loop_runtime::env_fallback_effective_pricing()
+        .expect("fallback effective pricing");
+    assert_eq!(eff_zero.per_1k_prompt_tokens_cents, Some(0.1));
+    assert_eq!(eff_zero.per_1k_completion_tokens_cents, Some(0.3));
+
+    drop(_req_zero);
+    let _req_pos = EnvVarGuard::set("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS", "0.01");
+    let _prompt_only = EnvVarGuard::set("MDN_AGENTS_PROVIDER_PER_1K_PROMPT_TOKENS_CENTS", "0.5");
+    assert!(
+        crate::session_loop_runtime::env_fallback_explicit_pricing()
+            .expect("partial env pricing parses cleanly")
+            .is_none(),
+        "partial env token pricing must not authorize explicit budgets even with per_request_cents > 0"
+    );
+    let eff_partial = crate::session_loop_runtime::env_fallback_effective_pricing()
+        .expect("partial env fallback effective pricing");
+    assert_eq!(eff_partial.per_request_cents, 0.01);
+    assert_eq!(eff_partial.per_1k_prompt_tokens_cents, Some(0.5));
+    assert_eq!(eff_partial.per_1k_completion_tokens_cents, Some(0.3));
+
+    drop(_prompt_only);
+    let _neg = EnvVarGuard::set("MDN_AGENTS_PROVIDER_PER_1K_PROMPT_TOKENS_CENTS", "-5");
+    let err = crate::session_loop_runtime::env_fallback_explicit_pricing()
+        .expect_err("negative env pricing must fail closed");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn r3_p1_2_dynamic_wire_context_budget_preserves_user_message_and_validates_floor() {
+    // 1. PolicyConfig::validate enforces floor >= 4096 so validated policies can carry contract + context.
+    let mut bad_policy = PolicyConfig::default();
+    bad_policy.defaults.max_context_bytes = 2048;
+    assert!(
+        bad_policy.validate().is_err(),
+        "max_context_bytes < 4096 must be rejected by PolicyConfig::validate"
+    );
+    let mut min_policy = PolicyConfig::default();
+    min_policy.defaults.max_context_bytes = 4096;
+    assert!(
+        min_policy.validate().is_ok(),
+        "max_context_bytes == 4096 must be accepted"
+    );
+
+    // 2. Large system_prompt + short user message at max_context_bytes=4096 must dynamically shrink
+    // system_prompt and preserve last_user_message + truncation_metadata instead of wiping them empty.
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "Large Prompt Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "S".repeat(3200),
+                "tools": ["file.read"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    state
+        .activate_runtime_policy(Uuid::new_v4(), min_policy, 100)
+        .await;
+    let user_msg =
+        "Preserve this exact operator instruction when system prompt shrinks.".to_string();
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "dynamic wire budget".into(),
+            message: Some(user_msg.clone()),
+        })
+        .await
+        .expect("create session");
+    let bounded = build_harness_context(&state, session.id, None, None)
+        .await
+        .expect("dynamic wire budget must fit after shrinking system_prompt");
+    let wire_bytes = serde_json::to_vec(&bounded).unwrap().len()
+        + crate::provider::render_harness_system_prompt(&bounded.system_prompt).len();
+    assert!(wire_bytes <= 4096, "wire_bytes {wire_bytes} > 4096");
+    assert_eq!(
+        bounded.last_user_message.as_deref(),
+        Some(user_msg.as_str()),
+        "last_user_message must not be wiped when shrinking system_prompt frees wire budget"
+    );
+    assert!(
+        !bounded.system_prompt.is_empty() && bounded.system_prompt.len() < 3200,
+        "system_prompt should be truncated non-emptily"
+    );
+    assert!(bounded.truncation_metadata.is_some());
+}
+
+#[tokio::test]
+async fn r3_p1_3_bridge_auth_and_subgrant_enforce_ancestor_lineage_and_child_budget_validation() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let app = build_router(state.clone());
+    let agent = state
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("agent");
+    let def: WorkflowDefinition = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "Bridge Lineage Guard",
+                "entrypoint": "bridge-lineage-guard",
+                "trigger_type": "manual",
+                "default_agent_id": agent.id,
+                "execution_strategy": "delegated_runtime",
+                "runtime_adapter": "claude_code",
+                "runtime_mode": "normal",
+                "runtime_capability_contract": {
+                    "require_streaming_events": true,
+                    "require_pre_action_interception": true,
+                    "min_interception_mode": "mcp_bridge",
+                    "require_native_resume": true,
+                    "require_active_cancel": true,
+                    "require_subagent_grant_attenuation": true
+                },
+                "step_graph": {"steps": [{"key": "s1", "type": "agent", "agent_id": agent.id, "start": true}]},
+                "handoff_rules": {"root_task_grant": {"max_cost_usd_micros": 50_000, "max_turns": 10}},
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({"workflow_definition_id": def.id}),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let root_id = run.root_task_grant_id.expect("root grant");
+    let step = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let claimed: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/workflow-step-runs/{}/claim", step.id),
+            json!({
+                "agent_id": agent.id,
+                "worker_id": "test-worker",
+                "lease_seconds": 600
+            }),
+            &[("x-mdn-agents-roles", "operator")],
+        ),
+    )
+    .await;
+    let child_id = Uuid::parse_str(
+        claimed["task_grant"]["id"]
+            .as_str()
+            .expect("child grant id"),
+    )
+    .unwrap();
+    let context_packet_id =
+        Uuid::parse_str(claimed["context_packet"]["id"].as_str().expect("packet id")).unwrap();
+    let actual_owner = claimed["step"]["claimed_by_worker"]
+        .as_str()
+        .expect("claimed owner")
+        .to_string();
+    let child_session_id = step.session_id.unwrap_or(run.primary_session_id);
+    let child_grant = state.get_task_grant(child_id).await.unwrap();
+    let attempt_id = Uuid::new_v4();
+    state
+        .update_workflow_step_delegation_state(
+            step.id,
+            &actual_owner,
+            Some(attempt_id),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind active_attempt_id");
+    state
+        .update_workflow_run_delegation_state(run.id, Some("running".to_string()), None, None)
+        .await
+        .expect("mark delegation running");
+
+    // 1. Negative or zero child budgets on create_subgrant_for_bridge must fail with 400 Bad Request.
+    let mut bad_subgrant = child_grant.clone();
+    bad_subgrant.id = Uuid::new_v4();
+    bad_subgrant.parent_grant_id = Some(child_id);
+    bad_subgrant.max_cost_usd_micros = Some(-1);
+    bad_subgrant.turns_used = 0;
+    bad_subgrant.tool_calls_used = 0;
+    bad_subgrant.cost_usd_micros_used = 0;
+    let err = state
+        .create_subgrant_for_bridge(child_id, bad_subgrant)
+        .await
+        .expect_err("negative child cost budget must fail validation");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // 2. Mint a bridge token for the child grant while root is active -> authenticates cleanly.
+    let (_token_rec, raw_token) = state
+        .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
+            workflow_run_id: run.id,
+            workflow_step_run_id: step.id,
+            session_id: child_session_id,
+            task_grant_id: child_id,
+            context_packet_id,
+            parent_bridge_token_id: None,
+            attempt_id,
+            worker_id: actual_owner,
+            adapter_name: "claude_code".into(),
+            allowed_surface: "mcp_bridge".into(),
+            ttl_seconds: 300,
+        })
+        .await
+        .expect("issue child bridge token");
+    assert!(
+        state
+            .authenticate_runtime_bridge_token(&raw_token, false)
+            .await
+            .is_ok()
+    );
+
+    // 3. Revoke the ROOT grant (child remains status="active"): both bridge auth AND grandchild minting must fail 403.
+    state
+        .update_task_grant_status(root_id, "revoked")
+        .await
+        .expect("revoke root grant");
+    let auth_err = state
+        .authenticate_runtime_bridge_token(&raw_token, false)
+        .await
+        .expect_err("child bridge token must be rejected when root ancestor grant is revoked");
+    assert_eq!(auth_err.status, StatusCode::FORBIDDEN);
+
+    let mut grandchild = child_grant.clone();
+    grandchild.id = Uuid::new_v4();
+    grandchild.parent_grant_id = Some(child_id);
+    grandchild.max_turns = Some(2);
+    grandchild.max_cost_usd_micros = Some(5_000);
+    grandchild.turns_used = 0;
+    grandchild.tool_calls_used = 0;
+    grandchild.cost_usd_micros_used = 0;
+    let sub_err = state
+        .create_subgrant_for_bridge(child_id, grandchild.clone())
+        .await
+        .expect_err("create_subgrant_for_bridge must reject minting under a revoked root ancestor");
+    assert_eq!(sub_err.status, StatusCode::FORBIDDEN);
+
+    let grant_err = state
+        .create_task_grant(grandchild)
+        .await
+        .expect_err("create_task_grant must reject minting under a revoked root ancestor");
+    assert_eq!(grant_err.status, StatusCode::FORBIDDEN);
+}

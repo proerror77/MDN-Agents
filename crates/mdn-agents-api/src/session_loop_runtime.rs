@@ -217,17 +217,58 @@ fn serialized_vec_bytes(items: &[Value]) -> usize {
     serde_json::to_string(items).map(|s| s.len()).unwrap_or(0)
 }
 
+fn harness_context_serialized_bytes(context: &HarnessContext) -> usize {
+    serde_json::to_string(context).map(|s| s.len()).unwrap_or(0)
+}
+
+fn harness_context_wire_bytes(context: &HarnessContext) -> usize {
+    harness_context_serialized_bytes(context)
+        .saturating_add(crate::provider::render_harness_system_prompt(&context.system_prompt).len())
+}
+
+#[cfg(test)]
 pub(crate) fn enforce_harness_context_byte_budget(
+    context: &mut HarnessContext,
+    max_bytes: usize,
+    truncated_fields: BTreeSet<String>,
+    dropped_history_items: BTreeMap<String, usize>,
+) {
+    enforce_harness_context_byte_budget_measured(
+        context,
+        max_bytes,
+        truncated_fields,
+        dropped_history_items,
+        harness_context_serialized_bytes,
+    );
+}
+
+pub(crate) fn enforce_harness_wire_byte_budget(
+    context: &mut HarnessContext,
+    max_wire_bytes: usize,
+    truncated_fields: BTreeSet<String>,
+    dropped_history_items: BTreeMap<String, usize>,
+) {
+    enforce_harness_context_byte_budget_measured(
+        context,
+        max_wire_bytes,
+        truncated_fields,
+        dropped_history_items,
+        harness_context_wire_bytes,
+    );
+}
+
+fn enforce_harness_context_byte_budget_measured(
     context: &mut HarnessContext,
     max_bytes: usize,
     mut truncated_fields: BTreeSet<String>,
     mut dropped_history_items: BTreeMap<String, usize>,
+    measure_bytes: fn(&HarnessContext) -> usize,
 ) {
-    let original_bytes = serde_json::to_string(context).map(|s| s.len()).unwrap_or(0);
+    let original_bytes = measure_bytes(context);
     let mut trimmed_for_total_cap = false;
 
     loop {
-        let current_bytes = serde_json::to_string(context).map(|s| s.len()).unwrap_or(0);
+        let current_bytes = measure_bytes(context);
         if current_bytes <= max_bytes {
             break;
         }
@@ -373,9 +414,9 @@ pub(crate) fn enforce_harness_context_byte_budget(
             "dropped_history_items": dropped_history_items,
         });
         context.truncation_metadata = Some(metadata);
-        // Ensure adding truncation_metadata itself never pushes serialized bytes over the cap.
+        // Ensure adding truncation_metadata itself never pushes measured bytes over the cap.
         let minimal_metadata = json!({"truncated": true});
-        while serde_json::to_string(context).map(|s| s.len()).unwrap_or(0) > max_bytes {
+        while measure_bytes(context) > max_bytes {
             if !context.recent_tool_results.is_empty() {
                 context.recent_tool_results.pop();
             } else if !context.recent_foundry_changes.is_empty() {
@@ -1064,12 +1105,9 @@ pub(crate) async fn build_harness_context(
         max_output_tokens: Some(policy.defaults.max_output_tokens),
         max_context_bytes: Some(policy.defaults.max_context_bytes),
     };
-    let context_budget = policy.defaults.max_context_bytes.saturating_sub(
-        crate::provider::render_harness_system_prompt(&context.system_prompt).len(),
-    );
-    enforce_harness_context_byte_budget(
+    enforce_harness_wire_byte_budget(
         &mut context,
-        context_budget,
+        policy.defaults.max_context_bytes,
         truncated_fields,
         dropped_history_items,
     );
@@ -1748,28 +1786,64 @@ fn fill_conservative_fallback_dimensions(mut rates: ProviderPricing) -> Provider
     rates
 }
 
-fn env_fallback_rates() -> ProviderPricing {
-    let per_request = std::env::var("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    let per_1k_prompt = std::env::var("MDN_AGENTS_PROVIDER_PER_1K_PROMPT_TOKENS_CENTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    let per_1k_completion = std::env::var("MDN_AGENTS_PROVIDER_PER_1K_COMPLETION_TOKENS_CENTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    ProviderPricing {
-        per_request_cents: per_request.unwrap_or(0.0),
-        per_1k_prompt_tokens_cents: per_1k_prompt,
-        per_1k_completion_tokens_cents: per_1k_completion,
+fn parse_env_non_negative_i64(var_name: &str) -> Result<Option<i64>, AppError> {
+    let Ok(raw) = std::env::var(var_name) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
+    let number = trimmed
+        .parse::<i64>()
+        .map_err(|_| AppError::bad_request(format!("{var_name} must be a non-negative integer")))?;
+    if number < 0 {
+        return Err(AppError::bad_request(format!(
+            "{var_name} must be a non-negative integer"
+        )));
+    }
+    Ok(Some(number))
 }
 
-fn env_fallback_explicit_pricing() -> Option<ProviderPricing> {
-    complete_explicit_pricing(env_fallback_rates())
+fn parse_env_pricing_number(var_name: &str) -> Result<Option<f64>, AppError> {
+    let Ok(raw) = std::env::var(var_name) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let number = trimmed.parse::<f64>().map_err(|_| {
+        AppError::bad_request(format!("{var_name} must be a non-negative finite number"))
+    })?;
+    if !number.is_finite() || number < 0.0 {
+        return Err(AppError::bad_request(format!(
+            "{var_name} must be a non-negative finite number"
+        )));
+    }
+    if number > i64::MAX as f64 {
+        return Err(AppError::bad_request(format!(
+            "{var_name} exceeds maximum supported cost precision"
+        )));
+    }
+    Ok(Some(number))
+}
+
+fn env_fallback_rates() -> Result<ProviderPricing, AppError> {
+    Ok(ProviderPricing {
+        per_request_cents: parse_env_pricing_number("MDN_AGENTS_PROVIDER_PER_REQUEST_CENTS")?
+            .unwrap_or(0.0),
+        per_1k_prompt_tokens_cents: parse_env_pricing_number(
+            "MDN_AGENTS_PROVIDER_PER_1K_PROMPT_TOKENS_CENTS",
+        )?,
+        per_1k_completion_tokens_cents: parse_env_pricing_number(
+            "MDN_AGENTS_PROVIDER_PER_1K_COMPLETION_TOKENS_CENTS",
+        )?,
+    })
+}
+
+pub(crate) fn env_fallback_explicit_pricing() -> Result<Option<ProviderPricing>, AppError> {
+    Ok(complete_explicit_pricing(env_fallback_rates()?))
 }
 
 fn conservative_fallback_pricing() -> ProviderPricing {
@@ -1780,9 +1854,10 @@ fn conservative_fallback_pricing() -> ProviderPricing {
     }
 }
 
-fn env_fallback_effective_pricing() -> ProviderPricing {
-    let rates = env_fallback_rates();
-    complete_explicit_pricing(rates).unwrap_or_else(|| fill_conservative_fallback_dimensions(rates))
+pub(crate) fn env_fallback_effective_pricing() -> Result<ProviderPricing, AppError> {
+    let rates = env_fallback_rates()?;
+    Ok(complete_explicit_pricing(rates)
+        .unwrap_or_else(|| fill_conservative_fallback_dimensions(rates)))
 }
 
 fn validate_pricing_number(value: &Value, field: &str) -> Result<f64, AppError> {
@@ -2026,11 +2101,7 @@ pub(crate) async fn enforce_env_fallback_provider_budget(
         }
     }
     let since = Utc::now() - chrono::Duration::hours(24);
-    if let Some(limit) = std::env::var("MDN_AGENTS_PROVIDER_DAILY_REQUEST_LIMIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|limit| *limit >= 0)
-    {
+    if let Some(limit) = parse_env_non_negative_i64("MDN_AGENTS_PROVIDER_DAILY_REQUEST_LIMIT")? {
         let used = state
             .provider_request_count_since(provider_name, since)
             .await?;
@@ -2040,12 +2111,8 @@ pub(crate) async fn enforce_env_fallback_provider_budget(
             )));
         }
     }
-    if let Some(limit) = std::env::var("MDN_AGENTS_PROVIDER_DAILY_COST_LIMIT_CENTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|limit| limit.is_finite() && *limit >= 0.0)
-    {
-        let pricing = env_fallback_effective_pricing();
+    if let Some(limit) = parse_env_pricing_number("MDN_AGENTS_PROVIDER_DAILY_COST_LIMIT_CENTS")? {
+        let pricing = env_fallback_effective_pricing()?;
         let used_micros =
             env_fallback_estimated_cost_usd_micros_since(state, provider_name, pricing, since)
                 .await?;
@@ -2233,7 +2300,7 @@ pub(crate) fn resolve_usage_event_pricing(
     if provider_name == ENVIRONMENT_FALLBACK_PROVIDER
         && event.payload.get("client").and_then(Value::as_str) != Some(MOCK_PROVIDER_CLIENT)
     {
-        return Ok(Some(env_fallback_effective_pricing()));
+        return Ok(Some(env_fallback_effective_pricing()?));
     }
     Ok(None)
 }
@@ -2245,7 +2312,10 @@ async fn prior_session_cost_usd_micros(
     current_model: Option<&str>,
     current_pricing: Option<ProviderPricing>,
 ) -> Result<i64, AppError> {
-    let mut prices = HashMap::from([((provider_label, current_model), current_pricing)]);
+    let mut prices: HashMap<(&str, Option<&str>), Option<ProviderPricing>> = HashMap::new();
+    if let Some(pricing) = current_pricing {
+        prices.insert((provider_label, current_model), Some(pricing));
+    }
     let mut cost = 0i64;
     for event in events {
         if !matches!(event.event_type.as_str(), "llm.request" | "llm.response")
@@ -2254,12 +2324,14 @@ async fn prior_session_cost_usd_micros(
             continue;
         }
         let label = event.payload["provider"].as_str().unwrap_or(provider_label);
-        let model = event.payload["model"].as_str().or(current_model);
+        let model = event.payload["model"]
+            .as_str()
+            .or_else(|| (label == provider_label).then_some(current_model).flatten());
         let price = if let Some(price) = prices.get(&(label, model)) {
             *price
         } else {
             let price = if label == ENVIRONMENT_FALLBACK_PROVIDER {
-                env_fallback_effective_pricing()
+                env_fallback_effective_pricing()?
             } else {
                 let stored = state.provider_by_name(label).await?.ok_or_else(|| {
                     AppError::forbidden("historical provider pricing is unavailable")
@@ -2959,7 +3031,7 @@ pub(crate) async fn run_session_loop(
     let is_mock_provider = provider.name() == MOCK_PROVIDER_CLIENT;
     let configured_pricing = match stored.as_ref() {
         Some(record) => parse_stored_provider_pricing(record, provider.model())?,
-        None if !is_mock_provider => env_fallback_explicit_pricing(),
+        None if !is_mock_provider => env_fallback_explicit_pricing()?,
         None => None,
     };
     let explicit_grant_cost_budget = explicit_definition_cost_budget
@@ -2988,7 +3060,7 @@ pub(crate) async fn run_session_loop(
     let pricing = if !is_mock_provider {
         Some(match stored.as_ref() {
             Some(record) => effective_stored_provider_pricing(record, provider.model())?,
-            None => env_fallback_effective_pricing(),
+            None => env_fallback_effective_pricing()?,
         })
     } else if active_task_grant.is_some() {
         configured_pricing

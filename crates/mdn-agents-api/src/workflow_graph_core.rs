@@ -1768,18 +1768,20 @@ pub(crate) fn workflow_graph_step_retry_policy_clamped_to_cap(
     step: &Value,
     max_retry_cap: usize,
 ) -> Result<WorkflowGraphRetryPolicy, AppError> {
-    let effective_cap = max_retry_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_RETRY_ATTEMPTS);
-    let mut policy = workflow_graph_step_retry_policy_with_cap(
-        step,
-        crate::policy::DEFAULT_POLICY_MAX_RETRY_ATTEMPTS,
-    )?;
-    policy.max_attempts = policy.max_attempts.min(effective_cap);
-    Ok(policy)
+    parse_workflow_graph_step_retry_policy(step, max_retry_cap, true)
 }
 
 pub(crate) fn workflow_graph_step_retry_policy_with_cap(
     step: &Value,
     max_retry_cap: usize,
+) -> Result<WorkflowGraphRetryPolicy, AppError> {
+    parse_workflow_graph_step_retry_policy(step, max_retry_cap, false)
+}
+
+fn parse_workflow_graph_step_retry_policy(
+    step: &Value,
+    max_retry_cap: usize,
+    clamp_to_cap: bool,
 ) -> Result<WorkflowGraphRetryPolicy, AppError> {
     let effective_cap = max_retry_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_RETRY_ATTEMPTS);
     let Some(policy) = step.get("retry").or_else(|| step.get("retry_policy")) else {
@@ -1798,13 +1800,17 @@ pub(crate) fn workflow_graph_step_retry_policy_with_cap(
             "workflow graph step retry.max_attempts must be at least 1",
         ));
     }
-    let max_attempts = usize::try_from(max_attempts).map_err(|_| {
+    let mut max_attempts = usize::try_from(max_attempts).map_err(|_| {
         AppError::bad_request("workflow graph step retry.max_attempts is too large")
     })?;
     if max_attempts > effective_cap {
-        return Err(AppError::bad_request(format!(
-            "workflow graph step retry.max_attempts cannot exceed platform ceiling {effective_cap}"
-        )));
+        if clamp_to_cap {
+            max_attempts = effective_cap;
+        } else {
+            return Err(AppError::bad_request(format!(
+                "workflow graph step retry.max_attempts cannot exceed platform ceiling {effective_cap}"
+            )));
+        }
     }
     let delay_seconds = workflow_graph_retry_delay_seconds(policy)?;
     Ok(WorkflowGraphRetryPolicy {
@@ -2280,18 +2286,20 @@ pub(crate) fn workflow_graph_fan_out_max_parallel_clamped_to_cap(
     step_graph: &Value,
     max_parallel_cap: usize,
 ) -> Result<Option<usize>, AppError> {
-    let effective_cap =
-        max_parallel_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL);
-    let configured = workflow_graph_fan_out_max_parallel_with_cap(
-        step_graph,
-        crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL,
-    )?;
-    Ok(configured.map(|value| value.min(effective_cap)))
+    parse_workflow_graph_fan_out_max_parallel(step_graph, max_parallel_cap, true)
 }
 
 pub(crate) fn workflow_graph_fan_out_max_parallel_with_cap(
     step_graph: &Value,
     max_parallel_cap: usize,
+) -> Result<Option<usize>, AppError> {
+    parse_workflow_graph_fan_out_max_parallel(step_graph, max_parallel_cap, false)
+}
+
+fn parse_workflow_graph_fan_out_max_parallel(
+    step_graph: &Value,
+    max_parallel_cap: usize,
+    clamp_to_cap: bool,
 ) -> Result<Option<usize>, AppError> {
     let effective_cap =
         max_parallel_cap.clamp(1, crate::policy::DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL);
@@ -2319,12 +2327,16 @@ pub(crate) fn workflow_graph_fan_out_max_parallel_with_cap(
             "workflow graph fan_out.max_parallel must be at least 1",
         ));
     }
-    let max_parallel = usize::try_from(max_parallel)
+    let mut max_parallel = usize::try_from(max_parallel)
         .map_err(|_| AppError::bad_request("workflow graph fan_out.max_parallel is too large"))?;
     if max_parallel > effective_cap {
-        return Err(AppError::bad_request(format!(
-            "workflow graph fan_out.max_parallel cannot exceed platform ceiling {effective_cap}"
-        )));
+        if clamp_to_cap {
+            max_parallel = effective_cap;
+        } else {
+            return Err(AppError::bad_request(format!(
+                "workflow graph fan_out.max_parallel cannot exceed platform ceiling {effective_cap}"
+            )));
+        }
     }
     Ok(Some(max_parallel))
 }

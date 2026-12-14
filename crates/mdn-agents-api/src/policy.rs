@@ -19,6 +19,7 @@ pub(crate) const DEFAULT_POLICY_MAX_SHELL_RUNTIME_SECONDS: i32 = 120;
 pub(crate) const DEFAULT_POLICY_MAX_CODEX_RUNTIME_SECONDS: i32 = 300;
 pub(crate) const DEFAULT_POLICY_MAX_OUTPUT_TOKENS: u32 = 4096;
 pub(crate) const HARD_CEILING_MAX_OUTPUT_TOKENS: u32 = 16_384;
+pub(crate) const MIN_POLICY_MAX_CONTEXT_BYTES: usize = 4096;
 pub(crate) const DEFAULT_POLICY_MAX_CONTEXT_BYTES: usize = 256 * 1024;
 pub(crate) const DEFAULT_POLICY_MAX_COST_USD_MICROS: i64 = 5_000_000;
 pub(crate) const DEFAULT_POLICY_MAX_TOTAL_TOKENS: i64 = 200_000;
@@ -411,8 +412,10 @@ impl PolicyConfig {
                 "policy defaults.max_output_tokens must be between 1 and {HARD_CEILING_MAX_OUTPUT_TOKENS}"
             ));
         }
-        if d.max_context_bytes < 1024 {
-            return Err("policy defaults.max_context_bytes must be at least 1024".to_string());
+        if d.max_context_bytes < MIN_POLICY_MAX_CONTEXT_BYTES {
+            return Err(format!(
+                "policy defaults.max_context_bytes must be at least {MIN_POLICY_MAX_CONTEXT_BYTES}"
+            ));
         }
         if d.max_cost_usd_micros <= 0 {
             return Err("policy defaults.max_cost_usd_micros must be positive".to_string());

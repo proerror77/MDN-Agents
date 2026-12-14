@@ -295,19 +295,25 @@ impl AppState {
             ));
         }
 
-        // Step 4: active TaskGrant within budget
-        let policy_defaults = self.policy_for_session(token.session_id).await?.defaults;
-        let task_grant = self
-            .get_task_grant(token.task_grant_id)
+        // Step 4: active TaskGrant lineage within budget (each ancestor checked under its own rollout cohort)
+        let grant_lineage = self
+            .task_grant_lineage(token.task_grant_id)
             .await
             .map_err(|_| AppError::forbidden("runtime bridge task grant not found"))?;
-        if let Some((reason, _expire)) =
-            task_grant_runtime_denial_with_defaults(&task_grant, now, &policy_defaults)
-        {
-            return Err(AppError::forbidden(format!(
-                "runtime bridge task grant rejected: {reason}"
-            )));
+        for candidate in &grant_lineage {
+            let candidate_defaults = self.policy_defaults_for_task_grant(candidate).await?;
+            if let Some((reason, _expire)) =
+                task_grant_runtime_denial_with_defaults(candidate, now, &candidate_defaults)
+            {
+                return Err(AppError::forbidden(format!(
+                    "runtime bridge task grant rejected: {reason}"
+                )));
+            }
         }
+        let task_grant = grant_lineage
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::forbidden("runtime bridge task grant not found"))?;
 
         // Step 5: block write actions while step is waiting_approval
         if step.status == "waiting_approval" && is_write_action {
@@ -651,56 +657,30 @@ impl AppState {
         parent_grant_id: Uuid,
         child_grant: TaskGrant,
     ) -> Result<TaskGrant, AppError> {
+        crate::validate_task_grant_scope_objects(&child_grant)?;
+        crate::validate_task_grant_budgets(&child_grant)?;
         let now = Utc::now();
         let tenant_id = self.current_tenant_id();
-        let policy_defaults = match child_grant.session_id.or(child_grant.grantee_session_id) {
-            Some(session_id) => self.policy_for_session(session_id).await?.defaults,
-            None => self.active_policy().await?.defaults,
-        };
+        let fallback_defaults = self.policy_defaults_for_task_grant(&child_grant).await?;
+        let lineage_defaults = self
+            .policy_defaults_for_task_grant_lineage(parent_grant_id)
+            .await
+            .unwrap_or_default();
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                let parent = store
-                    .task_grants
-                    .get(&parent_grant_id)
-                    .cloned()
-                    .ok_or_else(|| AppError::not_found("parent task grant not found"))?;
-                if let Some((message, expire)) =
-                    task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
-                {
-                    if expire
-                        && let Some(stored) = store.task_grants.get_mut(&parent_grant_id)
-                        && stored.status == "active"
-                    {
-                        stored.status = "expired".to_string();
-                        stored.updated_at = now;
-                    }
-                    return Err(AppError::forbidden(message));
-                }
-                let mut depth = 1usize;
-                let mut seen = std::collections::HashSet::from([parent.id]);
-                let mut ancestor_id = parent.parent_grant_id;
-                while let Some(id) = ancestor_id {
-                    if !seen.insert(id) {
-                        return Err(AppError::bad_request("task grant parent cycle detected"));
-                    }
-                    depth += 1;
-                    let ancestor = store
-                        .task_grants
-                        .get(&id)
-                        .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
-                    ancestor_id = ancestor.parent_grant_id;
-                }
-                if depth > policy_defaults.max_delegation_depth {
-                    return Err(AppError::forbidden(format!(
-                        "task grant delegation depth {depth} exceeds maximum allowed depth {}",
-                        policy_defaults.max_delegation_depth
-                    )));
-                }
+                let (parent, parent_policy_defaults) =
+                    crate::store_workflows::ensure_memory_parent_lineage_allows_subgrant(
+                        &mut store,
+                        parent_grant_id,
+                        now,
+                        &lineage_defaults,
+                        &fallback_defaults,
+                    )?;
                 crate::ensure_child_task_grant_within_parent_with_defaults(
                     &parent,
                     &child_grant,
-                    &policy_defaults,
+                    &parent_policy_defaults,
                 )?;
                 store
                     .task_grants
@@ -709,63 +689,27 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let select_sql = "SELECT id, workflow_run_id, workflow_step_run_id, session_id, parent_grant_id, source_event_id, source_handoff_id, issuer_subject, grantee_agent_id, grantee_session_id, agent_class, objective, risk_level, status, expires_at, max_turns, max_tool_calls, max_runtime_seconds, max_cost_usd_micros, turns_used, tool_calls_used, cost_usd_micros_used, semantic_scopes, memory_scope, tool_scope, connector_scope, approval_policy, external_effects, context_packet_id, policy_revision_id, immutable_args_hash, audit_trace_id, created_at, updated_at
-                     FROM task_grants
-                     WHERE tenant_id = $1 AND id = $2
-                     FOR UPDATE";
-                let row = sqlx::query(select_sql)
-                    .bind(tenant_id)
-                    .bind(parent_grant_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or_else(|| AppError::not_found("parent task grant not found"))?;
-                let parent = crate::store_rows::task_grant_from_row(row)?;
-                if let Some((message, expire)) =
-                    task_grant_runtime_denial_with_defaults(&parent, now, &policy_defaults)
-                {
-                    if expire {
-                        sqlx::query(
-                            "UPDATE task_grants
-                             SET status = 'expired', updated_at = $3
-                             WHERE tenant_id = $1 AND id = $2 AND status = 'active'",
-                        )
-                        .bind(tenant_id)
-                        .bind(parent_grant_id)
-                        .bind(now)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    tx.commit().await?;
-                    return Err(AppError::forbidden(message));
-                }
-                let mut depth = 1usize;
-                let mut seen = std::collections::HashSet::from([parent.id]);
-                let mut ancestor_id = parent.parent_grant_id;
-                while let Some(id) = ancestor_id {
-                    if !seen.insert(id) {
-                        return Err(AppError::bad_request("task grant parent cycle detected"));
-                    }
-                    depth += 1;
-                    let next_parent: Option<Option<Uuid>> = sqlx::query_scalar(
-                        "SELECT parent_grant_id FROM task_grants WHERE tenant_id = $1 AND id = $2",
+                let (parent, parent_policy_defaults) =
+                    match crate::store_workflows::ensure_postgres_parent_lineage_allows_subgrant(
+                        &mut tx,
+                        tenant_id,
+                        parent_grant_id,
+                        now,
+                        &lineage_defaults,
+                        &fallback_defaults,
                     )
-                    .bind(tenant_id)
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    ancestor_id = next_parent
-                        .ok_or_else(|| AppError::not_found("task grant parent not found"))?;
-                }
-                if depth > policy_defaults.max_delegation_depth {
-                    return Err(AppError::forbidden(format!(
-                        "task grant delegation depth {depth} exceeds maximum allowed depth {}",
-                        policy_defaults.max_delegation_depth
-                    )));
-                }
+                    .await?
+                    {
+                        Ok(resolved) => resolved,
+                        Err(message) => {
+                            tx.commit().await?;
+                            return Err(AppError::forbidden(message));
+                        }
+                    };
                 crate::ensure_child_task_grant_within_parent_with_defaults(
                     &parent,
                     &child_grant,
-                    &policy_defaults,
+                    &parent_policy_defaults,
                 )?;
                 let inserted_row = sqlx::query(
                     "INSERT INTO task_grants
