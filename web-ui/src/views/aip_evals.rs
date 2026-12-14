@@ -6,10 +6,11 @@ use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 use crate::api::{
-    EvalCaseInfo, EvalComparisonMatrix, EvalDatasetInfo, EvalDatasetMetricsHistoryInfo,
-    EvalDriftDecisionInfo, EvalGateDecisionInfo, EvalJudgeProfileInfo, EvalRunCaseDetailInfo,
-    EvalRunDetailInfo, EvalRunInfo, EvalRunTracesInfo, EvalSuiteBootstrapInfo,
-    GenerateEvalCasesResponseInfo, api_get, api_get_text, api_post, percent_encode,
+    EvalCaseInfo, EvalComparisonEntry, EvalComparisonMatrix, EvalDatasetInfo,
+    EvalDatasetMetricsHistoryInfo, EvalDriftDecisionInfo, EvalGateDecisionInfo,
+    EvalJudgeProfileInfo, EvalRunCaseDetailInfo, EvalRunDetailInfo, EvalRunInfo, EvalRunTracesInfo,
+    EvalSuiteBootstrapInfo, GenerateEvalCasesResponseInfo, api_get, api_get_text, api_post,
+    percent_encode,
 };
 use crate::components::{JsonPreview, KeyMetrics, Panel, StatusLogo};
 use crate::state::{ConsoleData, UiLang, storage_get, storage_set};
@@ -124,6 +125,13 @@ fn format_scalar_value(val: Option<&Value>) -> Option<String> {
     None
 }
 
+fn non_empty_json_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 pub(crate) fn extract_case_effective_model(case: &EvalRunCaseDetailInfo) -> Option<String> {
     format_effective_model_value(case.effective_model.as_ref())
         .or_else(|| format_effective_model_value(case.details.get("effective_model")))
@@ -136,15 +144,51 @@ pub(crate) fn extract_case_configuration_digest(case: &EvalRunCaseDetailInfo) ->
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+        .or_else(|| non_empty_json_str(case.details.get("configuration_digest")))
+        .or_else(|| non_empty_json_str(case.details.get("configurationDigest")))
+        .or_else(|| non_empty_json_str(case.details.get("config_digest")))
+        .or_else(|| non_empty_json_str(case.details.get("configDigest")))
+}
+
+pub(crate) fn extract_eval_run_info_configuration_digest(run: &EvalRunInfo) -> Option<String> {
+    run.configuration_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| non_empty_json_str(run.details.get("configuration_digest")))
+        .or_else(|| non_empty_json_str(run.details.get("configurationDigest")))
+        .or_else(|| non_empty_json_str(run.details.get("config_digest")))
+        .or_else(|| non_empty_json_str(run.details.get("configDigest")))
+        .or_else(|| non_empty_json_str(run.details.get("candidate_config_digest")))
         .or_else(|| {
-            case.details
-                .get("configuration_digest")
-                .or_else(|| case.details.get("configurationDigest"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/candidate_config_digest"),
+            )
         })
+        .or_else(|| {
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/config_digest"),
+            )
+        })
+        .or_else(|| {
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/configuration_digest"),
+            )
+        })
+        .or_else(|| {
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/base_config_digest"),
+            )
+        })
+        .or_else(|| non_empty_json_str(run.target_ref.get("expected_config_digest")))
+        .or_else(|| non_empty_json_str(run.target_ref.get("expected_configuration_digest")))
+        .or_else(|| non_empty_json_str(run.target_ref.get("config_digest")))
+        .or_else(|| non_empty_json_str(run.target_ref.get("configuration_digest")))
 }
 
 pub(crate) fn extract_run_effective_model(detail: &EvalRunDetailInfo) -> Option<String> {
@@ -155,24 +199,11 @@ pub(crate) fn extract_run_effective_model(detail: &EvalRunDetailInfo) -> Option<
 }
 
 pub(crate) fn extract_run_configuration_digest(detail: &EvalRunDetailInfo) -> Option<String> {
-    detail
-        .run
-        .configuration_digest
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            detail
-                .run
-                .details
-                .get("configuration_digest")
-                .or_else(|| detail.run.details.get("configurationDigest"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        })
+    extract_eval_run_info_configuration_digest(&detail.run)
+        .or_else(|| non_empty_json_str(detail.target_ref.get("expected_config_digest")))
+        .or_else(|| non_empty_json_str(detail.target_ref.get("expected_configuration_digest")))
+        .or_else(|| non_empty_json_str(detail.target_ref.get("config_digest")))
+        .or_else(|| non_empty_json_str(detail.target_ref.get("configuration_digest")))
         .or_else(|| {
             detail
                 .cases
@@ -191,6 +222,51 @@ pub(crate) fn extract_run_candidate_revision(
         .or_else(|| format_scalar_value(target_ref.get("candidateRevision")))
         .or_else(|| format_scalar_value(details.get("candidate_revision")))
         .or_else(|| format_scalar_value(details.get("candidateRevision")))
+        .or_else(|| format_scalar_value(details.pointer("/foundry_trial/candidate_revision")))
+        .or_else(|| format_scalar_value(details.pointer("/foundry_trial/candidateRevision")))
+        .or_else(|| {
+            format_scalar_value(details.pointer("/foundry_trial/receipts/0/candidate_revision"))
+        })
+        .or_else(|| {
+            format_scalar_value(details.pointer("/foundry_trial/receipts/0/candidateRevision"))
+        })
+}
+
+pub(crate) fn extract_comparison_entry_configuration_digest(
+    entry: &EvalComparisonEntry,
+    runs: &[EvalRunInfo],
+) -> Option<String> {
+    entry
+        .configuration_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            runs.iter()
+                .find(|r| r.id == entry.eval_run_id)
+                .and_then(extract_eval_run_info_configuration_digest)
+        })
+        .or_else(|| non_empty_json_str(entry.target_ref.get("expected_config_digest")))
+        .or_else(|| non_empty_json_str(entry.target_ref.get("expected_configuration_digest")))
+        .or_else(|| non_empty_json_str(entry.target_ref.get("config_digest")))
+        .or_else(|| non_empty_json_str(entry.target_ref.get("configuration_digest")))
+}
+
+pub(crate) fn extract_comparison_entry_candidate_revision(
+    entry: &EvalComparisonEntry,
+    runs: &[EvalRunInfo],
+) -> Option<String> {
+    let matched_details = runs
+        .iter()
+        .find(|r| r.id == entry.eval_run_id)
+        .map(|r| &r.details)
+        .unwrap_or(&Value::Null);
+    extract_run_candidate_revision(
+        entry.candidate_revision.as_ref(),
+        &entry.target_ref,
+        matched_details,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2052,16 +2128,8 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                                 let effective_model_label = format_effective_model_value(entry.effective_model.as_ref())
                                                     .or_else(|| format_effective_model_value(entry.target_ref.pointer("/llm/model")))
                                                     .unwrap_or_else(|| format!("{} / {}", label_or(&entry.provider, "-"), label_or(&entry.model, "-")));
-                                                let cand_rev_label = extract_run_candidate_revision(
-                                                    entry.candidate_revision.as_ref(),
-                                                    &entry.target_ref,
-                                                    &Value::Null,
-                                                );
-                                                let cfg_digest_label = entry
-                                                    .configuration_digest
-                                                    .as_deref()
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty());
+                                                let cand_rev_label = extract_comparison_entry_candidate_revision(entry, &runs);
+                                                let cfg_digest_label = extract_comparison_entry_configuration_digest(entry, &runs);
                                                 html! {
                                                     <tr key={entry.eval_run_id.clone()}>
                                                         <td>
@@ -2076,7 +2144,7 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                                         </td>
                                                         <td>
                                                             <div>{ effective_model_label }</div>
-                                                            if let Some(digest) = cfg_digest_label {
+                                                            if let Some(ref digest) = cfg_digest_label {
                                                                 <div class="mono-meta">{ format!("cfg={}", short_id(digest)) }</div>
                                                             }
                                                         </td>
@@ -3065,6 +3133,87 @@ mod tests {
             extract_run_candidate_revision(None, &run_detail.target_ref, &run_detail.run.details)
                 .as_deref(),
             Some("7")
+        );
+
+        // #174 parity: Foundry abafb83 / eval_foundry_trial.rs config_digest + nested details.foundry_trial.receipts[0]
+        let foundry_case: EvalRunCaseDetailInfo = serde_json::from_value(json!({
+            "case_id": "c-foundry",
+            "details": {
+                "configuration_digest": null,
+                "config_digest": "sha256:jcs_case_999"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_case_configuration_digest(&foundry_case).as_deref(),
+            Some("sha256:jcs_case_999")
+        );
+
+        let foundry_run: EvalRunInfo = serde_json::from_value(json!({
+            "id": "run-foundry-1",
+            "details": {
+                "foundry_trial": {
+                    "candidate_revision": 9,
+                    "receipts": [
+                        {
+                            "candidate_revision": 9,
+                            "candidate_config_digest": "sha256:cand_cfg_888",
+                            "config_digest": "sha256:cfg_888",
+                            "base_config_digest": "sha256:base_cfg_777"
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let foundry_detail = EvalRunDetailInfo {
+            run: foundry_run.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_run_configuration_digest(&foundry_detail).as_deref(),
+            Some("sha256:cand_cfg_888")
+        );
+        assert_eq!(
+            extract_run_candidate_revision(None, &Value::Null, &foundry_run.details).as_deref(),
+            Some("9")
+        );
+
+        // Comparison matrix falls back to matched EvalRunInfo details["foundry_trial"] and target_ref
+        let matrix_entry: EvalComparisonEntry = serde_json::from_value(json!({
+            "eval_run_id": "run-foundry-1",
+            "target_kind": "foundry_workflow_revision",
+            "target_ref": { "workflow_id": "wf-1" }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_comparison_entry_configuration_digest(&matrix_entry, &[foundry_run.clone()])
+                .as_deref(),
+            Some("sha256:cand_cfg_888")
+        );
+        assert_eq!(
+            extract_comparison_entry_candidate_revision(&matrix_entry, &[foundry_run]).as_deref(),
+            Some("9")
+        );
+
+        // Serde config_digest / candidate_config_digest aliases in api.rs
+        let alias_entry: EvalComparisonEntry = serde_json::from_value(json!({
+            "eval_run_id": "run-alias",
+            "config_digest": "sha256:alias_cfg"
+        }))
+        .unwrap();
+        assert_eq!(
+            alias_entry.configuration_digest.as_deref(),
+            Some("sha256:alias_cfg")
+        );
+        let alias_ev: crate::api::EvolveFleetEvidenceInfo = serde_json::from_value(json!({
+            "overall_passed": true,
+            "candidate_config_digest": "sha256:ev_cand_cfg"
+        }))
+        .unwrap();
+        assert_eq!(
+            alias_ev.candidate_configuration_digest.as_deref(),
+            Some("sha256:ev_cand_cfg")
         );
     }
 

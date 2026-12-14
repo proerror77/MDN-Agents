@@ -500,7 +500,7 @@ pub struct EvalRunInfo {
     pub score: Option<f64>,
     #[serde(default)]
     pub effective_model: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "config_digest")]
     pub configuration_digest: Option<String>,
     #[serde(default)]
     pub candidate_revision: Option<Value>,
@@ -558,7 +558,7 @@ pub struct EvalRunCaseDetailInfo {
     pub foundry_receipt_digest: Option<String>,
     #[serde(default)]
     pub effective_model: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "config_digest")]
     pub configuration_digest: Option<String>,
     #[serde(default)]
     pub candidate_revision: Option<Value>,
@@ -684,7 +684,7 @@ pub struct EvalMetricsHistoryPointInfo {
     pub model: String,
     #[serde(default)]
     pub effective_model: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "config_digest")]
     pub configuration_digest: Option<String>,
     #[serde(default)]
     pub candidate_revision: Option<Value>,
@@ -785,7 +785,7 @@ pub struct EvalComparisonEntry {
     pub model: String,
     #[serde(default)]
     pub effective_model: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "config_digest")]
     pub configuration_digest: Option<String>,
     #[serde(default)]
     pub candidate_revision: Option<Value>,
@@ -1089,7 +1089,7 @@ pub struct EvolveFleetVariantMetricsInfo {
     pub is_baseline: bool,
     #[serde(default)]
     pub effective_model: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "config_digest")]
     pub configuration_digest: Option<String>,
     #[serde(default)]
     pub total_cases: i64,
@@ -1155,7 +1155,7 @@ pub struct EvolveFleetEvidenceInfo {
     pub candidate_stage_status: Option<String>,
     #[serde(default)]
     pub candidate_body_digest: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "candidate_config_digest")]
     pub candidate_configuration_digest: Option<String>,
     #[serde(default)]
     pub engine_objective: Option<String>,
