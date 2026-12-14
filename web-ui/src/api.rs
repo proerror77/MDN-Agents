@@ -499,6 +499,12 @@ pub struct EvalRunInfo {
     #[serde(default)]
     pub score: Option<f64>,
     #[serde(default)]
+    pub effective_model: Option<Value>,
+    #[serde(default)]
+    pub configuration_digest: Option<String>,
+    #[serde(default)]
+    pub candidate_revision: Option<Value>,
+    #[serde(default)]
     pub details: Value,
     #[serde(default)]
     pub created_at: String,
@@ -550,6 +556,12 @@ pub struct EvalRunCaseDetailInfo {
     pub foundry_receipt_id: Option<String>,
     #[serde(default)]
     pub foundry_receipt_digest: Option<String>,
+    #[serde(default)]
+    pub effective_model: Option<Value>,
+    #[serde(default)]
+    pub configuration_digest: Option<String>,
+    #[serde(default)]
+    pub candidate_revision: Option<Value>,
     #[serde(default)]
     pub trials: Vec<Value>,
     #[serde(default)]
@@ -671,6 +683,12 @@ pub struct EvalMetricsHistoryPointInfo {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub effective_model: Option<Value>,
+    #[serde(default)]
+    pub configuration_digest: Option<String>,
+    #[serde(default)]
+    pub candidate_revision: Option<Value>,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub score: Option<f64>,
@@ -765,6 +783,12 @@ pub struct EvalComparisonEntry {
     pub provider: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub effective_model: Option<Value>,
+    #[serde(default)]
+    pub configuration_digest: Option<String>,
+    #[serde(default)]
+    pub candidate_revision: Option<Value>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -1058,8 +1082,136 @@ pub struct EvolveComputeReleaseInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetVariantMetricsInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_baseline: bool,
+    #[serde(default)]
+    pub effective_model: Option<Value>,
+    #[serde(default)]
+    pub configuration_digest: Option<String>,
+    #[serde(default)]
+    pub total_cases: i64,
+    #[serde(default)]
+    pub completed_cases: i64,
+    #[serde(default)]
+    pub failed_cases: i64,
+    #[serde(default)]
+    pub blocked_cases: i64,
+    #[serde(default)]
+    pub validation_pass_rate: f64,
+    #[serde(default)]
+    pub median_quality: f64,
+    #[serde(default)]
+    pub median_cost_usd: f64,
+    #[serde(default)]
+    pub median_latency_ms: f64,
+    #[serde(default)]
+    pub total_cost_usd: f64,
+    #[serde(default)]
+    pub total_tokens: i64,
+    #[serde(default)]
+    pub constraints_passed: bool,
+    #[serde(default)]
+    pub constraint_violations: Vec<String>,
+    #[serde(default)]
+    pub objective_delta_vs_baseline: f64,
+    #[serde(default)]
+    pub strictly_beats_baseline: bool,
+    #[serde(default)]
+    pub quality_delta: f64,
+    #[serde(default)]
+    pub cost_delta_pct: Option<f64>,
+    #[serde(default)]
+    pub latency_delta_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetDeltasInfo {
+    #[serde(default)]
+    pub objective_delta_vs_baseline: Option<f64>,
+    #[serde(default)]
+    pub quality_delta: Option<f64>,
+    #[serde(default)]
+    pub cost_delta_pct: Option<f64>,
+    #[serde(default)]
+    pub latency_delta_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct EvolveFleetEvidenceInfo {
+    #[serde(default)]
+    pub overall_passed: bool,
+    #[serde(default)]
+    pub evolve_run_id: Option<String>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub base_revision: Option<Value>,
+    #[serde(default)]
+    pub candidate_revision: Option<Value>,
+    #[serde(default)]
+    pub candidate_stage_status: Option<String>,
+    #[serde(default)]
+    pub candidate_body_digest: Option<String>,
+    #[serde(default)]
+    pub candidate_configuration_digest: Option<String>,
+    #[serde(default)]
+    pub engine_objective: Option<String>,
+    #[serde(default)]
+    pub winning_variant: Option<String>,
+    #[serde(default)]
+    pub baseline_metrics: Option<EvolveFleetVariantMetricsInfo>,
+    #[serde(default)]
+    pub candidate_metrics: Option<EvolveFleetVariantMetricsInfo>,
+    #[serde(default)]
+    pub deltas: Option<EvolveFleetDeltasInfo>,
+    #[serde(default)]
+    pub baseline_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub candidate_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub dataset_snapshot_digest: Option<String>,
+    #[serde(default)]
+    pub foundry_receipt_id: Option<String>,
+    #[serde(default)]
+    pub foundry_receipt_digest: Option<String>,
+    #[serde(default)]
+    pub foundry_receipt_verified: Option<bool>,
+    #[serde(default)]
+    pub per_variant: Vec<EvolveFleetVariantMetricsInfo>,
+    #[serde(default)]
+    pub per_case: Vec<Value>,
+    #[serde(default)]
+    pub confidence: Value,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    #[serde(default)]
+    pub blocked_cases_count: i64,
+    #[serde(default)]
+    pub constraints_passed: Option<bool>,
+    #[serde(default)]
+    pub constraint_violations: Vec<String>,
+    #[serde(default)]
+    pub trial_receipt_ids: Vec<String>,
+    #[serde(default)]
+    pub trial_receipt_digests: Vec<String>,
+    #[serde(default)]
+    pub total_spend_usd: Option<f64>,
+    #[serde(default)]
+    pub total_tokens: Option<i64>,
+    #[serde(default)]
+    pub iterations_completed: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct EvolveFleetRunInfo {
     pub id: String,
+    #[serde(default)]
+    pub version: i64,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -1068,6 +1220,10 @@ pub struct EvolveFleetRunInfo {
     pub proposal_id: Option<String>,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub execution_lease_id: Option<String>,
+    #[serde(default)]
+    pub checkpoint: Option<Value>,
     #[serde(default)]
     pub target: Value,
     #[serde(default)]
@@ -1086,6 +1242,20 @@ pub struct EvolveFleetRunInfo {
     pub total_spend_usd: f64,
     #[serde(default)]
     pub max_spend_usd: f64,
+    #[serde(default)]
+    pub baseline_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub candidate_eval_run_id: Option<String>,
+    #[serde(default)]
+    pub candidate_stage_status: Option<String>,
+    #[serde(default)]
+    pub dataset_snapshot_digest: Option<String>,
+    #[serde(default)]
+    pub foundry_receipt_id: Option<String>,
+    #[serde(default)]
+    pub foundry_receipt_digest: Option<String>,
+    #[serde(default)]
+    pub best_candidate: Option<Value>,
     #[serde(default, alias = "evidence_summary")]
     pub summary: Value,
     #[serde(default)]
@@ -1113,12 +1283,21 @@ impl EvolveFleetRunInfo {
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(self.max_spend_usd)
     }
+
+    pub fn parse_evidence_summary(&self) -> Option<EvolveFleetEvidenceInfo> {
+        if !self.summary.is_object() {
+            return None;
+        }
+        serde_json::from_value(self.summary.clone()).ok()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct EvolveFleetNodeInfo {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub parent_node_id: Option<String>,
     #[serde(default)]
     pub role: String,
     #[serde(default)]
@@ -1129,6 +1308,8 @@ pub struct EvolveFleetNodeInfo {
     pub goal: String,
     #[serde(default)]
     pub iteration: i32,
+    #[serde(default)]
+    pub specialist_session_id: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
@@ -2103,6 +2284,28 @@ pub struct FdeProposalExecutionReceiptInfo {
     #[serde(default)]
     pub installation_id: Option<String>,
     #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub base_revision: Option<Value>,
+    #[serde(default)]
+    pub candidate_revision: Option<Value>,
+    #[serde(default)]
+    pub published_revision: Option<Value>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub verification_status: Option<String>,
+    #[serde(default)]
+    pub verified_by_readback: Option<bool>,
+    #[serde(default)]
+    pub verified_published_revision: Option<Value>,
+    #[serde(default)]
+    pub verified_published_digest: Option<String>,
+    #[serde(default)]
+    pub verified_at: Option<String>,
+    #[serde(default)]
+    pub verified_by: Option<String>,
+    #[serde(default)]
     pub sandbox_tests_passed: Option<Value>,
     #[serde(default)]
     pub target_ontology: Option<String>,
@@ -2242,7 +2445,92 @@ impl FdeProposalExecutionReceiptInfo {
             val.as_bool().map(|b| b.to_string())
         }
     }
+
+    fn format_rev_value(val: &Value) -> Option<String> {
+        match val {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Value::Number(n) => Some(n.to_string()),
+            other => Some(other.to_string()),
+        }
+    }
+
+    pub fn effective_workflow_id<'a>(&'a self, fallback: Option<&'a str>) -> Option<&'a str> {
+        self.workflow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result_str(&["workflow_id", "workflowId"]))
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn effective_base_revision(&self, fallback: Option<&Value>) -> Option<String> {
+        self.base_revision
+            .as_ref()
+            .and_then(Self::format_rev_value)
+            .or_else(|| {
+                self.result_str(&["base_revision", "baseRevision"])
+                    .map(ToString::to_string)
+            })
+            .or_else(|| fallback.and_then(Self::format_rev_value))
+    }
+
+    pub fn effective_candidate_revision(&self, fallback: Option<&Value>) -> Option<String> {
+        self.candidate_revision
+            .as_ref()
+            .and_then(Self::format_rev_value)
+            .or_else(|| {
+                self.result_str(&["candidate_revision", "candidateRevision"])
+                    .map(ToString::to_string)
+            })
+            .or_else(|| fallback.and_then(Self::format_rev_value))
+    }
+
+    pub fn effective_published_revision(&self) -> Option<String> {
+        self.verified_published_revision
+            .as_ref()
+            .and_then(Self::format_rev_value)
+            .or_else(|| {
+                self.published_revision
+                    .as_ref()
+                    .and_then(Self::format_rev_value)
+            })
+            .or_else(|| {
+                self.result_str(&["published_revision", "publishedRevision", "revision"])
+                    .map(ToString::to_string)
+            })
+    }
+
+    pub fn effective_verification_status(&self) -> &str {
+        if let Some(status) = self
+            .verification_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return status;
+        }
+        if self.verified_by_readback == Some(true) {
+            return "verified";
+        }
+        if self
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r == "stale_base")
+        {
+            return "stale_base";
+        }
+        if self.outcome.eq_ignore_ascii_case("execution_failed") {
+            return "failed";
+        }
+        "reported"
+    }
 }
+
+pub type FdeApplyReceiptInfo = FdeProposalExecutionReceiptInfo;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct FdeProposalAuditEntryInfo {
@@ -2297,7 +2585,7 @@ pub struct FdeChangeProposalReceiptInfo {
     #[serde(default)]
     pub unified_bundle: Option<FoundryUnifiedBundleReceiptInfo>,
     #[serde(default)]
-    pub evolve_result: Option<FoundryImpactEvolveResultInfo>,
+    pub evolve_result: Option<Value>,
     #[serde(default)]
     pub approved_by: Option<String>,
     #[serde(default)]
@@ -2362,6 +2650,14 @@ impl FdeChangeProposalReceiptInfo {
             return viewer.trim().eq_ignore_ascii_case(self.created_by.trim());
         }
         false
+    }
+
+    pub fn evolve_fleet_evidence(&self) -> Option<EvolveFleetEvidenceInfo> {
+        let val = self.evolve_result.as_ref()?;
+        if !val.is_object() {
+            return None;
+        }
+        serde_json::from_value(val.clone()).ok()
     }
 }
 
