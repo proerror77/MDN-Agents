@@ -1885,9 +1885,9 @@ async fn run_multi_trial_eval(
             exec_cfg,
         );
         let resolved = state.resolve_eval_run_target(dataset_id, &req).await?;
-        let run = state
-            .create_eval_run_with_resolved_and_cases(dataset_id, resolved, cases)
-            .await?;
+        let run =
+            Box::pin(state.create_eval_run_with_resolved_and_cases(dataset_id, resolved, cases))
+                .await?;
         runs.push(run);
     }
     let metrics = aggregate_trial_eval_runs(&runs, provider_record);

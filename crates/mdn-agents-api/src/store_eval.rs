@@ -807,14 +807,14 @@ impl AppState {
                 let remaining_cost = live_config
                     .max_cost_usd
                     .map(|cap| (cap - cumulative_cost_usd).max(0.0));
-                let (batch_outcomes, batch_meta) = execute_foundry_trial_batch(
+                let (batch_outcomes, batch_meta) = Box::pin(execute_foundry_trial_batch(
                     self,
                     &f_target,
                     cases,
                     agent_version.as_ref(),
                     &live_config,
                     remaining_cost,
-                )
+                ))
                 .await?;
                 trial_summaries.push(json!({
                     "trial_index": trial_idx,
@@ -1001,7 +1001,7 @@ impl AppState {
             for case in cases {
                 let mut outcomes = Vec::with_capacity(trials_per_case as usize);
                 for trial_idx in 1..=trials_per_case {
-                    let outcome = execute_and_grade_live_case(
+                    let outcome = Box::pin(execute_and_grade_live_case(
                         self,
                         case,
                         av,
@@ -1012,7 +1012,7 @@ impl AppState {
                         total_tokens_total,
                         cumulative_cost_usd,
                         &target_ref,
-                    )
+                    ))
                     .await;
                     total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
                     prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);

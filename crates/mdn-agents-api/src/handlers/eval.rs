@@ -371,7 +371,7 @@ async fn create_eval_run(
     )
     .await?;
     authorize_eval_run_target_resources(&state, &headers, &input).await?;
-    Ok(Json(state.create_eval_run(id, input).await?))
+    Ok(Json(Box::pin(state.create_eval_run(id, input)).await?))
 }
 
 async fn list_eval_judge_profiles(
@@ -2330,7 +2330,13 @@ async fn run_evolve_job_handler(
 ) -> Result<Json<EvolveJobDetail>, AppError> {
     let principal = authorize_eval_admin(&state, &headers, "evolve_job", Some(id)).await?;
     let max_rounds_this_run = input.and_then(|Json(body)| body.max_rounds_this_run);
-    let detail = execute_evolve_job(&state, id, &principal.subject_id, max_rounds_this_run).await?;
+    let detail = Box::pin(execute_evolve_job(
+        &state,
+        id,
+        &principal.subject_id,
+        max_rounds_this_run,
+    ))
+    .await?;
     Ok(Json(detail))
 }
 
