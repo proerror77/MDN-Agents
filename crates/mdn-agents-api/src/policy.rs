@@ -578,7 +578,7 @@ pub(crate) fn agent_version_tool_enabled(agent_version: &AgentVersion, name: &st
         || agent_version.tools.iter().any(|tool| tool == name)
 }
 
-fn evaluate_agent_version_policy(
+pub(crate) fn evaluate_agent_version_policy(
     name: &str,
     agent_version: &AgentVersion,
 ) -> Option<ToolPolicyDecision> {

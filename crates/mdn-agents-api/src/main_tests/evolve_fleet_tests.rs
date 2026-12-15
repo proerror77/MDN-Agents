@@ -3,6 +3,9 @@ use axum::http::HeaderMap as AxumHeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::post;
 
+const MOCK_EVOLVE_RELEASE: &str =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
 #[derive(Clone)]
 struct MockEvolveFoundryState {
     published_revision: Arc<tokio::sync::Mutex<u64>>,
@@ -63,7 +66,7 @@ async fn mock_evolve_foundry_mcp(
                 "ontology_preview_workflow_structure" => {
                     assert_eq!(args["_ontology"], "MDNCompany");
                     assert_eq!(args["functions"], json!(["ReadLead"]));
-                    json!({"workflowId":args["workflowId"],"baseRevision":3,"release":"rel-company-v20",
+                    json!({"workflowId":args["workflowId"],"baseRevision":3,"release":MOCK_EVOLVE_RELEASE,
                         "baseBodyDigest":"1".repeat(64),"structureDigest":"3".repeat(64),
                         "ontology":"MDNCompany","candidateBody":{"proposal":{"functions":["ReadLead"]},"prompt":"not for readback"},"candidateBodyDigest":"2".repeat(64),
                         "validation":{"mode":"static"}})
@@ -116,12 +119,12 @@ async fn mock_evolve_foundry_mcp(
                     let mut out = json!({
                         "workflowId": args["workflowId"],
                         "ontology": "MDNCompany",
-                        "release": "rel-company-v20",
+                        "release": MOCK_EVOLVE_RELEASE,
                         "name": "OutreachFollowUpProposalWorkflow",
                         "draftRevision": pub_rev.max(req_rev),
                         "publishedRevision": pub_rev,
                         "publicationGeneration": if mode=="republished" {"10"} else {"9"},
-                        "publishedRelease": "rel-company-v20",
+                        "publishedRelease": MOCK_EVOLVE_RELEASE,
                         "publishedTarget": { "targetType": "CustomerLead" },
                         "revisions": revisions
                     });
@@ -195,7 +198,7 @@ async fn mock_evolve_foundry_mcp(
                     json!({
                         "owner": "mdn-company",
                         "ontology": "MDNCompany",
-                        "release": "rel-company-v20",
+                        "release": MOCK_EVOLVE_RELEASE,
                         "provider": provider,
                         "model": model,
                         "cleared": allowed,
@@ -342,12 +345,12 @@ async fn mock_evolve_foundry_mcp(
                         }));
                     }
 
-                    let receipt_id = format!("rcpt-{}", Uuid::new_v4());
+                    let receipt_id = Uuid::new_v4().to_string();
                     let mut receipt = json!({
                         "version": "mdn-workflow-trial-receipt-v1",
                         "receiptId": receipt_id,
                         "ontology": "MDNCompany",
-                        "release": "rel-company-v20",
+                        "release": MOCK_EVOLVE_RELEASE,
                         "workflowId": args["workflowId"],
                         "workflowName": "OutreachFollowUpProposalWorkflow",
                         "baseRevision": args["baseRevision"],
@@ -358,7 +361,7 @@ async fn mock_evolve_foundry_mcp(
                         "configDigest": "b".repeat(64),
                         "datasetSnapshot": {
                             "objectSetId": args.pointer("/datasetSnapshot/objectSetId").cloned().unwrap_or(Value::Null),
-                            "release": "rel-company-v20",
+                            "release": MOCK_EVOLVE_RELEASE,
                             "caseCount": cases.len(),
                             "caseObjectVersions": [],
                             "digest": args.pointer("/datasetSnapshot/snapshotDigest").cloned().unwrap_or_else(|| json!("7".repeat(64)))
@@ -488,13 +491,32 @@ async fn mock_evolve_foundry_mcp(
                         "configDigest": cfg_digest,
                         "configurationDigest": "8".repeat(64),
                         "targetType": "CustomerLead",
-                        "release": "rel-company-v20",
+                        "release": MOCK_EVOLVE_RELEASE,
                         "source": "evolve_candidate"
                     })
                 }
+                "ontology_prepare_evolve_ontology_branch" => {
+                    assert_eq!(args["_ontology"], "MDNCompany");
+                    assert_eq!(args["ontologyRelease"], MOCK_EVOLVE_RELEASE);
+                    assert_eq!(args["baseBodyDigest"], "1".repeat(64));
+                    assert_eq!(args["baseRevision"], 3);
+                    assert_eq!(args["change"]["value_type"], "string");
+                    let mut reply = args.clone();
+                    reply.as_object_mut().unwrap().remove("_ontology");
+                    reply["ontology"] = args["_ontology"].clone();
+                    reply["branchId"] = json!("a09df573-9aa4-4c23-ad70-290f364bb1cf");
+                    reply["branchRevision"] = json!(2);
+                    reply["candidateDigest"] = json!("6".repeat(64));
+                    reply["status"] = json!("submitted");
+                    reply["requiresIndependentApproval"] = json!(true);
+                    if *state.trial_mode.lock().await == "wrong_branch" {
+                        reply["trialReceiptId"] = json!(Uuid::new_v4());
+                    }
+                    reply
+                }
                 "ontology_analyze_change_impact" if args.get("changedProperties").is_some() => {
                     assert_eq!(args["_ontology"], "MDNCompany");
-                    assert_eq!(args["ontologyRelease"], "rel-company-v20");
+                    assert_eq!(args["ontologyRelease"], MOCK_EVOLVE_RELEASE);
                     assert_eq!(
                         args["changedProperties"],
                         json!([{"objectType":"Lead","property":"intent"}])
@@ -659,6 +681,7 @@ async fn create_evolve_test_team_and_mcp(
                     "ontology_preview_workflow_structure",
                     "ontology_inspect_workflow_adoption",
                     "ontology_create_branch","ontology_update_branch","ontology_prepare_branch",
+                    "ontology_prepare_evolve_ontology_branch",
                     "ontology_inspect_workflow_revisions",
                     "ontology_evaluation_cases_from_set",
                     "ontology_check_model_clearance",
@@ -3385,7 +3408,7 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
                 "evaluation"=>json!({"accept":true,"reason":"checks passed"}),
                 "proposal_writing"=>json!({"summary":"Use flash for review.",
                   "workflow_structure":{"functions":["ReadLead"]},
-                  "ontology_change":{"kind":"property","name":"intent","object_type":"Lead","rationale":"Distinguish requests from noise."}
+                  "ontology_change":{"kind":"property","name":"intent","object_type":"Lead","value_type":"string","rationale":"Distinguish requests from noise."}
                 }),
                 _=>panic!("unexpected role"),
             };
@@ -3408,7 +3431,7 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     let (_, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
     let model = json!({"provider":"deepseek","name":"deepseek-flash"});
     let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
-        "target":{"mcp_server_id":server.id,"workflow_id":"OutreachFollowUpProposalWorkflow","base_revision":3},
+        "target":{"mcp_server_id":server.id,"workflow_id":Uuid::new_v4(),"base_revision":3},
         "goal":{"kind":"reduce_cost","text":"Reduce cost"},
         "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3},
         "limits":{"specialist_model":model,"allowed_models":[model],"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
@@ -3534,6 +3557,30 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let prepare_url = format!("{url}/prepare-ontology");
+    for (body, expected) in [
+        (json!({}), StatusCode::BAD_REQUEST),
+        (json!({"session_id":source.id}), StatusCode::FORBIDDEN),
+        (json!({"session_id":dest.id}), StatusCode::CONFLICT),
+    ] {
+        let (status, response) = request_value(
+            app.clone(),
+            json_request_with_headers("POST", &prepare_url, body, &headers),
+        )
+        .await;
+        assert_eq!(status, expected, "{response}");
+    }
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &prepare_url,
+            json!({"session_id":dest.id,"change":{"name":"other"}}),
+            &headers,
+        ),
+    )
+    .await;
+    assert!(status.is_client_error());
     for _ in 0..2 {
         let (status, handoff) = request_value(
             app.clone(),
@@ -3549,6 +3596,62 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
         assert_eq!(handoff["result"]["status"], "submitted");
         assert_eq!(handoff["result"]["impact"]["status"], "analyzed");
     }
+    assert!(
+        !foundry
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|(tool, _)| tool == "ontology_prepare_evolve_ontology_branch")
+    );
+    for mode in ["wrong_branch", "normal", "normal"] {
+        *foundry.trial_mode.lock().await = mode.to_owned();
+        let (status, response) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &prepare_url,
+                json!({"session_id":dest.id}),
+                &headers,
+            ),
+        )
+        .await;
+        if mode == "wrong_branch" {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+            assert!(
+                !state
+                    .list_events(dest.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.event_type == "evolve_fleet.ontology_branch_prepared")
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let result = &response["result"];
+            assert_eq!(result["runId"], id);
+            assert_eq!(
+                result["trialReceiptId"],
+                detail["run"]["foundry_receipt_id"]
+            );
+            assert_eq!(
+                result["change"],
+                detail["run"]["evidence_summary"]["specialist_recommendation"]["ontology_change"]
+            );
+            assert_eq!(result["requiresIndependentApproval"], true);
+            assert_eq!(result["status"], "submitted");
+        }
+    }
+    assert_eq!(
+        state
+            .list_events(dest.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.event_type == "evolve_fleet.ontology_branch_prepared")
+            .count(),
+        1
+    );
     let messages: Vec<_> = state
         .list_events(dest.id)
         .await

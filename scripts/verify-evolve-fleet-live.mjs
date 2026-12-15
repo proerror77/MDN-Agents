@@ -166,7 +166,7 @@ async function bootstrap(api, c, workbench) {
       timeout_seconds: 60, discovery_mode: 'all', pinned_ontology: c.ontology,
     },
     tool_allowlist: workbench ? [...tools, 'ontology_preview_workflow_structure', 'ontology_inspect_workflow_adoption',
-      'ontology_create_branch', 'ontology_update_branch', 'ontology_prepare_branch', 'ontology_analyze_change_impact'] : tools,
+      'ontology_create_branch', 'ontology_update_branch', 'ontology_prepare_branch', 'ontology_prepare_evolve_ontology_branch', 'ontology_analyze_change_impact'] : tools,
     status: 'active',
   });
   const dataset = await api('eval/datasets', { name: 'Frozen workflow training cases' });
