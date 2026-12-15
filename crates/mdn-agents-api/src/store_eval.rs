@@ -787,6 +787,14 @@ impl AppState {
             foundry_target,
         } = resolved;
 
+        if let Some(cap) = live_config.max_cost_usd
+            && (!cap.is_finite() || cap <= 0.0)
+        {
+            return Err(AppError::bad_request(
+                "max_cost_usd must be finite and greater than 0",
+            ));
+        }
+
         let eval_run_id = Uuid::new_v4();
         let tenant_id = self.current_tenant_id();
         let trials_per_case = live_config.trials_per_case.clamp(1, 10);
@@ -842,11 +850,24 @@ impl AppState {
             let mut trial_summaries = Vec::new();
 
             for trial_idx in 1..=trials_per_case {
-                let remaining_cost = live_config
-                    .max_cost_usd
-                    .map(|cap| (cap - run_budget.total_cost_usd).max(0.0));
-                let remaining_tokens =
-                    Some((live_config.max_total_tokens - run_budget.total_tokens).max(0));
+                let remaining_cost = live_config.max_cost_usd.map(|cap| {
+                    if !cap.is_finite()
+                        || cap < 0.0
+                        || run_budget.non_finite_cost_observed
+                        || !run_budget.total_cost_usd.is_finite()
+                        || run_budget.total_cost_usd < 0.0
+                    {
+                        f64::NAN
+                    } else {
+                        (cap - run_budget.total_cost_usd).max(0.0)
+                    }
+                });
+                let remaining_tokens = Some(
+                    live_config
+                        .max_total_tokens
+                        .saturating_sub(run_budget.total_tokens)
+                        .max(0),
+                );
                 let FoundryTrialBatchOutput {
                     outcomes: batch_outcomes,
                     summary: batch_meta,
@@ -1526,8 +1547,10 @@ impl AppState {
                 .completion_tokens
                 .max(fb.total_completion_tokens);
             aggregate_stats.total_tokens = aggregate_stats.total_tokens.max(fb.total_tokens);
-            aggregate_stats.estimated_cost_usd =
-                aggregate_stats.estimated_cost_usd.max(fb.total_cost_usd);
+            if fb.total_cost_usd.is_finite() && fb.total_cost_usd >= 0.0 {
+                aggregate_stats.estimated_cost_usd =
+                    aggregate_stats.estimated_cost_usd.max(fb.total_cost_usd);
+            }
         }
         let aggregate_stats_value = serde_json::to_value(&aggregate_stats)?;
         let score = if case_count == 0 {
