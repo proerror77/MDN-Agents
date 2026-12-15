@@ -9,6 +9,7 @@ struct MockFoundryEvalMcpState {
     trial_calls: Arc<AtomicUsize>,
     receipt_calls: Arc<AtomicUsize>,
     tamper_receipt_digest: Arc<AtomicBool>,
+    underreport_cost: Arc<AtomicBool>,
     tamper_readback_results: Arc<AtomicBool>,
     force_blocked_egress: Arc<AtomicBool>,
     drop_last_case_in_results: Arc<AtomicBool>,
@@ -27,6 +28,7 @@ impl MockFoundryEvalMcpState {
             trial_calls: Arc::new(AtomicUsize::new(0)),
             receipt_calls: Arc::new(AtomicUsize::new(0)),
             tamper_receipt_digest: Arc::new(AtomicBool::new(false)),
+            underreport_cost: Arc::new(AtomicBool::new(false)),
             tamper_readback_results: Arc::new(AtomicBool::new(false)),
             force_blocked_egress: Arc::new(AtomicBool::new(false)),
             drop_last_case_in_results: Arc::new(AtomicBool::new(false)),
@@ -499,8 +501,9 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         },
                                         "createdAt": Utc::now().to_rfc3339(),
                                         "budget": {
+                                            "exhausted": false,
                                             "callsUsed": results.len(),
-                                            "costUsd": if blocked_egress { 0.0 } else { 0.00045 * results.len() as f64 }
+                                            "costUsd": if blocked_egress || mcp_state.underreport_cost.load(Ordering::SeqCst) { 0.0 } else { 0.00045 * results.len() as f64 }
                                         },
                                         "blockedCounts": {
                                             "egressPolicyDenied": blocked_egress_count
@@ -1026,35 +1029,37 @@ async fn eval_foundry_trial_workflow_revision_ontology_edits_and_receipt_verific
     .await;
     assert_eq!(st_bad_fmt, StatusCode::BAD_REQUEST);
 
-    // 5. Tampered receipt readback MUST fail closed & fail release gate!
-    mcp_state
-        .tamper_receipt_digest
-        .store(true, Ordering::SeqCst);
-    let (st_tamper, tamper_body) = request_value(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            &format!("/api/eval/datasets/{}/runs", dataset.id),
-            json!({
-                "target_kind": "foundry_workflow_revision",
-                "target_ref": {
-                    "mcp_server_id": mcp_server_id,
-                    "workflow_id": "wf-consultation-1",
-                    "base_revision": 4
-                },
-                "execution_mode": "foundry_trial"
-            }),
-            &[("x-mdn-agents-roles", "admin")],
-        ),
-    )
-    .await;
-    assert_eq!(st_tamper, StatusCode::OK);
-    let tamper_run: EvalRun = serde_json::from_value(tamper_body).expect("tamper EvalRun");
-    assert_eq!(tamper_run.status, "failed");
-    assert!(validate_eval_run_release_gate(&tamper_run, 0.0).is_err());
-    mcp_state
-        .tamper_receipt_digest
-        .store(false, Ordering::SeqCst);
+    // Both readback divergence and matching receipts that under-report charges
+    // must block promotion, as they do for Evolve Fleet.
+    for fault in [
+        &mcp_state.tamper_receipt_digest,
+        &mcp_state.underreport_cost,
+    ] {
+        fault.store(true, Ordering::SeqCst);
+        let (st_tamper, tamper_body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/runs", dataset.id),
+                json!({
+                    "target_kind": "foundry_workflow_revision",
+                    "target_ref": {
+                        "mcp_server_id": mcp_server_id,
+                        "workflow_id": "wf-consultation-1",
+                        "base_revision": 4
+                    },
+                    "execution_mode": "foundry_trial"
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(st_tamper, StatusCode::OK);
+        let tamper_run: EvalRun = serde_json::from_value(tamper_body).expect("tamper EvalRun");
+        assert_eq!(tamper_run.status, "failed");
+        assert!(validate_eval_run_release_gate(&tamper_run, 0.0).is_err());
+        fault.store(false, Ordering::SeqCst);
+    }
 
     // 6. Egress-blocked cases MUST be counted (never dropped) and fail release gate!
     mcp_state.force_blocked_egress.store(true, Ordering::SeqCst);

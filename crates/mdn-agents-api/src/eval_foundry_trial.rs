@@ -1739,11 +1739,11 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
         let inline_wf = inline_obj
             .get("workflowId")
             .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
+            .map(str::trim);
         let rb_wf = rb_obj
             .get("workflowId")
             .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
+            .map(str::trim);
         if inline_wf != rb_wf {
             return Err(
                 "Foundry get_trial_workflow_receipt readback workflowId mismatch (fail-closed)"
@@ -1783,6 +1783,7 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
             );
         }
         for key in [
+            "version",
             "variants",
             "blockedCounts",
             "budget",
@@ -1828,9 +1829,7 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Foundry trial receipt missing workflowId".to_string())?;
     let expected_wf_trimmed = expectation.workflow_id.trim();
-    if !expected_wf_trimmed.is_empty()
-        && !actual_workflow_id.eq_ignore_ascii_case(expected_wf_trimmed)
-    {
+    if !expected_wf_trimmed.is_empty() && actual_workflow_id != expected_wf_trimmed {
         return Err(format!(
             "Foundry trial receipt workflowId mismatch: expected '{expected_wf_trimmed}', got '{actual_workflow_id}'"
         ));
@@ -2118,6 +2117,23 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
         };
         for v in variants_arr {
             let name = receipt_variant_name(v, "name")?;
+            if let Some(blocked) = get_non_null_receipt_alias(
+                v.as_object().ok_or("Invalid trial variant summary")?,
+                &["blockedCases", "blocked_cases"],
+                "blockedCases",
+            )? {
+                let observed = results_arr
+                    .iter()
+                    .filter(|cell| {
+                        cell["variantName"].as_str() == Some(name) && cell_is_blocked(cell)
+                    })
+                    .count();
+                if blocked.as_u64() != Some(observed as u64) {
+                    return Err(format!(
+                        "Foundry trial receipt variant '{name}' blockedCases disagrees with result rows"
+                    ));
+                }
+            }
             if variant_summary_by_name
                 .insert(name.to_string(), v)
                 .is_some()
@@ -2395,6 +2411,18 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
                 .get("effectiveModel")
                 .filter(|v| !v.is_null())
                 .or(summary_eff_model);
+
+            for (label, summary, observed) in [
+                ("configDigest", &summary_config_digest, &cell_config_digest),
+                ("configurationDigest", &summary_cfg_digest, &cell_cfg_digest),
+                ("bodyDigest", &summary_body_digest, &cell_body_digest),
+            ] {
+                if summary.is_some() && observed != summary {
+                    return Err(format!(
+                        "{cell_label} {label} disagrees with variant summary"
+                    ));
+                }
+            }
 
             if exp_var.is_baseline || exp_var_cr_key.is_none() {
                 if let Some((_, actual_cr)) = raw_cell_cand_rev_parsed.as_ref() {
@@ -2784,6 +2812,71 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
     })
 }
 
+// Historical receipt inspection also accepts partial evidence. Live evaluation
+// and Fleet scoring must always have complete, attributable measurements.
+fn verify_live_trial_accounting(verified: &VerifiedFoundryTrialReceipt) -> Result<(), String> {
+    let receipt = &verified.canonical_receipt;
+    if receipt["version"].as_str() != Some("mdn-workflow-trial-receipt-v1") {
+        return Err("Foundry trial receipt missing or unsupported version".into());
+    }
+    let budget = &receipt["budget"];
+    let reported = budget["costUsd"]
+        .as_f64()
+        .ok_or("Foundry trial receipt missing budget.costUsd")?;
+    if !budget["exhausted"].is_boolean() || budget["callsUsed"].as_u64().is_none() {
+        return Err("Foundry trial receipt invalid budget.exhausted or budget.callsUsed".into());
+    }
+    if verified.dataset_snapshot_digest.is_none()
+        || receipt["datasetSnapshot"]["caseCount"].as_u64().is_none()
+    {
+        return Err("Foundry trial receipt missing datasetSnapshot digest or caseCount".into());
+    }
+    if !receipt["blockedCounts"].is_object() {
+        return Err("Foundry trial receipt missing blockedCounts".into());
+    }
+    let summaries = receipt["variants"]
+        .as_array()
+        .ok_or("Foundry trial receipt missing variant summaries")?;
+    if summaries.len() != verified.verified_variants.len() {
+        return Err("Foundry trial receipt omitted an expected variant summary".into());
+    }
+    let cells = receipt["results"]
+        .as_array()
+        .ok_or("Foundry trial receipt missing results")?;
+    if budget["callsUsed"]
+        .as_u64()
+        .is_some_and(|n| n > cells.len() as u64)
+    {
+        return Err("Foundry trial budget.callsUsed exceeds result count".into());
+    }
+    let mut total = 0.0;
+    let mut token_total = 0_i64;
+    for cell in cells {
+        if !matches!(
+            cell["status"].as_str(),
+            Some("completed" | "failed" | "blocked")
+        ) {
+            return Err("Foundry trial result missing or invalid status".into());
+        }
+        total += cell["costUsd"]
+            .as_f64()
+            .ok_or("Foundry trial result missing costUsd")?;
+        let tokens = cell["tokens"]["total"]
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or("Foundry trial result missing or invalid tokens.total")?;
+        token_total = token_total
+            .checked_add(tokens)
+            .ok_or("Foundry trial token total overflow")?;
+    }
+    // Foundry rounds the running charge to six decimals per call. A provider
+    // may report MORE (e.g. a failed post-processing step), never less.
+    if !total.is_finite() || total > reported + cells.len() as f64 * 0.000_000_5 + 1e-12 {
+        return Err("Foundry trial budget.costUsd under-reports the cell charges".into());
+    }
+    Ok(())
+}
+
 /// Shared fail-closed Foundry trial receipt verifier with authoritative server-side
 /// `ontology_get_trial_workflow_receipt` readback. Reusable by both AIP Eval (`eval_foundry_trial.rs`)
 /// and Evolve Fleet (`evolve_fleet.rs`).
@@ -2793,6 +2886,7 @@ pub(crate) async fn verify_foundry_trial_receipt(
     inline_receipt: &Value,
     expectation: &FoundryTrialReceiptExpectation,
     exact_secrets: &[String],
+    session_id: Option<Uuid>,
 ) -> Result<VerifiedFoundryTrialReceipt, String> {
     let receipt_id = inline_receipt
         .get("receiptId")
@@ -2838,7 +2932,7 @@ pub(crate) async fn verify_foundry_trial_receipt(
         }
         let trace = StreamableHttpMcpTraceContext {
             tenant_id: Some(state.current_tenant_id()),
-            session_id: None,
+            session_id,
             tool_call_id: None,
         };
         let resp = call_streamable_http_mcp_tool(
@@ -2860,7 +2954,13 @@ pub(crate) async fn verify_foundry_trial_receipt(
         None
     };
 
-    verify_foundry_trial_receipt_payloads(inline_receipt, readback_payload.as_ref(), expectation)
+    let verified = verify_foundry_trial_receipt_payloads(
+        inline_receipt,
+        readback_payload.as_ref(),
+        expectation,
+    )?;
+    verify_live_trial_accounting(&verified)?;
+    Ok(verified)
 }
 
 fn extract_cell_token_usage(item: &Value) -> (i64, i64, i64, f64) {
@@ -3292,6 +3392,7 @@ pub(crate) async fn execute_foundry_trial_batch(
             &step_resp.result,
             &expectation,
             &exact_secrets,
+            None,
         )
         .await;
 
@@ -3710,6 +3811,59 @@ fn build_foundry_wire_case(
     Value::Object(obj)
 }
 
+/// Shared published validation and declarative assertion gate. Only Eval's
+/// explicit per-case opt-out may omit published validation.
+pub(crate) fn foundry_case_validation_failures(
+    row: &Value,
+    require_validation_passed: bool,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let validation = &row["validation"];
+    if require_validation_passed {
+        if validation.is_null() {
+            failures.push(
+                "Foundry published validation output is missing while require_validation_passed=true"
+                    .to_string(),
+            );
+        } else {
+            let validation_ok = validation
+                .get("passed")
+                .or_else(|| validation.get("valid"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if !validation_ok {
+                failures.push(
+                    "Foundry published validation function did not return explicit passed=true"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 2. Foundry declarative assertions check (fail-closed)
+    if let Some(raw) = row.get("assertions") {
+        let Some(assertions) = raw.as_array() else {
+            failures.push("Foundry assertions must be an array".to_string());
+            return failures;
+        };
+        for (idx, assertion) in assertions.iter().enumerate() {
+            if assertion.get("passed").and_then(Value::as_bool) != Some(true) {
+                let kind = assertion
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("assertion");
+                let msg = assertion
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing or false passed verdict");
+                failures.push(format!("foundry assertion[{idx}] ({kind}) failed: {msg}"));
+            }
+        }
+    }
+
+    failures
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn grade_foundry_trial_case_result(
     state: &AppState,
@@ -3873,42 +4027,11 @@ async fn grade_foundry_trial_case_result(
         .and_then(|e| e.get("require_validation_passed"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if !blocked && require_validation_passed {
-        if validation.is_null() {
-            failures.push(
-                "Foundry published validation output is missing while require_validation_passed=true"
-                    .to_string(),
-            );
-        } else {
-            let validation_ok = validation
-                .get("passed")
-                .or_else(|| validation.get("valid"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            if !validation_ok {
-                failures.push(
-                    "Foundry published validation function did not return explicit passed=true"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    // 2. Foundry declarative assertions check (fail-closed)
     if !blocked {
-        for (idx, assertion) in assertions_raw.iter().enumerate() {
-            if assertion.get("passed").and_then(Value::as_bool) != Some(true) {
-                let kind = assertion
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("assertion");
-                let msg = assertion
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("missing or false passed verdict");
-                failures.push(format!("foundry assertion[{idx}] ({kind}) failed: {msg}"));
-            }
-        }
+        failures.extend(foundry_case_validation_failures(
+            result_item,
+            require_validation_passed,
+        ));
     }
 
     // 3. Ontology Edits Evals grading (`scenario_diff`)

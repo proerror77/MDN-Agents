@@ -5,6 +5,10 @@ use chrono::Utc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::eval_foundry_trial::{
+    FoundryTrialReceiptExpectation, FoundryTrialVariantExpectation, VerifiedFoundryTrialReceipt,
+    verify_foundry_trial_receipt,
+};
 use crate::{
     AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState,
     Artifact, CreateAgent, CreateEvalCase, CreateEvalDataset, CreateSession,
@@ -30,6 +34,7 @@ use crate::{
     validate_governed_foundry_server,
 };
 
+mod specialists;
 const FLOAT_EPS: f64 = 1e-9;
 
 fn is_stale_base_error_message(message: &str) -> bool {
@@ -948,44 +953,34 @@ fn extract_result_total_tokens(row: &Value) -> i64 {
 }
 
 fn extract_case_validation_passed(row: &Value) -> bool {
-    if let Some(v) = row.get("validation") {
-        if let Some(b) = v.as_bool() {
-            return b;
-        }
-        if let Some(b) = v
-            .get("passed")
-            .or_else(|| v.get("valid"))
-            .or_else(|| v.get("ok"))
-            .and_then(Value::as_bool)
-        {
-            return b;
-        }
+    if row["status"] != "completed"
+        || !row["blockedReason"].is_null()
+        || !row["blocked_reason"].is_null()
+        || !row["error"].is_null()
+        || !crate::eval_foundry_trial::foundry_case_validation_failures(row, true).is_empty()
+    {
+        return false;
     }
-    row.get("status").and_then(Value::as_str) == Some("completed")
+    match row
+        .get("evalFunctions")
+        .or_else(|| row.get("eval_functions"))
+    {
+        None => true,
+        Some(values) => values.as_array().is_some_and(|functions| {
+            crate::eval_foundry_trial::grade_foundry_eval_functions(functions, None, &Value::Null)
+                .1
+                .is_empty()
+        }),
+    }
 }
 
 fn extract_case_quality_score(row: &Value) -> f64 {
-    let status = row
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("failed");
-    if status != "completed" {
+    if !extract_case_validation_passed(row) {
         return 0.0;
     }
-    let val_score = if extract_case_validation_passed(row) {
-        1.0
-    } else {
-        0.0
-    };
-    let mut components = vec![val_score];
-    if let Some(assertions) = row.get("assertions").and_then(Value::as_array)
-        && !assertions.is_empty()
-    {
-        let passed = assertions
-            .iter()
-            .filter(|a| a.get("passed").and_then(Value::as_bool).unwrap_or(false))
-            .count();
-        components.push(passed as f64 / assertions.len() as f64);
+    let mut components = vec![1.0];
+    if row["assertions"].as_array().is_some_and(|a| !a.is_empty()) {
+        components.push(1.0);
     }
     if let Some(eval_fns) = row
         .get("evalFunctions")
@@ -1195,11 +1190,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             tokens_f.push(tok as f64);
 
             if !val_passed || is_blocked {
-                let case_name = row
-                    .get("caseName")
-                    .or_else(|| row.get("case_name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unnamed-case");
+                let case_name = trial_row_case_name(row).unwrap_or("unnamed-case");
                 let msg = blocked_reason
                     .map(|r| format!("blocked ({r}) on case '{case_name}'"))
                     .or_else(|| {
@@ -1475,6 +1466,12 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             violations
                 .push("candidate had 0 completed trial cases (all blocked or failed)".to_string());
         }
+        // Medians must never conceal a failed mandatory case.
+        if val_rate < 1.0 || !cand_agg.failure_diagnostics.is_empty() {
+            constraints_passed = false;
+            violations
+                .push("candidate did not pass every required validation and assertion".to_string());
+        }
         if blocked_cases > base_blocked {
             constraints_passed = false;
             violations.push(format!(
@@ -1576,10 +1573,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
     let mut case_order: Vec<String> = Vec::new();
     let mut case_seen = BTreeSet::new();
     for row in &results {
-        if let Some(cname) = row
-            .get("caseName")
-            .or_else(|| row.get("case_name"))
-            .and_then(Value::as_str)
+        if let Some(cname) = trial_row_case_name(row)
             && case_seen.insert(cname.to_string())
         {
             case_order.push(cname.to_string());
@@ -1592,10 +1586,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
     let mut per_case_comparison = Vec::new();
     for case_name in &case_order {
         let base_row = results.iter().find(|r| {
-            r.get("caseName")
-                .or_else(|| r.get("case_name"))
-                .and_then(Value::as_str)
-                == Some(case_name.as_str())
+            trial_row_case_name(r) == Some(case_name.as_str())
                 && r.get("variantName")
                     .or_else(|| r.get("variant_name"))
                     .and_then(Value::as_str)
@@ -1603,10 +1594,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
         });
         let cand_row = compare_variant.and_then(|cv| {
             results.iter().find(|r| {
-                r.get("caseName")
-                    .or_else(|| r.get("case_name"))
-                    .and_then(Value::as_str)
-                    == Some(case_name.as_str())
+                trial_row_case_name(r) == Some(case_name.as_str())
                     && r.get("variantName")
                         .or_else(|| r.get("variant_name"))
                         .and_then(Value::as_str)
@@ -1743,360 +1731,58 @@ pub(crate) fn score_foundry_trial_receipt_tool(
     })
 }
 
-#[derive(Debug, Clone)]
-struct VerifiedFoundryTrialReceipt {
-    receipt_id: String,
-    receipt_digest: String,
-    input_digest: String,
-    result_digest: String,
-    base_body_digest: Option<String>,
-    readback_verified: bool,
+// The published workflow config digest binds the whole step. The llm-only
+// configurationDigest and the optional workflow body digest are distinct.
+fn fleet_trial_variant(
+    name: &str,
+    model: &EvolveAllowedModel,
+    config_digest: Option<String>,
+) -> FoundryTrialVariantExpectation {
+    FoundryTrialVariantExpectation {
+        variant_name: name.to_string(),
+        is_baseline: name == "baseline",
+        expected_provider: Some(model.provider.clone()),
+        expected_model: Some(model.name.clone()),
+        expected_config_digest: config_digest,
+        ..Default::default()
+    }
 }
 
-fn require_hex_sha256_field(obj: &Value, keys: &[&str], label: &str) -> Result<String, AppError> {
-    let raw = keys
-        .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+// Foundry trims trial names. Bind that exact wire identity before hashing the
+// snapshot so a normalized receipt cannot drop or reassign an EvalCase.
+pub(crate) fn register_trial_fixture(
+    ids: &mut BTreeMap<String, Uuid>,
+    id: Uuid,
+    mut fixture: Value,
+) -> Result<(Uuid, String, Value), AppError> {
+    let name = fixture
+        .get("name")
+        .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::bad_gateway(format!(
-                "Foundry trial receipt missing required {label} (fail-closed)"
-            ))
-        })?;
-    strip_sha256_prefix(raw).ok_or_else(|| {
-        AppError::bad_gateway(format!(
-            "Foundry trial receipt {label} must be a 64-hex SHA-256 digest (fail-closed)"
-        ))
-    })
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| AppError::bad_request("Trial fixture requires a non-empty case name"))?
+        .to_owned();
+    if id.is_nil() || ids.values().any(|existing| *existing == id) {
+        return Err(AppError::bad_request(
+            "Trial fixture requires a unique EvalCase ID",
+        ));
+    }
+    if ids.contains_key(&name) {
+        return Err(AppError::bad_request(
+            "Duplicate trial case name after trimming",
+        ));
+    }
+    ids.insert(name.clone(), id);
+    fixture["name"] = json!(name);
+    Ok((id, name, fixture))
 }
 
-fn canonical_receipt_parity_projection(receipt: &Value) -> Value {
-    json!({
-        "receiptId": receipt.get("receiptId").or_else(|| receipt.get("receipt_id")),
-        "digestAlgorithm": receipt.get("digestAlgorithm").or_else(|| receipt.get("digest_algorithm")),
-        "inputDigest": receipt.get("inputDigest").or_else(|| receipt.get("input_digest")),
-        "resultDigest": receipt.get("resultDigest").or_else(|| receipt.get("result_digest")),
-        "receiptDigest": receipt.get("receiptDigest").or_else(|| receipt.get("receipt_digest")),
-        "workflowId": receipt.get("workflowId").or_else(|| receipt.get("workflow_id")),
-        "baseRevision": receipt.get("baseRevision").or_else(|| receipt.get("base_revision")),
-        "candidateRevision": receipt.get("candidateRevision").or_else(|| receipt.get("candidate_revision")),
-        "baseConfigDigest": receipt.get("baseConfigDigest").or_else(|| receipt.get("base_config_digest")),
-        "candidateConfigDigest": receipt.get("candidateConfigDigest").or_else(|| receipt.get("candidate_config_digest")),
-        "configDigest": receipt.get("configDigest").or_else(|| receipt.get("config_digest")),
-        "baseBodyDigest": receipt.get("baseBodyDigest").or_else(|| receipt.get("base_body_digest")),
-        "caseObjectVersions": receipt.get("caseObjectVersions").or_else(|| receipt.get("case_object_versions")),
-        "datasetSnapshot": receipt.get("datasetSnapshot").or_else(|| receipt.get("dataset_snapshot")),
-        "status": receipt.get("status"),
-        "blockedCounts": receipt.get("blockedCounts").or_else(|| receipt.get("blocked_counts")),
-        "budget": receipt.get("budget"),
-        "variants": receipt.get("variants"),
-        "results": receipt.get("results"),
-    })
-}
-
-/// Fail-closed Foundry trial receipt verification matching MDN-Foundry's `mdn-jcs-v1` contract
-/// and server-side `ontology_get_trial_workflow_receipt` readback parity.
-async fn verify_evolve_foundry_trial_receipt(
-    state: &AppState,
-    server: &McpServerRecord,
-    receipt: &Value,
-    run: &EvolveFleetRun,
-    expected_case_names: &[String],
-    expected_variant_names: &[String],
-    session_id: Uuid,
-) -> Result<VerifiedFoundryTrialReceipt, AppError> {
-    let receipt_id = receipt
-        .get("receiptId")
-        .or_else(|| receipt.get("receipt_id"))
+fn trial_row_case_name(row: &Value) -> Option<&str> {
+    row.get("caseName")
+        .or_else(|| row.get("case_name"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::bad_gateway(
-                "Foundry trial_workflow_step receipt missing required receiptId (fail-closed)",
-            )
-        })?
-        .to_string();
-
-    let digest_alg = receipt
-        .get("digestAlgorithm")
-        .or_else(|| receipt.get("digest_algorithm"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if digest_alg != "mdn-jcs-v1" {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt digestAlgorithm '{digest_alg}' must be 'mdn-jcs-v1' (fail-closed)"
-        )));
-    }
-
-    let input_digest =
-        require_hex_sha256_field(receipt, &["inputDigest", "input_digest"], "inputDigest")?;
-    let result_digest =
-        require_hex_sha256_field(receipt, &["resultDigest", "result_digest"], "resultDigest")?;
-    let receipt_digest = require_hex_sha256_field(
-        receipt,
-        &["receiptDigest", "receipt_digest"],
-        "receiptDigest",
-    )?;
-
-    let receipt_workflow_id = receipt
-        .get("workflowId")
-        .or_else(|| receipt.get("workflow_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .ok_or_else(|| {
-            AppError::bad_gateway("Foundry trial receipt missing required workflowId (fail-closed)")
-        })?;
-    if receipt_workflow_id != run.target.workflow_id {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt workflowId '{receipt_workflow_id}' does not match target '{}' (fail-closed)",
-            run.target.workflow_id
-        )));
-    }
-
-    let receipt_base_rev = receipt
-        .get("baseRevision")
-        .or_else(|| receipt.get("base_revision"))
-        .and_then(|v| parse_revision_value(v, "baseRevision").ok())
-        .ok_or_else(|| {
-            AppError::bad_gateway("Foundry trial receipt missing valid baseRevision (fail-closed)")
-        })?;
-    if receipt_base_rev != run.target.base_revision {
-        return Err(AppError::conflict(format!(
-            "stale_base: Foundry trial receipt baseRevision '{receipt_base_rev}' does not match expected '{}'",
-            run.target.base_revision
-        )));
-    }
-
-    let base_body_digest = match receipt
-        .get("baseBodyDigest")
-        .or_else(|| receipt.get("base_body_digest"))
-        .filter(|v| !v.is_null())
-    {
-        Some(v) => Some(
-            v.as_str()
-                .and_then(strip_sha256_prefix)
-                .ok_or_else(|| {
-                    AppError::bad_gateway(
-                        "Foundry trial receipt baseBodyDigest must be a valid 64-hex SHA-256 digest (fail-closed)",
-                    )
-                })?,
-        ),
-        None => None,
-    };
-
-    // Server-side readback verification against Foundry's persisted receipt store.
-    let readback_tool = resolve_foundry_tool_on_allowlist(
-        server,
-        FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT,
-        "get_trial_workflow_receipt",
-    )
-    .ok_or_else(|| {
-        AppError::forbidden(format!(
-            "MCP server '{}' tool_allowlist does not permit '{}' required for fail-closed trial receipt readback verification",
-            server.name, FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT
-        ))
-    })?;
-    let readback = invoke_foundry_mcp_tool(
-        state,
-        server,
-        readback_tool,
-        json!({ "receiptId": receipt_id }),
-        Some(session_id),
-    )
-    .await
-    .map_err(|err| {
-        AppError::bad_gateway(format!(
-            "Foundry trial receipt server-side readback failed for '{receipt_id}' (fail-closed): {}",
-            err.message
-        ))
-    })?;
-
-    let rb_id = readback
-        .get("receiptId")
-        .or_else(|| readback.get("receipt_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if rb_id != receipt_id {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt readback receiptId '{rb_id}' did not match '{receipt_id}' (fail-closed)"
-        )));
-    }
-    let rb_alg = readback
-        .get("digestAlgorithm")
-        .or_else(|| readback.get("digest_algorithm"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if rb_alg != "mdn-jcs-v1" {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt readback digestAlgorithm '{rb_alg}' != 'mdn-jcs-v1' (fail-closed)"
-        )));
-    }
-    let rb_input_digest = require_hex_sha256_field(
-        &readback,
-        &["inputDigest", "input_digest"],
-        "readback.inputDigest",
-    )?;
-    let rb_result_digest = require_hex_sha256_field(
-        &readback,
-        &["resultDigest", "result_digest"],
-        "readback.resultDigest",
-    )?;
-    let rb_receipt_digest = require_hex_sha256_field(
-        &readback,
-        &["receiptDigest", "receipt_digest"],
-        "readback.receiptDigest",
-    )?;
-    if !constant_time_digest_eq(&rb_input_digest, &input_digest)
-        || !constant_time_digest_eq(&rb_result_digest, &result_digest)
-        || !constant_time_digest_eq(&rb_receipt_digest, &receipt_digest)
-    {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt '{receipt_id}' digest mismatch against server-side readback (fail-closed)"
-        )));
-    }
-    let inline_parity = compute_artifact_digest(&canonical_receipt_parity_projection(receipt));
-    let readback_parity = compute_artifact_digest(&canonical_receipt_parity_projection(&readback));
-    if !constant_time_digest_eq(&inline_parity, &readback_parity) {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt '{receipt_id}' payload tampered or diverged from server-side readback (fail-closed)"
-        )));
-    }
-
-    // Verify zero silently dropped variants/cases and blockedCounts parity.
-    let results = receipt
-        .get("results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            AppError::bad_gateway(
-                "Foundry trial receipt missing required results array (fail-closed)",
-            )
-        })?;
-    let variants = receipt
-        .get("variants")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            AppError::bad_gateway(
-                "Foundry trial receipt missing required variants array (fail-closed)",
-            )
-        })?;
-    let budget_exhausted = receipt
-        .pointer("/budget/exhausted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let mut variant_seen = BTreeSet::new();
-    for v in variants {
-        if let Some(name) = v.get("name").and_then(Value::as_str) {
-            variant_seen.insert(name.to_string());
-        }
-    }
-    for exp_v in expected_variant_names {
-        if !variant_seen.contains(exp_v) {
-            return Err(AppError::bad_gateway(format!(
-                "Foundry trial receipt omitted expected variant '{exp_v}' (fail-closed)"
-            )));
-        }
-    }
-
-    let mut actual_blocked_total = 0i64;
-    let mut blocked_by_variant: BTreeMap<String, i64> = BTreeMap::new();
-    let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for row in results {
-        let vname = row
-            .get("variantName")
-            .or_else(|| row.get("variant_name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let cname = row
-            .get("caseName")
-            .or_else(|| row.get("case_name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if !vname.is_empty() && !cname.is_empty() {
-            seen_pairs.insert((vname.clone(), cname));
-        }
-        let status = row
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("failed");
-        let is_blocked = status == "blocked"
-            || row
-                .get("blockedReason")
-                .or_else(|| row.get("blocked_reason"))
-                .and_then(Value::as_str)
-                .is_some();
-        if is_blocked {
-            actual_blocked_total += 1;
-            *blocked_by_variant.entry(vname).or_insert(0) += 1;
-        }
-    }
-
-    if !budget_exhausted {
-        for exp_v in expected_variant_names {
-            for exp_c in expected_case_names {
-                if !seen_pairs.contains(&(exp_v.clone(), exp_c.clone())) {
-                    return Err(AppError::bad_gateway(format!(
-                        "Foundry trial receipt silently dropped case '{exp_c}' for variant '{exp_v}' without budget exhaustion (fail-closed)"
-                    )));
-                }
-            }
-        }
-    }
-
-    if let Some(ds_case_count) = receipt
-        .pointer("/datasetSnapshot/caseCount")
-        .or_else(|| receipt.pointer("/dataset_snapshot/case_count"))
-        .and_then(Value::as_u64)
-        && ds_case_count as usize != expected_case_names.len()
-    {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt datasetSnapshot.caseCount ({ds_case_count}) does not match expected case count ({}) (fail-closed)",
-            expected_case_names.len()
-        )));
-    }
-
-    if let Some(reported_blocked) = receipt
-        .get("blockedCounts")
-        .or_else(|| receipt.get("blocked_counts"))
-        .and_then(|v| v.get("total"))
-        .and_then(Value::as_i64)
-        && reported_blocked != actual_blocked_total
-    {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt blockedCounts.total ({reported_blocked}) disagrees with result rows ({actual_blocked_total}) (fail-closed)"
-        )));
-    }
-    for v in variants {
-        if let (Some(vname), Some(reported_v_blocked)) = (
-            v.get("name").and_then(Value::as_str),
-            v.get("blockedCases")
-                .or_else(|| v.get("blocked_cases"))
-                .and_then(Value::as_i64),
-        ) {
-            let actual_v_blocked = blocked_by_variant.get(vname).copied().unwrap_or(0);
-            if reported_v_blocked != actual_v_blocked {
-                return Err(AppError::bad_gateway(format!(
-                    "Foundry trial receipt variant '{vname}' blockedCases ({reported_v_blocked}) disagrees with result rows ({actual_v_blocked}) (fail-closed)"
-                )));
-            }
-        }
-    }
-
-    Ok(VerifiedFoundryTrialReceipt {
-        receipt_id,
-        receipt_digest,
-        input_digest,
-        result_digest,
-        base_body_digest,
-        readback_verified: true,
-    })
+        .filter(|name| !name.is_empty())
 }
 
 fn compute_dataset_snapshot_digest(dataset_id: Uuid, cases: &[(Uuid, String, Value)]) -> String {
@@ -2141,6 +1827,7 @@ async fn persist_evolve_variant_eval_run(
         .cloned()
         .unwrap_or_default();
 
+    let mut seen_ids = BTreeSet::new();
     let mut trials = Vec::new();
     for row in results.iter().filter(|r| {
         r.get("variantName")
@@ -2148,14 +1835,16 @@ async fn persist_evolve_variant_eval_run(
             .and_then(Value::as_str)
             == Some(variant_summary.name.as_str())
     }) {
-        let case_name = row
-            .get("caseName")
-            .or_else(|| row.get("case_name"))
-            .and_then(Value::as_str)
-            .unwrap_or("unnamed-case");
-        let Some(&case_id) = case_id_by_name.get(case_name) else {
-            continue;
-        };
+        let case_name = trial_row_case_name(row)
+            .ok_or_else(|| AppError::bad_gateway("Trial receipt is missing a case name"))?;
+        let &case_id = case_id_by_name.get(case_name).ok_or_else(|| {
+            AppError::bad_gateway("Trial receipt case has no matching EvalCase ID")
+        })?;
+        if !seen_ids.insert(case_id) {
+            return Err(AppError::bad_gateway(
+                "Duplicate trial for the same EvalCase ID",
+            ));
+        }
         let status = row
             .get("status")
             .and_then(Value::as_str)
@@ -2249,6 +1938,13 @@ async fn persist_evolve_variant_eval_run(
         });
     }
 
+    // Blocked trials count too. Never persist a partially matched variant.
+    if trials.len() != case_id_by_name.len() || trials.is_empty() {
+        return Err(AppError::bad_gateway(
+            "Trial receipt does not cover every EvalCase ID",
+        ));
+    }
+
     let eval_run = EvalRun {
         id: eval_run_id,
         dataset_id,
@@ -2313,6 +2009,59 @@ async fn persist_evolve_variant_eval_run(
     state
         .persist_evolve_fleet_eval_run_and_trials(eval_run, trials)
         .await
+}
+
+// Round-local metrics may be newer than the best candidate. Bind the
+// proposal and its durable checkpoint to one verified pair of EvalRuns.
+fn bind_winning_evidence(
+    run: &mut EvolveFleetRun,
+    scoring: &EvolveTrialScoringOutput,
+) -> Result<(), AppError> {
+    let invalid = || AppError::conflict("inconsistent winning Evolve trial evidence");
+    let best = run.best_candidate.as_ref().ok_or_else(invalid)?;
+    let winner = scoring
+        .winning_variant_name
+        .as_deref()
+        .ok_or_else(invalid)?;
+    let candidate = scoring
+        .candidates
+        .iter()
+        .find(|v| v.name == winner)
+        .ok_or_else(invalid)?;
+    let baseline_id = scoring
+        .baseline
+        .aggregate_metrics
+        .representative_eval_run_id
+        .ok_or_else(invalid)?;
+    let candidate_id = candidate
+        .aggregate_metrics
+        .representative_eval_run_id
+        .ok_or_else(invalid)?;
+    let receipt_id = scoring.receipt_id.as_deref().ok_or_else(invalid)?;
+    let digest = scoring
+        .receipt_digest
+        .as_deref()
+        .and_then(strip_sha256_prefix)
+        .ok_or_else(invalid)?;
+    let snapshot = best["dataset_snapshot_digest"]
+        .as_str()
+        .and_then(strip_sha256_prefix)
+        .ok_or_else(invalid)?;
+    if best["variant_name"] != winner
+        || best["trial_receipt_id"] != receipt_id
+        || best["trial_receipt_digest"] != digest
+        || best["baseline_eval_run_id"] != json!(baseline_id)
+        || best["candidate_eval_run_id"] != json!(candidate_id)
+    {
+        return Err(invalid());
+    }
+    run.baseline_eval_run_id = Some(baseline_id);
+    run.candidate_eval_run_id = Some(candidate_id);
+    run.baseline_metrics = Some(serde_json::to_value(&scoring.baseline)?);
+    run.foundry_receipt_id = Some(receipt_id.to_string());
+    run.foundry_receipt_digest = Some(digest);
+    run.dataset_snapshot_digest = Some(snapshot);
+    Ok(())
 }
 
 async fn checkpoint_evolve_run_cas(
@@ -2406,9 +2155,11 @@ async fn inspect_workflow_baseline(
         .and_then(Value::as_str)
         .or_else(|| resp.get("targetType").and_then(Value::as_str))
         .map(ToString::to_string);
+    // A trial uses the active ontology release, which may be newer than
+    // the release in which the workflow was first published.
     let release = resp
-        .get("publishedRelease")
-        .or_else(|| resp.get("release"))
+        .get("release")
+        .or_else(|| resp.get("publishedRelease"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
@@ -2485,11 +2236,6 @@ async fn inspect_workflow_baseline(
         .or_else(|| resp.pointer("/snapshot/configDigest"))
         .or_else(|| resp.pointer("/snapshot/config_digest"))
         .or_else(|| resp.get("configDigest"))
-        .or_else(|| resp.get("publishedConfigurationDigest"))
-        .or_else(|| resp.get("published_configuration_digest"))
-        .or_else(|| resp.pointer("/snapshot/configurationDigest"))
-        .or_else(|| resp.pointer("/snapshot/configuration_digest"))
-        .or_else(|| resp.get("configurationDigest"))
         .and_then(Value::as_str)
         .and_then(strip_sha256_prefix);
 
@@ -3397,6 +3143,11 @@ pub(crate) async fn execute_evolve_fleet_run(
             existing_run.created_by, existing_run.id
         )));
     }
+    if existing_run.limits.specialist_model.is_some() && !input.candidate_overrides.is_empty() {
+        return Err(AppError::bad_request(
+            "model-driven fleet does not accept candidate_overrides",
+        ));
+    }
     validate_candidate_overrides(&existing_run, &input.candidate_overrides)?;
 
     let extra_instructions = match input
@@ -3822,6 +3573,19 @@ async fn execute_evolve_fleet_run_body(
         } else {
             None
         };
+    if can_resume_proposal_from_checkpoint {
+        let scoring = best_scoring
+            .as_ref()
+            .ok_or_else(|| AppError::conflict("missing winning Evolve checkpoint scoring"))?;
+        if best_variant_spec.as_ref().map(|v| v.name.as_str())
+            != scoring.winning_variant_name.as_deref()
+        {
+            return Err(AppError::conflict(
+                "inconsistent winning Evolve checkpoint variant",
+            ));
+        }
+        bind_winning_evidence(run, scoring)?;
+    }
     let mut best_objective_delta: Option<f64> = run
         .best_candidate
         .as_ref()
@@ -3838,6 +3602,10 @@ async fn execute_evolve_fleet_run_body(
     let mut stopped_due_to_staging_failure = false;
     let mut loop_stop_reason: Option<String> = None;
 
+    let mut collaboration = specialists::Collaboration::default();
+    if run.limits.specialist_model.is_some() && run.current_iteration > 0 {
+        collaboration.restore(state.list_evolve_fleet_artifacts(run.id).await?)?;
+    }
     for step_idx in 0..iterations_to_run {
         let iteration = run.current_iteration + 1;
         if run.total_spend_usd >= run.limits.max_spend_usd - FLOAT_EPS {
@@ -3921,6 +3689,20 @@ async fn execute_evolve_fleet_run_body(
             break;
         }
 
+        if run.limits.specialist_model.is_some() {
+            let context = json!({"workflow":snapshot.workflow_name, "step":snapshot.step_id,
+                "baseline_model":snapshot.baseline_model, "system_prompt":snapshot.baseline_system_prompt,
+                "goal":snapshot.baseline_goal, "diagnostics":prior_diagnostics, "instructions":extra_instructions});
+            Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &analysis,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+        }
         record_insight(
             state,
             run.id,
@@ -4037,6 +3819,7 @@ async fn execute_evolve_fleet_run_body(
             .unwrap_or(run.limits.max_cases)
             .clamp(1, run.limits.max_cases.max(1)) as usize;
         let mut fixture_case_entries: Vec<(Uuid, String, Value)> = Vec::new();
+        let mut case_id_by_name = BTreeMap::new();
         let mut seeded_from_foundry = 0usize;
 
         if run.validation.kind == "suite" {
@@ -4053,12 +3836,7 @@ async fn execute_evolve_fleet_run_body(
             let cases = state.list_eval_cases(dataset_id).await?;
             for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                 let fx = eval_case_to_trial_fixture(c, idx);
-                let cname = fx
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unnamed-case")
-                    .to_string();
-                fixture_case_entries.push((c.id, cname, fx));
+                fixture_case_entries.push(register_trial_fixture(&mut case_id_by_name, c.id, fx)?);
             }
             if fixture_case_entries.is_empty() {
                 return Err(AppError::bad_request(format!(
@@ -4072,12 +3850,11 @@ async fn execute_evolve_fleet_run_body(
                 let cases = state.list_eval_cases(dataset_id).await?;
                 for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                     let fx = eval_case_to_trial_fixture(c, idx);
-                    let cname = fx
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unnamed-case")
-                        .to_string();
-                    fixture_case_entries.push((c.id, cname, fx));
+                    fixture_case_entries.push(register_trial_fixture(
+                        &mut case_id_by_name,
+                        c.id,
+                        fx,
+                    )?);
                 }
             }
 
@@ -4122,6 +3899,8 @@ async fn execute_evolve_fleet_run_body(
                             .get("name")
                             .or_else(|| item.get("id"))
                             .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(|s| format!("foundry-seed-{}-{}", idx + 1, s))
                             .unwrap_or_else(|| format!("foundry-seed-{}", idx + 1));
                         let object_ref = item
@@ -4234,12 +4013,11 @@ async fn execute_evolve_fleet_run_body(
                             },
                         )
                         .await?;
-                    let cname = fx
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unnamed-case")
-                        .to_string();
-                    fixture_case_entries.push((created_case.id, cname, fx.clone()));
+                    fixture_case_entries.push(register_trial_fixture(
+                        &mut case_id_by_name,
+                        created_case.id,
+                        fx.clone(),
+                    )?);
                 }
                 run.eval_dataset_id = Some(dataset.id);
             }
@@ -4250,7 +4028,9 @@ async fn execute_evolve_fleet_run_body(
         })?;
         let dataset_snapshot_digest =
             compute_dataset_snapshot_digest(active_dataset_id, &fixture_case_entries);
-        run.dataset_snapshot_digest = Some(dataset_snapshot_digest.clone());
+        if run.best_candidate.is_none() {
+            run.dataset_snapshot_digest = Some(dataset_snapshot_digest.clone());
+        }
 
         let fixture_cases: Vec<Value> = fixture_case_entries
             .iter()
@@ -4260,11 +4040,20 @@ async fn execute_evolve_fleet_run_body(
             .iter()
             .map(|(_, cname, _)| cname.clone())
             .collect();
-        let case_id_by_name: BTreeMap<String, Uuid> = fixture_case_entries
-            .iter()
-            .map(|(cid, cname, _)| (cname.clone(), *cid))
-            .collect();
 
+        if run.limits.specialist_model.is_some() {
+            let context = json!({"case_count":case_names.len(),"dataset_digest":dataset_snapshot_digest,
+                "case_assertions":fixture_cases.iter().map(|c| &c["assertions"]).collect::<Vec<_>>()});
+            Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &test_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+        }
         record_insight(
             state,
             run.id,
@@ -4550,6 +4339,22 @@ async fn execute_evolve_fleet_run_body(
             break;
         }
 
+        let selected_model = if run.limits.specialist_model.is_some() {
+            let context = json!({"baseline":baseline_model,"eligible_models":cleared_models});
+            let selected = Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &model_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+            Some(specialists::selected_model(&selected, &cleared_models)?)
+        } else {
+            None
+        };
+
         finish_specialist_node(
             state,
             run.session_id,
@@ -4604,11 +4409,26 @@ async fn execute_evolve_fleet_run_body(
         )
         .await?;
 
-        let candidate_variants: Vec<EvolveCandidateVariantSpec> = if !input
-            .candidate_overrides
-            .is_empty()
-            && step_idx == 0
+        let candidate_variants: Vec<EvolveCandidateVariantSpec> = if let Some(model) =
+            selected_model
         {
+            let context = json!({"allowed_prompt_fields":run.limits.allowed_prompt_fields,
+                "baseline_system_prompt":snapshot.baseline_system_prompt,"baseline_goal":snapshot.baseline_goal,
+                "baseline_model":baseline_model,"selected_model":model,"instructions":extra_instructions,
+                "prior_diagnostics":prior_diagnostics});
+            let result = Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &prompt_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+            let variant = specialists::candidate(run, &snapshot, model, iteration, &result)?;
+            validate_candidate_overrides(run, std::slice::from_ref(&variant))?;
+            vec![variant]
+        } else if !input.candidate_overrides.is_empty() && step_idx == 0 {
             let mut validated_overrides = Vec::new();
             for ov in &input.candidate_overrides {
                 if let Some(ref ov_model) = ov.model {
@@ -4723,7 +4543,11 @@ async fn execute_evolve_fleet_run_body(
         // Strictly conforms to MDN-Foundry abafb83 z.strictObject:
         // variants[] accepts ONLY { name, candidateRevision?, llm?, goal? }.
         let mut trial_variants = vec![json!({ "name": "baseline" })];
-        let mut expected_variant_names = vec!["baseline".to_string()];
+        let mut expected_variants = vec![fleet_trial_variant(
+            "baseline",
+            baseline_model,
+            snapshot.base_configuration_digest.clone(),
+        )];
         for cand in &candidate_variants {
             let mut llm_obj = Map::new();
             if let Some(ref m) = cand.model {
@@ -4746,10 +4570,21 @@ async fn execute_evolve_fleet_run_body(
             if let Some(ref g) = cand.goal {
                 var_obj.insert("goal".to_string(), json!(g));
             }
-            expected_variant_names.push(cand.name.clone());
+            expected_variants.push(fleet_trial_variant(
+                &cand.name,
+                cand.model.as_ref().unwrap_or(baseline_model),
+                None,
+            ));
             trial_variants.push(Value::Object(var_obj));
         }
 
+        if run.limits.specialist_model.is_some()
+            && run.limits.max_spend_usd - run.total_spend_usd < 0.0001
+        {
+            return Err(AppError::forbidden(
+                "insufficient remaining spend for a Foundry trial",
+            ));
+        }
         let remaining_spend = (run.limits.max_spend_usd - run.total_spend_usd).clamp(0.0001, 100.0);
         let max_calls = (fixture_cases.len() * (candidate_variants.len() + 1)).clamp(1, 500);
         let base_rev_json = run
@@ -4767,6 +4602,18 @@ async fn execute_evolve_fleet_run_body(
         {
             dataset_snapshot_obj.insert("objectSetId".to_string(), json!(set_uuid));
         }
+        let expectation = FoundryTrialReceiptExpectation {
+            workflow_id: run.target.workflow_id.clone(),
+            base_revision: base_rev_json.clone(),
+            expected_base_config_digest: snapshot.base_configuration_digest.clone(),
+            expected_release: snapshot.release.clone(),
+            expected_ontology: run.target.target_ontology.clone(),
+            expected_dataset_snapshot_digest: pinned_foundry_snapshot_digest.clone(),
+            expected_case_names: case_names.clone(),
+            expected_variants,
+            require_server_readback: true,
+            ..Default::default()
+        };
         let mut trial_request_obj = Map::new();
         trial_request_obj.insert("workflowId".to_string(), json!(run.target.workflow_id));
         trial_request_obj.insert("baseRevision".to_string(), base_rev_json);
@@ -4832,17 +4679,22 @@ async fn execute_evolve_fleet_run_body(
         };
 
         // Fail-closed receipt verification + server-side ontology_get_trial_workflow_receipt readback parity.
-        let verified_receipt = match verify_evolve_foundry_trial_receipt(
+        let verified_receipt = match verify_foundry_trial_receipt(
             state,
             server,
             &trial_receipt,
-            run,
-            &case_names,
-            &expected_variant_names,
-            eval_spec.specialist_session_id,
+            &expectation,
+            &[],
+            Some(eval_spec.specialist_session_id),
         )
         .await
-        {
+        .map_err(|error| {
+            if error.starts_with("Foundry trial receipt baseRevision mismatch") {
+                AppError::conflict(format!("stale_base: {error}"))
+            } else {
+                AppError::bad_gateway(error)
+            }
+        }) {
             Ok(vr) => vr,
             Err(err) if is_stale_base_error_message(&err.message) => {
                 record_insight(
@@ -4901,8 +4753,10 @@ async fn execute_evolve_fleet_run_body(
             }
         };
 
+        // All scoring, accounting, and persisted evidence consume the verified readback.
+        let trial_receipt = &verified_receipt.canonical_receipt;
         let mut scoring =
-            score_foundry_trial_receipt_tool(&trial_receipt, &run.goal, &run.constraints)?;
+            score_foundry_trial_receipt_tool(trial_receipt, &run.goal, &run.constraints)?;
 
         if !trial_receipt_ids.contains(&verified_receipt.receipt_id) {
             trial_receipt_ids.push(verified_receipt.receipt_id.clone());
@@ -4931,7 +4785,7 @@ async fn execute_evolve_fleet_run_body(
             active_dataset_id,
             &dataset_snapshot_digest,
             &scoring.baseline,
-            &trial_receipt,
+            trial_receipt,
             &verified_receipt,
             &case_id_by_name,
             true,
@@ -4987,6 +4841,27 @@ async fn execute_evolve_fleet_run_body(
             }
         }
 
+        if run.limits.specialist_model.is_some() {
+            let context = json!({"verified_receipt_digest":run.foundry_receipt_digest,
+                "baseline":scoring.baseline,"candidates":scoring.candidates,
+                "case_comparison":scoring.per_case_comparison, "deterministic_winner":scoring.winning_variant_name});
+            let verdict = Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &eval_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+            if verdict["accept"] != true {
+                scoring.winning_variant_name = None;
+                let reason = format!("Evaluation specialist veto: {}", verdict["reason"]);
+                prior_diagnostics.push(reason.clone());
+                all_limitations.push(reason);
+            }
+        }
+
         let mut improved_this_round = false;
         let mut iter_candidate_eval_run_id: Option<Uuid> = None;
         if let Some(win_name) = scoring.winning_variant_name.clone()
@@ -5006,7 +4881,7 @@ async fn execute_evolve_fleet_run_body(
                 active_dataset_id,
                 &dataset_snapshot_digest,
                 &scoring.candidates[win_pos],
-                &trial_receipt,
+                trial_receipt,
                 &verified_receipt,
                 &case_id_by_name,
                 false,
@@ -5041,7 +4916,8 @@ async fn execute_evolve_fleet_run_body(
                     "trial_receipt_digest": verified_receipt.receipt_digest,
                     "baseline_eval_run_id": baseline_eval_run.id,
                     "candidate_eval_run_id": cand_eval_run.id,
-                    "dataset_snapshot_digest": dataset_snapshot_digest,
+                    "dataset_snapshot_digest": run.dataset_snapshot_digest,
+                    "fixture_digest": dataset_snapshot_digest,
                 }));
             }
         } else if let Some(first_cand) = scoring.candidates.first().cloned() {
@@ -5054,7 +4930,7 @@ async fn execute_evolve_fleet_run_body(
                 active_dataset_id,
                 &dataset_snapshot_digest,
                 &first_cand,
-                &trial_receipt,
+                trial_receipt,
                 &verified_receipt,
                 &case_id_by_name,
                 false,
@@ -5155,6 +5031,10 @@ async fn execute_evolve_fleet_run_body(
         )
         .await?;
 
+        // Preserve all rounds' usage, but publish only evidence from the winner.
+        if let Some(scoring) = best_scoring.as_ref() {
+            bind_winning_evidence(run, scoring)?;
+        }
         // Checkpoint accrued spend, tokens, iteration, eval runs, and receipts atomically via CAS.
         let eval_checkpoint_data = json!({
             "baseline_eval_run_id": run.baseline_eval_run_id,
@@ -5265,6 +5145,32 @@ async fn execute_evolve_fleet_run_body(
         }
 
         if let Some(prop_spec) = prop_spec_slot {
+            let recommendation = if run.limits.specialist_model.is_some()
+                && !stopped_due_to_clearance
+                && !stopped_due_to_budget
+            {
+                let context = json!({"best_candidate":run.best_candidate, "baseline":run.baseline_metrics,
+                    "stop_reason":loop_stop_reason,"limitations":all_limitations});
+                Box::pin(
+                    collaboration.turn(
+                        state,
+                        server,
+                        run,
+                        &prop_spec,
+                        latest_baseline_snapshot
+                            .as_ref()
+                            .and_then(|s| s.target_type.as_deref()),
+                        context,
+                    ),
+                )
+                .await?
+            } else if run.limits.specialist_model.is_some() && best_scoring.is_some() {
+                return Err(AppError::forbidden(
+                    "cannot request model proposal after clearance or spend stop",
+                ));
+            } else {
+                Value::Null
+            };
             if let (Some(scoring), Some(win_spec)) =
                 (best_scoring.as_ref(), best_variant_spec.as_ref())
                 && let Some(ref win_name) = scoring.winning_variant_name
@@ -5758,6 +5664,7 @@ async fn execute_evolve_fleet_run_body(
                     }))?;
 
                     let evolve_evidence = json!({
+                        "specialist_recommendation": recommendation,
                         "overall_passed": true,
                         "evolve_run_id": run.id,
                         "workflow_id": run.target.workflow_id,
@@ -5973,6 +5880,7 @@ async fn execute_evolve_fleet_run_body(
             } else {
                 // Section 7.8: Budget/iterations exhausted or no improvement -> write summary with limitations, no proposal.
                 let summary_payload = json!({
+                    "specialist_recommendation": recommendation,
                     "overall_passed": false,
                     "evolve_run_id": run.id,
                     "workflow_id": run.target.workflow_id,

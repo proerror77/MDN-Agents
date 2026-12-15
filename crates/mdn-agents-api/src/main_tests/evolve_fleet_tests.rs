@@ -162,7 +162,7 @@ async fn mock_evolve_foundry_mcp(
                     }
                     json!({
                         "cases": [
-                            { "name": "enterprise-renewal", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-1" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-1" }, "stage": "follow_up" } },
+                            { "name": "  enterprise-renewal  ", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-1" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-1" }, "stage": "follow_up" } },
                             { "name": "smb-trial-checkin", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-2" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-2" }, "stage": "follow_up" } },
                             { "name": "dormant-reactivation", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-3" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-3" }, "stage": "follow_up" } }
                         ]
@@ -221,7 +221,7 @@ async fn mock_evolve_foundry_mcp(
                             json!({ "provider": "deepseek", "name": "deepseek-chat" })
                         } else {
                             v.pointer("/llm/model").cloned().unwrap_or_else(
-                                || json!({ "provider": "deepseek", "name": "deepseek-flash" }),
+                                || json!({ "provider": "deepseek", "name": "deepseek-chat" }),
                             )
                         };
                         let var_cfg_digest = if is_base {
@@ -238,6 +238,14 @@ async fn mock_evolve_foundry_mcp(
                         let (case_cost, case_lat, val_pass, blocked_this) =
                             if mode == "blocked_egress" && !is_base {
                                 (0.0, 50.0, false, true)
+                            } else if mode == "round_two_regression"
+                                && args.pointer("/datasetSnapshot/snapshotDigest").is_some()
+                            {
+                                if is_base {
+                                    (0.09, 1150.0, true, false)
+                                } else {
+                                    (0.11, 1700.0, false, false)
+                                }
                             } else if is_base {
                                 (0.08, 1200.0, true, false)
                             } else {
@@ -247,7 +255,12 @@ async fn mock_evolve_foundry_mcp(
                         let mut completed = 0i64;
                         let mut blocked = 0i64;
                         for (ci, c) in cases.iter().enumerate() {
-                            let cname = c["name"].as_str().unwrap_or("case");
+                            let wire_name = c["name"].as_str().unwrap_or("case").trim();
+                            let cname = if mode == "round_two_regression" && ci == 0 {
+                                format!("  {wire_name}  ")
+                            } else {
+                                wire_name.to_string()
+                            };
                             if blocked_this {
                                 blocked += 1;
                                 blocked_total += 1;
@@ -260,7 +273,7 @@ async fn mock_evolve_foundry_mcp(
                                     "blockedMessage": "ModelEgress blocked trial case",
                                     "effectiveModel": eff_model,
                                     "configDigest": var_cfg_digest,
-                                    "configurationDigest": var_cfg_digest,
+                                    "configurationDigest": if is_base { var_cfg_digest.clone() } else { "8".repeat(64) },
                                     "bodyDigest": var_body_digest,
                                     "latencyMs": case_lat,
                                     "costUsd": 0.0,
@@ -277,7 +290,7 @@ async fn mock_evolve_foundry_mcp(
                                     "trialScenarioId": format!("scn-{vname}-{ci}"),
                                     "effectiveModel": eff_model,
                                     "configDigest": var_cfg_digest,
-                                    "configurationDigest": var_cfg_digest,
+                                    "configurationDigest": if is_base { var_cfg_digest.clone() } else { "8".repeat(64) },
                                     "bodyDigest": var_body_digest,
                                     "finalOutput": format!("Proposal output for {cname} ({vname})"),
                                     "scenarioDiff": { "modified": 1 },
@@ -296,7 +309,7 @@ async fn mock_evolve_foundry_mcp(
                             "isBaseline": is_base,
                             "effectiveModel": eff_model,
                             "configDigest": var_cfg_digest,
-                            "configurationDigest": if is_base { var_cfg_digest } else { "8".repeat(64) },
+                            "configurationDigest": if is_base { var_cfg_digest.clone() } else { "8".repeat(64) },
                             "bodyDigest": var_body_digest,
                             "totalCases": cases.len(),
                             "completedCases": completed,
@@ -312,7 +325,7 @@ async fn mock_evolve_foundry_mcp(
                     }
 
                     let receipt_id = format!("rcpt-{}", Uuid::new_v4());
-                    let receipt = json!({
+                    let mut receipt = json!({
                         "version": "mdn-workflow-trial-receipt-v1",
                         "receiptId": receipt_id,
                         "ontology": "MDNCompany",
@@ -358,6 +371,33 @@ async fn mock_evolve_foundry_mcp(
                         "variants": variant_summaries,
                         "results": results
                     });
+                    // Both the immediate response and persisted copy contain the same
+                    // error. Readback equality alone must never authorize scoring.
+                    match mode.as_str() {
+                        "duplicate_cell" => {
+                            let first = receipt["results"][0].clone();
+                            receipt["results"].as_array_mut().unwrap().push(first);
+                        }
+                        "dropped_on_exhaustion" => {
+                            receipt["budget"]["exhausted"] = json!(true);
+                            receipt["results"].as_array_mut().unwrap().pop();
+                        }
+                        "wrong_effective_model" => {
+                            receipt["results"][0]["effectiveModel"]["name"] = json!("other");
+                        }
+                        "wrong_baseline_flag" => receipt["results"][0]["isBaseline"] = json!(false),
+                        "wrong_base_config" => receipt["baseConfigDigest"] = json!("0".repeat(64)),
+                        "wrong_revision" => receipt["results"][0]["candidateRevision"] = json!(9),
+                        "mismatched_blocked" => receipt["variants"][0]["blockedCases"] = json!(1),
+                        "missing_cost" => receipt["results"][0]["costUsd"] = Value::Null,
+                        "underreported_cost" => receipt["budget"]["costUsd"] = json!(0.0),
+                        "bad_budget" => receipt["budget"]["exhausted"] = json!("false"),
+                        "bad_tokens" => receipt["results"][0]["tokens"]["total"] = json!(-1),
+                        "disagree_config" => {
+                            receipt["results"][0]["configDigest"] = json!("3".repeat(64))
+                        }
+                        _ => {}
+                    }
                     state
                         .receipts
                         .lock()
@@ -611,7 +651,7 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
 
     let (foundry_addr, foundry_state, foundry_handle) =
-        spawn_mock_evolve_foundry(3, true, "normal").await;
+        spawn_mock_evolve_foundry(3, true, "round_two_regression").await;
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.mcp_gateway_config = None;
     let app = build_router(state.clone());
@@ -840,6 +880,7 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
         // Verify evaluation_cases_from_set extracted evidence[0].object into fixture cases
         let sent_cases = trial_args["cases"].as_array().unwrap();
         assert_eq!(sent_cases.len(), 3);
+        assert_eq!(sent_cases[0]["name"], "foundry-seed-1-enterprise-renewal");
         assert_eq!(sent_cases[0]["object"]["id"], json!("lead-1"));
     }
 
@@ -931,6 +972,27 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
 
     // Closed-loop Findings #6, #7, #8: Unified FleetRun -> DatasetSnapshot -> EvalRun -> CaseTrial -> FoundryReceipt -> CandidateRevision chain!
     assert_eq!(detail["run"]["candidate_stage_status"], json!("verified"));
+    // Round two regresses. The proposal must cite the paired first-round EvalRuns,
+    // while the audit log and spend still account for both trials.
+    let run = &detail["run"];
+    let best = &run["best_candidate"];
+    let evidence = &run["evidence_summary"];
+    assert_eq!(run["current_iteration"], 2);
+    assert_eq!(best["iteration"], 1);
+    assert_eq!(evidence["trial_receipt_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(run["foundry_receipt_id"], evidence["trial_receipt_ids"][0]);
+    assert_eq!(run["foundry_receipt_id"], best["trial_receipt_id"]);
+    assert_eq!(run["foundry_receipt_digest"], best["trial_receipt_digest"]);
+    assert_eq!(run["baseline_metrics"]["median_cost_usd"], json!(0.08));
+    assert_eq!(run["baseline_metrics"], evidence["baseline_metrics"]);
+    for key in [
+        "baseline_eval_run_id",
+        "candidate_eval_run_id",
+        "dataset_snapshot_digest",
+    ] {
+        assert_eq!(run[key], best[key], "{key}");
+        assert_eq!(run[key], evidence[key], "{key}");
+    }
     let ds_digest = detail["run"]["dataset_snapshot_digest"].as_str().unwrap();
     assert_eq!(ds_digest, "7".repeat(64));
     assert_eq!(
@@ -957,6 +1019,11 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     let cand_trials = state.list_eval_run_case_trials(cand_eval_id).await.unwrap();
     assert_eq!(base_trials.len(), 3);
     assert_eq!(cand_trials.len(), 3);
+    for trials in [&base_trials, &cand_trials] {
+        assert!(trials.iter().any(|trial| {
+            trial.details_json["case_name"] == "foundry-seed-1-enterprise-renewal"
+        }));
+    }
     assert_eq!(
         base_trials[0].foundry_receipt_id.as_deref(),
         detail["run"]["foundry_receipt_id"].as_str()
@@ -1533,6 +1600,49 @@ fn evolve_fleet_scoring_tool_maps_all_palantir_goals_and_constraints() {
         .unwrap();
     assert!(!regressed.constraints_passed);
     assert!(!regressed.constraint_violations.is_empty());
+
+    // Even a cheaper candidate with a passing median must be disqualified by
+    // one missing validation or failed mandatory assertion.
+    for (validation, assertions) in [
+        (Value::Null, json!([])),
+        (
+            json!({"passed": true}),
+            json!([{"passed": true}, {"passed": false}]),
+        ),
+        (json!({"passed": true}), json!([{"kind":"tool_called"}])),
+        (json!({"passed": true}), json!({"passed":true})),
+    ] {
+        let mut bad = receipt.clone();
+        let mut cell = bad["results"][1].clone();
+        cell["caseName"] = json!("bad");
+        cell["validation"] = validation;
+        cell["assertions"] = assertions;
+        assert!(
+            !crate::eval_foundry_trial::foundry_case_validation_failures(&cell, true).is_empty()
+        );
+        assert_eq!(
+            crate::eval_foundry_trial::foundry_case_validation_failures(&cell, false).is_empty(),
+            cell["validation"].is_null()
+        );
+        let mut good = bad["results"][1].clone();
+        good["caseName"] = json!("other");
+        bad["results"].as_array_mut().unwrap().extend([good, cell]);
+        let scored = score_foundry_trial_receipt_tool(
+            &bad,
+            &migrate_goal,
+            &default_constraints_for_goal(&migrate_goal),
+        )
+        .unwrap();
+        assert!(scored.winning_variant_name.is_none());
+        let cand = scored
+            .candidates
+            .iter()
+            .find(|c| c.name == "migrated-parity")
+            .unwrap();
+        assert_eq!(cand.validation_pass_rate, 2.0 / 3.0);
+        assert!(!cand.constraints_passed);
+        assert_eq!(cand.aggregate_metrics.failure_diagnostics.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -2432,50 +2542,78 @@ async fn evolve_fleet_closed_loop_pack_binding_receipt_tamper_staging_mismatch_a
     foundry_handle.abort();
 
     // 2. Fail-closed tampered trial receipt readback (Finding #7):
-    let (tamper_addr, _tamper_state, tamper_handle) =
+    let (tamper_addr, tamper_state, tamper_handle) =
         spawn_mock_evolve_foundry(3, true, "tamper_receipt_readback").await;
     let (_t2, tamper_server) = create_evolve_test_team_and_mcp(app.clone(), tamper_addr).await;
-    let tamper_run: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/evolve/runs",
-            json!({
-                "target": { "mcp_server_id": tamper_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
-                "goal": { "kind": "reduce_cost", "text": "Tampered receipt check" },
-                "validation": { "kind": "representative_cases", "count": 2 },
-                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
-            }),
-            &alice_headers,
-        ),
-    )
-    .await;
-    let tamper_run_id = Uuid::parse_str(tamper_run["id"].as_str().unwrap()).unwrap();
-    let (tamper_exec_st, tamper_err) = request_value(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            &format!("/api/evolve/runs/{tamper_run_id}/execute"),
-            json!({}),
-            &alice_headers,
-        ),
-    )
-    .await;
-    assert_eq!(tamper_exec_st, StatusCode::BAD_GATEWAY, "{tamper_err}");
-    let tamper_after = state.get_evolve_fleet_run(tamper_run_id).await.unwrap();
-    assert_eq!(tamper_after.status, "failed");
-    assert!(tamper_after.fde_proposal_id.is_none());
-    assert!(tamper_after.execution_lease_id.is_none());
-    let tamper_insights = state
-        .list_evolve_fleet_insights(tamper_run_id)
-        .await
-        .unwrap();
-    assert!(
-        tamper_insights
-            .iter()
-            .any(|i| i.category == "trial_receipt_verification_failed"),
-        "tampered receipt readback must record trial_receipt_verification_failed insight"
-    );
+    for (mode, reason) in [
+        ("tamper_receipt_readback", "digest mismatch"),
+        ("duplicate_cell", "duplicate cell"),
+        ("dropped_on_exhaustion", "omitted result"),
+        ("wrong_effective_model", "effectiveModel"),
+        ("wrong_baseline_flag", "isBaseline"),
+        ("wrong_base_config", "baseConfigDigest"),
+        ("wrong_revision", "candidateRevision"),
+        ("mismatched_blocked", "blockedCases"),
+        ("missing_cost", "costUsd"),
+        ("underreported_cost", "under-reports"),
+        ("bad_budget", "budget.exhausted"),
+        ("bad_tokens", "tokens.total"),
+        ("disagree_config", "configDigest"),
+    ] {
+        *tamper_state.trial_mode.lock().await = mode.to_string();
+        let tamper_run: Value = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/evolve/runs",
+                json!({
+                    "target": { "mcp_server_id": tamper_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                    "goal": { "kind": "reduce_cost", "text": "Tampered receipt check" },
+                    "validation": { "kind": "representative_cases", "count": 2 },
+                    "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+                }),
+                &alice_headers,
+            ),
+        )
+        .await;
+        let tamper_run_id = Uuid::parse_str(tamper_run["id"].as_str().unwrap()).unwrap();
+        let (tamper_exec_st, tamper_err) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/evolve/runs/{tamper_run_id}/execute"),
+                json!({}),
+                &alice_headers,
+            ),
+        )
+        .await;
+        assert_eq!(
+            tamper_exec_st,
+            StatusCode::BAD_GATEWAY,
+            "{mode}: {tamper_err}"
+        );
+        assert!(
+            tamper_err.to_string().contains(reason),
+            "{mode}: {tamper_err}"
+        );
+        let tamper_after = state.get_evolve_fleet_run(tamper_run_id).await.unwrap();
+        assert_eq!(tamper_after.status, "failed");
+        assert!(tamper_after.baseline_eval_run_id.is_none());
+        assert!(tamper_after.candidate_eval_run_id.is_none());
+        assert!(tamper_after.fde_proposal_id.is_none());
+        assert!(tamper_after.execution_lease_id.is_none());
+        let tamper_insights = state
+            .list_evolve_fleet_insights(tamper_run_id)
+            .await
+            .unwrap();
+        assert!(
+            tamper_insights
+                .iter()
+                .any(|i| i.category == "trial_receipt_verification_failed"),
+            "tampered receipt readback must record trial_receipt_verification_failed insight"
+        );
+    }
+    assert!(tamper_state.staged_revisions.lock().await.is_empty());
     tamper_handle.abort();
 
     // 3. Fail-closed candidate staging digest mismatch (Finding #8):
@@ -3151,4 +3289,136 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
     let _ = bootstrap_pool
         .execute(format!("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {rls_role}; REVOKE USAGE ON SCHEMA public FROM {rls_role}; DROP ROLE IF EXISTS {rls_role};").as_str())
         .await;
+}
+
+#[tokio::test]
+async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let _key = EnvVarGuard::set("MDN_TEST_FLEET_MODEL_KEY", "local-test-key");
+    let (foundry_addr, foundry, foundry_handle) =
+        spawn_mock_evolve_foundry(3, true, "normal").await;
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let log = requests.clone();
+    let llm=axum::Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
+        let log=log.clone();
+        async move{
+            let input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let output=match input["role"].as_str().unwrap(){
+                "analysis"=>json!({"analysis":"cut verbosity","criterion":"preserve lead facts"}),
+                "test_creation"=>json!({"rubric":"check lead facts","failure_condition":"hallucinated outreach"}),
+                "model_swapping"=>json!({"model_index":0,"reason":"smaller model"}),
+                "prompt_engineering"=>json!({"system_prompt":"Use verified facts only.","rationale":"concise"}),
+                "evaluation"=>json!({"accept":true,"reason":"checks passed"}),
+                "proposal_writing"=>json!({"summary":"Use flash for review."}),
+                _=>panic!("unexpected role"),
+            };
+            log.lock().await.push(input);
+            Json(json!({"choices":[{"message":{"content":output.to_string()}}],"usage":{"prompt_tokens":72,"completion_tokens":18,"total_tokens":90}}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let provider_handle = tokio::spawn(async move { axum::serve(listener, llm).await.unwrap() });
+    let headers = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "alice-requester"),
+    ];
+    let (status,provider)=request_value(app.clone(),json_request_with_headers("POST","/api/providers",json!({
+        "name":"deepseek","provider_type":"openai_compatible","default_model":"deepseek-flash","base_url":format!("http://{addr}"),
+        "config":{"api_key_env":"MDN_TEST_FLEET_MODEL_KEY"}
+    }),&headers)).await;
+    assert_eq!(status, StatusCode::OK, "{provider}");
+    let (_, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
+    let model = json!({"provider":"deepseek","name":"deepseek-flash"});
+    let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
+        "target":{"mcp_server_id":server.id,"workflow_id":"OutreachFollowUpProposalWorkflow","base_revision":3},
+        "goal":{"kind":"reduce_cost","text":"Reduce cost"},
+        "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3},
+        "limits":{"specialist_model":model,"allowed_models":[model],"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
+        "data_classification":"confidential"
+    }),&headers)).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let id = run["id"].as_str().unwrap();
+    let (status, detail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{id}/execute"),
+            json!({}),
+            &headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let inputs = requests.lock().await;
+    assert_eq!(inputs.len(), 6);
+    let turns: Vec<_> = detail["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["artifact_kind"] == "specialist_model_turn")
+        .collect();
+    assert_eq!(turns.len(), 6);
+    for (index, turn) in turns.iter().enumerate() {
+        let payload = &turn["payload"];
+        assert_eq!(payload["role"], inputs[index]["role"]);
+        assert_eq!(payload["usage"]["total_tokens"], 90);
+        assert!(payload["usage"]["estimated_cost_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(payload["upstream_digests"].as_array().unwrap().len(), index);
+        if index > 0 {
+            let prev = turns[index - 1];
+            let role = prev["payload"]["role"].as_str().unwrap();
+            assert_eq!(inputs[index]["upstream"][role]["digest"], prev["digest"]);
+            assert_eq!(
+                inputs[index]["upstream"][role]["result"],
+                prev["payload"]["result"]
+            );
+        }
+    }
+    assert_eq!(detail["run"]["status"], "proposal_ready");
+    assert_eq!(
+        detail["run"]["evidence_summary"]["specialist_recommendation"]["summary"],
+        "Use flash for review."
+    );
+    assert!(detail["run"]["total_tokens"].as_i64().unwrap() >= 540);
+    assert!(foundry.calls.lock().await.iter().any(|(tool, args)| {
+        tool.contains("trial_workflow_step")
+            && args.pointer("/variants/0") == Some(&json!({"name": "baseline"}))
+            && args.pointer("/variants/1/name") == Some(&json!("specialist-1"))
+            && args.pointer("/variants/1/llm/systemPrompt")
+                == Some(&json!("Use verified facts only."))
+    }));
+    foundry_handle.abort();
+    provider_handle.abort();
+}
+
+#[test]
+fn evolve_fleet_normalizes_case_identity_and_rejects_ambiguous_fixtures() {
+    use crate::evolve_fleet::register_trial_fixture;
+    let mut ids = std::collections::BTreeMap::new();
+    let id = Uuid::new_v4();
+    let (_, name, wire) = register_trial_fixture(
+        &mut ids,
+        id,
+        json!({"name":"  A  ", "inputs":{"name":" customer value "}}),
+    )
+    .unwrap();
+    assert_eq!(name, "A");
+    assert_eq!(wire["name"], "A");
+    assert_eq!(wire["inputs"]["name"], " customer value ");
+    for (bad_id, bad_name) in [
+        (Uuid::new_v4(), "A"),
+        (Uuid::new_v4(), "  "),
+        (id, "B"),
+        (Uuid::nil(), "C"),
+    ] {
+        assert!(register_trial_fixture(&mut ids, bad_id, json!({"name":bad_name})).is_err());
+    }
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids["A"], id);
 }

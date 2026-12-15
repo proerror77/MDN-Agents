@@ -404,6 +404,8 @@ impl EvolveFleetValidationInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct EvolveFleetLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) specialist_model: Option<EvolveAllowedModel>,
     pub(crate) allowed_models: Vec<EvolveAllowedModel>,
     pub(crate) allowed_prompt_fields: Vec<String>,
     pub(crate) max_iterations: i32,
@@ -413,6 +415,8 @@ pub(crate) struct EvolveFleetLimits {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct EvolveFleetLimitsInput {
+    #[serde(default, alias = "specialistModel")]
+    pub(crate) specialist_model: Option<Value>,
     #[serde(default, alias = "allowedModels")]
     pub(crate) allowed_models: Vec<Value>,
     #[serde(default, alias = "allowedPromptFields")]
@@ -508,6 +512,11 @@ impl EvolveFleetLimitsInput {
         }
 
         Ok(EvolveFleetLimits {
+            specialist_model: self
+                .specialist_model
+                .as_ref()
+                .map(EvolveAllowedModel::from_value)
+                .transpose()?,
             allowed_models,
             allowed_prompt_fields,
             max_iterations,
