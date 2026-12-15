@@ -11,6 +11,7 @@ on:
       - "crates/mdn-agents-api/src/fde_modes.rs"
       - "crates/mdn-agents-api/src/foundry_bridge.rs"
       - "crates/mdn-agents-api/src/eval_foundry_trial.rs"
+      - "crates/mdn-agents-api/src/workflow_pack_runtime.rs"
   workflow_dispatch:
 
 permissions:
@@ -68,19 +69,46 @@ jobs:
       - run: cargo build --locked -p mdn-agents-api --bin mdn-agents-api
       - run: npm ci
         working-directory: _siblings/MDN-Foundry
-      - name: Exercise Evolve through the Workbench proxy and Foundry MCP
-        working-directory: _siblings/MDN-Foundry
-        env:
-          EIGOS_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
-          MDN_AGENTS_DIR: ${{ github.workspace }}
-          MDN_AGENTS_API_BIN: ${{ github.workspace }}/target/debug/mdn-agents-api
+      - name: Stage a relocated native site outside the build checkout
         shell: bash
         run: |
           set -euo pipefail
-          report="$RUNNER_TEMP/evolve-pair.tap"
-          node --import tsx --test --test-reporter=tap --test-name-pattern='two-repo Evolve' \
-            tests/119-aip-eval-evolve-foundry-stack.test.ts | tee "$report"
-          grep -Eq '^ok [1-9][0-9]* - two-repo Evolve' "$report"
-          grep -Fxq '# pass 1' "$report"
-          grep -Fxq '# skipped 0' "$report"
-          grep -Fxq '# todo 0' "$report"
+          site="$(realpath "$(mktemp -d "$RUNNER_TEMP/evolve-native.XXXXXXXX")")"
+          install -Dm755 target/debug/mdn-agents-api "$site/bin/mdn-agents-api"
+          cp -R config db packs schemas scripts "$site/"
+          python3 - "$site" <<'PY'
+          import hashlib, json, pathlib, sys
+          site = pathlib.Path(sys.argv[1])
+          if site.is_relative_to(pathlib.Path.cwd().resolve()):
+              raise SystemExit("Native fixture must be outside the checkout")
+          files = {}
+          for path in sorted(site.rglob("*")):
+              if path.is_file():
+                  with path.open("rb") as stream:
+                      files[path.relative_to(site).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+          (site / "site-manifest.json").write_text(json.dumps({
+              "format": "mdn-agents-native-site-v1", "solution": "mdn-agents", "kind": "agent",
+              "workerEntrypoint": "bin/mdn-agents-api", "files": files,
+          }))
+          PY
+          echo "NATIVE_SITE=$site" >> "$GITHUB_ENV"
+      - name: Exercise Evolve from source and the relocated native site
+        working-directory: _siblings/MDN-Foundry
+        env:
+          EIGOS_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_pair() {
+            echo "Testing $1 layout"
+            local report="$RUNNER_TEMP/evolve-pair-$1.tap"
+            MDN_AGENTS_DIR="$2" MDN_AGENTS_API_BIN="$3" \
+              node --import tsx --test --test-reporter=tap --test-name-pattern='two-repo Evolve' \
+                tests/119-aip-eval-evolve-foundry-stack.test.ts | tee "$report"
+            grep -Eq '^ok [1-9][0-9]* - two-repo Evolve' "$report"
+            grep -Fxq '# pass 1' "$report"
+            grep -Fxq '# skipped 0' "$report"
+            grep -Fxq '# todo 0' "$report"
+          }
+          run_pair source "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/target/debug/mdn-agents-api"
+          run_pair relocated "$NATIVE_SITE" "$NATIVE_SITE/bin/mdn-agents-api"
