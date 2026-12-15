@@ -162,7 +162,7 @@ async fn mock_evolve_foundry_mcp(
                     }
                     json!({
                         "cases": [
-                            { "name": "enterprise-renewal", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-1" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-1" }, "stage": "follow_up" } },
+                            { "name": "  enterprise-renewal  ", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-1" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-1" }, "stage": "follow_up" } },
                             { "name": "smb-trial-checkin", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-2" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-2" }, "stage": "follow_up" } },
                             { "name": "dormant-reactivation", "evidence": [{ "object": { "type": "CustomerLead", "id": "lead-3" } }], "inputs": { "object": { "type": "CustomerLead", "id": "lead-3" }, "stage": "follow_up" } }
                         ]
@@ -255,7 +255,12 @@ async fn mock_evolve_foundry_mcp(
                         let mut completed = 0i64;
                         let mut blocked = 0i64;
                         for (ci, c) in cases.iter().enumerate() {
-                            let cname = c["name"].as_str().unwrap_or("case");
+                            let wire_name = c["name"].as_str().unwrap_or("case").trim();
+                            let cname = if mode == "round_two_regression" && ci == 0 {
+                                format!("  {wire_name}  ")
+                            } else {
+                                wire_name.to_string()
+                            };
                             if blocked_this {
                                 blocked += 1;
                                 blocked_total += 1;
@@ -875,6 +880,7 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
         // Verify evaluation_cases_from_set extracted evidence[0].object into fixture cases
         let sent_cases = trial_args["cases"].as_array().unwrap();
         assert_eq!(sent_cases.len(), 3);
+        assert_eq!(sent_cases[0]["name"], "foundry-seed-1-enterprise-renewal");
         assert_eq!(sent_cases[0]["object"]["id"], json!("lead-1"));
     }
 
@@ -1013,6 +1019,11 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     let cand_trials = state.list_eval_run_case_trials(cand_eval_id).await.unwrap();
     assert_eq!(base_trials.len(), 3);
     assert_eq!(cand_trials.len(), 3);
+    for trials in [&base_trials, &cand_trials] {
+        assert!(trials.iter().any(|trial| {
+            trial.details_json["case_name"] == "foundry-seed-1-enterprise-renewal"
+        }));
+    }
     assert_eq!(
         base_trials[0].foundry_receipt_id.as_deref(),
         detail["run"]["foundry_receipt_id"].as_str()
@@ -3382,4 +3393,30 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     }));
     foundry_handle.abort();
     provider_handle.abort();
+}
+
+#[test]
+fn evolve_fleet_normalizes_case_identity_and_rejects_ambiguous_fixtures() {
+    use crate::evolve_fleet::register_trial_fixture;
+    let mut ids = std::collections::BTreeMap::new();
+    let id = Uuid::new_v4();
+    let (_, name, wire) = register_trial_fixture(
+        &mut ids,
+        id,
+        json!({"name":"  A  ", "inputs":{"name":" customer value "}}),
+    )
+    .unwrap();
+    assert_eq!(name, "A");
+    assert_eq!(wire["name"], "A");
+    assert_eq!(wire["inputs"]["name"], " customer value ");
+    for (bad_id, bad_name) in [
+        (Uuid::new_v4(), "A"),
+        (Uuid::new_v4(), "  "),
+        (id, "B"),
+        (Uuid::nil(), "C"),
+    ] {
+        assert!(register_trial_fixture(&mut ids, bad_id, json!({"name":bad_name})).is_err());
+    }
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids["A"], id);
 }

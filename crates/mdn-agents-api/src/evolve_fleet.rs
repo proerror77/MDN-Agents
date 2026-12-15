@@ -1190,11 +1190,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             tokens_f.push(tok as f64);
 
             if !val_passed || is_blocked {
-                let case_name = row
-                    .get("caseName")
-                    .or_else(|| row.get("case_name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unnamed-case");
+                let case_name = trial_row_case_name(row).unwrap_or("unnamed-case");
                 let msg = blocked_reason
                     .map(|r| format!("blocked ({r}) on case '{case_name}'"))
                     .or_else(|| {
@@ -1577,10 +1573,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
     let mut case_order: Vec<String> = Vec::new();
     let mut case_seen = BTreeSet::new();
     for row in &results {
-        if let Some(cname) = row
-            .get("caseName")
-            .or_else(|| row.get("case_name"))
-            .and_then(Value::as_str)
+        if let Some(cname) = trial_row_case_name(row)
             && case_seen.insert(cname.to_string())
         {
             case_order.push(cname.to_string());
@@ -1593,10 +1586,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
     let mut per_case_comparison = Vec::new();
     for case_name in &case_order {
         let base_row = results.iter().find(|r| {
-            r.get("caseName")
-                .or_else(|| r.get("case_name"))
-                .and_then(Value::as_str)
-                == Some(case_name.as_str())
+            trial_row_case_name(r) == Some(case_name.as_str())
                 && r.get("variantName")
                     .or_else(|| r.get("variant_name"))
                     .and_then(Value::as_str)
@@ -1604,10 +1594,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
         });
         let cand_row = compare_variant.and_then(|cv| {
             results.iter().find(|r| {
-                r.get("caseName")
-                    .or_else(|| r.get("case_name"))
-                    .and_then(Value::as_str)
-                    == Some(case_name.as_str())
+                trial_row_case_name(r) == Some(case_name.as_str())
                     && r.get("variantName")
                         .or_else(|| r.get("variant_name"))
                         .and_then(Value::as_str)
@@ -1761,6 +1748,43 @@ fn fleet_trial_variant(
     }
 }
 
+// Foundry trims trial names. Bind that exact wire identity before hashing the
+// snapshot so a normalized receipt cannot drop or reassign an EvalCase.
+pub(crate) fn register_trial_fixture(
+    ids: &mut BTreeMap<String, Uuid>,
+    id: Uuid,
+    mut fixture: Value,
+) -> Result<(Uuid, String, Value), AppError> {
+    let name = fixture
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| AppError::bad_request("Trial fixture requires a non-empty case name"))?
+        .to_owned();
+    if id.is_nil() || ids.values().any(|existing| *existing == id) {
+        return Err(AppError::bad_request(
+            "Trial fixture requires a unique EvalCase ID",
+        ));
+    }
+    if ids.contains_key(&name) {
+        return Err(AppError::bad_request(
+            "Duplicate trial case name after trimming",
+        ));
+    }
+    ids.insert(name.clone(), id);
+    fixture["name"] = json!(name);
+    Ok((id, name, fixture))
+}
+
+fn trial_row_case_name(row: &Value) -> Option<&str> {
+    row.get("caseName")
+        .or_else(|| row.get("case_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 fn compute_dataset_snapshot_digest(dataset_id: Uuid, cases: &[(Uuid, String, Value)]) -> String {
     let canonical_cases: Vec<Value> = cases
         .iter()
@@ -1803,6 +1827,7 @@ async fn persist_evolve_variant_eval_run(
         .cloned()
         .unwrap_or_default();
 
+    let mut seen_ids = BTreeSet::new();
     let mut trials = Vec::new();
     for row in results.iter().filter(|r| {
         r.get("variantName")
@@ -1810,14 +1835,16 @@ async fn persist_evolve_variant_eval_run(
             .and_then(Value::as_str)
             == Some(variant_summary.name.as_str())
     }) {
-        let case_name = row
-            .get("caseName")
-            .or_else(|| row.get("case_name"))
-            .and_then(Value::as_str)
-            .unwrap_or("unnamed-case");
-        let Some(&case_id) = case_id_by_name.get(case_name) else {
-            continue;
-        };
+        let case_name = trial_row_case_name(row)
+            .ok_or_else(|| AppError::bad_gateway("Trial receipt is missing a case name"))?;
+        let &case_id = case_id_by_name.get(case_name).ok_or_else(|| {
+            AppError::bad_gateway("Trial receipt case has no matching EvalCase ID")
+        })?;
+        if !seen_ids.insert(case_id) {
+            return Err(AppError::bad_gateway(
+                "Duplicate trial for the same EvalCase ID",
+            ));
+        }
         let status = row
             .get("status")
             .and_then(Value::as_str)
@@ -1909,6 +1936,13 @@ async fn persist_evolve_variant_eval_run(
             }),
             created_at: now,
         });
+    }
+
+    // Blocked trials count too. Never persist a partially matched variant.
+    if trials.len() != case_id_by_name.len() || trials.is_empty() {
+        return Err(AppError::bad_gateway(
+            "Trial receipt does not cover every EvalCase ID",
+        ));
     }
 
     let eval_run = EvalRun {
@@ -3785,6 +3819,7 @@ async fn execute_evolve_fleet_run_body(
             .unwrap_or(run.limits.max_cases)
             .clamp(1, run.limits.max_cases.max(1)) as usize;
         let mut fixture_case_entries: Vec<(Uuid, String, Value)> = Vec::new();
+        let mut case_id_by_name = BTreeMap::new();
         let mut seeded_from_foundry = 0usize;
 
         if run.validation.kind == "suite" {
@@ -3801,12 +3836,7 @@ async fn execute_evolve_fleet_run_body(
             let cases = state.list_eval_cases(dataset_id).await?;
             for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                 let fx = eval_case_to_trial_fixture(c, idx);
-                let cname = fx
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unnamed-case")
-                    .to_string();
-                fixture_case_entries.push((c.id, cname, fx));
+                fixture_case_entries.push(register_trial_fixture(&mut case_id_by_name, c.id, fx)?);
             }
             if fixture_case_entries.is_empty() {
                 return Err(AppError::bad_request(format!(
@@ -3820,12 +3850,11 @@ async fn execute_evolve_fleet_run_body(
                 let cases = state.list_eval_cases(dataset_id).await?;
                 for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                     let fx = eval_case_to_trial_fixture(c, idx);
-                    let cname = fx
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unnamed-case")
-                        .to_string();
-                    fixture_case_entries.push((c.id, cname, fx));
+                    fixture_case_entries.push(register_trial_fixture(
+                        &mut case_id_by_name,
+                        c.id,
+                        fx,
+                    )?);
                 }
             }
 
@@ -3870,6 +3899,8 @@ async fn execute_evolve_fleet_run_body(
                             .get("name")
                             .or_else(|| item.get("id"))
                             .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(|s| format!("foundry-seed-{}-{}", idx + 1, s))
                             .unwrap_or_else(|| format!("foundry-seed-{}", idx + 1));
                         let object_ref = item
@@ -3982,12 +4013,11 @@ async fn execute_evolve_fleet_run_body(
                             },
                         )
                         .await?;
-                    let cname = fx
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unnamed-case")
-                        .to_string();
-                    fixture_case_entries.push((created_case.id, cname, fx.clone()));
+                    fixture_case_entries.push(register_trial_fixture(
+                        &mut case_id_by_name,
+                        created_case.id,
+                        fx.clone(),
+                    )?);
                 }
                 run.eval_dataset_id = Some(dataset.id);
             }
@@ -4009,10 +4039,6 @@ async fn execute_evolve_fleet_run_body(
         let case_names: Vec<String> = fixture_case_entries
             .iter()
             .map(|(_, cname, _)| cname.clone())
-            .collect();
-        let case_id_by_name: BTreeMap<String, Uuid> = fixture_case_entries
-            .iter()
-            .map(|(cid, cname, _)| (cname.clone(), *cid))
             .collect();
 
         if run.limits.specialist_model.is_some() {
