@@ -221,6 +221,54 @@ fn check_adoption(
     Ok(())
 }
 
+// Foundry seeds these three sets even for additions. A returned seed proves
+// analysis of the change, not that the resource already exists or is safe.
+fn impact_seed(advice: &Value) -> Option<(&'static str, &'static str, Value)> {
+    let name = &advice["name"];
+    match advice["kind"].as_str()? {
+        "property" => Some((
+            "changedProperties",
+            "affectedProperties",
+            json!({"objectType":advice["object_type"],"property":name}),
+        )),
+        "action" => Some(("changedActions", "affectedActions", name.clone())),
+        "function" => Some(("changedFunctions", "affectedFunctions", name.clone())),
+        _ => None,
+    }
+}
+
+fn verify_impact(
+    mut report: Value,
+    ontology: &str,
+    release: &str,
+    affected: &str,
+    seed: &Value,
+) -> Result<Value, AppError> {
+    let invalid = || AppError::bad_gateway("unbound Foundry impact report");
+    let digest = report
+        .as_object_mut()
+        .and_then(|o| o.remove("impactDigest"))
+        .ok_or_else(invalid)?;
+    // The impact schema has fixed ASCII camelCase keys, string lists and
+    // boolean fields. Its key order also matches the local JCS serializer.
+    if report["ontology"] != ontology
+        || report["ontologyRelease"] != release
+        || !report[affected]
+            .as_array()
+            .is_some_and(|xs| xs.contains(seed))
+        || digest != compute_artifact_digest(&report)
+    {
+        return Err(invalid());
+    }
+    let rids = report["affectedRids"].as_array().ok_or_else(invalid)?;
+    if rids.is_empty() || !rids.iter().all(Value::is_string) {
+        return Err(invalid());
+    }
+    Ok(
+        json!({"status":"analyzed","impactDigest":digest,"affectedRidCount":rids.len(),"ontologyRelease":release}),
+    )
+}
+
 async fn handoff(
     state: &AppState,
     run: &EvolveFleetRun,
@@ -264,11 +312,31 @@ async fn handoff(
         || evidence["structure_base_digest"] != json!(current.base_body_digest)
         || current.release.is_none()
         || evidence["structure_base_release"] != json!(current.release)
-        || state.get_evolve_fleet_run(run.id).await?.version != run.version
     {
         return Err(AppError::conflict("Evolve base changed before handoff"));
     }
-    let packet = json!({"run_id":run.id,"workflow_id":run.target.workflow_id,"base_revision":run.target.base_revision,
+    let impact = if let Some((changed, affected, seed)) = impact_seed(advice) {
+        let release = current.release.as_deref().expect("release verified");
+        let args = json!({"_ontology":ontology,"ontologyRelease":release,(changed):[seed]});
+        let report = invoke_foundry_mcp_tool(
+            state,
+            server,
+            "ontology_analyze_change_impact",
+            args,
+            Some(run.session_id),
+        )
+        .await?;
+        verify_impact(report, ontology, release, affected, &seed)?
+    } else {
+        // Foundry has no object/link impact seed. Do not present an empty result as clearance.
+        json!({"status":"requires_branch_analysis"})
+    };
+    if state.get_evolve_fleet_run(run.id).await?.version != run.version {
+        return Err(AppError::conflict(
+            "Evolve run changed during impact analysis",
+        ));
+    }
+    let packet = json!({"run_id":run.id,"impact":impact,"workflow_id":run.target.workflow_id,"base_revision":run.target.base_revision,
         "base_digest":current.base_body_digest,"release":current.release,"ontology":ontology,
         "trial_receipt_digest":run.foundry_receipt_digest,"recommendation":advice});
     let message = format!(
@@ -291,7 +359,7 @@ async fn handoff(
         .await?;
     crate::project_session_event_to_loop(state, &event).await?;
     Ok(
-        json!({"session_id":session_id,"event_id":event.id,"status":"submitted","mode":"ontology_editing","requires_independent_approval":true}),
+        json!({"session_id":session_id,"event_id":event.id,"status":"submitted","mode":"ontology_editing","requires_independent_approval":true,"impact":impact}),
     )
 }
 
@@ -376,7 +444,22 @@ pub(crate) async fn dispatch(
                 let digest = reply["baseBodyDigest"]
                     .as_str()
                     .and_then(strip_sha256_prefix);
+                let requested = &evidence["specialist_recommendation"]["workflow_structure"];
+                let body = &reply["candidateBody"];
                 if digest.is_none()
+                    || reply["ontology"] != ontology
+                    || reply["candidateBodyDigest"]
+                        .as_str()
+                        .and_then(strip_sha256_prefix)
+                        .is_none()
+                    || requested
+                        .get("steps")
+                        .is_some_and(|steps| *steps != body["steps"])
+                    || ["actions", "functions"].iter().any(|&key| {
+                        requested
+                            .get(key)
+                            .is_some_and(|items| *items != body["proposal"][key])
+                    })
                     || evidence["structure_base_digest"] != json!(digest)
                     || !reply["release"].is_string()
                     || reply["release"] != evidence["structure_base_release"]
@@ -435,6 +518,39 @@ mod tests {
         ] {
             assert!(!valid_advice("ontology_change", &invalid));
         }
+    }
+    #[test]
+    fn evolve_fleet_impact_checks_scope_seed_and_digest() {
+        let mut report = json!({"ontology":"Sales","ontologyRelease":"r1","affectedActions":["FollowUp"],"affectedRids":["rid"]});
+        report["impactDigest"] = json!(compute_artifact_digest(&report));
+        let verify = |value: Value| {
+            verify_impact(value, "Sales", "r1", "affectedActions", &json!("FollowUp"))
+        };
+        assert!(verify(report.clone()).is_ok());
+        assert!(
+            verify_impact(
+                report.clone(),
+                "Sales",
+                "r2",
+                "affectedActions",
+                &json!("FollowUp")
+            )
+            .is_err()
+        );
+        assert!(
+            verify_impact(
+                report.clone(),
+                "Sales",
+                "r1",
+                "affectedActions",
+                &json!("Other")
+            )
+            .is_err()
+        );
+        report["affectedRids"] = json!(["other"]);
+        assert!(verify(report).is_err());
+        assert!(impact_seed(&json!({"kind":"object","name":"New"})).is_none());
+        assert!(impact_seed(&json!({"kind":"link","name":"New"})).is_none());
     }
     #[test]
     fn evolve_fleet_adoption_rejects_changed_generation_and_unapproved_rollback() {

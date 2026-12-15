@@ -65,7 +65,7 @@ async fn mock_evolve_foundry_mcp(
                     assert_eq!(args["functions"], json!(["ReadLead"]));
                     json!({"workflowId":args["workflowId"],"baseRevision":3,"release":"rel-company-v20",
                         "baseBodyDigest":"1".repeat(64),"structureDigest":"3".repeat(64),
-                        "candidateBody":{"prompt":"not for readback"},"candidateBodyDigest":"2".repeat(64),
+                        "ontology":"MDNCompany","candidateBody":{"proposal":{"functions":["ReadLead"]},"prompt":"not for readback"},"candidateBodyDigest":"2".repeat(64),
                         "validation":{"mode":"static"}})
                 }
                 "ontology_inspect_workflow_adoption" => {
@@ -489,6 +489,18 @@ async fn mock_evolve_foundry_mcp(
                         "release": "rel-company-v20",
                         "source": "evolve_candidate"
                     })
+                }
+                "ontology_analyze_change_impact" if args.get("changedProperties").is_some() => {
+                    assert_eq!(args["_ontology"], "MDNCompany");
+                    assert_eq!(args["ontologyRelease"], "rel-company-v20");
+                    assert_eq!(
+                        args["changedProperties"],
+                        json!([{"objectType":"Lead","property":"intent"}])
+                    );
+                    let mut report = json!({"ontology":args["_ontology"],"ontologyRelease":args["ontologyRelease"],
+                        "affectedProperties":args["changedProperties"],"affectedRids":["rid:Lead.intent"]});
+                    report["impactDigest"] = json!(crate::compute_artifact_digest(&report));
+                    report
                 }
                 "ontology_analyze_change_impact" => {
                     json!({
@@ -3509,6 +3521,7 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
         .await;
         assert_eq!(status, StatusCode::OK, "{handoff}");
         assert_eq!(handoff["result"]["status"], "submitted");
+        assert_eq!(handoff["result"]["impact"]["status"], "analyzed");
     }
     let messages: Vec<_> = state
         .list_events(dest.id)

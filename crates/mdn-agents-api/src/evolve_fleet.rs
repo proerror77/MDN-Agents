@@ -2126,6 +2126,9 @@ async fn inspect_workflow_baseline(
 
     let mut args = Map::new();
     args.insert("workflowId".to_string(), json!(target.workflow_id));
+    if let Some(ontology) = &target.target_ontology {
+        args.insert("_ontology".to_string(), json!(ontology));
+    }
     if let Ok(rev_num) = target.base_revision.parse::<u64>() {
         args.insert("revision".to_string(), json!(rev_num));
     }
