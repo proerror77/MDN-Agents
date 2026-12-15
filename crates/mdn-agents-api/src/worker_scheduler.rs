@@ -2,6 +2,7 @@ use anyhow::{Result, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     collections::{HashSet, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
@@ -36,6 +37,10 @@ impl Work {
 
 #[async_trait::async_trait]
 pub(crate) trait WorkerBackend {
+    // Polled before discovery and retained for the scheduler lifetime.
+    async fn wait_for_shutdown(&self) -> Result<()> {
+        std::future::pending().await
+    }
     async fn discover(&self) -> Result<VecDeque<Work>>;
     async fn run(&self, work: &Work) -> Result<bool>;
     async fn wait_for_work(&self, interval: Duration) {
@@ -89,7 +94,14 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
     max_jobs: usize,
     run_once: bool,
 ) -> Result<usize> {
-    let mut pending = match worker.discover().await {
+    let shutdown = worker.wait_for_shutdown();
+    tokio::pin!(shutdown);
+    let initial = tokio::select! {
+        biased;
+        result = &mut shutdown => return result.map(|()| 0),
+        work = worker.discover() => work,
+    };
+    let mut pending = match initial {
         Ok(work) => work,
         Err(error) if run_once => return Err(error),
         Err(error) => {
@@ -97,6 +109,7 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
             VecDeque::new()
         }
     };
+    let draining = &AtomicBool::new(false);
     let mut active = FuturesUnordered::new();
     let mut active_ids = HashSet::new();
     let mut active_sessions = HashSet::new();
@@ -105,7 +118,7 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
     let mut last_failure = None;
     let mut refresh_after_completion = false;
     let mut refresh_at = Instant::now() + interval;
-    loop {
+    let shutdown_result = loop {
         while active.len() < concurrency
             && (max_jobs == 0 || processed + active.len() < max_jobs)
             && !exclusive
@@ -136,7 +149,13 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
                 exclusive = true;
             }
             active.push(async move {
-                let result = worker.run(&work).await;
+                // FuturesUnordered may contain work that has never been
+                // polled. Only a started attempt may run through shutdown.
+                let result = if draining.load(Ordering::Relaxed) {
+                    Ok(false)
+                } else {
+                    worker.run(&work).await
+                };
                 (work, result)
             });
         }
@@ -151,38 +170,226 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
                 continue;
             }
             if !refresh_after_completion {
-                worker.wait_for_work(interval).await;
+                tokio::select! {
+                    biased;
+                    result = &mut shutdown => break result,
+                    () = worker.wait_for_work(interval) => {}
+                }
             }
             refresh_after_completion = false;
-            pending = worker.discover().await.unwrap_or_else(|error| {
-                eprintln!("worker discovery failed: {error:#}");
-                VecDeque::new()
-            });
-            refresh_at = Instant::now() + interval;
-            continue;
-        }
-        tokio::select! {
-            Some((work, result)) = active.next() => {
-                active_ids.remove(&work.key());
-                if result.is_err() {
-                    // Do not dispatch a queued sibling until fresh leases show
-                    // whether a failed HTTP call is still running remotely.
-                    pending.retain(|pending| work.session_id.is_some() && pending.session_id != work.session_id);
+        } else {
+            tokio::select! {
+                biased;
+                result = &mut shutdown => break result,
+                Some((work, result)) = active.next() => {
+                    active_ids.remove(&work.key());
+                    if result.is_err() {
+                        // Do not dispatch a queued sibling until fresh leases show
+                        // whether a failed HTTP call is still running remotely.
+                        pending.retain(|pending| work.session_id.is_some() && pending.session_id != work.session_id);
+                    }
+                    if let Some(session) = work.session_id { active_sessions.remove(&session); } else { exclusive = false; }
+                    match result {
+                        Ok(true) => { processed += 1; refresh_after_completion = true; },
+                        Ok(false) => {},
+                        Err(error) => { processed += 1; eprintln!("worker attempt failed: {error:#}"); last_failure = Some(error); },
+                    }
+                    continue;
                 }
-                if let Some(session) = work.session_id { active_sessions.remove(&session); } else { exclusive = false; }
-                match result {
-                    Ok(true) => { processed += 1; refresh_after_completion = true; },
-                    Ok(false) => {},
-                    Err(error) => { processed += 1; eprintln!("worker attempt failed: {error:#}"); last_failure = Some(error); },
-                }
-            }
-            _ = tokio::time::sleep_until(refresh_at), if !run_once => {
-                let mut seen = active_ids.clone();
-                pending = worker.discover().await.unwrap_or_else(|error| {
-                    eprintln!("worker discovery failed: {error:#}"); VecDeque::new()
-                }).into_iter().filter(|work| seen.insert(work.key())).collect();
-                refresh_at = Instant::now() + interval;
+                _ = tokio::time::sleep_until(refresh_at), if !run_once => {}
             }
         }
+
+        // Discovery cannot claim work. Drop it on shutdown, retaining every
+        // started attempt in the independently owned active set.
+        let discovered = tokio::select! {
+            biased;
+            result = &mut shutdown => break result,
+            work = worker.discover() => work,
+        };
+        pending = discovered.unwrap_or_else(|error| {
+            eprintln!("worker discovery failed: {error:#}");
+            VecDeque::new()
+        });
+        if !active.is_empty() {
+            let mut seen = active_ids.clone();
+            pending.retain(|work| seen.insert(work.key()));
+        }
+        refresh_at = Instant::now() + interval;
+    };
+
+    draining.store(true, Ordering::Relaxed);
+    while let Some((_, result)) = active.next().await {
+        match result {
+            Ok(true) => processed += 1,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("worker attempt failed: {error:#}");
+                last_failure = Some(error);
+            }
+        }
+    }
+    shutdown_result?;
+    last_failure.map_or(Ok(processed), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct DrainWorker {
+        jobs: usize,
+        fail_first: bool,
+        hold_discovery: bool,
+        stop_after_discovery: bool,
+        shutdown: Notify,
+        release: Notify,
+        refreshing: Notify,
+        discoveries: AtomicUsize,
+        starts: AtomicUsize,
+        finishes: AtomicUsize,
+        idle: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerBackend for DrainWorker {
+        async fn wait_for_shutdown(&self) -> Result<()> {
+            self.shutdown.notified().await;
+            Ok(())
+        }
+
+        async fn discover(&self) -> Result<VecDeque<Work>> {
+            let previous = self.discoveries.fetch_add(1, Ordering::Relaxed);
+            if self.hold_discovery || previous > 0 {
+                self.refreshing.notify_one();
+                return std::future::pending().await;
+            }
+            if self.stop_after_discovery {
+                self.shutdown.notify_one();
+            }
+            Ok((0..self.jobs)
+                .map(|i| Work {
+                    id: i.to_string(),
+                    // The third job is a sibling of the first one.
+                    session_id: Some((i % 2).to_string()),
+                    kind: WorkKind::SessionLoop,
+                })
+                .collect())
+        }
+
+        async fn run(&self, work: &Work) -> Result<bool> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            self.release.notified().await;
+            self.finishes.fetch_add(1, Ordering::Relaxed);
+            if self.fail_first && work.id == "0" {
+                bail!("attempt failed during drain");
+            }
+            Ok(true)
+        }
+
+        async fn wait_for_work(&self, _: Duration) {
+            self.idle.store(true, Ordering::Relaxed);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_idle_wait_and_initial_discovery() {
+        for hold_discovery in [false, true] {
+            let worker = DrainWorker {
+                hold_discovery,
+                ..Default::default()
+            };
+            let mut task =
+                std::pin::pin!(run_worker(&worker, 1, Duration::from_secs(60), 0, false));
+            assert!(futures_util::poll!(&mut task).is_pending());
+            assert_eq!(worker.idle.load(Ordering::Relaxed), !hold_discovery);
+            worker.shutdown.notify_one();
+            assert!(matches!(
+                futures_util::poll!(&mut task),
+                std::task::Poll::Ready(Ok(0))
+            ));
+            assert_eq!(worker.discoveries.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_start_discovered_but_unpolled_attempts() {
+        let worker = DrainWorker {
+            jobs: 2,
+            stop_after_discovery: true,
+            ..Default::default()
+        };
+        let mut task = std::pin::pin!(run_worker(&worker, 2, Duration::from_secs(60), 0, false));
+        assert!(matches!(
+            futures_util::poll!(&mut task),
+            std::task::Poll::Ready(Ok(0))
+        ));
+        assert_eq!(worker.starts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_started_jobs_and_leaves_queued_sibling_for_successor() {
+        for fail_first in [false, true] {
+            let worker = DrainWorker {
+                jobs: 3,
+                fail_first,
+                ..Default::default()
+            };
+            let mut task =
+                std::pin::pin!(run_worker(&worker, 3, Duration::from_secs(60), 0, false));
+            assert!(futures_util::poll!(&mut task).is_pending());
+            assert_eq!(worker.starts.load(Ordering::Relaxed), 2);
+            worker.shutdown.notify_one();
+            assert!(futures_util::poll!(&mut task).is_pending());
+            worker.release.notify_waiters();
+            let result = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap();
+            if fail_first {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "attempt failed during drain"
+                );
+            } else {
+                assert_eq!(result.unwrap(), 2);
+            }
+            assert_eq!(worker.starts.load(Ordering::Relaxed), 2);
+            assert_eq!(worker.finishes.load(Ordering::Relaxed), 2);
+            assert_eq!(worker.discoveries.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_refresh_without_canceling_active_attempt() {
+        let worker = DrainWorker {
+            jobs: 1,
+            ..Default::default()
+        };
+        let mut task = std::pin::pin!(run_worker(&worker, 2, Duration::from_millis(1), 0, false));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = worker.refreshing.notified() => {}
+                _ = &mut task => panic!("worker exited before refresh"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(worker.starts.load(Ordering::Relaxed), 1);
+        worker.shutdown.notify_one();
+        assert!(futures_util::poll!(&mut task).is_pending());
+        worker.release.notify_one();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        assert_eq!(worker.finishes.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.discoveries.load(Ordering::Relaxed), 2);
     }
 }
