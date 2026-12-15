@@ -34,6 +34,7 @@ use crate::{
     validate_governed_foundry_server,
 };
 
+pub(crate) mod recommendations;
 mod specialists;
 const FLOAT_EPS: f64 = 1e-9;
 
@@ -2098,6 +2099,7 @@ struct WorkflowBaselineSnapshot {
     baseline_system_prompt: String,
     baseline_goal: String,
     baseline_no_tool_reminder: Option<String>,
+    structure: Value,
 }
 
 async fn inspect_workflow_baseline(
@@ -2239,7 +2241,22 @@ async fn inspect_workflow_baseline(
         .and_then(Value::as_str)
         .and_then(strip_sha256_prefix);
 
+    // Do not send literal action parameters or a second copy of the LLM prompt.
+    let steps: Vec<_> = resp
+        .pointer("/snapshot/body/steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(20)
+        .map(|step| {
+            json!({"name":step["name"],"action":step["action"],
+            "parameters":step["input"].as_object().map(|o| o.keys().collect::<Vec<_>>())})
+        })
+        .collect();
+    let structure =
+        json!({"steps":steps,"actions":step_obj["actions"],"functions":step_obj["functions"]});
     Ok(WorkflowBaselineSnapshot {
+        structure,
         workflow_name,
         step_id,
         target_type,
@@ -5150,6 +5167,7 @@ async fn execute_evolve_fleet_run_body(
                 && !stopped_due_to_budget
             {
                 let context = json!({"best_candidate":run.best_candidate, "baseline":run.baseline_metrics,
+                    "structure": latest_baseline_snapshot.as_ref().map(|s| &s.structure),
                     "stop_reason":loop_stop_reason,"limitations":all_limitations});
                 Box::pin(
                     collaboration.turn(
@@ -5665,6 +5683,8 @@ async fn execute_evolve_fleet_run_body(
 
                     let evolve_evidence = json!({
                         "specialist_recommendation": recommendation,
+                        "structure_base_digest": latest_baseline_snapshot.as_ref().and_then(|s| s.base_body_digest.as_ref()),
+                        "structure_base_release": latest_baseline_snapshot.as_ref().and_then(|s| s.release.as_ref()),
                         "overall_passed": true,
                         "evolve_run_id": run.id,
                         "workflow_id": run.target.workflow_id,
@@ -5881,6 +5901,8 @@ async fn execute_evolve_fleet_run_body(
                 // Section 7.8: Budget/iterations exhausted or no improvement -> write summary with limitations, no proposal.
                 let summary_payload = json!({
                     "specialist_recommendation": recommendation,
+                    "structure_base_digest": latest_baseline_snapshot.as_ref().and_then(|s| s.base_body_digest.as_ref()),
+                    "structure_base_release": latest_baseline_snapshot.as_ref().and_then(|s| s.release.as_ref()),
                     "overall_passed": false,
                     "evolve_run_id": run.id,
                     "workflow_id": run.target.workflow_id,

@@ -60,6 +60,22 @@ async fn mock_evolve_foundry_mcp(
                 .push((tool_name.clone(), args.clone()));
 
             let payload = match tool_name.as_str() {
+                "ontology_preview_workflow_structure" => {
+                    assert_eq!(args["_ontology"], "MDNCompany");
+                    assert_eq!(args["functions"], json!(["ReadLead"]));
+                    json!({"workflowId":args["workflowId"],"baseRevision":3,"release":"rel-company-v20",
+                        "baseBodyDigest":"1".repeat(64),"structureDigest":"3".repeat(64),
+                        "candidateBody":{"prompt":"not for readback"},"candidateBodyDigest":"2".repeat(64),
+                        "validation":{"mode":"static"}})
+                }
+                "ontology_inspect_workflow_adoption" => {
+                    assert_eq!(args["_ontology"], "MDNCompany");
+                    assert_eq!(args["baseRevision"], 3);
+                    assert_eq!(args["candidateRevision"], 4);
+                    json!({"workflowId":args["workflowId"],"baseRevision":3,"candidateRevision":4,
+                        "publicationGeneration":"9","publishedRevision":4,"status":"published",
+                        "baseline":null,"candidate":{"started":0},"rollback":null})
+                }
                 "ontology_inspect_workflow_revisions" => {
                     let pub_rev = *state.published_revision.lock().await;
                     let explicit_req_rev = args.get("revision").and_then(Value::as_u64);
@@ -626,6 +642,9 @@ async fn create_evolve_test_team_and_mcp(
                 },
                 "tool_allowlist": [
                     "ontology_analyze_change_impact",
+                    "ontology_preview_workflow_structure",
+                    "ontology_inspect_workflow_adoption",
+                    "ontology_create_branch","ontology_update_branch","ontology_prepare_branch",
                     "ontology_inspect_workflow_revisions",
                     "ontology_evaluation_cases_from_set",
                     "ontology_check_model_clearance",
@@ -1203,6 +1222,18 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     .await;
     assert_eq!(run_after_st, StatusCode::OK, "{run_after}");
     assert_eq!(run_after["run"]["status"], json!("applied"));
+    let (status, report) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{run_id}/recommendations/inspect-adoption"),
+            json!({}),
+            &requester_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["result"]["status"], "published");
 
     foundry_handle.abort();
 }
@@ -3314,7 +3345,10 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
                 "model_swapping"=>json!({"model_index":0,"reason":"smaller model"}),
                 "prompt_engineering"=>json!({"system_prompt":"Use verified facts only.","rationale":"concise"}),
                 "evaluation"=>json!({"accept":true,"reason":"checks passed"}),
-                "proposal_writing"=>json!({"summary":"Use flash for review."}),
+                "proposal_writing"=>json!({"summary":"Use flash for review.",
+                  "workflow_structure":{"functions":["ReadLead"]},
+                  "ontology_change":{"kind":"property","name":"intent","object_type":"Lead","rationale":"Distinguish requests from noise."}
+                }),
                 _=>panic!("unexpected role"),
             };
             log.lock().await.push(input);
@@ -3393,6 +3427,103 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
             && args.pointer("/variants/1/llm/systemPrompt")
                 == Some(&json!("Use verified facts only."))
     }));
+    let url = format!("/api/evolve/runs/{id}/recommendations");
+    let (status, preview) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("{url}/preview-structure"),
+            json!({}),
+            &headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["result"]["validation"]["mode"], "static");
+    assert!(preview["result"].get("candidateBody").is_none());
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("{url}/inspect-adoption"),
+            json!({}),
+            &headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("{url}/preview-structure"),
+            json!({}),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "other-admin"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let source = state
+        .get_session(serde_json::from_value(run["session_id"].clone()).unwrap())
+        .await
+        .unwrap();
+    let dest = state
+        .create_session_with_scope(
+            CreateSession {
+                agent_id: source.agent_id,
+                environment_id: None,
+                title: "Ontology review".into(),
+                message: None,
+            },
+            Some("ontology_editing".into()),
+            Some(server.id),
+            Some("MDNCompany".into()),
+            crate::types::session::SessionOrigin::api(),
+        )
+        .await
+        .unwrap();
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("{url}/handoff-ontology"),
+            json!({"session_id":source.id}),
+            &headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for _ in 0..2 {
+        let (status, handoff) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("{url}/handoff-ontology"),
+                json!({"session_id":dest.id}),
+                &headers,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{handoff}");
+        assert_eq!(handoff["result"]["status"], "submitted");
+    }
+    let messages: Vec<_> = state
+        .list_events(dest.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type == "user.message")
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0].payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("intent")
+    );
     foundry_handle.abort();
     provider_handle.abort();
 }
