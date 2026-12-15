@@ -3672,3 +3672,691 @@ async fn eval_foundry_trial_unified_baseline_candidate_judge_budget_accounting()
     judge_handle.abort();
     mcp_handle.abort();
 }
+
+#[test]
+fn eval_foundry_trial_gate2_receipt_verifier_cardinality_candidate_rev_and_blocked_counts() {
+    use crate::eval_foundry_trial::{
+        FoundryTrialReceiptExpectation, FoundryTrialVariantExpectation,
+        verify_foundry_trial_receipt_payloads,
+    };
+
+    let base_digest = "4444444444444444444444444444444444444444444444444444444444444444";
+    let cand_digest = "5555555555555555555555555555555555555555555555555555555555555555";
+    let cand_cfg = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let valid_receipt = json!({
+        "receiptId": "rcpt-gate2-1",
+        "digestAlgorithm": "mdn-jcs-v1",
+        "inputDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resultDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "receiptDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "workflowId": "wf-gate2",
+        "baseRevision": 4,
+        "candidateRevision": 5,
+        "status": "completed",
+        "blockedCounts": { "total": 0, "egress": 0 },
+        "budget": { "callsUsed": 2, "costUsd": 0.001 },
+        "variants": [
+            {
+                "name": "baseline",
+                "isBaseline": true,
+                "candidateRevision": null,
+                "configDigest": base_digest
+            },
+            {
+                "name": "cand-5",
+                "isBaseline": false,
+                "candidateRevision": 5,
+                "configDigest": cand_digest,
+                "configurationDigest": cand_cfg
+            }
+        ],
+        "results": [
+            {
+                "caseName": "c1",
+                "variantName": "baseline",
+                "isBaseline": true,
+                "status": "completed",
+                "configDigest": base_digest
+            },
+            {
+                "caseName": "c1",
+                "variantName": "cand-5",
+                "isBaseline": false,
+                "status": "completed",
+                "candidateRevision": 5,
+                "configDigest": cand_digest,
+                "configurationDigest": cand_cfg
+            }
+        ]
+    });
+
+    let exp = FoundryTrialReceiptExpectation {
+        workflow_id: "wf-gate2".to_string(),
+        base_revision: json!(4),
+        candidate_revision: Some(json!(5)),
+        expected_case_names: vec!["c1".to_string()],
+        expected_variants: vec![
+            FoundryTrialVariantExpectation {
+                variant_name: "baseline".to_string(),
+                is_baseline: true,
+                ..Default::default()
+            },
+            FoundryTrialVariantExpectation {
+                variant_name: "cand-5".to_string(),
+                is_baseline: false,
+                candidate_revision: Some(json!(5)),
+                ..Default::default()
+            },
+        ],
+        require_zero_blocked_cases: false,
+        require_server_readback: true,
+        ..Default::default()
+    };
+
+    assert!(
+        verify_foundry_trial_receipt_payloads(&valid_receipt, Some(&valid_receipt), &exp).is_ok()
+    );
+
+    // 1a. Extra unrequested case on expected variant (even with datasetSnapshot absent!) -> MUST fail!
+    let mut extra_case = valid_receipt.clone();
+    extra_case["results"].as_array_mut().unwrap().push(json!({
+        "caseName": "c2",
+        "variantName": "cand-5",
+        "isBaseline": false,
+        "status": "completed",
+        "candidateRevision": 5
+    }));
+    assert!(verify_foundry_trial_receipt_payloads(&extra_case, Some(&extra_case), &exp).is_err());
+
+    // 1b. Extra unrequested variant in results -> MUST fail!
+    let mut extra_var_cell = valid_receipt.clone();
+    extra_var_cell["results"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "caseName": "c1",
+            "variantName": "rogue-variant",
+            "isBaseline": false,
+            "status": "completed"
+        }));
+    assert!(
+        verify_foundry_trial_receipt_payloads(&extra_var_cell, Some(&extra_var_cell), &exp)
+            .is_err()
+    );
+
+    // 1c. Extra unrequested variant in variants[] summary -> MUST fail!
+    let mut extra_var_summary = valid_receipt.clone();
+    extra_var_summary["variants"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "rogue-summary",
+            "isBaseline": false
+        }));
+    assert!(
+        verify_foundry_trial_receipt_payloads(&extra_var_summary, Some(&extra_var_summary), &exp)
+            .is_err()
+    );
+
+    // 1d. Duplicate or empty expected_case_names -> MUST fail!
+    let mut dup_exp = exp.clone();
+    dup_exp.expected_case_names = vec!["c1".to_string(), "c1".to_string()];
+    assert!(
+        verify_foundry_trial_receipt_payloads(&valid_receipt, Some(&valid_receipt), &dup_exp)
+            .is_err()
+    );
+    let mut empty_case_exp = exp.clone();
+    empty_case_exp.expected_case_names = vec!["   ".to_string()];
+    assert!(
+        verify_foundry_trial_receipt_payloads(
+            &valid_receipt,
+            Some(&valid_receipt),
+            &empty_case_exp
+        )
+        .is_err()
+    );
+
+    // 1e. expected_variants.is_empty() rejects duplicate caseName and extra unrequested case!
+    let no_var_exp = FoundryTrialReceiptExpectation {
+        workflow_id: "wf-gate2".to_string(),
+        base_revision: json!(4),
+        candidate_revision: Some(json!(5)),
+        expected_case_names: vec!["c1".to_string()],
+        expected_variants: vec![],
+        require_zero_blocked_cases: false,
+        require_server_readback: true,
+        ..Default::default()
+    };
+    assert!(
+        verify_foundry_trial_receipt_payloads(&valid_receipt, Some(&valid_receipt), &no_var_exp)
+            .is_ok()
+    );
+    let mut dup_cell = valid_receipt.clone();
+    dup_cell["results"].as_array_mut().unwrap().push(json!({
+        "caseName": "c1",
+        "variantName": "baseline",
+        "isBaseline": true,
+        "status": "completed"
+    }));
+    assert!(
+        verify_foundry_trial_receipt_payloads(&dup_cell, Some(&dup_cell), &no_var_exp).is_err()
+    );
+    assert!(
+        verify_foundry_trial_receipt_payloads(&extra_case, Some(&extra_case), &no_var_exp).is_err()
+    );
+
+    // 2a. Symmetric candidateRevision: baseline-only / inline-override (candidate_revision=None)
+    // MUST reject non-null top-level, variant summary, or cell candidateRevision!
+    let baseline_only_receipt = json!({
+        "receiptId": "rcpt-gate2-base",
+        "digestAlgorithm": "mdn-jcs-v1",
+        "inputDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resultDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "receiptDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "workflowId": "wf-gate2",
+        "baseRevision": 4,
+        "candidateRevision": null,
+        "status": "completed",
+        "blockedCounts": { "total": 0 },
+        "variants": [{ "name": "baseline", "isBaseline": true, "candidateRevision": null }],
+        "results": [{ "caseName": "c1", "variantName": "baseline", "isBaseline": true, "status": "completed" }]
+    });
+    let baseline_exp = FoundryTrialReceiptExpectation {
+        workflow_id: "wf-gate2".to_string(),
+        base_revision: json!(4),
+        candidate_revision: None,
+        expected_case_names: vec!["c1".to_string()],
+        expected_variants: vec![FoundryTrialVariantExpectation {
+            variant_name: "baseline".to_string(),
+            is_baseline: true,
+            candidate_revision: None,
+            ..Default::default()
+        }],
+        require_zero_blocked_cases: false,
+        require_server_readback: true,
+        ..Default::default()
+    };
+    assert!(
+        verify_foundry_trial_receipt_payloads(
+            &baseline_only_receipt,
+            Some(&baseline_only_receipt),
+            &baseline_exp
+        )
+        .is_ok()
+    );
+    // Inline and readback can agree on a malformed identity or charge.
+    // Exercise both explicit variant binding and the shared no-variant verifier.
+    let mut legacy = valid_receipt.clone();
+    for section in ["variants", "results"] {
+        for entry in legacy[section].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("isBaseline");
+        }
+        for (index, invalid_flag) in [(0, json!(false)), (1, json!(true)), (1, json!("false"))] {
+            let mut bad = valid_receipt.clone();
+            bad[section][index]["isBaseline"] = invalid_flag;
+            for expected in [&exp, &no_var_exp] {
+                let err =
+                    verify_foundry_trial_receipt_payloads(&bad, Some(&bad), expected).unwrap_err();
+                assert!(err.contains("isBaseline"), "{err}");
+            }
+        }
+    }
+    assert!(verify_foundry_trial_receipt_payloads(&legacy, Some(&legacy), &exp).is_ok());
+    let mut substituted = baseline_only_receipt.clone();
+    substituted["results"][0]["variantName"] = json!("another-variant");
+    assert!(
+        verify_foundry_trial_receipt_payloads(&substituted, Some(&substituted), &baseline_exp)
+            .is_err()
+    );
+
+    for bad_cost in [json!(-0.1), json!("0.3"), Value::Null, json!({})] {
+        for path in ["/budget", "/results/0", "/results/1"] {
+            let mut bad = valid_receipt.clone();
+            bad.pointer_mut(path).unwrap()["costUsd"] = bad_cost.clone();
+            let err = verify_foundry_trial_receipt_payloads(&bad, Some(&bad), &exp).unwrap_err();
+            assert!(err.contains("costUsd"), "{path}: {err}");
+        }
+    }
+
+    let mut bad_top_cr = baseline_only_receipt.clone();
+    bad_top_cr["candidateRevision"] = json!(5);
+    assert!(
+        verify_foundry_trial_receipt_payloads(&bad_top_cr, Some(&bad_top_cr), &baseline_exp)
+            .is_err()
+    );
+    let mut bad_var_cr = baseline_only_receipt.clone();
+    bad_var_cr["variants"][0]["candidateRevision"] = json!(5);
+    assert!(
+        verify_foundry_trial_receipt_payloads(&bad_var_cr, Some(&bad_var_cr), &baseline_exp)
+            .is_err()
+    );
+    let mut bad_cell_cr = baseline_only_receipt.clone();
+    bad_cell_cr["results"][0]["candidateRevision"] = json!(5);
+    assert!(
+        verify_foundry_trial_receipt_payloads(&bad_cell_cr, Some(&bad_cell_cr), &baseline_exp)
+            .is_err()
+    );
+
+    // 2b. All candidate cells blocked + candidateRevision=null everywhere -> MUST fail closed!
+    let mut blocked_no_proof = valid_receipt.clone();
+    blocked_no_proof["status"] = json!("partial_blocked");
+    blocked_no_proof["blockedCounts"] = json!({ "total": 1, "egress": 1 });
+    blocked_no_proof["candidateRevision"] = Value::Null;
+    blocked_no_proof["variants"][1]["candidateRevision"] = Value::Null;
+    blocked_no_proof["results"][1]["status"] = json!("blocked");
+    blocked_no_proof["results"][1]["blockedReason"] = json!("egress_policy_denied");
+    blocked_no_proof["results"][1]["candidateRevision"] = Value::Null;
+    assert!(
+        verify_foundry_trial_receipt_payloads(&blocked_no_proof, Some(&blocked_no_proof), &exp)
+            .is_err()
+    );
+
+    // 2c. All candidate cells blocked with cell candidateRevision=null, BUT variant summary proves 5 -> passes when require_zero_blocked_cases=false!
+    let mut blocked_with_summary_proof = blocked_no_proof.clone();
+    blocked_with_summary_proof["candidateRevision"] = json!(5);
+    blocked_with_summary_proof["variants"][1]["candidateRevision"] = json!(5);
+    assert!(
+        verify_foundry_trial_receipt_payloads(
+            &blocked_with_summary_proof,
+            Some(&blocked_with_summary_proof),
+            &exp
+        )
+        .is_ok()
+    );
+
+    // 2d. Baseline cell sneaking candidateRevision=5 on a candidate run -> MUST fail!
+    let mut base_sneak_cr = valid_receipt.clone();
+    base_sneak_cr["results"][0]["candidateRevision"] = json!(5);
+    assert!(
+        verify_foundry_trial_receipt_payloads(&base_sneak_cr, Some(&base_sneak_cr), &exp).is_err()
+    );
+
+    // 3a. blockedCounts component bypass: { "total": 0, "egress": 2 } -> MUST fail!
+    let mut bc_bypass = valid_receipt.clone();
+    bc_bypass["blockedCounts"] = json!({ "total": 0, "egress": 2 });
+    assert!(verify_foundry_trial_receipt_payloads(&bc_bypass, Some(&bc_bypass), &exp).is_err());
+
+    // 3b. blockedCounts negative or non-integer -> MUST fail!
+    for bad_bc in [
+        json!({ "total": -1 }),
+        json!({ "egress": "0" }),
+        json!({ "total": 0.5 }),
+        json!([]),
+    ] {
+        let mut bad = valid_receipt.clone();
+        bad["blockedCounts"] = bad_bc;
+        assert!(verify_foundry_trial_receipt_payloads(&bad, Some(&bad), &exp).is_err());
+    }
+
+    // 3c. blockedCounts under-reporting (total=0 while 1 cell is blocked) -> MUST fail!
+    let mut bc_under = blocked_with_summary_proof.clone();
+    bc_under["blockedCounts"] = json!({ "total": 0 });
+    assert!(verify_foundry_trial_receipt_payloads(&bc_under, Some(&bc_under), &exp).is_err());
+
+    // 3d. blockedCounts over-reporting (total=2, egress=2 while 1 cell is blocked) -> MUST fail!
+    let mut bc_over = blocked_with_summary_proof.clone();
+    bc_over["blockedCounts"] = json!({ "total": 2, "egress": 2 });
+    assert!(verify_foundry_trial_receipt_payloads(&bc_over, Some(&bc_over), &exp).is_err());
+}
+
+#[tokio::test]
+async fn eval_foundry_trial_gate2_flat_field_normalization_llm_provider_aliases_and_rev_cap() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_mcp = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_eval = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mcp_state = MockFoundryEvalMcpState::new();
+    let (mcp_url, server_handle) = spawn_mock_foundry_eval_mcp_server(mcp_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let mcp_server_id =
+        register_test_foundry_mcp_server(&app, "foundry-gate2-p1-3-mcp", &mcp_url).await;
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "Gate2 P1-3 Input Hardening Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let _: EvalCase = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", dataset.id),
+            json!({
+                "input": { "name": "p1-3-case", "object": { "type": "Order", "id": "ord-p1-3" } },
+                "expected": { "require_validation_passed": true },
+                "grading_policy": { "kind": "foundry_trial" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Capitalized / hyphenated / null flat fields on foundry_workflow_revision -> HTTP 400!
+    let bad_flat_payloads = vec![
+        json!({ "mcp_server_id": mcp_server_id, "workflow_id": "wf-1", "base_revision": 4, "Provider": "synthetic-provider", "Model": "fixture-fast-model" }),
+        json!({ "mcp_server_id": mcp_server_id, "workflow_id": "wf-1", "base_revision": 4, "System-Prompt": "Cite policy." }),
+        json!({ "mcp_server_id": mcp_server_id, "workflow_id": "wf-1", "base_revision": 4, "No_Tool_Reminder": "Call tools." }),
+        json!({ "mcp_server_id": mcp_server_id, "workflow_id": "wf-1", "base_revision": 4, "provider": null }),
+    ];
+    for (idx, target_ref) in bad_flat_payloads.into_iter().enumerate() {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/runs", dataset.id),
+                json!({
+                    "target_kind": "foundry_workflow_revision",
+                    "target_ref": target_ref,
+                    "execution_mode": "foundry_trial"
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "flat-field case {idx} must return 400, got: {body}"
+        );
+    }
+
+    // 2. Dangling target_ref.llm.provider -> HTTP 400!
+    let bad_llm_provider_payloads = vec![
+        json!({ "provider": "openai", "systemPrompt": "Be concise." }),
+        json!({ "provider": "openai", "model": null, "systemPrompt": "Be concise." }),
+        json!({ "provider": "openai", "model": { "provider": "deepseek", "name": "deepseek-chat" } }),
+        json!({ "provider": "   ", "model": "gpt-4o" }),
+        json!({ "provider": 42, "model": "gpt-4o" }),
+    ];
+    for (idx, llm_val) in bad_llm_provider_payloads.into_iter().enumerate() {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/runs", dataset.id),
+                json!({
+                    "target_kind": "foundry_workflow_revision",
+                    "target_ref": {
+                        "mcp_server_id": mcp_server_id,
+                        "workflow_id": "wf-1",
+                        "base_revision": 4,
+                        "llm": llm_val
+                    },
+                    "execution_mode": "foundry_trial"
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "dangling llm.provider case {idx} must return 400, got: {body}"
+        );
+    }
+
+    // 3. Conflicting dual aliases -> HTTP 400!
+    let conflicting_alias_payloads = vec![
+        json!({
+            "mcp_server_id": mcp_server_id,
+            "workflow_id": "wf-1",
+            "base_revision": 4,
+            "candidate_revision": 2,
+            "candidateRevision": 3
+        }),
+        json!({
+            "mcp_server_id": mcp_server_id,
+            "workflow_id": "wf-1",
+            "base_revision": 4,
+            "llm": {
+                "systemPrompt": "Prompt A",
+                "system_prompt": "Prompt B"
+            }
+        }),
+    ];
+    for (idx, target_ref) in conflicting_alias_payloads.into_iter().enumerate() {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/runs", dataset.id),
+                json!({
+                    "target_kind": "foundry_workflow_revision",
+                    "target_ref": target_ref,
+                    "execution_mode": "foundry_trial"
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "conflicting alias case {idx} must return 400, got: {body}"
+        );
+    }
+
+    // 4. P2-3: Positive revision exceeding i32::MAX (2_147_483_647) -> HTTP 400!
+    for bad_rev_ref in [
+        json!({ "mcp_server_id": mcp_server_id, "workflow_id": "wf-1", "base_revision": 2_147_483_648_u64 }),
+        json!({ "mcp_server_id": mcp_server_id, "workflow_id": "wf-1", "base_revision": 4, "candidate_revision": "2147483648" }),
+    ] {
+        let (st, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/runs", dataset.id),
+                json!({
+                    "target_kind": "foundry_workflow_revision",
+                    "target_ref": bad_rev_ref,
+                    "execution_mode": "foundry_trial"
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "revision overflow must return 400, got: {body}"
+        );
+    }
+
+    // 5. Negative max_cost_usd -> HTTP 400!
+    let (st_neg, body_neg) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-1",
+                    "base_revision": 4
+                },
+                "execution_mode": "foundry_trial",
+                "max_cost_usd": -0.5
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_neg,
+        StatusCode::BAD_REQUEST,
+        "negative max_cost_usd: {body_neg}"
+    );
+
+    // Zero trial RPCs should have been dispatched for any rejected input!
+    assert_eq!(mcp_state.trial_calls.load(Ordering::SeqCst), 0);
+
+    // 6. Null-alias fallback: {"candidate_revision": null, "candidateRevision": 5} MUST resolve to 5!
+    let (st_alias, body_alias) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-1",
+                    "base_revision": null,
+                    "baseRevision": 4,
+                    "candidate_revision": null,
+                    "candidateRevision": 5
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_alias,
+        StatusCode::OK,
+        "null-alias fallback failed: {body_alias}"
+    );
+    let run_alias: EvalRun = serde_json::from_value(body_alias).expect("EvalRun alias");
+    assert_eq!(run_alias.status, "completed");
+    assert_eq!(
+        run_alias
+            .details
+            .pointer("/foundry_trial/candidate_revision"),
+        Some(&json!(5))
+    );
+    assert_eq!(
+        run_alias.details.pointer("/foundry_trial/variant_name"),
+        Some(&json!("candidate-rev-5"))
+    );
+    assert!(validate_eval_run_release_gate(&run_alias, 0.9).is_ok());
+
+    // 7. Positive controls: valid llm.provider + string llm.model, null-alias systemPrompt, and max i32::MAX base_revision!
+    let (st_pos, body_pos) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-1",
+                    "base_revision": 2_147_483_647_u64,
+                    "llm": {
+                        "provider": "deepseek",
+                        "model": "deepseek-chat",
+                        "systemPrompt": null,
+                        "system_prompt": "Cite policy strictly."
+                    }
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_pos,
+        StatusCode::OK,
+        "positive controls failed: {body_pos}"
+    );
+    let run_pos: EvalRun = serde_json::from_value(body_pos).expect("EvalRun pos");
+    assert_eq!(run_pos.status, "completed");
+    assert!(validate_eval_run_release_gate(&run_pos, 0.9).is_ok());
+
+    server_handle.abort();
+}
+
+#[test]
+fn eval_foundry_trial_gate2_non_finite_budget_guard_and_cross_trial_effective_cost_floor() {
+    use crate::eval_foundry_trial::{FoundryTrialBatchBudget, check_unified_budget_exceeded};
+
+    // 1. P1-4: Non-finite / negative total_cost_usd fails closed even when cap is finite or +Inf!
+    for bad_cost in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01] {
+        let mut b = FoundryTrialBatchBudget {
+            total_cost_usd: bad_cost,
+            ..Default::default()
+        };
+        let res = check_unified_budget_exceeded(&mut b, Some(1.0), None, false);
+        assert!(res.is_some(), "total_cost_usd={bad_cost} must fail closed");
+        assert!(b.budget_exceeded);
+        assert!(b.cost_budget_exceeded);
+        assert!(b.non_finite_cost_observed);
+    }
+
+    // 2. P1-4: Non-finite / negative cap fails closed even when spend is 0.0!
+    for bad_cap in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.001] {
+        let mut b = FoundryTrialBatchBudget::default();
+        let res = check_unified_budget_exceeded(&mut b, Some(bad_cap), None, false);
+        assert!(res.is_some(), "cap={bad_cap} must fail closed");
+        assert!(b.budget_exceeded);
+        assert!(b.cost_budget_exceeded);
+    }
+
+    // 3. P1-4: Both total_cost_usd=+Inf and cap=+Inf fails closed!
+    let mut both_inf = FoundryTrialBatchBudget {
+        total_cost_usd: f64::INFINITY,
+        ..Default::default()
+    };
+    assert!(
+        check_unified_budget_exceeded(&mut both_inf, Some(f64::INFINITY), None, false).is_some()
+    );
+
+    // 4. P1-4: Non-finite or negative judge cost poisons non_finite_cost_observed and fails closed
+    // without putting NaN into total_cost_usd!
+    for bad_judge_cost in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.05] {
+        let mut b = FoundryTrialBatchBudget::default();
+        b.record_foundry_chunk_costs(0.01, 0.01, 0.02);
+        b.record_judge_usage(100, 50, 150, bad_judge_cost);
+        assert!(
+            b.non_finite_cost_observed,
+            "judge cost={bad_judge_cost} must flag non_finite_cost_observed"
+        );
+        assert!(b.budget_exceeded);
+        assert!(b.cost_budget_exceeded);
+        assert!(b.total_cost_usd.is_finite());
+        assert!(check_unified_budget_exceeded(&mut b, None, None, false).is_some());
+    }
+
+    // 5. P2-2: Cross-trial merge_from sums per-trial effective cost floor (0.10 + 0.08 = 0.18, NOT max(0.12, 0.13) = 0.13)!
+    let mut trial1 = FoundryTrialBatchBudget::default();
+    trial1.record_foundry_chunk_costs(0.03, 0.02, 0.10);
+    assert!((trial1.foundry_effective_cost_usd - 0.10).abs() < 1e-12);
+    assert!((trial1.total_cost_usd - 0.10).abs() < 1e-12);
+
+    let mut trial2 = FoundryTrialBatchBudget::default();
+    trial2.record_foundry_chunk_costs(0.04, 0.04, 0.02);
+    assert!((trial2.foundry_effective_cost_usd - 0.08).abs() < 1e-12);
+    assert!((trial2.total_cost_usd - 0.08).abs() < 1e-12);
+
+    let mut merged = FoundryTrialBatchBudget::default();
+    merged.merge_from(&trial1);
+    merged.merge_from(&trial2);
+    assert!(
+        (merged.foundry_effective_cost_usd - 0.18).abs() < 1e-12,
+        "expected merged foundry_effective_cost_usd=0.18, got {}",
+        merged.foundry_effective_cost_usd
+    );
+    assert!(
+        (merged.total_cost_usd - 0.18).abs() < 1e-12,
+        "expected merged total_cost_usd=0.18, got {}",
+        merged.total_cost_usd
+    );
+
+    // Multi-chunk batch in a single FoundryTrialBatchBudget preserves same 0.18 floor!
+    let mut multi_chunk = FoundryTrialBatchBudget::default();
+    multi_chunk.record_foundry_chunk_costs(0.03, 0.02, 0.10);
+    multi_chunk.record_foundry_chunk_costs(0.04, 0.04, 0.02);
+    assert!((multi_chunk.foundry_effective_cost_usd - 0.18).abs() < 1e-12);
+    assert!((multi_chunk.total_cost_usd - 0.18).abs() < 1e-12);
+}

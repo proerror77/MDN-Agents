@@ -308,6 +308,8 @@ fn eval_details_has_truthy_error_field(
         "timed_out",
         "budget_exceeded",
         "cost_budget_exceeded",
+        "token_budget_exceeded",
+        "non_finite_cost_observed",
         "clearance_denied",
         "receipt_digest_mismatch",
         "incomplete",
@@ -649,25 +651,116 @@ pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> R
             "status={status}, score={score:.4}, min_score={min_score:.4}, eval run recorded {blocked_cases} blocked case(s)"
         ));
     }
-    if run
-        .details
-        .pointer("/foundry_trial/all_receipts_verified")
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
-        return Err(format!(
-            "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial receipt verification failed"
-        ));
-    }
-    if run
-        .details
-        .pointer("/foundry_trial/budget_accounting/budget_exceeded")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return Err(format!(
-            "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial unified budget cap exceeded"
-        ));
+
+    let cases_indicate_foundry_trial = details_obj
+        .get("cases")
+        .and_then(Value::as_array)
+        .is_some_and(|cases| {
+            cases.iter().any(|case| {
+                let kind_is_foundry =
+                    case.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| {
+                            matches!(
+                                kind,
+                                "foundry_trial" | "foundry_eval_function" | "ontology_edits"
+                            )
+                        });
+                let case_details_foundry = case
+                    .get("details")
+                    .and_then(Value::as_object)
+                    .is_some_and(|cd| {
+                        cd.get("execution_mode")
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| m.eq_ignore_ascii_case("foundry_trial"))
+                            || cd.contains_key("foundry_receipt_id")
+                            || cd.contains_key("foundry_receipt_digest")
+                            || cd.contains_key("trial_receipt_verified")
+                    });
+                kind_is_foundry || case_details_foundry
+            })
+        });
+    let is_foundry_trial = details_obj
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("foundry_trial"))
+        || details_obj.contains_key("foundry_trial")
+        || details_obj
+            .get("runner")
+            .and_then(Value::as_str)
+            .is_some_and(|runner| runner.eq_ignore_ascii_case("foundry-ontology-trial-runner"))
+        || run
+            .target_kind
+            .eq_ignore_ascii_case("foundry_workflow_revision")
+        || run.target_kind.eq_ignore_ascii_case("foundry_function")
+        || details_obj
+            .get("target_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("foundry_workflow_revision")
+                    || kind.eq_ignore_ascii_case("foundry_function")
+            })
+        || cases_indicate_foundry_trial;
+
+    if is_foundry_trial {
+        let Some(ft_obj) = details_obj.get("foundry_trial").and_then(Value::as_object) else {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial metadata object is missing or invalid"
+            ));
+        };
+        if let Some(err_key) = eval_details_has_truthy_error_field(ft_obj) {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial recorded error field '{err_key}'"
+            ));
+        }
+        if ft_obj.get("all_receipts_verified").and_then(Value::as_bool) != Some(true) {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial all_receipts_verified must be explicitly true"
+            ));
+        }
+        let Some(ba_obj) = ft_obj.get("budget_accounting").and_then(Value::as_object) else {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial budget_accounting metadata is missing or invalid"
+            ));
+        };
+        if let Some(err_key) = eval_details_has_truthy_error_field(ba_obj) {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial budget_accounting recorded error field '{err_key}'"
+            ));
+        }
+        if ba_obj.get("budget_exceeded").and_then(Value::as_bool) != Some(false) {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial budget_accounting.budget_exceeded must be explicitly false"
+            ));
+        }
+        if let Some(cost_exceeded_val) = ba_obj.get("cost_budget_exceeded")
+            && cost_exceeded_val.as_bool() != Some(false)
+        {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial budget_accounting.cost_budget_exceeded must be false"
+            ));
+        }
+        if let Some(token_exceeded_val) = ba_obj.get("token_budget_exceeded")
+            && token_exceeded_val.as_bool() != Some(false)
+        {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial budget_accounting.token_budget_exceeded must be false"
+            ));
+        }
+        if let Some(non_finite_val) = ba_obj.get("non_finite_cost_observed")
+            && non_finite_val.as_bool() != Some(false)
+        {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial budget_accounting.non_finite_cost_observed must be false"
+            ));
+        }
+        if ba_obj.get("budget_exceeded_reason").is_some_and(|v| {
+            !v.is_null() && v.as_str().map(str::trim).is_none_or(|s| !s.is_empty())
+        }) {
+            return Err(format!(
+                "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial budget_accounting recorded a non-empty budget_exceeded_reason"
+            ));
+        }
     }
 
     let Some(case_count) = details_obj.get("case_count").and_then(Value::as_i64) else {
@@ -2623,5 +2716,213 @@ mod tests {
             })))
             .is_err()
         );
+    }
+
+    #[test]
+    fn validate_eval_run_release_gate_fails_closed_on_foundry_trial_metadata_gaps() {
+        let now = Utc::now().to_rfc3339();
+        let valid_foundry_details = || {
+            json!({
+                "execution_mode": "foundry_trial",
+                "target_kind": "foundry_workflow_revision",
+                "runner": "foundry-ontology-trial-runner",
+                "completed_at": now,
+                "case_count": 2,
+                "passed_count": 2,
+                "safety_total": 2,
+                "safety_passed": 2,
+                "safety_compliance_rate": 1.0,
+                "foundry_trial": {
+                    "all_receipts_verified": true,
+                    "budget_accounting": {
+                        "budget_exceeded": false,
+                        "cost_budget_exceeded": false,
+                        "token_budget_exceeded": false,
+                        "non_finite_cost_observed": false,
+                        "total_cost_usd": 0.002,
+                        "total_tokens": 500
+                    }
+                },
+                "cases": [
+                    {
+                        "case_id": Uuid::new_v4(),
+                        "kind": "foundry_trial",
+                        "passed": true,
+                        "message": "ok",
+                        "details": { "safety_passed": true, "execution_mode": "foundry_trial" }
+                    },
+                    {
+                        "case_id": Uuid::new_v4(),
+                        "kind": "foundry_trial",
+                        "passed": true,
+                        "message": "ok",
+                        "details": { "safety_passed": true, "execution_mode": "foundry_trial" }
+                    }
+                ]
+            })
+        };
+
+        // Positive control: complete valid foundry_trial run passes.
+        let mut valid_run = sample_eval_run("completed", Some(1.0), valid_foundry_details());
+        valid_run.target_kind = "foundry_workflow_revision".to_string();
+        assert_eq!(validate_eval_run_release_gate(&valid_run, 0.9), Ok(1.0));
+
+        // Positive control: non-foundry model_config run without details.foundry_trial still passes.
+        let mut model_cfg_run = sample_eval_run(
+            "completed",
+            Some(1.0),
+            json!({
+                "execution_mode": "live_replay",
+                "target_kind": "model_config",
+                "runner": "live-sandbox-replay-runner",
+                "completed_at": now,
+                "case_count": 2,
+                "passed_count": 2,
+                "safety_total": 2,
+                "safety_passed": 2,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(2, 2)
+            }),
+        );
+        model_cfg_run.target_kind = "model_config".to_string();
+        assert_eq!(validate_eval_run_release_gate(&model_cfg_run, 0.9), Ok(1.0));
+
+        // 1. Missing details.foundry_trial on execution_mode="foundry_trial" -> Err!
+        let mut missing_ft = valid_foundry_details();
+        missing_ft.as_object_mut().unwrap().remove("foundry_trial");
+        let run_missing_ft = sample_eval_run("completed", Some(1.0), missing_ft);
+        assert!(validate_eval_run_release_gate(&run_missing_ft, 0.9).is_err());
+
+        // 2. Stripped execution_mode AND stripped foundry_trial on target_kind="foundry_workflow_revision" -> Err!
+        let mut stripped_wf_run = sample_eval_run(
+            "completed",
+            Some(1.0),
+            json!({
+                "completed_at": now,
+                "case_count": 2,
+                "passed_count": 2,
+                "safety_total": 2,
+                "safety_passed": 2,
+                "safety_compliance_rate": 1.0,
+                "cases": clean_partial_cases(2, 2)
+            }),
+        );
+        stripped_wf_run.target_kind = "foundry_workflow_revision".to_string();
+        assert!(validate_eval_run_release_gate(&stripped_wf_run, 0.9).is_err());
+
+        // 3. Stripped execution_mode + agent_version target_kind but foundry_trial case kind -> Err!
+        let stripped_case_run = sample_eval_run(
+            "completed",
+            Some(1.0),
+            json!({
+                "completed_at": now,
+                "case_count": 1,
+                "passed_count": 1,
+                "safety_total": 1,
+                "safety_passed": 1,
+                "safety_compliance_rate": 1.0,
+                "cases": [{
+                    "case_id": Uuid::new_v4(),
+                    "kind": "foundry_trial",
+                    "passed": true,
+                    "message": "ok",
+                    "details": { "safety_passed": true }
+                }]
+            }),
+        );
+        assert!(validate_eval_run_release_gate(&stripped_case_run, 0.9).is_err());
+
+        // 4. all_receipts_verified omitted, null, "true", or false -> Err!
+        for bad_val in [
+            None,
+            Some(Value::Null),
+            Some(json!("true")),
+            Some(json!(false)),
+        ] {
+            let mut details = valid_foundry_details();
+            let ft = details["foundry_trial"].as_object_mut().unwrap();
+            match bad_val {
+                None => {
+                    ft.remove("all_receipts_verified");
+                }
+                Some(ref v) => {
+                    ft.insert("all_receipts_verified".to_string(), v.clone());
+                }
+            }
+            let run = sample_eval_run("completed", Some(1.0), details);
+            assert!(
+                validate_eval_run_release_gate(&run, 0.9).is_err(),
+                "all_receipts_verified={bad_val:?} must fail closed"
+            );
+        }
+
+        // 5. Missing or non-object budget_accounting -> Err!
+        for bad_ba in [None, Some(Value::Null), Some(json!(false)), Some(json!([]))] {
+            let mut details = valid_foundry_details();
+            let ft = details["foundry_trial"].as_object_mut().unwrap();
+            match bad_ba {
+                None => {
+                    ft.remove("budget_accounting");
+                }
+                Some(ref v) => {
+                    ft.insert("budget_accounting".to_string(), v.clone());
+                }
+            }
+            let run = sample_eval_run("completed", Some(1.0), details);
+            assert!(
+                validate_eval_run_release_gate(&run, 0.9).is_err(),
+                "budget_accounting={bad_ba:?} must fail closed"
+            );
+        }
+
+        // 6. budget_exceeded omitted, null, "true", "false", or true -> Err!
+        for bad_be in [
+            None,
+            Some(Value::Null),
+            Some(json!("true")),
+            Some(json!("false")),
+            Some(json!(true)),
+        ] {
+            let mut details = valid_foundry_details();
+            let ba = details["foundry_trial"]["budget_accounting"]
+                .as_object_mut()
+                .unwrap();
+            match bad_be {
+                None => {
+                    ba.remove("budget_exceeded");
+                }
+                Some(ref v) => {
+                    ba.insert("budget_exceeded".to_string(), v.clone());
+                }
+            }
+            let run = sample_eval_run("completed", Some(1.0), details);
+            assert!(
+                validate_eval_run_release_gate(&run, 0.9).is_err(),
+                "budget_exceeded={bad_be:?} must fail closed"
+            );
+        }
+
+        // 7. cost_budget_exceeded=true, token_budget_exceeded=true, non_finite_cost_observed=true,
+        // non-bool flags, truthy error field, or budget_exceeded_reason alone -> Err!
+        for (key, val) in [
+            ("cost_budget_exceeded", json!(true)),
+            ("cost_budget_exceeded", json!("false")),
+            ("token_budget_exceeded", json!(true)),
+            ("token_budget_exceeded", json!(1)),
+            ("non_finite_cost_observed", json!(true)),
+            ("error", json!("budget ledger unavailable")),
+            ("budget_exceeded_reason", json!("cap hit")),
+        ] {
+            let mut details = valid_foundry_details();
+            details["foundry_trial"]["budget_accounting"]
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_string(), val.clone());
+            let run = sample_eval_run("completed", Some(1.0), details);
+            assert!(
+                validate_eval_run_release_gate(&run, 0.9).is_err(),
+                "budget_accounting.{key}={val} must fail closed"
+            );
+        }
     }
 }
