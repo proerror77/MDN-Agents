@@ -24,8 +24,8 @@ const input = key => {
   assert(value, 'Missing ' + key);
   return value;
 };
-function localURL(key) {
-  const url = new URL(input(key));
+function localURL(key, value = input(key)) {
+  const url = new URL(value);
   assert(url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port &&
     !url.username && !url.password && !url.search && !url.hash, key + ' must use IPv4 loopback');
   return url.href.replace(/\/$/, '');
@@ -78,7 +78,7 @@ async function waitFor(check, label) {
   }
   throw new Error(label + ' startup timed out');
 }
-async function start(c, resources) {
+async function start(c, resources, syntheticToken) {
   const startContainer = (image, port, env) => {
     const id = docker('run', '--rm', '-d', '-p', '127.0.0.1::' + port,
       ...env.flatMap(pair => ['-e', pair]), image);
@@ -105,8 +105,10 @@ async function start(c, resources) {
   const port = socket.address().port;
   await new Promise(resolve => socket.close(resolve));
   const base = 'http://127.0.0.1:' + port;
+  if (syntheticToken) resources.baseUrl = base;
   const child = resources.api = spawn(c.bin, [], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], env: {
     PATH: process.env.PATH, HOME: resources.work,
+    ...(syntheticToken ? { MDN_AGENTS_DEV_ADMIN_TOKEN: syntheticToken } : {}),
     MDN_AGENTS_ADDR: '127.0.0.1:' + port, MDN_AGENTS_WORKSPACE_ROOT: resources.work,
     DATABASE_URL: 'postgres://postgres:' + pw + '@' + addr + '/postgres',
     MDN_AGENTS_EXECUTION_WORKER: 'queue', MDN_AGENTS_INSECURE_DEV_AUTH: 'true',
@@ -120,7 +122,7 @@ async function start(c, resources) {
   await once(child, 'spawn');
   await waitFor(async () => {
     if (child.exitCode !== null) throw new Error('Agents exited before readiness: ' +
-      [token, pw, c.bearer, c.modelKey].reduce((s, v) => s.replaceAll(v, '[redacted]'), startupError));
+      [token, pw, c.bearer, c.modelKey, syntheticToken].filter(Boolean).reduce((s, v) => s.replaceAll(v, '[redacted]'), startupError));
     return fetch(base + '/healthz').then(r => r.ok, () => false);
   }, 'API');
   return async (path, payload) => {
@@ -139,7 +141,7 @@ async function start(c, resources) {
   };
 }
 
-async function bootstrap(api, c) {
+async function bootstrap(api, c, workbench) {
   const pack = await api('workflow-packs/install', { manifest_path: join(root, 'packs/aip-evolve/package.yaml') });
   const staged = await api('workflow-packs/installations/' + pack.id + '/stage', { reason: 'Isolated six-role evaluation' });
   assert.equal(staged.status, 'staged');
@@ -163,7 +165,9 @@ async function bootstrap(api, c) {
       endpoint: c.endpoint, auth_secret_ref: 'vault:mcp/evolve#bearer_token',
       timeout_seconds: 60, discovery_mode: 'all', pinned_ontology: c.ontology,
     },
-    tool_allowlist: tools, status: 'active',
+    tool_allowlist: workbench ? [...tools, 'ontology_preview_workflow_structure', 'ontology_inspect_workflow_adoption',
+      'ontology_create_branch', 'ontology_update_branch', 'ontology_prepare_branch', 'ontology_analyze_change_impact'] : tools,
+    status: 'active',
   });
   const dataset = await api('eval/datasets', { name: 'Frozen workflow training cases' });
   const ids = [];
@@ -173,25 +177,57 @@ async function bootstrap(api, c) {
     ids.push(saved.id);
   }
   const model = { provider: c.provider, name: c.model };
-  const run = await api('evolve/runs', {
+  const evolve = workbench ? await workbench(mcp.id) : api;
+  const run = await evolve('evolve/runs', {
     target: {
       mcp_server_id: mcp.id, workflow_id: c.workflow, base_revision: c.revision,
       step_id: c.step, target_ontology: c.ontology,
     },
     goal: {
       kind: 'reduce_cost',
-      text: process.env.EVOLVE_GOAL || 'Reduce inference cost while preserving task accuracy, output schema and every business rule.',
+      text: (!workbench && process.env.EVOLVE_GOAL) || 'Reduce inference cost while preserving task accuracy, output schema and every business rule.',
     },
     validation: { kind: 'suite', dataset_id: dataset.id, count: ids.length },
     limits: {
       specialist_model: model, allowed_models: [model], allowed_prompt_fields: ['systemPrompt'],
       max_iterations: 1, max_cases: ids.length, max_spend_usd: c.limit,
     },
-    data_classification: process.env.EVOLVE_CLASSIFICATION || 'confidential',
+    ...(workbench ? {} : { data_classification: process.env.EVOLVE_CLASSIFICATION || 'confidential' }),
   });
   assert.equal(run.status, 'created');
   assert.deepEqual(run.limits.specialist_model, model, 'API build lacks governed specialist model support');
-  return { packId: pack.id, runId: run.id, datasetId: dataset.id, ids };
+  const setup = { packId: pack.id, runId: run.id, datasetId: dataset.id, ids };
+  return workbench ? { ...setup, teamId: team.id, mcpId: mcp.id, evolve } : setup;
+}
+
+// Test-only entry point for Foundry's two-repo Evolve fixture. No paid CLI settings are read.
+export async function withSyntheticWorkbench(config, mount, verify) {
+  const c = {
+    ...config,
+    bin: resolve(input('MDN_AGENTS_API_BIN')),
+    endpoint: localURL('synthetic MCP', config.endpoint),
+    modelURL: localURL('synthetic model', config.modelURL),
+    modelKey: secret(),
+    cases: parseFixtures(JSON.stringify(config.cases)),
+    pricing: { per_1k_prompt_tokens_cents: 1, per_1k_completion_tokens_cents: 2 },
+    limit: 1,
+  };
+  accessSync(c.bin, constants.X_OK);
+  const resources = { work: mkdtempSync(join(tmpdir(), 'synthetic-workbench-')), containers: [] };
+  const token = secret();
+  try {
+    const direct = await start(c, resources, token);
+    const setup = await bootstrap(direct, c,
+      mcpId => mount({ baseUrl: resources.baseUrl, token, defaultMcpServerId: mcpId, defaultOntology: c.ontology }));
+    await verify({ ...setup, direct });
+  } finally {
+    resources.api?.kill();
+    for (const id of resources.containers) {
+      try { docker('rm', '-f', id); }
+      catch { process.exitCode = 1; console.error('Inspect temporary container ' + id); }
+    }
+    rmSync(resources.work, { recursive: true, force: true });
+  }
 }
 
 export function turnsOf(detail, packId, c) {
