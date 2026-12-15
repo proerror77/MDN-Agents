@@ -34,4 +34,15 @@ A completed comparison may report either `proposal_ready` or `completed_no_impro
 
 ## Independent holdout
 
-Freeze a separate labeled holdout before this run. After training, use the report's exact `candidate` object alongside `{"name":"baseline"}` in a new Foundry trial of the same published revision, ontology and step. Keep the test set unseen by specialists. Verify the receipt by ID and digest, identical case membership, independent expected business outcomes, failures and blocked results. Compare per-case quality, latency, tokens and cost, including the one-time collaboration cost separately. The training report alone cannot establish generalization or production readiness.
+Before training, freeze a separate JSON array of 1–8 reviewed fixtures in the same format. Record its raw SHA-256 in `EVOLVE_HOLDOUT_SHA256` and keep the file at `EVOLVE_HOLDOUT_FILE` unseen by specialists. Review business identities for overlaps. The verifier rejects repeated names, identical inputs with the same fixture setup and repeated explicit object IDs within a type. It cannot identify every equivalent business case.
+
+Retain the training report, training fixture path and isolated Foundry connection settings above. Set `EVOLVE_HOLDOUT_REPORT_PATH` to a fresh private file path and `EVOLVE_MAX_SPEND_USD` to the remaining authorized budget. Keep the cumulative metering proxy active. For human scoring, provide a private `EVOLVE_LABELS_FILE` JSON object mapping case names to adjudicated string values. The verifier compares them locally to `validation.output.recommendedDisposition`, or another field named by `EVOLVE_OUTCOME_FIELD`. Missing labels contribute to validity and usage only. Without labels, business accuracy remains unknown.
+
+```sh
+node --test scripts/verify-evolve-holdout.test.mjs
+EVOLVE_ALLOW_LIVE=1 EVOLVE_ISOLATED_FOUNDRY=1 node scripts/verify-evolve-holdout.mjs
+```
+
+The live path submits consecutive batches of two cases (the last can contain one) to `trial_workflow_step` using the training candidate and Foundry's automatic baseline. For readback only, set `EVOLVE_RECEIPT_FILES` to a JSON array of paths to the original inline receipt files in batch order. Use the recorded trial budget and run with `EVOLVE_ISOLATED_FOUNDRY=1` only. Both modes independently call `get_trial_workflow_receipt`, compare the complete receipt and recompute its identity, input and result digests. They require the training configurations and an unchanged held-out cohort across variants.
+
+Inspect per-variant counts, cost, latency, tokens and per-case rows even if the candidate loses. Invalid and blocked cases remain in the denominator and cause a nonzero exit after reporting. A receipt mismatch leaves an incomplete report. Training spend includes the specialist cost. Keep that one-time expense separate from ongoing per-case costs. A measured comparison does not authorize deployment.
