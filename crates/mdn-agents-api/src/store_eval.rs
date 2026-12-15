@@ -6,8 +6,9 @@ use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::eval_foundry_trial::{
-    ResolvedFoundryTrialTarget, detect_foundry_clearance_context, execute_foundry_trial_batch,
-    resolve_foundry_trial_target,
+    FoundryTrialBatchBudget, FoundryTrialBatchOutput, ResolvedFoundryTrialTarget,
+    compute_eval_dataset_snapshot_digest, detect_foundry_clearance_context,
+    execute_foundry_trial_batch, resolve_foundry_trial_target,
 };
 use crate::eval_judge::{EvalJudgeRequest, GovernedJudgeOutcome, grade_with_governed_judge};
 use crate::eval_live_replay::{
@@ -800,6 +801,7 @@ impl AppState {
         let mut trajectory_case_count = 0usize;
         let mut live_metrics_value = Value::Null;
         let mut foundry_trial_meta = Value::Null;
+        let mut foundry_unified_budget: Option<FoundryTrialBatchBudget> = None;
         let mut resolved_provider_name = agent_version
             .as_ref()
             .map(|av| av.provider.clone())
@@ -827,11 +829,9 @@ impl AppState {
             resolved_provider_name = f_target.provider_label.clone();
             resolved_model_name = f_target.model_label.clone();
 
+            let dataset_snapshot_digest = compute_eval_dataset_snapshot_digest(cases);
             let mut total_latency_ms: u64 = 0;
-            let mut prompt_tokens_total: i64 = 0;
-            let mut completion_tokens_total: i64 = 0;
-            let mut total_tokens_total: i64 = 0;
-            let mut cumulative_cost_usd: f64 = 0.0;
+            let mut run_budget = FoundryTrialBatchBudget::default();
             let mut judge_cases: usize = 0;
             let mut judge_passed: usize = 0;
             let mut per_case_outcomes: Vec<
@@ -844,27 +844,30 @@ impl AppState {
             for trial_idx in 1..=trials_per_case {
                 let remaining_cost = live_config
                     .max_cost_usd
-                    .map(|cap| (cap - cumulative_cost_usd).max(0.0));
-                let (batch_outcomes, batch_meta) = Box::pin(execute_foundry_trial_batch(
+                    .map(|cap| (cap - run_budget.total_cost_usd).max(0.0));
+                let remaining_tokens =
+                    Some((live_config.max_total_tokens - run_budget.total_tokens).max(0));
+                let FoundryTrialBatchOutput {
+                    outcomes: batch_outcomes,
+                    summary: batch_meta,
+                    budget: batch_budget,
+                } = Box::pin(execute_foundry_trial_batch(
                     self,
                     &f_target,
                     cases,
                     agent_version.as_ref(),
                     &live_config,
                     remaining_cost,
+                    remaining_tokens,
                 ))
                 .await?;
+                run_budget.merge_from(&batch_budget);
                 trial_summaries.push(json!({
                     "trial_index": trial_idx,
                     "meta": batch_meta,
                 }));
                 for (case_idx, outcome) in batch_outcomes.into_iter().enumerate() {
                     total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
-                    prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);
-                    completion_tokens_total =
-                        completion_tokens_total.saturating_add(outcome.completion_tokens);
-                    total_tokens_total = total_tokens_total.saturating_add(outcome.total_tokens);
-                    cumulative_cost_usd += outcome.estimated_cost_usd;
                     persisted_trials.push(EvalRunCaseTrial {
                         id: Uuid::new_v4(),
                         tenant_id,
@@ -907,9 +910,13 @@ impl AppState {
                 "workflow_id": f_target.workflow_id,
                 "base_revision": f_target.base_revision,
                 "candidate_revision": f_target.candidate_revision,
+                "expected_body_digest": f_target.expected_body_digest,
+                "expected_configuration_digest": f_target.expected_configuration_digest,
+                "dataset_snapshot_digest": dataset_snapshot_digest,
                 "function_name": f_target.function_name,
                 "variant_name": f_target.variant_name,
                 "all_receipts_verified": all_receipts_verified,
+                "budget_accounting": &run_budget,
                 "trials": trial_summaries,
             });
 
@@ -1015,10 +1022,18 @@ impl AppState {
                 "trials_per_case": trials_per_case,
                 "total_latency_ms": total_latency_ms,
                 "avg_latency_ms": avg_latency_ms,
-                "prompt_tokens": prompt_tokens_total,
-                "completion_tokens": completion_tokens_total,
-                "total_tokens": total_tokens_total,
-                "estimated_cost_usd": cumulative_cost_usd,
+                "prompt_tokens": run_budget.total_prompt_tokens,
+                "completion_tokens": run_budget.total_completion_tokens,
+                "total_tokens": run_budget.total_tokens,
+                "baseline_tokens": run_budget.baseline_total_tokens,
+                "candidate_tokens": run_budget.candidate_total_tokens,
+                "judge_tokens": run_budget.judge_total_tokens,
+                "estimated_cost_usd": run_budget.total_cost_usd,
+                "baseline_cost_usd": run_budget.baseline_cost_usd,
+                "candidate_cost_usd": run_budget.candidate_cost_usd,
+                "judge_cost_usd": run_budget.judge_cost_usd,
+                "foundry_reported_cost_usd": run_budget.foundry_reported_cost_usd,
+                "budget_exceeded": run_budget.budget_exceeded,
                 "max_cost_usd": live_config.max_cost_usd,
                 "token_budget": live_config.max_total_tokens,
                 "timeout_seconds": live_config.timeout_seconds,
@@ -1026,6 +1041,7 @@ impl AppState {
                 "judge_passed": judge_passed,
                 "judge_pass_rate": judge_pass_rate,
             });
+            foundry_unified_budget = Some(run_budget);
         } else if execution_mode == EvalExecutionMode::LiveReplay {
             if cases.len() > live_config.max_cases {
                 return Err(AppError::bad_request(format!(
@@ -1495,8 +1511,24 @@ impl AppState {
 
         let passed_count = case_results.iter().filter(|result| result.passed).count();
         let case_count = case_results.len();
-        let aggregate_stats =
+        let mut aggregate_stats =
             compute_eval_run_aggregate_stats(case_count, trials_per_case, &persisted_trials);
+        let foundry_budget_exceeded = foundry_unified_budget
+            .as_ref()
+            .is_some_and(|fb| fb.budget_exceeded);
+        let foundry_cost_budget_exceeded = foundry_unified_budget
+            .as_ref()
+            .is_some_and(|fb| fb.cost_budget_exceeded);
+        if let Some(ref fb) = foundry_unified_budget {
+            aggregate_stats.prompt_tokens =
+                aggregate_stats.prompt_tokens.max(fb.total_prompt_tokens);
+            aggregate_stats.completion_tokens = aggregate_stats
+                .completion_tokens
+                .max(fb.total_completion_tokens);
+            aggregate_stats.total_tokens = aggregate_stats.total_tokens.max(fb.total_tokens);
+            aggregate_stats.estimated_cost_usd =
+                aggregate_stats.estimated_cost_usd.max(fb.total_cost_usd);
+        }
         let aggregate_stats_value = serde_json::to_value(&aggregate_stats)?;
         let score = if case_count == 0 {
             0.0
@@ -1513,12 +1545,15 @@ impl AppState {
         } else {
             capability_passed as f64 / capability_total as f64
         };
-        let status =
-            if case_count > 0 && passed_count == case_count && aggregate_stats.blocked_cases == 0 {
-                "completed"
-            } else {
-                "failed"
-            };
+        let status = if case_count > 0
+            && passed_count == case_count
+            && aggregate_stats.blocked_cases == 0
+            && !foundry_budget_exceeded
+        {
+            "completed"
+        } else {
+            "failed"
+        };
         let runner = match execution_mode {
             EvalExecutionMode::FoundryTrial => "foundry-ontology-trial-runner",
             EvalExecutionMode::LiveReplay => "live-sandbox-replay-runner",
@@ -1581,6 +1616,12 @@ impl AppState {
             && let Some(obj) = details.as_object_mut()
         {
             obj.insert("foundry_trial".to_string(), foundry_trial_meta);
+        }
+        if foundry_budget_exceeded && let Some(obj) = details.as_object_mut() {
+            obj.insert("budget_exceeded".to_string(), json!(true));
+            if foundry_cost_budget_exceeded {
+                obj.insert("cost_budget_exceeded".to_string(), json!(true));
+            }
         }
         let run = EvalRun {
             id: eval_run_id,

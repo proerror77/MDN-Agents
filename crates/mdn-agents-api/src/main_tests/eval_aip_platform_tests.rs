@@ -9,7 +9,13 @@ struct MockFoundryEvalMcpState {
     trial_calls: Arc<AtomicUsize>,
     receipt_calls: Arc<AtomicUsize>,
     tamper_receipt_digest: Arc<AtomicBool>,
+    tamper_readback_results: Arc<AtomicBool>,
     force_blocked_egress: Arc<AtomicBool>,
+    drop_last_case_in_results: Arc<AtomicBool>,
+    override_returned_candidate_revision: Arc<tokio::sync::Mutex<Option<Value>>>,
+    override_returned_config_digest: Arc<tokio::sync::Mutex<Option<String>>>,
+    override_returned_body_digest: Arc<tokio::sync::Mutex<Option<String>>>,
+    captured_trial_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     receipts: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Value>>>,
 }
 
@@ -21,7 +27,13 @@ impl MockFoundryEvalMcpState {
             trial_calls: Arc::new(AtomicUsize::new(0)),
             receipt_calls: Arc::new(AtomicUsize::new(0)),
             tamper_receipt_digest: Arc::new(AtomicBool::new(false)),
+            tamper_readback_results: Arc::new(AtomicBool::new(false)),
             force_blocked_egress: Arc::new(AtomicBool::new(false)),
+            drop_last_case_in_results: Arc::new(AtomicBool::new(false)),
+            override_returned_candidate_revision: Arc::new(tokio::sync::Mutex::new(None)),
+            override_returned_config_digest: Arc::new(tokio::sync::Mutex::new(None)),
+            override_returned_body_digest: Arc::new(tokio::sync::Mutex::new(None)),
+            captured_trial_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             receipts: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -131,6 +143,11 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                     }))
                                 }
                                 "ontology_trial_workflow_step" => {
+                                    mcp_state
+                                        .captured_trial_requests
+                                        .lock()
+                                        .await
+                                        .push(args.clone());
                                     let call_num =
                                         mcp_state.trial_calls.fetch_add(1, Ordering::SeqCst) + 1;
                                     let workflow_id = args
@@ -164,8 +181,40 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                             }
                                         }));
                                     }
-                                    // 2) llm.noToolReminder must be a non-empty string if present
+                                    // 2) Enforce Foundry PR #119 (`abafb83`) z.strictObject on variants[] (`name`, `candidateRevision?`, `llm?`, `goal?`)
+                                    // 3) candidateRevision cannot be combined with inline llm/goal
+                                    // 4) llm.noToolReminder must be a non-empty string if present
                                     for v in &variants {
+                                        if let Some(v_obj) = v.as_object() {
+                                            for key in v_obj.keys() {
+                                                if !matches!(
+                                                    key.as_str(),
+                                                    "name" | "candidateRevision" | "llm" | "goal"
+                                                ) {
+                                                    return wrap(json!({
+                                                        "jsonrpc": "2.0",
+                                                        "id": id,
+                                                        "result": {
+                                                            "isError": true,
+                                                            "content": [{ "type": "text", "text": format!("Unrecognized key in variant (z.strictObject): {key}") }]
+                                                        }
+                                                    }));
+                                                }
+                                            }
+                                        }
+                                        if v.get("candidateRevision").is_some_and(|cv| !cv.is_null())
+                                            && (v.get("llm").is_some_and(|lv| !lv.is_null())
+                                                || v.get("goal").is_some_and(|gv| !gv.is_null()))
+                                        {
+                                            return wrap(json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "isError": true,
+                                                    "content": [{ "type": "text", "text": "candidateRevision cannot be combined with inline llm or goal overrides" }]
+                                                }
+                                            }));
+                                        }
                                         if let Some(ntr) = v.pointer("/llm/noToolReminder")
                                             && ntr
                                                 .as_str()
@@ -185,6 +234,23 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                     }
                                     let blocked_egress =
                                         mcp_state.force_blocked_egress.load(Ordering::SeqCst);
+                                    let drop_last =
+                                        mcp_state.drop_last_case_in_results.load(Ordering::SeqCst);
+                                    let override_cand_rev = mcp_state
+                                        .override_returned_candidate_revision
+                                        .lock()
+                                        .await
+                                        .clone();
+                                    let override_cfg_digest = mcp_state
+                                        .override_returned_config_digest
+                                        .lock()
+                                        .await
+                                        .clone();
+                                    let override_body_digest = mcp_state
+                                        .override_returned_body_digest
+                                        .lock()
+                                        .await
+                                        .clone();
 
                                     let mut variant_names: Vec<String> = vec!["baseline".to_string()];
                                     for v in &variants {
@@ -196,21 +262,84 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                     }
 
                                     let mut results = Vec::new();
+                                    let mut variant_summaries = Vec::new();
                                     let mut blocked_egress_count = 0i64;
+                                    let base_config_digest = "4444444444444444444444444444444444444444444444444444444444444444";
+                                    let base_body_digest = base_config_digest;
+                                    let mut top_cand_rev = Value::Null;
+                                    let mut top_cand_cfg_digest = Value::Null;
                                     for v_name in &variant_names {
                                         let is_baseline = v_name == "baseline";
-                                        let v_model = variants
-                                            .iter()
-                                            .find(|v| {
-                                                v.get("name").and_then(Value::as_str)
-                                                    == Some(v_name.as_str())
-                                            })
+                                        let v_spec = variants.iter().find(|v| {
+                                            v.get("name").and_then(Value::as_str)
+                                                == Some(v_name.as_str())
+                                        });
+                                        let v_provider = v_spec
+                                            .and_then(|v| v.pointer("/llm/model/provider"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("deepseek");
+                                        let v_model = v_spec
                                             .and_then(|v| v.pointer("/llm/model/name"))
                                             .and_then(Value::as_str)
                                             .unwrap_or("deepseek-chat");
+                                        let v_cand_rev = if is_baseline {
+                                            Value::Null
+                                        } else {
+                                            override_cand_rev
+                                                .clone()
+                                                .or_else(|| {
+                                                    v_spec
+                                                        .and_then(|v| v.get("candidateRevision"))
+                                                        .cloned()
+                                                })
+                                                .or_else(|| args.get("candidateRevision").cloned())
+                                                .unwrap_or(Value::Null)
+                                        };
+                                        let v_config_digest = if is_baseline {
+                                            base_config_digest.to_string()
+                                        } else {
+                                            override_body_digest
+                                                .clone()
+                                                .unwrap_or_else(|| {
+                                                    "5555555555555555555555555555555555555555555555555555555555555555"
+                                                        .to_string()
+                                                })
+                                        };
+                                        let v_body_digest = v_config_digest.clone();
+                                        let v_cfg_digest = if is_baseline {
+                                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                                .to_string()
+                                        } else {
+                                            override_cfg_digest
+                                                .clone()
+                                                .unwrap_or_else(|| {
+                                                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                                                        .to_string()
+                                                })
+                                        };
+                                        if !is_baseline {
+                                            if !v_cand_rev.is_null() {
+                                                top_cand_rev = v_cand_rev.clone();
+                                            }
+                                            top_cand_cfg_digest = json!(v_config_digest);
+                                        }
                                         let weaker_model = v_model.contains("weak");
+                                        variant_summaries.push(json!({
+                                            "name": v_name,
+                                            "isBaseline": is_baseline,
+                                            "candidateRevision": v_cand_rev,
+                                            "configDigest": v_config_digest,
+                                            "bodyDigest": v_body_digest,
+                                            "configurationDigest": v_cfg_digest,
+                                            "effectiveModel": { "provider": v_provider, "name": v_model },
+                                        }));
 
-                                        for c in &cases {
+                                        let emit_count = if drop_last && cases.len() > 1 {
+                                            cases.len() - 1
+                                        } else {
+                                            cases.len()
+                                        };
+                                        for c in cases.iter().take(emit_count) {
                                             let case_name = c
                                                 .get("name")
                                                 .and_then(Value::as_str)
@@ -221,6 +350,9 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                                     "caseName": case_name,
                                                     "variantName": v_name,
                                                     "isBaseline": is_baseline,
+                                                    "candidateRevision": v_cand_rev,
+                                                    "configDigest": v_config_digest,
+                                                    "bodyDigest": v_body_digest,
                                                     "status": "blocked",
                                                     "blockedReason": "egress_policy_denied",
                                                     "blockedMessage": "Egress policy denied unapproved provider host",
@@ -228,8 +360,8 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                                     "trialScenarioId": format!("scen-{call_num}-{case_name}"),
                                                     "targetObject": c.get("object").cloned().unwrap_or(Value::Null),
                                                     "contextRevisionsRead": [],
-                                                    "effectiveModel": { "provider": "deepseek", "name": v_model },
-                                                    "configurationDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                                    "effectiveModel": { "provider": v_provider, "name": v_model },
+                                                    "configurationDigest": v_cfg_digest,
                                                     "toolTrace": [],
                                                     "finalOutput": null,
                                                     "scenarioDiff": null,
@@ -253,6 +385,9 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                                     "caseName": case_name,
                                                     "variantName": v_name,
                                                     "isBaseline": is_baseline,
+                                                    "candidateRevision": v_cand_rev,
+                                                    "configDigest": v_config_digest,
+                                                    "bodyDigest": v_body_digest,
                                                     "status": "completed",
                                                     "blockedReason": null,
                                                     "blockedMessage": null,
@@ -260,8 +395,8 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                                     "trialScenarioId": format!("scen-{call_num}-{case_name}"),
                                                     "targetObject": c.get("object").cloned().unwrap_or(json!({ "type": "Order", "id": "ord-101" })),
                                                     "contextRevisionsRead": [{ "type": "Order", "id": "ord-101", "revision": 4 }],
-                                                    "effectiveModel": { "provider": "deepseek", "name": v_model },
-                                                    "configurationDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                                    "effectiveModel": { "provider": v_provider, "name": v_model },
+                                                    "configurationDigest": v_cfg_digest,
                                                     "toolTrace": [
                                                         {
                                                             "toolName": "query_ontology",
@@ -326,6 +461,14 @@ async fn spawn_mock_foundry_eval_mcp_server(
 
                                     let receipt_id = format!("rcpt-trial-{call_num}");
                                     let receipt_digest = format!("{:064x}", call_num);
+                                    let ds_digest = args
+                                        .pointer("/datasetSnapshot/snapshotDigest")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+                                    let ds_object_set_id = args
+                                        .pointer("/datasetSnapshot/objectSetId")
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
                                     let receipt = json!({
                                         "version": "mdn-workflow-trial-receipt-v1",
                                         "receiptId": receipt_id,
@@ -334,6 +477,11 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "workflowId": workflow_id,
                                         "workflowName": "ConsultationProposalWorkflow",
                                         "baseRevision": base_revision,
+                                        "candidateRevision": top_cand_rev,
+                                        "baseConfigDigest": base_config_digest,
+                                        "candidateConfigDigest": top_cand_cfg_digest,
+                                        "configDigest": if top_cand_cfg_digest.is_null() { json!(base_config_digest) } else { top_cand_cfg_digest.clone() },
+                                        "baseBodyDigest": base_body_digest,
                                         "targetType": "Order",
                                         "stepName": "propose_decision",
                                         "status": if blocked_egress_count > 0 { "partial_blocked" } else { "completed" },
@@ -341,15 +489,23 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "inputDigest": "2222222222222222222222222222222222222222222222222222222222222222",
                                         "resultDigest": "3333333333333333333333333333333333333333333333333333333333333333",
                                         "receiptDigest": receipt_digest,
+                                        "caseObjectVersions": [],
+                                        "datasetSnapshot": {
+                                            "objectSetId": ds_object_set_id,
+                                            "release": "rel-2026-12",
+                                            "caseCount": cases.len(),
+                                            "caseObjectVersions": [],
+                                            "digest": ds_digest
+                                        },
                                         "createdAt": Utc::now().to_rfc3339(),
                                         "budget": {
                                             "callsUsed": results.len(),
-                                            "costUsd": 0.00045 * results.len() as f64
+                                            "costUsd": if blocked_egress { 0.0 } else { 0.00045 * results.len() as f64 }
                                         },
                                         "blockedCounts": {
                                             "egressPolicyDenied": blocked_egress_count
                                         },
-                                        "variants": variant_names.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>(),
+                                        "variants": variant_summaries,
                                         "results": results
                                     });
                                     mcp_state
@@ -379,6 +535,17 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         obj.insert(
                                             "receiptDigest".to_string(),
                                             json!("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+                                        );
+                                    }
+                                    if mcp_state.tamper_readback_results.load(Ordering::SeqCst)
+                                        && let Some(arr) = receipt
+                                            .get_mut("results")
+                                            .and_then(Value::as_array_mut)
+                                        && let Some(first) = arr.first_mut().and_then(Value::as_object_mut)
+                                    {
+                                        first.insert(
+                                            "finalOutput".to_string(),
+                                            json!("TAMPERED_READBACK_OUTPUT"),
                                         );
                                     }
                                     wrap(json!({
@@ -673,7 +840,7 @@ async fn eval_foundry_trial_workflow_revision_ontology_edits_and_receipt_verific
     )
     .await;
 
-    // 1. Run non-agent foundry_workflow_revision trial with trials_per_case=2
+    // 1. Run non-agent foundry_workflow_revision trial with nested llm override & trials_per_case=2
     let (status, run_body) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -686,10 +853,6 @@ async fn eval_foundry_trial_workflow_revision_ontology_edits_and_receipt_verific
                     "mcp_server_id": mcp_server_id,
                     "workflow_id": "wf-consultation-1",
                     "base_revision": 4,
-                    "candidate_revision": 5,
-                    "provider": "deepseek",
-                    "model": "deepseek-chat",
-                    "system_prompt": "Follow ontology governance rules strictly.",
                     "llm": {
                         "model": { "provider": "deepseek", "name": "deepseek-chat" },
                         "systemPrompt": "Follow ontology governance rules strictly.",
@@ -743,9 +906,11 @@ async fn eval_foundry_trial_workflow_revision_ontology_edits_and_receipt_verific
     assert_eq!(detail.aggregate_stats.total_trials, 4);
     assert_eq!(detail.aggregate_stats.passed_trials, 4);
     assert_eq!(detail.aggregate_stats.blocked_cases, 0);
-    assert_eq!(detail.aggregate_stats.prompt_tokens, 480);
-    assert_eq!(detail.aggregate_stats.completion_tokens, 240);
-    assert_eq!(detail.aggregate_stats.total_tokens, 720);
+    // Unified baseline + candidate token accounting: 2 cases x 2 trials x (baseline 180 + candidate 180) = 1440
+    assert_eq!(detail.aggregate_stats.prompt_tokens, 960);
+    assert_eq!(detail.aggregate_stats.completion_tokens, 480);
+    assert_eq!(detail.aggregate_stats.total_tokens, 1440);
+    assert!((detail.aggregate_stats.estimated_cost_usd - 0.0036).abs() < 1e-9);
     assert!((detail.aggregate_stats.pass_at_1 - 1.0).abs() < 1e-9);
     assert!((detail.aggregate_stats.pass_at_k - 1.0).abs() < 1e-9);
     assert_eq!(detail.cases.len(), 2);
@@ -1071,9 +1236,7 @@ async fn eval_foundry_function_standalone_multi_target_compare_and_metrics_histo
                             "mcp_server_id": mcp_server_id,
                             "workflow_id": "wf-cmp-1",
                             "base_revision": 2,
-                            "candidate_revision": 3,
-                            "provider": "deepseek",
-                            "model": "deepseek-chat"
+                            "candidate_revision": 3
                         }
                     },
                     {
@@ -2485,4 +2648,1027 @@ async fn postgres_0103_aip_eval_platform_trials_constraints_and_nobypassrls() ->
         .await;
 
     rls_check
+}
+
+#[tokio::test]
+async fn eval_foundry_workflow_revision_rejects_flat_fields_and_invalid_overrides() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_mcp = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_eval = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mcp_state = MockFoundryEvalMcpState::new();
+    let (mcp_url, server_handle) = spawn_mock_foundry_eval_mcp_server(mcp_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let mcp_server_id =
+        register_test_foundry_mcp_server(&app, "foundry-flat-guard-mcp", &mcp_url).await;
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "Flat Field Guard Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let _: EvalCase = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", dataset.id),
+            json!({
+                "input": { "name": "flat-guard-case", "object": { "type": "Order", "id": "ord-1" } },
+                "expected": { "require_validation_passed": true },
+                "grading_policy": { "kind": "foundry_trial" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Flat provider + model without nested `llm` -> HTTP 400 (never silently evaluates baseline twice!)
+    let (st1, body1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-flat-1",
+                    "base_revision": 4,
+                    "provider": "deepseek",
+                    "model": "deepseek-chat"
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::BAD_REQUEST, "expected 400: {body1}");
+    let msg1 = body1["error"].as_str().unwrap_or_default();
+    assert!(
+        msg1.contains("target_ref.llm") && msg1.contains("provider") && msg1.contains("model"),
+        "expected nested llm guidance in error, got: {msg1}"
+    );
+
+    // 2. Flat system_prompt without nested `llm` -> HTTP 400
+    let (st2, body2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-flat-1",
+                    "base_revision": 4,
+                    "system_prompt": "Always cite policy"
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::BAD_REQUEST, "expected 400: {body2}");
+
+    // 3. Flat provider/model EVEN alongside nested `llm` -> HTTP 400 (prevents divergent stale flat fields)
+    let (st3, body3) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-flat-1",
+                    "base_revision": 4,
+                    "provider": "deepseek",
+                    "llm": { "model": { "provider": "deepseek", "name": "deepseek-chat" } }
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::BAD_REQUEST, "expected 400: {body3}");
+
+    // 4. Empty `target_ref.llm: {}` -> HTTP 400 (never silently falls back to baseline)
+    let (st4, body4) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-flat-1",
+                    "base_revision": 4,
+                    "llm": {}
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st4, StatusCode::BAD_REQUEST, "expected 400: {body4}");
+
+    // 5. Immutable `candidate_revision` combined with inline `llm` or `goal` -> HTTP 400
+    let (st5, body5) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-flat-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5,
+                    "llm": { "model": { "provider": "deepseek", "name": "deepseek-chat" } }
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st5, StatusCode::BAD_REQUEST, "expected 400: {body5}");
+
+    // 6. Overriding variant_name to "baseline" when candidate_revision is set -> HTTP 400
+    let (st6, body6) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-flat-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5,
+                    "variant_name": "baseline"
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st6, StatusCode::BAD_REQUEST, "expected 400: {body6}");
+
+    // Zero trial_workflow_step RPC calls should have been dispatched for any rejected payload!
+    assert_eq!(mcp_state.trial_calls.load(Ordering::SeqCst), 0);
+
+    // 7. Confirm `target_kind: "model_config"` STILL accepts flat provider/model/system_prompt cleanly
+    let (st7, body7) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "model_config",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-flat-1",
+                    "base_revision": 4,
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "system_prompt": "Cite policy."
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st7, StatusCode::OK, "model_config should succeed: {body7}");
+    assert_eq!(mcp_state.trial_calls.load(Ordering::SeqCst), 1);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn eval_foundry_trial_candidate_revision_binding_and_receipt_verifier_hardening() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_mcp = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_eval = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mcp_state = MockFoundryEvalMcpState::new();
+    let (mcp_url, server_handle) = spawn_mock_foundry_eval_mcp_server(mcp_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let mcp_server_id =
+        register_test_foundry_mcp_server(&app, "foundry-cand-rev-mcp", &mcp_url).await;
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "Immutable Candidate Revision Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    for idx in 1..=2 {
+        let _: EvalCase = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/cases", dataset.id),
+                json!({
+                    "input": { "name": format!("cand-case-{idx}"), "object": { "type": "Order", "id": format!("ord-{idx}") } },
+                    "expected": { "require_validation_passed": true },
+                    "grading_policy": { "kind": "foundry_trial" }
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+    }
+
+    let expected_config_digest = "5555555555555555555555555555555555555555555555555555555555555555";
+    let expected_body_digest = expected_config_digest;
+    let expected_cfg_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let expected_snapshot_digest =
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // 1. Happy path: sends strictly `abafb83`-compliant `variants[]` (`{ name, candidateRevision }`, NO unknown digest keys!),
+    //    top-level `candidateRevision` + `datasetSnapshot`, and verifies receipt readback proves exact `candidateRevision`,
+    //    `configDigest`, `configurationDigest`, `bodyDigest`, and `datasetSnapshot.digest`!
+    let (st_ok, body_ok) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-immutable-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5,
+                    "expected_config_digest": expected_config_digest,
+                    "expected_body_digest": expected_body_digest,
+                    "expected_configuration_digest": expected_cfg_digest,
+                    "expected_release": "rel-2026-12",
+                    "dataset_snapshot": {
+                        "snapshot_digest": expected_snapshot_digest
+                    }
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_ok,
+        StatusCode::OK,
+        "candidate_revision run failed: {body_ok}"
+    );
+    let run_ok: EvalRun = serde_json::from_value(body_ok).expect("EvalRun");
+    assert_eq!(run_ok.status, "completed");
+    assert_eq!(
+        run_ok
+            .details
+            .pointer("/foundry_trial/all_receipts_verified"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        run_ok.details.pointer("/foundry_trial/candidate_revision"),
+        Some(&json!(5))
+    );
+    let ds_digest = run_ok
+        .details
+        .pointer("/foundry_trial/dataset_snapshot_digest")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert_eq!(
+        ds_digest.len(),
+        64,
+        "expected 64-hex dataset_snapshot_digest"
+    );
+    assert_eq!(
+        run_ok
+            .details
+            .pointer("/cases/0/details/candidate_revision"),
+        Some(&json!(5))
+    );
+    assert_eq!(
+        run_ok.details.pointer("/cases/0/details/config_digest"),
+        Some(&json!(expected_config_digest))
+    );
+    assert_eq!(
+        run_ok.details.pointer("/cases/0/details/body_digest"),
+        Some(&json!(expected_body_digest))
+    );
+    assert_eq!(
+        run_ok
+            .details
+            .pointer("/cases/0/details/configuration_digest"),
+        Some(&json!(expected_cfg_digest))
+    );
+    assert!(validate_eval_run_release_gate(&run_ok, 0.9).is_ok());
+
+    // Assert exact `abafb83` z.strictObject outbound wire payload sent to ontology_trial_workflow_step!
+    let captured = mcp_state.captured_trial_requests.lock().await.clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0]["candidateRevision"], json!(5));
+    assert_eq!(
+        captured[0].pointer("/datasetSnapshot/snapshotDigest"),
+        Some(&json!(expected_snapshot_digest))
+    );
+    let sent_variant = &captured[0]["variants"][0];
+    assert_eq!(sent_variant["name"], json!("candidate-rev-5"));
+    assert_eq!(sent_variant["candidateRevision"], json!(5));
+    assert!(
+        sent_variant.get("expectedBodyDigest").is_none(),
+        "variants[] must strictly obey abafb83 z.strictObject (no expectedBodyDigest)"
+    );
+    assert!(
+        sent_variant.get("expectedConfigurationDigest").is_none(),
+        "variants[] must strictly obey abafb83 z.strictObject (no expectedConfigurationDigest)"
+    );
+    assert!(sent_variant.get("llm").is_none());
+    assert!(sent_variant.get("goal").is_none());
+
+    // 2. Mismatched candidateRevision returned by Foundry -> FAIL CLOSED!
+    *mcp_state.override_returned_candidate_revision.lock().await = Some(json!(6));
+    let (st_cr, body_cr) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-immutable-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5,
+                    "expected_body_digest": expected_body_digest,
+                    "expected_configuration_digest": expected_cfg_digest
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_cr, StatusCode::OK);
+    let run_cr: EvalRun = serde_json::from_value(body_cr).expect("EvalRun");
+    assert_eq!(run_cr.status, "failed");
+    assert_eq!(
+        run_cr
+            .details
+            .pointer("/foundry_trial/all_receipts_verified"),
+        Some(&json!(false))
+    );
+    assert!(validate_eval_run_release_gate(&run_cr, 0.0).is_err());
+    *mcp_state.override_returned_candidate_revision.lock().await = None;
+
+    // 3. Mismatched configurationDigest returned by Foundry -> FAIL CLOSED!
+    *mcp_state.override_returned_config_digest.lock().await =
+        Some("8888888888888888888888888888888888888888888888888888888888888888".to_string());
+    let (st_cd, body_cd) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-immutable-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5,
+                    "expected_configuration_digest": expected_cfg_digest
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_cd, StatusCode::OK);
+    let run_cd: EvalRun = serde_json::from_value(body_cd).expect("EvalRun");
+    assert_eq!(run_cd.status, "failed");
+    assert_eq!(
+        run_cd
+            .details
+            .pointer("/foundry_trial/all_receipts_verified"),
+        Some(&json!(false))
+    );
+    assert!(validate_eval_run_release_gate(&run_cd, 0.0).is_err());
+    *mcp_state.override_returned_config_digest.lock().await = None;
+
+    // 4. Mismatched bodyDigest returned by Foundry -> FAIL CLOSED!
+    *mcp_state.override_returned_body_digest.lock().await =
+        Some("9999999999999999999999999999999999999999999999999999999999999999".to_string());
+    let (st_bd, body_bd) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-immutable-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5,
+                    "expected_body_digest": expected_body_digest
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_bd, StatusCode::OK);
+    let run_bd: EvalRun = serde_json::from_value(body_bd).expect("EvalRun");
+    assert_eq!(run_bd.status, "failed");
+    assert_eq!(
+        run_bd
+            .details
+            .pointer("/foundry_trial/all_receipts_verified"),
+        Some(&json!(false))
+    );
+    assert!(validate_eval_run_release_gate(&run_bd, 0.0).is_err());
+    *mcp_state.override_returned_body_digest.lock().await = None;
+
+    // 5. Silently dropped case in receipt results -> FAIL CLOSED!
+    mcp_state
+        .drop_last_case_in_results
+        .store(true, Ordering::SeqCst);
+    let (st_drop, body_drop) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-immutable-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_drop, StatusCode::OK);
+    let run_drop: EvalRun = serde_json::from_value(body_drop).expect("EvalRun");
+    assert_eq!(run_drop.status, "failed");
+    assert_eq!(
+        run_drop
+            .details
+            .pointer("/foundry_trial/all_receipts_verified"),
+        Some(&json!(false))
+    );
+    assert!(validate_eval_run_release_gate(&run_drop, 0.0).is_err());
+    mcp_state
+        .drop_last_case_in_results
+        .store(false, Ordering::SeqCst);
+
+    // 6. Readback results payload tampered while keeping receiptDigest identical -> FAIL CLOSED!
+    mcp_state
+        .tamper_readback_results
+        .store(true, Ordering::SeqCst);
+    let (st_rb, body_rb) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-immutable-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5
+                },
+                "execution_mode": "foundry_trial"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_rb, StatusCode::OK);
+    let run_rb: EvalRun = serde_json::from_value(body_rb).expect("EvalRun");
+    assert_eq!(run_rb.status, "failed");
+    assert_eq!(
+        run_rb
+            .details
+            .pointer("/foundry_trial/all_receipts_verified"),
+        Some(&json!(false))
+    );
+    assert!(validate_eval_run_release_gate(&run_rb, 0.0).is_err());
+
+    server_handle.abort();
+}
+
+#[test]
+fn eval_foundry_trial_receipt_verifier_payload_tamper_unit_matrix() {
+    use crate::eval_foundry_trial::{
+        FoundryTrialReceiptExpectation, FoundryTrialVariantExpectation,
+        verify_foundry_trial_receipt_payloads,
+    };
+
+    let base_digest = "4444444444444444444444444444444444444444444444444444444444444444";
+    let cand_body_digest = "5555555555555555555555555555555555555555555555555555555555555555";
+    let cand_cfg_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let ds_digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    let valid_receipt = json!({
+        "receiptId": "rcpt-unit-1",
+        "digestAlgorithm": "mdn-jcs-v1",
+        "inputDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "resultDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "receiptDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "workflowId": "wf-unit-1",
+        "baseRevision": 4,
+        "candidateRevision": 5,
+        "baseConfigDigest": base_digest,
+        "candidateConfigDigest": cand_body_digest,
+        "configDigest": cand_body_digest,
+        "baseBodyDigest": base_digest,
+        "ontology": "SupplyChain",
+        "release": "rel-2026-12",
+        "caseObjectVersions": [],
+        "datasetSnapshot": {
+            "objectSetId": null,
+            "release": "rel-2026-12",
+            "caseCount": 1,
+            "caseObjectVersions": [],
+            "digest": ds_digest
+        },
+        "status": "completed",
+        "blockedCounts": { "total": 0 },
+        "budget": { "callsUsed": 2, "costUsd": 0.001 },
+        "variants": [
+            {
+                "name": "baseline",
+                "isBaseline": true,
+                "candidateRevision": null,
+                "configDigest": base_digest,
+                "bodyDigest": base_digest,
+                "configurationDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "effectiveModel": { "provider": "deepseek", "name": "deepseek-chat" }
+            },
+            {
+                "name": "cand-5",
+                "isBaseline": false,
+                "candidateRevision": 5,
+                "configDigest": cand_body_digest,
+                "bodyDigest": cand_body_digest,
+                "configurationDigest": cand_cfg_digest,
+                "effectiveModel": { "provider": "deepseek", "name": "deepseek-reasoner" }
+            }
+        ],
+        "results": [
+            {
+                "caseName": "c1",
+                "variantName": "baseline",
+                "isBaseline": true,
+                "status": "completed",
+                "configDigest": base_digest,
+                "bodyDigest": base_digest,
+                "configurationDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "effectiveModel": { "provider": "deepseek", "name": "deepseek-chat" }
+            },
+            {
+                "caseName": "c1",
+                "variantName": "cand-5",
+                "isBaseline": false,
+                "status": "completed",
+                "candidateRevision": 5,
+                "configDigest": cand_body_digest,
+                "bodyDigest": cand_body_digest,
+                "configurationDigest": cand_cfg_digest,
+                "effectiveModel": { "provider": "deepseek", "name": "deepseek-reasoner" }
+            }
+        ]
+    });
+
+    let base_exp = FoundryTrialReceiptExpectation {
+        workflow_id: "wf-unit-1".to_string(),
+        base_revision: json!(4),
+        expected_base_config_digest: Some(base_digest.to_string()),
+        expected_candidate_config_digest: Some(cand_body_digest.to_string()),
+        expected_base_body_digest: Some(base_digest.to_string()),
+        candidate_revision: Some(json!(5)),
+        expected_release: Some("rel-2026-12".to_string()),
+        expected_ontology: Some("SupplyChain".to_string()),
+        expected_dataset_snapshot_digest: Some(ds_digest.to_string()),
+        expected_case_names: vec!["c1".to_string()],
+        expected_variants: vec![
+            FoundryTrialVariantExpectation {
+                variant_name: "baseline".to_string(),
+                is_baseline: true,
+                expected_config_digest: Some(base_digest.to_string()),
+                ..Default::default()
+            },
+            FoundryTrialVariantExpectation {
+                variant_name: "cand-5".to_string(),
+                is_baseline: false,
+                candidate_revision: Some(json!(5)),
+                expected_provider: Some("deepseek".to_string()),
+                expected_model: Some("deepseek-reasoner".to_string()),
+                expected_config_digest: Some(cand_body_digest.to_string()),
+                expected_configuration_digest: Some(cand_cfg_digest.to_string()),
+                expected_body_digest: Some(cand_body_digest.to_string()),
+            },
+        ],
+        require_zero_blocked_cases: true,
+        require_server_readback: true,
+    };
+
+    // Valid receipt with matching readback passes!
+    let verified =
+        verify_foundry_trial_receipt_payloads(&valid_receipt, Some(&valid_receipt), &base_exp)
+            .expect("valid receipt must pass");
+    assert!(verified.readback_verified);
+    assert_eq!(verified.candidate_revision, Some(json!(5)));
+    assert_eq!(verified.blocked_case_count, 0);
+
+    // Missing readback when require_server_readback=true fails closed
+    assert!(verify_foundry_trial_receipt_payloads(&valid_receipt, None, &base_exp).is_err());
+
+    // Wrong workflowId fails closed
+    let mut wrong_wf = valid_receipt.clone();
+    wrong_wf["workflowId"] = json!("wf-other");
+    assert!(verify_foundry_trial_receipt_payloads(&wrong_wf, Some(&wrong_wf), &base_exp).is_err());
+
+    // Wrong baseRevision fails closed
+    let mut wrong_rev = valid_receipt.clone();
+    wrong_rev["baseRevision"] = json!(99);
+    assert!(
+        verify_foundry_trial_receipt_payloads(&wrong_rev, Some(&wrong_rev), &base_exp).is_err()
+    );
+
+    // Wrong effectiveModel fails closed
+    let mut wrong_model = valid_receipt.clone();
+    wrong_model["variants"][1]["effectiveModel"]["name"] = json!("wrong-model");
+    wrong_model["results"][1]["effectiveModel"]["name"] = json!("wrong-model");
+    assert!(
+        verify_foundry_trial_receipt_payloads(&wrong_model, Some(&wrong_model), &base_exp).is_err()
+    );
+
+    // Wrong datasetSnapshot.digest fails closed
+    let mut wrong_ds = valid_receipt.clone();
+    wrong_ds["datasetSnapshot"]["digest"] =
+        json!("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+    assert!(verify_foundry_trial_receipt_payloads(&wrong_ds, Some(&wrong_ds), &base_exp).is_err());
+
+    // Wrong configDigest fails closed
+    let mut wrong_cfg = valid_receipt.clone();
+    wrong_cfg["candidateConfigDigest"] =
+        json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+    wrong_cfg["configDigest"] =
+        json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+    wrong_cfg["variants"][1]["configDigest"] =
+        json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+    wrong_cfg["results"][1]["configDigest"] =
+        json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+    assert!(
+        verify_foundry_trial_receipt_payloads(&wrong_cfg, Some(&wrong_cfg), &base_exp).is_err()
+    );
+
+    // blockedCounts exceeding observed blocked cells (silently dropped blocked cases) fails closed
+    let mut dropped_blocked = valid_receipt.clone();
+    dropped_blocked["blockedCounts"] = json!({ "total": 1 });
+    assert!(
+        verify_foundry_trial_receipt_payloads(&dropped_blocked, Some(&dropped_blocked), &base_exp)
+            .is_err()
+    );
+
+    // Blocked cell with require_zero_blocked_cases=true fails closed
+    let mut has_blocked = valid_receipt.clone();
+    has_blocked["status"] = json!("partial_blocked");
+    has_blocked["blockedCounts"] = json!({ "total": 1 });
+    has_blocked["results"][1]["status"] = json!("blocked");
+    has_blocked["results"][1]["blockedReason"] = json!("egress_policy_denied");
+    assert!(
+        verify_foundry_trial_receipt_payloads(&has_blocked, Some(&has_blocked), &base_exp).is_err()
+    );
+
+    // Invalid digestAlgorithm fails closed
+    let mut bad_algo = valid_receipt.clone();
+    bad_algo["digestAlgorithm"] = json!("sha1");
+    assert!(verify_foundry_trial_receipt_payloads(&bad_algo, Some(&bad_algo), &base_exp).is_err());
+
+    // Missing inputDigest fails closed
+    let mut no_input_digest = valid_receipt.clone();
+    no_input_digest
+        .as_object_mut()
+        .unwrap()
+        .remove("inputDigest");
+    assert!(
+        verify_foundry_trial_receipt_payloads(&no_input_digest, Some(&no_input_digest), &base_exp)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn eval_foundry_trial_unified_baseline_candidate_judge_budget_accounting() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_mcp = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_eval = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let key_env = "MDN_TEST_UNIFIED_BUDGET_JUDGE_KEY";
+    let _g_key = EnvVarGuard::set(key_env, "sk-unified-budget-judge-test-secret");
+
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let judge_calls_srv = judge_calls.clone();
+    let judge_router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |Json(_body): Json<Value>| {
+            let judge_calls_srv = judge_calls_srv.clone();
+            async move {
+                judge_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let content = json!({
+                    "passed": true,
+                    "score": 0.92,
+                    "rationale": "Grounded and governed.",
+                    "criteria_scores": { "accuracy": 0.92 }
+                })
+                .to_string();
+                // 200 prompt + 100 completion = 300 tokens on gpt-4o -> estimate_tokens_cost_usd > 0
+                Json(json!({
+                    "id": "chatcmpl-unified-budget-judge",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 200,
+                        "completion_tokens": 100,
+                        "total_tokens": 300
+                    }
+                }))
+            }
+        }),
+    );
+    let judge_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind unified budget judge");
+    let judge_addr = judge_listener.local_addr().expect("addr");
+    let judge_handle = tokio::spawn(async move {
+        let _ = axum::serve(judge_listener, judge_router).await;
+    });
+
+    let mcp_state = MockFoundryEvalMcpState::new();
+    let (mcp_url, mcp_handle) = spawn_mock_foundry_eval_mcp_server(mcp_state.clone()).await;
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let mcp_server_id =
+        register_test_foundry_mcp_server(&app, "foundry-unified-budget-mcp", &mcp_url).await;
+
+    let (st_prov, prov_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/providers",
+            json!({
+                "provider_type": "openai_compatible",
+                "name": "unified-budget-judge",
+                "base_url": format!("http://{judge_addr}"),
+                "default_model": "gpt-4o",
+                "config": { "api_key_env": key_env }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_prov,
+        StatusCode::OK,
+        "create judge provider: {prov_body}"
+    );
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "Unified Budget Accounting Suite" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    for idx in 1..=2 {
+        let _: EvalCase = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/cases", dataset.id),
+                json!({
+                    "input": { "name": format!("budget-case-{idx}"), "object": { "type": "Order", "id": format!("ord-b-{idx}") } },
+                    "expected": { "require_validation_passed": true },
+                    "grading_policy": { "kind": "foundry_trial" }
+                }),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+    }
+
+    // Part A: Generous cap — verify baseline + candidate + judge tokens and USD are ALL unified!
+    // Per case: baseline=180 tok ($0.00045), candidate=180 tok ($0.00045), judge=300 tok (gpt-4o cost > 0)
+    // Across 2 cases: baseline=360 tok ($0.0009), candidate=360 tok ($0.0009), judge=600 tok -> total=1320 tok
+    let (st_a, body_a) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-budget-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5
+                },
+                "execution_mode": "foundry_trial",
+                "use_judge": true,
+                "judge_profile": "unified-budget-judge",
+                "max_cost_usd": 1.0
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK, "part A failed: {body_a}");
+    let run_a: EvalRun = serde_json::from_value(body_a).expect("EvalRun A");
+    assert_eq!(run_a.status, "completed");
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 2);
+    let ba = run_a
+        .details
+        .pointer("/foundry_trial/budget_accounting")
+        .expect("budget_accounting");
+    assert_eq!(ba["baseline_total_tokens"], json!(360));
+    assert_eq!(ba["candidate_total_tokens"], json!(360));
+    assert_eq!(ba["judge_total_tokens"], json!(600));
+    assert_eq!(ba["total_tokens"], json!(1320));
+    let baseline_cost = ba["baseline_cost_usd"].as_f64().expect("baseline_cost");
+    let candidate_cost = ba["candidate_cost_usd"].as_f64().expect("candidate_cost");
+    let judge_cost = ba["judge_cost_usd"].as_f64().expect("judge_cost");
+    let total_cost = ba["total_cost_usd"].as_f64().expect("total_cost");
+    assert!((baseline_cost - 0.0009).abs() < 1e-9);
+    assert!((candidate_cost - 0.0009).abs() < 1e-9);
+    assert!(
+        judge_cost > 0.0,
+        "expected positive judge cost: {judge_cost}"
+    );
+    assert!((total_cost - (baseline_cost + candidate_cost + judge_cost)).abs() < 1e-9);
+    assert_eq!(run_a.aggregate_stats["total_tokens"], json!(1320));
+    assert!(
+        (run_a.aggregate_stats["estimated_cost_usd"]
+            .as_f64()
+            .unwrap_or(0.0)
+            - total_cost)
+            .abs()
+            < 1e-9
+    );
+    assert!(validate_eval_run_release_gate(&run_a, 0.9).is_ok());
+
+    // Part B: Cap ($0.0012) is ABOVE candidate-only ($0.0009) but BELOW baseline+candidate ($0.0018)!
+    // Must fail closed immediately AND short-circuit LLM judge (0 new judge calls)!
+    let calls_before_b = judge_calls.load(Ordering::SeqCst);
+    let (st_b, body_b) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-budget-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5
+                },
+                "execution_mode": "foundry_trial",
+                "use_judge": true,
+                "judge_profile": "unified-budget-judge",
+                "max_cost_usd": 0.0012
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK, "part B failed: {body_b}");
+    let run_b: EvalRun = serde_json::from_value(body_b).expect("EvalRun B");
+    assert_eq!(run_b.status, "failed");
+    assert_eq!(run_b.details["budget_exceeded"], json!(true));
+    assert_eq!(run_b.details["cost_budget_exceeded"], json!(true));
+    assert_eq!(
+        run_b
+            .details
+            .pointer("/foundry_trial/budget_accounting/budget_exceeded"),
+        Some(&json!(true))
+    );
+    assert_eq!(run_b.details["blocked_cases"], json!(2));
+    assert_eq!(
+        judge_calls.load(Ordering::SeqCst),
+        calls_before_b,
+        "judge must be short-circuited once baseline+candidate already exceed max_cost_usd"
+    );
+    assert!(validate_eval_run_release_gate(&run_b, 0.0).is_err());
+
+    // Part C: Cap is ABOVE baseline+candidate ($0.0018) AND ABOVE candidate+judge,
+    // but BELOW unified baseline + candidate + judge!
+    let cap_c = baseline_cost + candidate_cost + (judge_cost * 0.4);
+    assert!(cap_c > baseline_cost + candidate_cost);
+    assert!(cap_c < total_cost);
+    let (st_c, body_c) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-budget-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5
+                },
+                "execution_mode": "foundry_trial",
+                "use_judge": true,
+                "judge_profile": "unified-budget-judge",
+                "max_cost_usd": cap_c
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK, "part C failed: {body_c}");
+    let run_c: EvalRun = serde_json::from_value(body_c).expect("EvalRun C");
+    assert_eq!(run_c.status, "failed");
+    assert_eq!(run_c.details["budget_exceeded"], json!(true));
+    assert_eq!(run_c.details["cost_budget_exceeded"], json!(true));
+    assert!(
+        run_c.details["blocked_cases"].as_i64().unwrap_or(0) >= 1,
+        "expected overflowing case(s) blocked when judge pushes unified spend over cap"
+    );
+    assert!(validate_eval_run_release_gate(&run_c, 0.0).is_err());
+
+    // Part D: Unified token cap (500 tokens: > candidate-only 360, < baseline 360 + candidate 360 = 720)
+    let (st_d, body_d) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "target_kind": "foundry_workflow_revision",
+                "target_ref": {
+                    "mcp_server_id": mcp_server_id,
+                    "workflow_id": "wf-budget-1",
+                    "base_revision": 4,
+                    "candidate_revision": 5
+                },
+                "execution_mode": "foundry_trial",
+                "max_live_total_tokens": 500
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(st_d, StatusCode::OK, "part D failed: {body_d}");
+    let run_d: EvalRun = serde_json::from_value(body_d).expect("EvalRun D");
+    assert_eq!(run_d.status, "failed");
+    assert_eq!(run_d.details["budget_exceeded"], json!(true));
+    assert_eq!(
+        run_d
+            .details
+            .pointer("/foundry_trial/budget_accounting/token_budget_exceeded"),
+        Some(&json!(true))
+    );
+    assert!(validate_eval_run_release_gate(&run_d, 0.0).is_err());
+
+    judge_handle.abort();
+    mcp_handle.abort();
 }

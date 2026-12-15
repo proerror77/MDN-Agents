@@ -659,6 +659,16 @@ pub(crate) fn validate_eval_run_release_gate(run: &EvalRun, min_score: f64) -> R
             "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial receipt verification failed"
         ));
     }
+    if run
+        .details
+        .pointer("/foundry_trial/budget_accounting/budget_exceeded")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Err(format!(
+            "status={status}, score={score:.4}, min_score={min_score:.4}, foundry_trial unified budget cap exceeded"
+        ));
+    }
 
     let Some(case_count) = details_obj.get("case_count").and_then(Value::as_i64) else {
         return Err(format!(
