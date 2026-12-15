@@ -46,3 +46,13 @@ EVOLVE_ALLOW_LIVE=1 EVOLVE_ISOLATED_FOUNDRY=1 node scripts/verify-evolve-holdout
 The live path submits consecutive batches of two cases (the last can contain one) to `trial_workflow_step` using the training candidate and Foundry's automatic baseline. For readback only, set `EVOLVE_RECEIPT_FILES` to a JSON array of paths to the original inline receipt files in batch order. Use the recorded trial budget and run with `EVOLVE_ISOLATED_FOUNDRY=1` only. Both modes independently call `get_trial_workflow_receipt`, compare the complete receipt and recompute its identity, input and result digests. They require the training configurations and an unchanged held-out cohort across variants.
 
 Inspect per-variant counts, cost, latency, tokens and per-case rows even if the candidate loses. Invalid and blocked cases remain in the denominator and cause a nonzero exit after reporting. A receipt mismatch leaves an incomplete report. Training spend includes the specialist cost. Keep that one-time expense separate from ongoing per-case costs. A measured comparison does not authorize deployment.
+
+## Governed follow-up decisions
+
+An evaluation of a cognitive step can justify a model or prompt change. It cannot establish that a proposed change to workflow steps or to the Ontology is correct. Retain the original run and verified trial evidence when investigating these separate recommendations, even if the cognitive candidate did not improve.
+
+- Route an ordered Action plan and its cognitive tools to Foundry for a preview against the published base. Require separate Scenario evidence for changed Action steps. Keep the original workflow unchanged while reviewing a fork.
+- Route a suggested property, object, link, Action or Function to an authorized AI FDE session for investigation. Check downstream dependencies, validate the branch and seek independent review before applying any changes. A queued message establishes only that the handoff was accepted.
+- After approved publication, query the actual publication and runtime observations. An applied proposal alone does not demonstrate consumption. Treat missing measurements as unknown. If there is a regression, review the previous version and current publication generation before a human decides to roll back.
+
+For example, a triage workflow may benefit from reading an existing account before classification. If that requires a new property, review its Ontology branch first. Refresh the workflow base and preview the new Action bindings against the resulting definition. Compare subsequent executions with the previous publication and separately evaluate adjudicated decisions.
