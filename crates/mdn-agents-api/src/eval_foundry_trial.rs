@@ -1569,6 +1569,35 @@ fn verify_effective_model_matches(
     Ok(())
 }
 
+// Foundry reserves the exact name "baseline". Older receipts may omit the flag,
+// but a supplied flag must agree with the name before any scoring or accounting.
+fn receipt_variant_name<'a>(item: &'a Value, field: &str) -> Result<&'a str, String> {
+    let name = item
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty() && name.trim() == *name)
+        .ok_or_else(|| format!("Foundry trial receipt missing or invalid variant {field}"))?;
+    if let Some(flag) = item.get("isBaseline")
+        && flag.as_bool() != Some(name == "baseline")
+    {
+        return Err(format!(
+            "Foundry trial receipt isBaseline disagrees with variant '{name}'"
+        ));
+    }
+    Ok(name)
+}
+
+fn validate_receipt_cost(item: &Value, source: &str) -> Result<(), String> {
+    if let Some(cost) = item.get("costUsd")
+        && !cost.as_f64().is_some_and(is_valid_cost_usd)
+    {
+        return Err(format!(
+            "Foundry trial receipt {source}.costUsd must be a finite non-negative number"
+        ));
+    }
+    Ok(())
+}
+
 /// Shared fail-closed Foundry trial receipt verifier (pure payload verification core).
 ///
 /// Validates:
@@ -2017,6 +2046,17 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
         .and_then(Value::as_array)
         .ok_or_else(|| "Foundry trial receipt missing results array".to_string())?;
 
+    if let Some(budget) = canon_obj.get("budget").filter(|v| !v.is_null()) {
+        if !budget.is_object() {
+            return Err("Foundry trial receipt budget must be a JSON object".to_string());
+        }
+        validate_receipt_cost(budget, "budget")?;
+    }
+    for cell in results_arr {
+        receipt_variant_name(cell, "variantName")?;
+        validate_receipt_cost(cell, "results[]")?;
+    }
+
     let mut expected_case_set: HashSet<&str> =
         HashSet::with_capacity(expectation.expected_case_names.len());
     for raw_case in &expectation.expected_case_names {
@@ -2077,17 +2117,7 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
             return Err("Foundry trial receipt variants field must be a JSON array".to_string());
         };
         for v in variants_arr {
-            let Some(name) = v
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Err(
-                    "Foundry trial receipt variants array contains an entry without a valid name"
-                        .to_string(),
-                );
-            };
+            let name = receipt_variant_name(v, "name")?;
             if variant_summary_by_name
                 .insert(name.to_string(), v)
                 .is_some()
@@ -2097,17 +2127,10 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
                 ));
             }
             if !expectation.expected_variants.is_empty() {
-                let v_is_base = v
-                    .get("isBaseline")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let matches_expected = expectation.expected_variants.iter().any(|ev| {
-                    if ev.is_baseline {
-                        name == ev.variant_name || (v_is_base && name == "baseline")
-                    } else {
-                        !v_is_base && name == ev.variant_name
-                    }
-                });
+                let matches_expected = expectation
+                    .expected_variants
+                    .iter()
+                    .any(|ev| name == ev.variant_name && ev.is_baseline == (name == "baseline"));
                 if !matches_expected {
                     return Err(format!(
                         "Foundry trial receipt variants array contains unexpected extra variant '{name}'"
@@ -2247,16 +2270,9 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
                 .get("variantName")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let cell_is_base = cell
-                .get("isBaseline")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let matches_variant = if exp_var.is_baseline {
-                cell_is_base || cell_variant == "baseline" || cell_variant == exp_var.variant_name
-            } else {
-                cell_variant == exp_var.variant_name && !cell_is_base
-            };
-            if !matches_variant {
+            if cell_variant != exp_var.variant_name
+                || exp_var.is_baseline != (cell_variant == "baseline")
+            {
                 continue;
             }
             if claimed_cells[cell_idx] {
@@ -2577,10 +2593,7 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_string();
-            let cell_is_base = cell
-                .get("isBaseline")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| cell_variant == "baseline");
+            let cell_is_base = cell_variant == "baseline";
             let Some(case_name) = cell
                 .get("caseName")
                 .and_then(Value::as_str)
@@ -2667,10 +2680,7 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
             Some(exp_cr_key) => {
                 let mut proved = top_proves_candidate_rev;
                 for (name, summary) in &variant_summary_by_name {
-                    let is_base = summary
-                        .get("isBaseline")
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| name == "baseline");
+                    let is_base = name == "baseline";
                     if let Some(s_obj) = summary.as_object()
                         && let Some((actual_key, actual_cr)) = parse_optional_receipt_revision(
                             s_obj,
@@ -2696,10 +2706,7 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
                         .get("variantName")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let is_base = cell
-                        .get("isBaseline")
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| cell_variant == "baseline");
+                    let is_base = cell_variant == "baseline";
                     if let Some(cell_obj) = cell.as_object()
                         && let Some((actual_key, actual_cr)) = parse_optional_receipt_revision(
                             cell_obj,
@@ -3352,12 +3359,7 @@ pub(crate) async fn execute_foundry_trial_batch(
         let mut chunk_candidate_cost_usd = 0.0_f64;
         for item in &results_arr {
             let (p_tok, c_tok, t_tok, c_usd) = extract_cell_token_usage(item);
-            let is_base = item
-                .get("isBaseline")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| {
-                    item.get("variantName").and_then(Value::as_str) == Some("baseline")
-                });
+            let is_base = item.get("variantName").and_then(Value::as_str) == Some("baseline");
             if is_base {
                 batch_budget.baseline_prompt_tokens =
                     batch_budget.baseline_prompt_tokens.saturating_add(p_tok);
@@ -3476,21 +3478,10 @@ pub(crate) async fn execute_foundry_trial_batch(
                 .get("variantName")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let is_baseline = item
-                .get("isBaseline")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if is_baseline || variant_name == "baseline" {
+            if variant_name == "baseline" {
                 baseline_result_by_case.insert(case_id, item.clone());
             }
-            if has_candidate_override {
-                if variant_name == target.variant_name && !is_baseline {
-                    target_result_by_case.insert(case_id, item.clone());
-                }
-            } else if is_baseline
-                || variant_name == "baseline"
-                || variant_name == target.variant_name
-            {
+            if variant_name == target.variant_name {
                 target_result_by_case.insert(case_id, item.clone());
             }
         }

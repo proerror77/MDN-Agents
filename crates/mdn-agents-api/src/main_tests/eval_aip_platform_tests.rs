@@ -3885,6 +3885,40 @@ fn eval_foundry_trial_gate2_receipt_verifier_cardinality_candidate_rev_and_block
         )
         .is_ok()
     );
+    // Inline and readback can agree on a malformed identity or charge.
+    // Exercise both explicit variant binding and the shared no-variant verifier.
+    let mut legacy = valid_receipt.clone();
+    for section in ["variants", "results"] {
+        for entry in legacy[section].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("isBaseline");
+        }
+        for (index, invalid_flag) in [(0, json!(false)), (1, json!(true)), (1, json!("false"))] {
+            let mut bad = valid_receipt.clone();
+            bad[section][index]["isBaseline"] = invalid_flag;
+            for expected in [&exp, &no_var_exp] {
+                let err =
+                    verify_foundry_trial_receipt_payloads(&bad, Some(&bad), expected).unwrap_err();
+                assert!(err.contains("isBaseline"), "{err}");
+            }
+        }
+    }
+    assert!(verify_foundry_trial_receipt_payloads(&legacy, Some(&legacy), &exp).is_ok());
+    let mut substituted = baseline_only_receipt.clone();
+    substituted["results"][0]["variantName"] = json!("another-variant");
+    assert!(
+        verify_foundry_trial_receipt_payloads(&substituted, Some(&substituted), &baseline_exp)
+            .is_err()
+    );
+
+    for bad_cost in [json!(-0.1), json!("0.3"), Value::Null, json!({})] {
+        for path in ["/budget", "/results/0", "/results/1"] {
+            let mut bad = valid_receipt.clone();
+            bad.pointer_mut(path).unwrap()["costUsd"] = bad_cost.clone();
+            let err = verify_foundry_trial_receipt_payloads(&bad, Some(&bad), &exp).unwrap_err();
+            assert!(err.contains("costUsd"), "{path}: {err}");
+        }
+    }
+
     let mut bad_top_cr = baseline_only_receipt.clone();
     bad_top_cr["candidateRevision"] = json!(5);
     assert!(
