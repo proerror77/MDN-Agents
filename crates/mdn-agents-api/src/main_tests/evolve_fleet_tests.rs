@@ -3388,7 +3388,9 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     assert!(detail["run"]["total_tokens"].as_i64().unwrap() >= 540);
     assert!(foundry.calls.lock().await.iter().any(|(tool, args)| {
         tool.contains("trial_workflow_step")
-            && args.pointer("/variants/0/llm/systemPrompt")
+            && args.pointer("/variants/0") == Some(&json!({"name": "baseline"}))
+            && args.pointer("/variants/1/name") == Some(&json!("specialist-1"))
+            && args.pointer("/variants/1/llm/systemPrompt")
                 == Some(&json!("Use verified facts only."))
     }));
     foundry_handle.abort();
