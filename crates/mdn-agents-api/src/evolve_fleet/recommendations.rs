@@ -372,7 +372,7 @@ async fn prepare_branch(
         "_ontology":packet["ontology"], "workflowId":run.target.workflow_id,
         "baseRevision":revision(&packet["base_revision"])?,
         "baseBodyDigest":packet["base_digest"], "ontologyRelease":packet["release"],
-        "runId":run.id, "trialReceiptId":run.foundry_receipt_id,
+        "runId":run.id, "requestedBy":run.created_by, "trialReceiptId":run.foundry_receipt_id,
         "trialReceiptDigest":run.foundry_receipt_digest, "impactDigest":packet["impact"]["impactDigest"],
         "change":packet["recommendation"]
     });
@@ -778,7 +778,7 @@ mod tests {
             assert!(!valid_advice("ontology_change", &bad));
         }
         let args = json!({"_ontology":"Sales","workflowId":Uuid::new_v4(),"baseRevision":1,"change":change,
-            "baseBodyDigest":"1".repeat(64),"ontologyRelease":"2".repeat(64),"runId":Uuid::new_v4(),
+            "baseBodyDigest":"1".repeat(64),"ontologyRelease":"2".repeat(64),"runId":Uuid::new_v4(),"requestedBy":"alice-requester",
             "trialReceiptId":Uuid::new_v4(),"trialReceiptDigest":"3".repeat(64),"impactDigest":"4".repeat(64)});
         let mut reply = args.clone();
         reply.as_object_mut().unwrap().remove("_ontology");

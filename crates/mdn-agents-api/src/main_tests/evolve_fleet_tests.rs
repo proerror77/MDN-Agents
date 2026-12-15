@@ -501,6 +501,7 @@ async fn mock_evolve_foundry_mcp(
                     assert_eq!(args["baseBodyDigest"], "1".repeat(64));
                     assert_eq!(args["baseRevision"], 3);
                     assert_eq!(args["change"]["value_type"], "string");
+                    assert_eq!(args["requestedBy"], "alice-requester");
                     let mut reply = args.clone();
                     reply.as_object_mut().unwrap().remove("_ontology");
                     reply["ontology"] = args["_ontology"].clone();
@@ -509,8 +510,10 @@ async fn mock_evolve_foundry_mcp(
                     reply["candidateDigest"] = json!("6".repeat(64));
                     reply["status"] = json!("submitted");
                     reply["requiresIndependentApproval"] = json!(true);
-                    if *state.trial_mode.lock().await == "wrong_branch" {
-                        reply["trialReceiptId"] = json!(Uuid::new_v4());
+                    match state.trial_mode.lock().await.as_str() {
+                        "wrong_branch" => reply["trialReceiptId"] = json!(Uuid::new_v4()),
+                        "wrong_requester" => reply["requestedBy"] = json!("someone-else"),
+                        _ => {}
                     }
                     reply
                 }
@@ -3604,7 +3607,7 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
             .iter()
             .any(|(tool, _)| tool == "ontology_prepare_evolve_ontology_branch")
     );
-    for mode in ["wrong_branch", "normal", "normal"] {
+    for mode in ["wrong_branch", "wrong_requester", "normal", "normal"] {
         *foundry.trial_mode.lock().await = mode.to_owned();
         let (status, response) = request_value(
             app.clone(),
@@ -3616,7 +3619,7 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
             ),
         )
         .await;
-        if mode == "wrong_branch" {
+        if mode != "normal" {
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
             assert!(
                 !state
@@ -3638,6 +3641,7 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
                 result["change"],
                 detail["run"]["evidence_summary"]["specialist_recommendation"]["ontology_change"]
             );
+            assert_eq!(result["requestedBy"], detail["run"]["created_by"]);
             assert_eq!(result["requiresIndependentApproval"], true);
             assert_eq!(result["status"], "submitted");
         }
