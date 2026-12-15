@@ -47,7 +47,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: proerror77/MDN-Foundry
-          ref: f0520db4aa618d789cc5cd6908002fe604d6e018
+          ref: fd198e361c60eee081c665a9e46ae248ee61398c
           path: _siblings/MDN-Foundry
           persist-credentials: false
       - uses: actions/setup-node@v6
