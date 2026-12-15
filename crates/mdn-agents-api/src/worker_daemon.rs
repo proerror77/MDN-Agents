@@ -245,6 +245,20 @@ impl ManagedWorker {
 
 #[async_trait::async_trait]
 impl WorkerBackend for ManagedWorker {
+    #[cfg(unix)]
+    async fn wait_for_shutdown(&self) -> Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate =
+            signal(SignalKind::terminate()).context("install worker SIGTERM handler")?;
+        terminate
+            .recv()
+            .await
+            .context("worker SIGTERM handler closed")?;
+        eprintln!("mdn-agents worker draining");
+        Ok(())
+    }
+
     async fn discover(&self) -> Result<VecDeque<Work>> {
         self.prepare_work_subscription_before_discovery().await;
         let (loops, executions, board) = tokio::try_join!(
