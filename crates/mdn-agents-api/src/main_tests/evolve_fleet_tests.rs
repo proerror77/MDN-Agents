@@ -238,6 +238,14 @@ async fn mock_evolve_foundry_mcp(
                         let (case_cost, case_lat, val_pass, blocked_this) =
                             if mode == "blocked_egress" && !is_base {
                                 (0.0, 50.0, false, true)
+                            } else if mode == "round_two_regression"
+                                && args.pointer("/datasetSnapshot/snapshotDigest").is_some()
+                            {
+                                if is_base {
+                                    (0.09, 1150.0, true, false)
+                                } else {
+                                    (0.11, 1700.0, false, false)
+                                }
                             } else if is_base {
                                 (0.08, 1200.0, true, false)
                             } else {
@@ -638,7 +646,7 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
 
     let (foundry_addr, foundry_state, foundry_handle) =
-        spawn_mock_evolve_foundry(3, true, "normal").await;
+        spawn_mock_evolve_foundry(3, true, "round_two_regression").await;
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.mcp_gateway_config = None;
     let app = build_router(state.clone());
@@ -958,6 +966,27 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
 
     // Closed-loop Findings #6, #7, #8: Unified FleetRun -> DatasetSnapshot -> EvalRun -> CaseTrial -> FoundryReceipt -> CandidateRevision chain!
     assert_eq!(detail["run"]["candidate_stage_status"], json!("verified"));
+    // Round two regresses. The proposal must cite the paired first-round EvalRuns,
+    // while the audit log and spend still account for both trials.
+    let run = &detail["run"];
+    let best = &run["best_candidate"];
+    let evidence = &run["evidence_summary"];
+    assert_eq!(run["current_iteration"], 2);
+    assert_eq!(best["iteration"], 1);
+    assert_eq!(evidence["trial_receipt_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(run["foundry_receipt_id"], evidence["trial_receipt_ids"][0]);
+    assert_eq!(run["foundry_receipt_id"], best["trial_receipt_id"]);
+    assert_eq!(run["foundry_receipt_digest"], best["trial_receipt_digest"]);
+    assert_eq!(run["baseline_metrics"]["median_cost_usd"], json!(0.08));
+    assert_eq!(run["baseline_metrics"], evidence["baseline_metrics"]);
+    for key in [
+        "baseline_eval_run_id",
+        "candidate_eval_run_id",
+        "dataset_snapshot_digest",
+    ] {
+        assert_eq!(run[key], best[key], "{key}");
+        assert_eq!(run[key], evidence[key], "{key}");
+    }
     let ds_digest = detail["run"]["dataset_snapshot_digest"].as_str().unwrap();
     assert_eq!(ds_digest, "7".repeat(64));
     assert_eq!(
@@ -1560,6 +1589,49 @@ fn evolve_fleet_scoring_tool_maps_all_palantir_goals_and_constraints() {
         .unwrap();
     assert!(!regressed.constraints_passed);
     assert!(!regressed.constraint_violations.is_empty());
+
+    // Even a cheaper candidate with a passing median must be disqualified by
+    // one missing validation or failed mandatory assertion.
+    for (validation, assertions) in [
+        (Value::Null, json!([])),
+        (
+            json!({"passed": true}),
+            json!([{"passed": true}, {"passed": false}]),
+        ),
+        (json!({"passed": true}), json!([{"kind":"tool_called"}])),
+        (json!({"passed": true}), json!({"passed":true})),
+    ] {
+        let mut bad = receipt.clone();
+        let mut cell = bad["results"][1].clone();
+        cell["caseName"] = json!("bad");
+        cell["validation"] = validation;
+        cell["assertions"] = assertions;
+        assert!(
+            !crate::eval_foundry_trial::foundry_case_validation_failures(&cell, true).is_empty()
+        );
+        assert_eq!(
+            crate::eval_foundry_trial::foundry_case_validation_failures(&cell, false).is_empty(),
+            cell["validation"].is_null()
+        );
+        let mut good = bad["results"][1].clone();
+        good["caseName"] = json!("other");
+        bad["results"].as_array_mut().unwrap().extend([good, cell]);
+        let scored = score_foundry_trial_receipt_tool(
+            &bad,
+            &migrate_goal,
+            &default_constraints_for_goal(&migrate_goal),
+        )
+        .unwrap();
+        assert!(scored.winning_variant_name.is_none());
+        let cand = scored
+            .candidates
+            .iter()
+            .find(|c| c.name == "migrated-parity")
+            .unwrap();
+        assert_eq!(cand.validation_pass_rate, 2.0 / 3.0);
+        assert!(!cand.constraints_passed);
+        assert_eq!(cand.aggregate_metrics.failure_diagnostics.len(), 1);
+    }
 }
 
 #[tokio::test]

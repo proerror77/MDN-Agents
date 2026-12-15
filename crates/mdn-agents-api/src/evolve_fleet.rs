@@ -953,44 +953,34 @@ fn extract_result_total_tokens(row: &Value) -> i64 {
 }
 
 fn extract_case_validation_passed(row: &Value) -> bool {
-    if let Some(v) = row.get("validation") {
-        if let Some(b) = v.as_bool() {
-            return b;
-        }
-        if let Some(b) = v
-            .get("passed")
-            .or_else(|| v.get("valid"))
-            .or_else(|| v.get("ok"))
-            .and_then(Value::as_bool)
-        {
-            return b;
-        }
+    if row["status"] != "completed"
+        || !row["blockedReason"].is_null()
+        || !row["blocked_reason"].is_null()
+        || !row["error"].is_null()
+        || !crate::eval_foundry_trial::foundry_case_validation_failures(row, true).is_empty()
+    {
+        return false;
     }
-    row.get("status").and_then(Value::as_str) == Some("completed")
+    match row
+        .get("evalFunctions")
+        .or_else(|| row.get("eval_functions"))
+    {
+        None => true,
+        Some(values) => values.as_array().is_some_and(|functions| {
+            crate::eval_foundry_trial::grade_foundry_eval_functions(functions, None, &Value::Null)
+                .1
+                .is_empty()
+        }),
+    }
 }
 
 fn extract_case_quality_score(row: &Value) -> f64 {
-    let status = row
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("failed");
-    if status != "completed" {
+    if !extract_case_validation_passed(row) {
         return 0.0;
     }
-    let val_score = if extract_case_validation_passed(row) {
-        1.0
-    } else {
-        0.0
-    };
-    let mut components = vec![val_score];
-    if let Some(assertions) = row.get("assertions").and_then(Value::as_array)
-        && !assertions.is_empty()
-    {
-        let passed = assertions
-            .iter()
-            .filter(|a| a.get("passed").and_then(Value::as_bool).unwrap_or(false))
-            .count();
-        components.push(passed as f64 / assertions.len() as f64);
+    let mut components = vec![1.0];
+    if row["assertions"].as_array().is_some_and(|a| !a.is_empty()) {
+        components.push(1.0);
     }
     if let Some(eval_fns) = row
         .get("evalFunctions")
@@ -1479,6 +1469,12 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             constraints_passed = false;
             violations
                 .push("candidate had 0 completed trial cases (all blocked or failed)".to_string());
+        }
+        // Medians must never conceal a failed mandatory case.
+        if val_rate < 1.0 || !cand_agg.failure_diagnostics.is_empty() {
+            constraints_passed = false;
+            violations
+                .push("candidate did not pass every required validation and assertion".to_string());
         }
         if blocked_cases > base_blocked {
             constraints_passed = false;
@@ -1979,6 +1975,59 @@ async fn persist_evolve_variant_eval_run(
     state
         .persist_evolve_fleet_eval_run_and_trials(eval_run, trials)
         .await
+}
+
+// Round-local metrics may be newer than the best candidate. Bind the
+// proposal and its durable checkpoint to one verified pair of EvalRuns.
+fn bind_winning_evidence(
+    run: &mut EvolveFleetRun,
+    scoring: &EvolveTrialScoringOutput,
+) -> Result<(), AppError> {
+    let invalid = || AppError::conflict("inconsistent winning Evolve trial evidence");
+    let best = run.best_candidate.as_ref().ok_or_else(invalid)?;
+    let winner = scoring
+        .winning_variant_name
+        .as_deref()
+        .ok_or_else(invalid)?;
+    let candidate = scoring
+        .candidates
+        .iter()
+        .find(|v| v.name == winner)
+        .ok_or_else(invalid)?;
+    let baseline_id = scoring
+        .baseline
+        .aggregate_metrics
+        .representative_eval_run_id
+        .ok_or_else(invalid)?;
+    let candidate_id = candidate
+        .aggregate_metrics
+        .representative_eval_run_id
+        .ok_or_else(invalid)?;
+    let receipt_id = scoring.receipt_id.as_deref().ok_or_else(invalid)?;
+    let digest = scoring
+        .receipt_digest
+        .as_deref()
+        .and_then(strip_sha256_prefix)
+        .ok_or_else(invalid)?;
+    let snapshot = best["dataset_snapshot_digest"]
+        .as_str()
+        .and_then(strip_sha256_prefix)
+        .ok_or_else(invalid)?;
+    if best["variant_name"] != winner
+        || best["trial_receipt_id"] != receipt_id
+        || best["trial_receipt_digest"] != digest
+        || best["baseline_eval_run_id"] != json!(baseline_id)
+        || best["candidate_eval_run_id"] != json!(candidate_id)
+    {
+        return Err(invalid());
+    }
+    run.baseline_eval_run_id = Some(baseline_id);
+    run.candidate_eval_run_id = Some(candidate_id);
+    run.baseline_metrics = Some(serde_json::to_value(&scoring.baseline)?);
+    run.foundry_receipt_id = Some(receipt_id.to_string());
+    run.foundry_receipt_digest = Some(digest);
+    run.dataset_snapshot_digest = Some(snapshot);
+    Ok(())
 }
 
 async fn checkpoint_evolve_run_cas(
@@ -3490,6 +3539,19 @@ async fn execute_evolve_fleet_run_body(
         } else {
             None
         };
+    if can_resume_proposal_from_checkpoint {
+        let scoring = best_scoring
+            .as_ref()
+            .ok_or_else(|| AppError::conflict("missing winning Evolve checkpoint scoring"))?;
+        if best_variant_spec.as_ref().map(|v| v.name.as_str())
+            != scoring.winning_variant_name.as_deref()
+        {
+            return Err(AppError::conflict(
+                "inconsistent winning Evolve checkpoint variant",
+            ));
+        }
+        bind_winning_evidence(run, scoring)?;
+    }
     let mut best_objective_delta: Option<f64> = run
         .best_candidate
         .as_ref()
@@ -3936,7 +3998,9 @@ async fn execute_evolve_fleet_run_body(
         })?;
         let dataset_snapshot_digest =
             compute_dataset_snapshot_digest(active_dataset_id, &fixture_case_entries);
-        run.dataset_snapshot_digest = Some(dataset_snapshot_digest.clone());
+        if run.best_candidate.is_none() {
+            run.dataset_snapshot_digest = Some(dataset_snapshot_digest.clone());
+        }
 
         let fixture_cases: Vec<Value> = fixture_case_entries
             .iter()
@@ -4826,7 +4890,8 @@ async fn execute_evolve_fleet_run_body(
                     "trial_receipt_digest": verified_receipt.receipt_digest,
                     "baseline_eval_run_id": baseline_eval_run.id,
                     "candidate_eval_run_id": cand_eval_run.id,
-                    "dataset_snapshot_digest": dataset_snapshot_digest,
+                    "dataset_snapshot_digest": run.dataset_snapshot_digest,
+                    "fixture_digest": dataset_snapshot_digest,
                 }));
             }
         } else if let Some(first_cand) = scoring.candidates.first().cloned() {
@@ -4940,6 +5005,10 @@ async fn execute_evolve_fleet_run_body(
         )
         .await?;
 
+        // Preserve all rounds' usage, but publish only evidence from the winner.
+        if let Some(scoring) = best_scoring.as_ref() {
+            bind_winning_evidence(run, scoring)?;
+        }
         // Checkpoint accrued spend, tokens, iteration, eval runs, and receipts atomically via CAS.
         let eval_checkpoint_data = json!({
             "baseline_eval_run_id": run.baseline_eval_run_id,

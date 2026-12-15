@@ -3811,6 +3811,59 @@ fn build_foundry_wire_case(
     Value::Object(obj)
 }
 
+/// Shared published validation and declarative assertion gate. Only Eval's
+/// explicit per-case opt-out may omit published validation.
+pub(crate) fn foundry_case_validation_failures(
+    row: &Value,
+    require_validation_passed: bool,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let validation = &row["validation"];
+    if require_validation_passed {
+        if validation.is_null() {
+            failures.push(
+                "Foundry published validation output is missing while require_validation_passed=true"
+                    .to_string(),
+            );
+        } else {
+            let validation_ok = validation
+                .get("passed")
+                .or_else(|| validation.get("valid"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if !validation_ok {
+                failures.push(
+                    "Foundry published validation function did not return explicit passed=true"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 2. Foundry declarative assertions check (fail-closed)
+    if let Some(raw) = row.get("assertions") {
+        let Some(assertions) = raw.as_array() else {
+            failures.push("Foundry assertions must be an array".to_string());
+            return failures;
+        };
+        for (idx, assertion) in assertions.iter().enumerate() {
+            if assertion.get("passed").and_then(Value::as_bool) != Some(true) {
+                let kind = assertion
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("assertion");
+                let msg = assertion
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing or false passed verdict");
+                failures.push(format!("foundry assertion[{idx}] ({kind}) failed: {msg}"));
+            }
+        }
+    }
+
+    failures
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn grade_foundry_trial_case_result(
     state: &AppState,
@@ -3974,42 +4027,11 @@ async fn grade_foundry_trial_case_result(
         .and_then(|e| e.get("require_validation_passed"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if !blocked && require_validation_passed {
-        if validation.is_null() {
-            failures.push(
-                "Foundry published validation output is missing while require_validation_passed=true"
-                    .to_string(),
-            );
-        } else {
-            let validation_ok = validation
-                .get("passed")
-                .or_else(|| validation.get("valid"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            if !validation_ok {
-                failures.push(
-                    "Foundry published validation function did not return explicit passed=true"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    // 2. Foundry declarative assertions check (fail-closed)
     if !blocked {
-        for (idx, assertion) in assertions_raw.iter().enumerate() {
-            if assertion.get("passed").and_then(Value::as_bool) != Some(true) {
-                let kind = assertion
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("assertion");
-                let msg = assertion
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("missing or false passed verdict");
-                failures.push(format!("foundry assertion[{idx}] ({kind}) failed: {msg}"));
-            }
-        }
+        failures.extend(foundry_case_validation_failures(
+            result_item,
+            require_validation_passed,
+        ));
     }
 
     // 3. Ontology Edits Evals grading (`scenario_diff`)
