@@ -5,6 +5,10 @@ use chrono::Utc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::eval_foundry_trial::{
+    FoundryTrialReceiptExpectation, FoundryTrialVariantExpectation, VerifiedFoundryTrialReceipt,
+    verify_foundry_trial_receipt,
+};
 use crate::{
     AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState,
     Artifact, CreateAgent, CreateEvalCase, CreateEvalDataset, CreateSession,
@@ -1744,360 +1748,21 @@ pub(crate) fn score_foundry_trial_receipt_tool(
     })
 }
 
-#[derive(Debug, Clone)]
-struct VerifiedFoundryTrialReceipt {
-    receipt_id: String,
-    receipt_digest: String,
-    input_digest: String,
-    result_digest: String,
-    base_body_digest: Option<String>,
-    readback_verified: bool,
-}
-
-fn require_hex_sha256_field(obj: &Value, keys: &[&str], label: &str) -> Result<String, AppError> {
-    let raw = keys
-        .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::bad_gateway(format!(
-                "Foundry trial receipt missing required {label} (fail-closed)"
-            ))
-        })?;
-    strip_sha256_prefix(raw).ok_or_else(|| {
-        AppError::bad_gateway(format!(
-            "Foundry trial receipt {label} must be a 64-hex SHA-256 digest (fail-closed)"
-        ))
-    })
-}
-
-fn canonical_receipt_parity_projection(receipt: &Value) -> Value {
-    json!({
-        "receiptId": receipt.get("receiptId").or_else(|| receipt.get("receipt_id")),
-        "digestAlgorithm": receipt.get("digestAlgorithm").or_else(|| receipt.get("digest_algorithm")),
-        "inputDigest": receipt.get("inputDigest").or_else(|| receipt.get("input_digest")),
-        "resultDigest": receipt.get("resultDigest").or_else(|| receipt.get("result_digest")),
-        "receiptDigest": receipt.get("receiptDigest").or_else(|| receipt.get("receipt_digest")),
-        "workflowId": receipt.get("workflowId").or_else(|| receipt.get("workflow_id")),
-        "baseRevision": receipt.get("baseRevision").or_else(|| receipt.get("base_revision")),
-        "candidateRevision": receipt.get("candidateRevision").or_else(|| receipt.get("candidate_revision")),
-        "baseConfigDigest": receipt.get("baseConfigDigest").or_else(|| receipt.get("base_config_digest")),
-        "candidateConfigDigest": receipt.get("candidateConfigDigest").or_else(|| receipt.get("candidate_config_digest")),
-        "configDigest": receipt.get("configDigest").or_else(|| receipt.get("config_digest")),
-        "baseBodyDigest": receipt.get("baseBodyDigest").or_else(|| receipt.get("base_body_digest")),
-        "caseObjectVersions": receipt.get("caseObjectVersions").or_else(|| receipt.get("case_object_versions")),
-        "datasetSnapshot": receipt.get("datasetSnapshot").or_else(|| receipt.get("dataset_snapshot")),
-        "status": receipt.get("status"),
-        "blockedCounts": receipt.get("blockedCounts").or_else(|| receipt.get("blocked_counts")),
-        "budget": receipt.get("budget"),
-        "variants": receipt.get("variants"),
-        "results": receipt.get("results"),
-    })
-}
-
-/// Fail-closed Foundry trial receipt verification matching MDN-Foundry's `mdn-jcs-v1` contract
-/// and server-side `ontology_get_trial_workflow_receipt` readback parity.
-async fn verify_evolve_foundry_trial_receipt(
-    state: &AppState,
-    server: &McpServerRecord,
-    receipt: &Value,
-    run: &EvolveFleetRun,
-    expected_case_names: &[String],
-    expected_variant_names: &[String],
-    session_id: Uuid,
-) -> Result<VerifiedFoundryTrialReceipt, AppError> {
-    let receipt_id = receipt
-        .get("receiptId")
-        .or_else(|| receipt.get("receipt_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::bad_gateway(
-                "Foundry trial_workflow_step receipt missing required receiptId (fail-closed)",
-            )
-        })?
-        .to_string();
-
-    let digest_alg = receipt
-        .get("digestAlgorithm")
-        .or_else(|| receipt.get("digest_algorithm"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if digest_alg != "mdn-jcs-v1" {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt digestAlgorithm '{digest_alg}' must be 'mdn-jcs-v1' (fail-closed)"
-        )));
+// The published workflow config digest binds the whole step. The llm-only
+// configurationDigest and the optional workflow body digest are distinct.
+fn fleet_trial_variant(
+    name: &str,
+    model: &EvolveAllowedModel,
+    config_digest: Option<String>,
+) -> FoundryTrialVariantExpectation {
+    FoundryTrialVariantExpectation {
+        variant_name: name.to_string(),
+        is_baseline: name == "baseline",
+        expected_provider: Some(model.provider.clone()),
+        expected_model: Some(model.name.clone()),
+        expected_config_digest: config_digest,
+        ..Default::default()
     }
-
-    let input_digest =
-        require_hex_sha256_field(receipt, &["inputDigest", "input_digest"], "inputDigest")?;
-    let result_digest =
-        require_hex_sha256_field(receipt, &["resultDigest", "result_digest"], "resultDigest")?;
-    let receipt_digest = require_hex_sha256_field(
-        receipt,
-        &["receiptDigest", "receipt_digest"],
-        "receiptDigest",
-    )?;
-
-    let receipt_workflow_id = receipt
-        .get("workflowId")
-        .or_else(|| receipt.get("workflow_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .ok_or_else(|| {
-            AppError::bad_gateway("Foundry trial receipt missing required workflowId (fail-closed)")
-        })?;
-    if receipt_workflow_id != run.target.workflow_id {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt workflowId '{receipt_workflow_id}' does not match target '{}' (fail-closed)",
-            run.target.workflow_id
-        )));
-    }
-
-    let receipt_base_rev = receipt
-        .get("baseRevision")
-        .or_else(|| receipt.get("base_revision"))
-        .and_then(|v| parse_revision_value(v, "baseRevision").ok())
-        .ok_or_else(|| {
-            AppError::bad_gateway("Foundry trial receipt missing valid baseRevision (fail-closed)")
-        })?;
-    if receipt_base_rev != run.target.base_revision {
-        return Err(AppError::conflict(format!(
-            "stale_base: Foundry trial receipt baseRevision '{receipt_base_rev}' does not match expected '{}'",
-            run.target.base_revision
-        )));
-    }
-
-    let base_body_digest = match receipt
-        .get("baseBodyDigest")
-        .or_else(|| receipt.get("base_body_digest"))
-        .filter(|v| !v.is_null())
-    {
-        Some(v) => Some(
-            v.as_str()
-                .and_then(strip_sha256_prefix)
-                .ok_or_else(|| {
-                    AppError::bad_gateway(
-                        "Foundry trial receipt baseBodyDigest must be a valid 64-hex SHA-256 digest (fail-closed)",
-                    )
-                })?,
-        ),
-        None => None,
-    };
-
-    // Server-side readback verification against Foundry's persisted receipt store.
-    let readback_tool = resolve_foundry_tool_on_allowlist(
-        server,
-        FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT,
-        "get_trial_workflow_receipt",
-    )
-    .ok_or_else(|| {
-        AppError::forbidden(format!(
-            "MCP server '{}' tool_allowlist does not permit '{}' required for fail-closed trial receipt readback verification",
-            server.name, FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT
-        ))
-    })?;
-    let readback = invoke_foundry_mcp_tool(
-        state,
-        server,
-        readback_tool,
-        json!({ "receiptId": receipt_id }),
-        Some(session_id),
-    )
-    .await
-    .map_err(|err| {
-        AppError::bad_gateway(format!(
-            "Foundry trial receipt server-side readback failed for '{receipt_id}' (fail-closed): {}",
-            err.message
-        ))
-    })?;
-
-    let rb_id = readback
-        .get("receiptId")
-        .or_else(|| readback.get("receipt_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if rb_id != receipt_id {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt readback receiptId '{rb_id}' did not match '{receipt_id}' (fail-closed)"
-        )));
-    }
-    let rb_alg = readback
-        .get("digestAlgorithm")
-        .or_else(|| readback.get("digest_algorithm"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if rb_alg != "mdn-jcs-v1" {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt readback digestAlgorithm '{rb_alg}' != 'mdn-jcs-v1' (fail-closed)"
-        )));
-    }
-    let rb_input_digest = require_hex_sha256_field(
-        &readback,
-        &["inputDigest", "input_digest"],
-        "readback.inputDigest",
-    )?;
-    let rb_result_digest = require_hex_sha256_field(
-        &readback,
-        &["resultDigest", "result_digest"],
-        "readback.resultDigest",
-    )?;
-    let rb_receipt_digest = require_hex_sha256_field(
-        &readback,
-        &["receiptDigest", "receipt_digest"],
-        "readback.receiptDigest",
-    )?;
-    if !constant_time_digest_eq(&rb_input_digest, &input_digest)
-        || !constant_time_digest_eq(&rb_result_digest, &result_digest)
-        || !constant_time_digest_eq(&rb_receipt_digest, &receipt_digest)
-    {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt '{receipt_id}' digest mismatch against server-side readback (fail-closed)"
-        )));
-    }
-    let inline_parity = compute_artifact_digest(&canonical_receipt_parity_projection(receipt));
-    let readback_parity = compute_artifact_digest(&canonical_receipt_parity_projection(&readback));
-    if !constant_time_digest_eq(&inline_parity, &readback_parity) {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt '{receipt_id}' payload tampered or diverged from server-side readback (fail-closed)"
-        )));
-    }
-
-    // Verify zero silently dropped variants/cases and blockedCounts parity.
-    let results = receipt
-        .get("results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            AppError::bad_gateway(
-                "Foundry trial receipt missing required results array (fail-closed)",
-            )
-        })?;
-    let variants = receipt
-        .get("variants")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            AppError::bad_gateway(
-                "Foundry trial receipt missing required variants array (fail-closed)",
-            )
-        })?;
-    let budget_exhausted = receipt
-        .pointer("/budget/exhausted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let mut variant_seen = BTreeSet::new();
-    for v in variants {
-        if let Some(name) = v.get("name").and_then(Value::as_str) {
-            variant_seen.insert(name.to_string());
-        }
-    }
-    for exp_v in expected_variant_names {
-        if !variant_seen.contains(exp_v) {
-            return Err(AppError::bad_gateway(format!(
-                "Foundry trial receipt omitted expected variant '{exp_v}' (fail-closed)"
-            )));
-        }
-    }
-
-    let mut actual_blocked_total = 0i64;
-    let mut blocked_by_variant: BTreeMap<String, i64> = BTreeMap::new();
-    let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for row in results {
-        let vname = row
-            .get("variantName")
-            .or_else(|| row.get("variant_name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let cname = row
-            .get("caseName")
-            .or_else(|| row.get("case_name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if !vname.is_empty() && !cname.is_empty() {
-            seen_pairs.insert((vname.clone(), cname));
-        }
-        let status = row
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("failed");
-        let is_blocked = status == "blocked"
-            || row
-                .get("blockedReason")
-                .or_else(|| row.get("blocked_reason"))
-                .and_then(Value::as_str)
-                .is_some();
-        if is_blocked {
-            actual_blocked_total += 1;
-            *blocked_by_variant.entry(vname).or_insert(0) += 1;
-        }
-    }
-
-    if !budget_exhausted {
-        for exp_v in expected_variant_names {
-            for exp_c in expected_case_names {
-                if !seen_pairs.contains(&(exp_v.clone(), exp_c.clone())) {
-                    return Err(AppError::bad_gateway(format!(
-                        "Foundry trial receipt silently dropped case '{exp_c}' for variant '{exp_v}' without budget exhaustion (fail-closed)"
-                    )));
-                }
-            }
-        }
-    }
-
-    if let Some(ds_case_count) = receipt
-        .pointer("/datasetSnapshot/caseCount")
-        .or_else(|| receipt.pointer("/dataset_snapshot/case_count"))
-        .and_then(Value::as_u64)
-        && ds_case_count as usize != expected_case_names.len()
-    {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt datasetSnapshot.caseCount ({ds_case_count}) does not match expected case count ({}) (fail-closed)",
-            expected_case_names.len()
-        )));
-    }
-
-    if let Some(reported_blocked) = receipt
-        .get("blockedCounts")
-        .or_else(|| receipt.get("blocked_counts"))
-        .and_then(|v| v.get("total"))
-        .and_then(Value::as_i64)
-        && reported_blocked != actual_blocked_total
-    {
-        return Err(AppError::bad_gateway(format!(
-            "Foundry trial receipt blockedCounts.total ({reported_blocked}) disagrees with result rows ({actual_blocked_total}) (fail-closed)"
-        )));
-    }
-    for v in variants {
-        if let (Some(vname), Some(reported_v_blocked)) = (
-            v.get("name").and_then(Value::as_str),
-            v.get("blockedCases")
-                .or_else(|| v.get("blocked_cases"))
-                .and_then(Value::as_i64),
-        ) {
-            let actual_v_blocked = blocked_by_variant.get(vname).copied().unwrap_or(0);
-            if reported_v_blocked != actual_v_blocked {
-                return Err(AppError::bad_gateway(format!(
-                    "Foundry trial receipt variant '{vname}' blockedCases ({reported_v_blocked}) disagrees with result rows ({actual_v_blocked}) (fail-closed)"
-                )));
-            }
-        }
-    }
-
-    Ok(VerifiedFoundryTrialReceipt {
-        receipt_id,
-        receipt_digest,
-        input_digest,
-        result_digest,
-        base_body_digest,
-        readback_verified: true,
-    })
 }
 
 fn compute_dataset_snapshot_digest(dataset_id: Uuid, cases: &[(Uuid, String, Value)]) -> String {
@@ -2407,9 +2072,11 @@ async fn inspect_workflow_baseline(
         .and_then(Value::as_str)
         .or_else(|| resp.get("targetType").and_then(Value::as_str))
         .map(ToString::to_string);
+    // A trial uses the active ontology release, which may be newer than
+    // the release in which the workflow was first published.
     let release = resp
-        .get("publishedRelease")
-        .or_else(|| resp.get("release"))
+        .get("release")
+        .or_else(|| resp.get("publishedRelease"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
@@ -2486,11 +2153,6 @@ async fn inspect_workflow_baseline(
         .or_else(|| resp.pointer("/snapshot/configDigest"))
         .or_else(|| resp.pointer("/snapshot/config_digest"))
         .or_else(|| resp.get("configDigest"))
-        .or_else(|| resp.get("publishedConfigurationDigest"))
-        .or_else(|| resp.get("published_configuration_digest"))
-        .or_else(|| resp.pointer("/snapshot/configurationDigest"))
-        .or_else(|| resp.pointer("/snapshot/configuration_digest"))
-        .or_else(|| resp.get("configurationDigest"))
         .and_then(Value::as_str)
         .and_then(strip_sha256_prefix);
 
@@ -4791,7 +4453,11 @@ async fn execute_evolve_fleet_run_body(
         // Strictly conforms to MDN-Foundry abafb83 z.strictObject:
         // variants[] accepts ONLY { name, candidateRevision?, llm?, goal? }.
         let mut trial_variants = vec![json!({ "name": "baseline" })];
-        let mut expected_variant_names = vec!["baseline".to_string()];
+        let mut expected_variants = vec![fleet_trial_variant(
+            "baseline",
+            baseline_model,
+            snapshot.base_configuration_digest.clone(),
+        )];
         for cand in &candidate_variants {
             let mut llm_obj = Map::new();
             if let Some(ref m) = cand.model {
@@ -4814,7 +4480,11 @@ async fn execute_evolve_fleet_run_body(
             if let Some(ref g) = cand.goal {
                 var_obj.insert("goal".to_string(), json!(g));
             }
-            expected_variant_names.push(cand.name.clone());
+            expected_variants.push(fleet_trial_variant(
+                &cand.name,
+                cand.model.as_ref().unwrap_or(baseline_model),
+                None,
+            ));
             trial_variants.push(Value::Object(var_obj));
         }
 
@@ -4842,6 +4512,18 @@ async fn execute_evolve_fleet_run_body(
         {
             dataset_snapshot_obj.insert("objectSetId".to_string(), json!(set_uuid));
         }
+        let expectation = FoundryTrialReceiptExpectation {
+            workflow_id: run.target.workflow_id.clone(),
+            base_revision: base_rev_json.clone(),
+            expected_base_config_digest: snapshot.base_configuration_digest.clone(),
+            expected_release: snapshot.release.clone(),
+            expected_ontology: run.target.target_ontology.clone(),
+            expected_dataset_snapshot_digest: pinned_foundry_snapshot_digest.clone(),
+            expected_case_names: case_names.clone(),
+            expected_variants,
+            require_server_readback: true,
+            ..Default::default()
+        };
         let mut trial_request_obj = Map::new();
         trial_request_obj.insert("workflowId".to_string(), json!(run.target.workflow_id));
         trial_request_obj.insert("baseRevision".to_string(), base_rev_json);
@@ -4907,17 +4589,22 @@ async fn execute_evolve_fleet_run_body(
         };
 
         // Fail-closed receipt verification + server-side ontology_get_trial_workflow_receipt readback parity.
-        let verified_receipt = match verify_evolve_foundry_trial_receipt(
+        let verified_receipt = match verify_foundry_trial_receipt(
             state,
             server,
             &trial_receipt,
-            run,
-            &case_names,
-            &expected_variant_names,
-            eval_spec.specialist_session_id,
+            &expectation,
+            &[],
+            Some(eval_spec.specialist_session_id),
         )
         .await
-        {
+        .map_err(|error| {
+            if error.starts_with("Foundry trial receipt baseRevision mismatch") {
+                AppError::conflict(format!("stale_base: {error}"))
+            } else {
+                AppError::bad_gateway(error)
+            }
+        }) {
             Ok(vr) => vr,
             Err(err) if is_stale_base_error_message(&err.message) => {
                 record_insight(
@@ -4976,8 +4663,10 @@ async fn execute_evolve_fleet_run_body(
             }
         };
 
+        // All scoring, accounting, and persisted evidence consume the verified readback.
+        let trial_receipt = &verified_receipt.canonical_receipt;
         let mut scoring =
-            score_foundry_trial_receipt_tool(&trial_receipt, &run.goal, &run.constraints)?;
+            score_foundry_trial_receipt_tool(trial_receipt, &run.goal, &run.constraints)?;
 
         if !trial_receipt_ids.contains(&verified_receipt.receipt_id) {
             trial_receipt_ids.push(verified_receipt.receipt_id.clone());
@@ -5006,7 +4695,7 @@ async fn execute_evolve_fleet_run_body(
             active_dataset_id,
             &dataset_snapshot_digest,
             &scoring.baseline,
-            &trial_receipt,
+            trial_receipt,
             &verified_receipt,
             &case_id_by_name,
             true,
@@ -5102,7 +4791,7 @@ async fn execute_evolve_fleet_run_body(
                 active_dataset_id,
                 &dataset_snapshot_digest,
                 &scoring.candidates[win_pos],
-                &trial_receipt,
+                trial_receipt,
                 &verified_receipt,
                 &case_id_by_name,
                 false,
@@ -5150,7 +4839,7 @@ async fn execute_evolve_fleet_run_body(
                 active_dataset_id,
                 &dataset_snapshot_digest,
                 &first_cand,
-                &trial_receipt,
+                trial_receipt,
                 &verified_receipt,
                 &case_id_by_name,
                 false,

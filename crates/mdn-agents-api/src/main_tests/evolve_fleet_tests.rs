@@ -221,7 +221,7 @@ async fn mock_evolve_foundry_mcp(
                             json!({ "provider": "deepseek", "name": "deepseek-chat" })
                         } else {
                             v.pointer("/llm/model").cloned().unwrap_or_else(
-                                || json!({ "provider": "deepseek", "name": "deepseek-flash" }),
+                                || json!({ "provider": "deepseek", "name": "deepseek-chat" }),
                             )
                         };
                         let var_cfg_digest = if is_base {
@@ -260,7 +260,7 @@ async fn mock_evolve_foundry_mcp(
                                     "blockedMessage": "ModelEgress blocked trial case",
                                     "effectiveModel": eff_model,
                                     "configDigest": var_cfg_digest,
-                                    "configurationDigest": var_cfg_digest,
+                                    "configurationDigest": if is_base { var_cfg_digest } else { "8".repeat(64) },
                                     "bodyDigest": var_body_digest,
                                     "latencyMs": case_lat,
                                     "costUsd": 0.0,
@@ -277,7 +277,7 @@ async fn mock_evolve_foundry_mcp(
                                     "trialScenarioId": format!("scn-{vname}-{ci}"),
                                     "effectiveModel": eff_model,
                                     "configDigest": var_cfg_digest,
-                                    "configurationDigest": var_cfg_digest,
+                                    "configurationDigest": if is_base { var_cfg_digest } else { "8".repeat(64) },
                                     "bodyDigest": var_body_digest,
                                     "finalOutput": format!("Proposal output for {cname} ({vname})"),
                                     "scenarioDiff": { "modified": 1 },
@@ -312,7 +312,7 @@ async fn mock_evolve_foundry_mcp(
                     }
 
                     let receipt_id = format!("rcpt-{}", Uuid::new_v4());
-                    let receipt = json!({
+                    let mut receipt = json!({
                         "version": "mdn-workflow-trial-receipt-v1",
                         "receiptId": receipt_id,
                         "ontology": "MDNCompany",
@@ -358,6 +358,33 @@ async fn mock_evolve_foundry_mcp(
                         "variants": variant_summaries,
                         "results": results
                     });
+                    // Both the immediate response and persisted copy contain the same
+                    // error. Readback equality alone must never authorize scoring.
+                    match mode.as_str() {
+                        "duplicate_cell" => {
+                            let first = receipt["results"][0].clone();
+                            receipt["results"].as_array_mut().unwrap().push(first);
+                        }
+                        "dropped_on_exhaustion" => {
+                            receipt["budget"]["exhausted"] = json!(true);
+                            receipt["results"].as_array_mut().unwrap().pop();
+                        }
+                        "wrong_effective_model" => {
+                            receipt["results"][0]["effectiveModel"]["name"] = json!("other");
+                        }
+                        "wrong_baseline_flag" => receipt["results"][0]["isBaseline"] = json!(false),
+                        "wrong_base_config" => receipt["baseConfigDigest"] = json!("0".repeat(64)),
+                        "wrong_revision" => receipt["results"][0]["candidateRevision"] = json!(9),
+                        "mismatched_blocked" => receipt["variants"][0]["blockedCases"] = json!(1),
+                        "missing_cost" => receipt["results"][0]["costUsd"] = Value::Null,
+                        "underreported_cost" => receipt["budget"]["costUsd"] = json!(0.0),
+                        "bad_budget" => receipt["budget"]["exhausted"] = json!("false"),
+                        "bad_tokens" => receipt["results"][0]["tokens"]["total"] = json!(-1),
+                        "disagree_config" => {
+                            receipt["results"][0]["configDigest"] = json!("3".repeat(64))
+                        }
+                        _ => {}
+                    }
                     state
                         .receipts
                         .lock()
@@ -2432,50 +2459,78 @@ async fn evolve_fleet_closed_loop_pack_binding_receipt_tamper_staging_mismatch_a
     foundry_handle.abort();
 
     // 2. Fail-closed tampered trial receipt readback (Finding #7):
-    let (tamper_addr, _tamper_state, tamper_handle) =
+    let (tamper_addr, tamper_state, tamper_handle) =
         spawn_mock_evolve_foundry(3, true, "tamper_receipt_readback").await;
     let (_t2, tamper_server) = create_evolve_test_team_and_mcp(app.clone(), tamper_addr).await;
-    let tamper_run: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/evolve/runs",
-            json!({
-                "target": { "mcp_server_id": tamper_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
-                "goal": { "kind": "reduce_cost", "text": "Tampered receipt check" },
-                "validation": { "kind": "representative_cases", "count": 2 },
-                "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
-            }),
-            &alice_headers,
-        ),
-    )
-    .await;
-    let tamper_run_id = Uuid::parse_str(tamper_run["id"].as_str().unwrap()).unwrap();
-    let (tamper_exec_st, tamper_err) = request_value(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            &format!("/api/evolve/runs/{tamper_run_id}/execute"),
-            json!({}),
-            &alice_headers,
-        ),
-    )
-    .await;
-    assert_eq!(tamper_exec_st, StatusCode::BAD_GATEWAY, "{tamper_err}");
-    let tamper_after = state.get_evolve_fleet_run(tamper_run_id).await.unwrap();
-    assert_eq!(tamper_after.status, "failed");
-    assert!(tamper_after.fde_proposal_id.is_none());
-    assert!(tamper_after.execution_lease_id.is_none());
-    let tamper_insights = state
-        .list_evolve_fleet_insights(tamper_run_id)
-        .await
-        .unwrap();
-    assert!(
-        tamper_insights
-            .iter()
-            .any(|i| i.category == "trial_receipt_verification_failed"),
-        "tampered receipt readback must record trial_receipt_verification_failed insight"
-    );
+    for (mode, reason) in [
+        ("tamper_receipt_readback", "digest mismatch"),
+        ("duplicate_cell", "duplicate cell"),
+        ("dropped_on_exhaustion", "omitted result"),
+        ("wrong_effective_model", "effectiveModel"),
+        ("wrong_baseline_flag", "isBaseline"),
+        ("wrong_base_config", "baseConfigDigest"),
+        ("wrong_revision", "candidateRevision"),
+        ("mismatched_blocked", "blockedCases"),
+        ("missing_cost", "costUsd"),
+        ("underreported_cost", "under-reports"),
+        ("bad_budget", "budget.exhausted"),
+        ("bad_tokens", "tokens.total"),
+        ("disagree_config", "configDigest"),
+    ] {
+        *tamper_state.trial_mode.lock().await = mode.to_string();
+        let tamper_run: Value = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/evolve/runs",
+                json!({
+                    "target": { "mcp_server_id": tamper_server.id, "workflow_id": "OutreachFollowUpProposalWorkflow", "base_revision": 3 },
+                    "goal": { "kind": "reduce_cost", "text": "Tampered receipt check" },
+                    "validation": { "kind": "representative_cases", "count": 2 },
+                    "limits": { "allowed_models": [{ "provider": "deepseek", "name": "deepseek-flash" }], "max_iterations": 1 }
+                }),
+                &alice_headers,
+            ),
+        )
+        .await;
+        let tamper_run_id = Uuid::parse_str(tamper_run["id"].as_str().unwrap()).unwrap();
+        let (tamper_exec_st, tamper_err) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/evolve/runs/{tamper_run_id}/execute"),
+                json!({}),
+                &alice_headers,
+            ),
+        )
+        .await;
+        assert_eq!(
+            tamper_exec_st,
+            StatusCode::BAD_GATEWAY,
+            "{mode}: {tamper_err}"
+        );
+        assert!(
+            tamper_err.to_string().contains(reason),
+            "{mode}: {tamper_err}"
+        );
+        let tamper_after = state.get_evolve_fleet_run(tamper_run_id).await.unwrap();
+        assert_eq!(tamper_after.status, "failed");
+        assert!(tamper_after.baseline_eval_run_id.is_none());
+        assert!(tamper_after.candidate_eval_run_id.is_none());
+        assert!(tamper_after.fde_proposal_id.is_none());
+        assert!(tamper_after.execution_lease_id.is_none());
+        let tamper_insights = state
+            .list_evolve_fleet_insights(tamper_run_id)
+            .await
+            .unwrap();
+        assert!(
+            tamper_insights
+                .iter()
+                .any(|i| i.category == "trial_receipt_verification_failed"),
+            "tampered receipt readback must record trial_receipt_verification_failed insight"
+        );
+    }
+    assert!(tamper_state.staged_revisions.lock().await.is_empty());
     tamper_handle.abort();
 
     // 3. Fail-closed candidate staging digest mismatch (Finding #8):
