@@ -11,7 +11,12 @@ connectors:
       - ontology_get_trial_workflow_receipt
       - ontology_create_workflow_candidate_revision
       - ontology_evaluation_cases_from_set
+    optional_tools:
+      - ontology_preview_workflow_structure
+      - ontology_inspect_workflow_adoption
     forbidden_tools:
+      - ontology_stage_workflow_structure_draft
+      - ontology_rollback_workflow
       - ontology_publish_workflow
       - ontology_publish_workflow_candidate
       - ontology_merge_branch

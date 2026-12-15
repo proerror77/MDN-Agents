@@ -71,6 +71,10 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/api/evolve/runs/{id}", get(get_evolve_fleet_run_handler))
         .route(
+            "/api/evolve/runs/{id}/recommendations/{action}",
+            post(recommendation_handler),
+        )
+        .route(
             "/api/evolve/runs/{id}/execute",
             post(execute_evolve_fleet_run_handler),
         )
@@ -363,4 +367,58 @@ async fn cancel_evolve_fleet_run_handler(
     let reason = body.and_then(|Json(v)| v.reason);
     let updated = cancel_evolve_fleet_run(&state, &principal, id, reason.as_deref()).await?;
     Ok(Json(updated))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecommendationRequest {
+    session_id: Option<Uuid>,
+}
+
+async fn recommendation_handler(
+    State(state): State<AppState>,
+    Path((id, action)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+    Json(input): Json<RecommendationRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_fleet_run",
+        Some(id),
+    )
+    .await?;
+    let run = state.get_evolve_fleet_run(id).await?;
+    ensure_run_visible_to_principal(&state, &principal, &run).await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "mcp_server",
+        Some(run.target.mcp_server_id),
+    )
+    .await?;
+    if let Some(sid) = input.session_id {
+        crate::authorize_request(
+            &state,
+            &headers,
+            Permission::SessionsWrite,
+            "session",
+            Some(sid),
+        )
+        .await?;
+        crate::authorize_session_run(&state, &headers, sid).await?;
+    }
+    let result = crate::evolve_fleet::recommendations::dispatch(
+        &state,
+        &principal,
+        &run,
+        &action,
+        input.session_id,
+    )
+    .await?;
+    Ok(Json(
+        serde_json::json!({"run_id":id,"action":action,"result":result}),
+    ))
 }

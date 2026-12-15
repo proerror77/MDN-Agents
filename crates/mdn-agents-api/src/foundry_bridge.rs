@@ -6490,15 +6490,48 @@ async fn verify_workflow_revision_apply_readback(
         session_id: None,
         tool_call_id: None,
     };
-    let inspect_resp = call_streamable_http_mcp_tool(
-        cfg,
-        inspect_tool,
-        &json!({ "workflowId": workflow_id }),
-        bearer_token,
-        &trace,
-    )
-    .await?;
+    let ontology = extract_artifact_nonempty_str(
+        proposal.artifact.as_ref(),
+        &["target_ontology", "targetOntology"],
+    );
+    let mut inspect_args = json!({ "workflowId": workflow_id });
+    if let Some(scope) = &ontology {
+        inspect_args["_ontology"] = json!(scope);
+    }
+    let inspect_resp =
+        call_streamable_http_mcp_tool(cfg, inspect_tool, &inspect_args, bearer_token, &trace)
+            .await?;
 
+    // A revision can be republished. Only the generation read from Foundry may
+    // identify the publication for subsequent adoption measurements.
+    let live_generation = inspect_resp
+        .result
+        .get("publicationGeneration")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| s.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == *s))
+                .ok_or_else(|| AppError::bad_gateway("invalid workflow publication generation"))
+        })
+        .transpose()?;
+    if live_generation.is_some()
+        && (inspect_resp.result["workflowId"] != workflow_id
+            || ontology.as_ref().is_some_and(|scope| {
+                inspect_resp.result["ontology"].as_str() != Some(scope.as_str())
+            }))
+    {
+        return Err(AppError::bad_gateway("workflow publication scope mismatch"));
+    }
+    let reported = proposal
+        .execution_receipt
+        .as_ref()
+        .and_then(|receipt| receipt.get("result"));
+    let generation_conflict = ["publication_generation", "publicationGeneration"]
+        .iter()
+        .any(|key| {
+            reported
+                .and_then(|obj| obj.get(*key))
+                .is_some_and(|v| live_generation.is_none() || v.as_str() != live_generation)
+        });
     let live_published_revision = extract_json_revision_str(
         Some(&inspect_resp.result),
         &["publishedRevision", "published_revision"],
@@ -6549,23 +6582,38 @@ async fn verify_workflow_revision_apply_readback(
         .or_else(|| inspect_resp.result.get("configurationDigest"))
         .and_then(Value::as_str)
         .and_then(crate::strip_sha256_prefix);
+    inspect_args["revision"] = json!(
+        live_published_revision
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+    );
     // If live_published_revision fell outside the default revisions page and no snapshot was
     // returned, fetch that exact published revision snapshot so bodyDigest/configDigest readback
     // stays authoritative against real MDN-Foundry inspect_workflow_revisions.
     if (live_published_body_digest.is_none() || live_published_config_digest.is_none())
-        && let Some(pub_rev_num) = live_published_revision
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
+        && inspect_args["revision"].is_u64()
         && let Ok(snap_cfg) = validate_governed_foundry_server(&server, inspect_tool)
         && let Ok(snap_resp) = call_streamable_http_mcp_tool(
             snap_cfg,
             inspect_tool,
-            &json!({ "workflowId": workflow_id, "revision": pub_rev_num }),
+            &inspect_args,
             bearer_token,
             &trace,
         )
         .await
     {
+        if live_generation.is_some()
+            && (snap_resp.result["publicationGeneration"].as_str() != live_generation
+                || snap_resp.result["workflowId"] != workflow_id
+                || snap_resp.result["ontology"] != inspect_resp.result["ontology"]
+                || snap_resp.result["publishedRevision"]
+                    != inspect_resp.result["publishedRevision"]
+                || snap_resp.result["snapshot"]["revision"] != inspect_args["revision"])
+        {
+            return Err(AppError::conflict(
+                "workflow publication changed during readback",
+            ));
+        }
         if live_published_body_digest.is_none() {
             live_published_body_digest = snap_resp
                 .result
@@ -6670,7 +6718,11 @@ async fn verify_workflow_revision_apply_readback(
     receipt_map.insert("verified_at".to_string(), json!(now));
     receipt_map.insert("verified_by".to_string(), json!(verifier));
 
-    if rev_matches && !digest_conflict {
+    if rev_matches && !digest_conflict && !generation_conflict {
+        receipt_map.insert(
+            "verified_publication_generation".to_string(),
+            json!(live_generation),
+        );
         receipt_map.insert("outcome".to_string(), json!("applied"));
         receipt_map.insert("published_revision".to_string(), json!(candidate_revision));
         receipt_map.insert("verification_status".to_string(), json!("verified"));
@@ -6746,6 +6798,15 @@ async fn verify_workflow_revision_apply_readback(
             "stale_base",
             msg,
             Some((rs, sr)),
+        )
+    } else if generation_conflict && rev_matches {
+        (
+            "awaiting_verification",
+            "verification_mismatch",
+            "publication_generation_mismatch",
+            "verification_mismatch: Foundry publication generation disagrees with apply receipt"
+                .to_string(),
+            None,
         )
     } else if digest_conflict {
         let msg = format!(

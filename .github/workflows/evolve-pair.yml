@@ -1,0 +1,86 @@
+name: Evolve integration
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/evolve-pair.yml"
+      - "scripts/verify-evolve-fleet-live*.mjs"
+      - "packs/aip-evolve/**"
+      - "crates/mdn-agents-api/src/**/evolve_fleet*.rs"
+      - "crates/mdn-agents-api/src/evolve_fleet/**"
+      - "crates/mdn-agents-api/src/fde_modes.rs"
+      - "crates/mdn-agents-api/src/foundry_bridge.rs"
+      - "crates/mdn-agents-api/src/eval_foundry_trial.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evolve-pair-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evolve-pair:
+    name: Evolve Workbench and Agents (synthetic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Checkout the paired Foundry integration fixture
+        uses: actions/checkout@v6
+        with:
+          repository: proerror77/MDN-Foundry
+          ref: fd198e361c60eee081c665a9e46ae248ee61398c
+          path: _siblings/MDN-Foundry
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-evolve-pair-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/mdn-agents-types/Cargo.toml', 'crates/mdn-agents-api/Cargo.toml') }}
+          restore-keys: |
+            cargo-3repo-live-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-backend-mdn-agents-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - run: cargo build --locked -p mdn-agents-api --bin mdn-agents-api
+      - run: npm ci
+        working-directory: _siblings/MDN-Foundry
+      - name: Exercise Evolve through the Workbench proxy and Foundry MCP
+        working-directory: _siblings/MDN-Foundry
+        env:
+          EIGOS_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
+          MDN_AGENTS_DIR: ${{ github.workspace }}
+          MDN_AGENTS_API_BIN: ${{ github.workspace }}/target/debug/mdn-agents-api
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/evolve-pair.tap"
+          node --import tsx --test --test-reporter=tap --test-name-pattern='two-repo Evolve' \
+            tests/119-aip-eval-evolve-foundry-stack.test.ts | tee "$report"
+          grep -Eq '^ok [1-9][0-9]* - two-repo Evolve' "$report"
+          grep -Fxq '# pass 1' "$report"
+          grep -Fxq '# skipped 0' "$report"
+          grep -Fxq '# todo 0' "$report"

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseFixtures, turnsOf, trialSummary } from './verify-evolve-fleet-live.mjs';
+import { withSyntheticWorkbench, parseFixtures, turnsOf, trialSummary } from './verify-evolve-fleet-live.mjs';
 
 test('requires explicit isolated and live opt-ins before startup', () => {
   for (const env of [{}, { EVOLVE_ALLOW_LIVE: '1' }, { EVOLVE_ISOLATED_FOUNDRY: '1' }]) {
@@ -67,5 +67,19 @@ test('EvalRun and every trial must match persisted receipt and frozen cases', ()
     const d = structuredClone(detail);
     damage(d);
     assert.throws(() => trialSummary(d, receipt, setup, true));
+  }
+});
+
+test('synthetic Workbench rejects non-loopback services before starting anything', async () => {
+  const previous = process.env.MDN_AGENTS_API_BIN;
+  process.env.MDN_AGENTS_API_BIN = process.execPath;
+  try {
+    const endpoint = 'http://127.0.0.1:1234/mcp';
+    const external = 'https://remote.invalid:443/v1';
+    await assert.rejects(withSyntheticWorkbench({ endpoint, modelURL: external }), /IPv4 loopback/);
+    await assert.rejects(withSyntheticWorkbench({ endpoint: external, modelURL: endpoint }), /IPv4 loopback/);
+  } finally {
+    if (previous === undefined) delete process.env.MDN_AGENTS_API_BIN;
+    else process.env.MDN_AGENTS_API_BIN = previous;
   }
 });
