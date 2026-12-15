@@ -14,14 +14,15 @@ use crate::{
     FdeProposalRecord, FoundryChangeImpactAnalysisRequest, FoundryCrossRepoImpactReport,
     FoundryDependencyFilter, FoundryOntologyDependency, FoundryPreActionGateReceipt, Permission,
     Principal, RecordFdeProposalApplyReceiptRequest, RejectFdeProposalRequest, ResourceScope,
-    VerifyFoundryPreActionRequest, analyze_foundry_change_impact, approve_fde_proposal,
-    cancel_fde_proposal, continue_fde_proposal, enforce_resource_scope,
+    VerifyFdeProposalApplyRequest, VerifyFoundryPreActionRequest, analyze_foundry_change_impact,
+    approve_fde_proposal, cancel_fde_proposal, continue_fde_proposal, enforce_resource_scope,
     fde_modes_registry_response,
     foundry_bridge::validate_foundry_ontology_name,
     foundry_impact::{validate_dependency_resource_kind, validate_dependency_target_kind},
     new_audit_log, principal_from_request, record_fde_proposal_apply_receipt,
     register_foundry_ontology_dependency, reject_fde_proposal, scope_visible_to_principal,
-    synthesize_fde_change_proposal, verify_foundry_pre_action_dependencies,
+    synthesize_fde_change_proposal, verify_fde_proposal_apply,
+    verify_foundry_pre_action_dependencies,
 };
 
 async fn authorize_foundry_permission(
@@ -102,6 +103,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/fde/proposals/{id}/apply-receipt",
             post(record_fde_proposal_apply_receipt_handler),
+        )
+        .route(
+            "/api/fde/proposals/{id}/verify-apply",
+            post(verify_fde_proposal_apply_handler),
         )
 }
 
@@ -427,6 +432,19 @@ async fn record_fde_proposal_apply_receipt_handler(
 ) -> Result<Json<FdeProposalRecord>, AppError> {
     let principal = authorize_foundry_admin(&state, &headers, "fde_proposal", Some(id)).await?;
     let mut updated = record_fde_proposal_apply_receipt(&state, &principal, id, input).await?;
+    updated.attach_viewer_four_eyes_context(&principal.subject_id);
+    Ok(Json(updated))
+}
+
+async fn verify_fde_proposal_apply_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Option<Json<VerifyFdeProposalApplyRequest>>,
+) -> Result<Json<FdeProposalRecord>, AppError> {
+    let principal = authorize_foundry_admin(&state, &headers, "fde_proposal", Some(id)).await?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let mut updated = verify_fde_proposal_apply(&state, &principal, id, input).await?;
     updated.attach_viewer_four_eyes_context(&principal.subject_id);
     Ok(Json(updated))
 }

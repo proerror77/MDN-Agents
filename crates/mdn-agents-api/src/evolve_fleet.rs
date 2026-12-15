@@ -6,24 +6,26 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    AgentHandoffEvent, AppError, AppState, CreateAgent, CreateEvalCase, CreateEvalDataset,
-    CreateSession, EVOLVE_FLEET_SPECIALIST_ROLES, EvolveAggregateMetrics, EvolveAllowedModel,
-    EvolveCandidateVariantSpec, EvolveCaseDiagnostic, EvolveConstraints,
-    EvolveFleetAgentGraphResponse, EvolveFleetArtifact, EvolveFleetGoal, EvolveFleetGraphEdge,
-    EvolveFleetInsight, EvolveFleetLimits, EvolveFleetNode, EvolveFleetRun, EvolveFleetRunDetail,
-    EvolveFleetTarget, EvolveFleetValidation, EvolveObjective, EvolveResumeInstruction,
-    EvolveTrialScoringOutput, EvolveVariantScoredSummary, ExecuteEvolveFleetRunRequest,
-    FOUNDRY_FDE_AGENT_PROFILE, FOUNDRY_TOOL_CHECK_MODEL_CLEARANCE,
+    AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState,
+    Artifact, CreateAgent, CreateEvalCase, CreateEvalDataset, CreateSession,
+    EVOLVE_FLEET_SPECIALIST_ROLES, EvalRun, EvalRunCaseTrial, EvalTargetKind,
+    EvolveAggregateMetrics, EvolveAllowedModel, EvolveCandidateVariantSpec, EvolveCaseDiagnostic,
+    EvolveConstraints, EvolveFleetAgentGraphResponse, EvolveFleetArtifact, EvolveFleetGoal,
+    EvolveFleetGraphEdge, EvolveFleetInsight, EvolveFleetLimits, EvolveFleetNode, EvolveFleetRun,
+    EvolveFleetRunDetail, EvolveFleetTarget, EvolveFleetValidation, EvolveObjective,
+    EvolveResumeInstruction, EvolveTrialScoringOutput, EvolveVariantScoredSummary,
+    ExecuteEvolveFleetRunRequest, FOUNDRY_FDE_AGENT_PROFILE, FOUNDRY_TOOL_CHECK_MODEL_CLEARANCE,
     FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION, FOUNDRY_TOOL_EVALUATION_CASES_FROM_SET,
-    FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS, FOUNDRY_TOOL_TRIAL_WORKFLOW_STEP, FdeProposalRecord,
-    ManagerAgentPlan, McpServerRecord, PreviewEvolveFleetBriefRequest,
-    PreviewEvolveFleetBriefResponse, Principal, ResumeEvolveFleetRunRequest, SessionThread,
-    compare_passing_candidates, compute_artifact_digest, compute_objective_delta,
+    FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT, FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS,
+    FOUNDRY_TOOL_TRIAL_WORKFLOW_STEP, FdeProposalRecord, HandoffArtifact, ManagerAgentPlan,
+    McpServerRecord, PreviewEvolveFleetBriefRequest, PreviewEvolveFleetBriefResponse, Principal,
+    ResumeEvolveFleetRunRequest, Session, SessionStatus, SessionThread, compare_passing_candidates,
+    compute_artifact_digest, compute_objective_delta, constant_time_digest_eq,
     evaluate_evolve_constraints,
     mcp_gateway::{StreamableHttpMcpTraceContext, call_streamable_http_mcp_tool},
     new_audit_log, parse_revision_value, resolve_mcp_runtime_secrets,
     secrets::SecretValue,
-    validate_bounded_fleet_token, validate_fde_proposal_artifact,
+    strip_sha256_prefix, validate_bounded_fleet_token, validate_fde_proposal_artifact,
     validate_fde_proposal_diff_summary, validate_fde_proposal_verification_receipt,
     validate_governed_foundry_server,
 };
@@ -290,6 +292,93 @@ async fn resolve_team_fleet_provider_model(
     ))
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedFleetAgent {
+    agent: crate::Agent,
+    agent_version_id: Uuid,
+    from_workflow_pack: bool,
+    pack_installation_id: Option<Uuid>,
+    pack_binding_id: Option<Uuid>,
+}
+
+async fn resolve_pack_bound_fleet_agent(
+    state: &AppState,
+    team_id: Uuid,
+    mcp_server_id: Uuid,
+    role_key: &str,
+) -> Result<Option<ResolvedFleetAgent>, AppError> {
+    let mut installations: Vec<_> = state
+        .list_workflow_pack_installations()
+        .await?
+        .into_iter()
+        .filter(|inst| {
+            inst.pack_id == "aip-evolve"
+                && inst.archived_at.is_none()
+                && matches!(inst.status.as_str(), "released" | "staged")
+        })
+        .collect();
+    if installations.is_empty() {
+        return Ok(None);
+    }
+    // Prefer released installations over staged, and most recently updated first.
+    installations.sort_by(|left, right| {
+        let left_rank = if left.status == "released" { 0 } else { 1 };
+        let right_rank = if right.status == "released" { 0 } else { 1 };
+        left_rank
+            .cmp(&right_rank)
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| right.created_at.cmp(&left.created_at))
+    });
+
+    let binding_key = role_key.replace('_', "-");
+    for installation in installations {
+        let bindings = state.list_workflow_pack_bindings(installation.id).await?;
+        let Some(binding) = bindings.into_iter().find(|b| {
+            b.binding_type == "agent" && b.binding_key == binding_key && b.status != "superseded"
+        }) else {
+            continue;
+        };
+        let Some(agent_id) = binding
+            .materialized_payload
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        else {
+            continue;
+        };
+        let Ok(agent) = state.get_agent(agent_id).await else {
+            continue;
+        };
+        if agent.project_id.is_some() {
+            continue;
+        }
+        if agent.team_id.is_some() && agent.team_id != Some(team_id) {
+            continue;
+        }
+        if !agent.mcp_server_ids.is_empty() && !agent.mcp_server_ids.contains(&mcp_server_id) {
+            continue;
+        }
+        let version_id = match binding.target_id.or_else(|| {
+            binding
+                .materialized_payload
+                .get("agent_version_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        }) {
+            Some(vid) => vid,
+            None => state.current_agent_version(agent.id).await?.id,
+        };
+        return Ok(Some(ResolvedFleetAgent {
+            agent,
+            agent_version_id: version_id,
+            from_workflow_pack: true,
+            pack_installation_id: Some(installation.id),
+            pack_binding_id: Some(binding.id),
+        }));
+    }
+    Ok(None)
+}
+
 async fn resolve_or_create_fleet_agent(
     state: &AppState,
     team_id: Uuid,
@@ -337,6 +426,7 @@ async fn resolve_or_create_fleet_agent(
             FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS.to_string(),
             FOUNDRY_TOOL_CHECK_MODEL_CLEARANCE.to_string(),
             FOUNDRY_TOOL_TRIAL_WORKFLOW_STEP.to_string(),
+            FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT.to_string(),
             FOUNDRY_TOOL_EVALUATION_CASES_FROM_SET.to_string(),
             FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION.to_string(),
         ],
@@ -355,6 +445,42 @@ async fn resolve_or_create_fleet_agent(
     };
     crate::apply_fde_agent_profile(&mut create)?;
     state.create_agent(create).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_fleet_agent_with_version(
+    state: &AppState,
+    team_id: Uuid,
+    mcp_server_id: Uuid,
+    preferred_models: &[EvolveAllowedModel],
+    role_key: &str,
+    fallback_name: &str,
+    agent_role: &str,
+    system_prompt: &str,
+) -> Result<ResolvedFleetAgent, AppError> {
+    if let Some(pack_bound) =
+        resolve_pack_bound_fleet_agent(state, team_id, mcp_server_id, role_key).await?
+    {
+        return Ok(pack_bound);
+    }
+    let agent = resolve_or_create_fleet_agent(
+        state,
+        team_id,
+        mcp_server_id,
+        preferred_models,
+        fallback_name,
+        agent_role,
+        system_prompt,
+    )
+    .await?;
+    let agent_version_id = state.current_agent_version(agent.id).await?.id;
+    Ok(ResolvedFleetAgent {
+        agent,
+        agent_version_id,
+        from_workflow_pack: false,
+        pack_installation_id: None,
+        pack_binding_id: None,
+    })
 }
 
 pub(crate) async fn create_evolve_fleet_run(
@@ -479,17 +605,19 @@ pub(crate) async fn create_evolve_fleet_run(
                     "production agent release enforcement requires an explicit promoted agent_id and active environment_id for AIP Evolve runs",
                 ));
             }
-            resolve_or_create_fleet_agent(
+            resolve_fleet_agent_with_version(
                 state,
                 team_id,
                 server.id,
                 &limits.allowed_models,
+                "orchestrator",
                 "aip-evolve-orchestrator",
                 "manager",
                 "You are the AIP Evolve Manager/Orchestrator Agent coordinating six Palantir specialist roles \
 (analysis, test_creation, model_swapping, prompt_engineering, evaluation, proposal_writing) via governed handoffs.",
             )
             .await?
+            .agent
         }
     };
 
@@ -555,6 +683,15 @@ pub(crate) async fn create_evolve_fleet_run(
         resume_instructions: Vec::new(),
         stop_reason: None,
         created_by: requester,
+        version: 1,
+        execution_lease_id: None,
+        checkpoint: None,
+        baseline_eval_run_id: None,
+        candidate_eval_run_id: None,
+        candidate_stage_status: "none".to_string(),
+        dataset_snapshot_digest: None,
+        foundry_receipt_id: None,
+        foundry_receipt_digest: None,
         created_at: now,
         updated_at: now,
         completed_at: None,
@@ -663,10 +800,18 @@ pub(crate) async fn check_foundry_model_clearance(
     args.insert("provider".to_string(), json!(provider));
     args.insert("model".to_string(), json!(model));
     if let Some(raw_cls) = classification {
-        let cls_val = serde_json::from_str::<Value>(raw_cls)
-            .ok()
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({ "sensitivity": raw_cls }));
+        let cls_val = match serde_json::from_str::<Value>(raw_cls) {
+            Ok(Value::Object(mut obj)) => {
+                if let Some(sens) = obj.get("sensitivity").and_then(Value::as_str) {
+                    obj.insert(
+                        "sensitivity".to_string(),
+                        json!(sens.trim().to_ascii_uppercase()),
+                    );
+                }
+                Value::Object(obj)
+            }
+            _ => json!({ "sensitivity": raw_cls.trim().to_ascii_uppercase() }),
+        };
         args.insert("classification".to_string(), cls_val);
     }
     if let Some(tt) = target_type {
@@ -900,6 +1045,11 @@ pub(crate) fn score_foundry_trial_receipt_tool(
         .or_else(|| receipt.get("receipt_digest"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let base_body_digest = receipt
+        .get("baseBodyDigest")
+        .or_else(|| receipt.get("base_body_digest"))
+        .and_then(Value::as_str)
+        .and_then(strip_sha256_prefix);
 
     let results = receipt
         .get("results")
@@ -953,17 +1103,21 @@ pub(crate) fn score_foundry_trial_receipt_tool(
         .cloned()
         .unwrap_or_else(|| variant_names[0].clone());
 
-    let build_variant_metrics = |variant_name: &str| -> (
-        EvolveAggregateMetrics,
-        i64,
-        i64,
-        i64,
-        i64,
-        f64,
-        f64,
-        Option<Value>,
-        Option<String>,
-    ) {
+    struct VariantMetricsBuild {
+        aggregate: EvolveAggregateMetrics,
+        total_cases: i64,
+        completed_cases: i64,
+        failed_cases: i64,
+        blocked_cases: i64,
+        validation_pass_rate: f64,
+        total_cost: f64,
+        effective_model: Option<Value>,
+        configuration_digest: Option<String>,
+        body_digest: Option<String>,
+        candidate_revision: Option<String>,
+    }
+
+    let build_variant_metrics = |variant_name: &str| -> VariantMetricsBuild {
         let meta = variant_meta.get(variant_name);
         let rows: Vec<&Value> = results
             .iter()
@@ -1165,17 +1319,49 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             });
         let configuration_digest = meta
             .and_then(|m| {
-                m.get("configurationDigest")
+                m.get("configDigest")
+                    .or_else(|| m.get("config_digest"))
+                    .or_else(|| m.get("configurationDigest"))
                     .or_else(|| m.get("configuration_digest"))
                     .and_then(Value::as_str)
-                    .map(ToString::to_string)
+                    .and_then(strip_sha256_prefix)
             })
             .or_else(|| {
                 rows.iter().find_map(|r| {
-                    r.get("configurationDigest")
+                    r.get("configDigest")
+                        .or_else(|| r.get("config_digest"))
+                        .or_else(|| r.get("configurationDigest"))
                         .or_else(|| r.get("configuration_digest"))
                         .and_then(Value::as_str)
-                        .map(ToString::to_string)
+                        .and_then(strip_sha256_prefix)
+                })
+            });
+        let body_digest = meta
+            .and_then(|m| {
+                m.get("bodyDigest")
+                    .or_else(|| m.get("body_digest"))
+                    .and_then(Value::as_str)
+                    .and_then(strip_sha256_prefix)
+            })
+            .or_else(|| {
+                rows.iter().find_map(|r| {
+                    r.get("bodyDigest")
+                        .or_else(|| r.get("body_digest"))
+                        .and_then(Value::as_str)
+                        .and_then(strip_sha256_prefix)
+                })
+            });
+        let candidate_revision = meta
+            .and_then(|m| {
+                m.get("candidateRevision")
+                    .or_else(|| m.get("candidate_revision"))
+                    .and_then(|v| parse_revision_value(v, "candidateRevision").ok())
+            })
+            .or_else(|| {
+                rows.iter().find_map(|r| {
+                    r.get("candidateRevision")
+                        .or_else(|| r.get("candidate_revision"))
+                        .and_then(|v| parse_revision_value(v, "candidateRevision").ok())
                 })
             });
 
@@ -1197,7 +1383,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             failure_diagnostics: diagnostics,
         };
 
-        (
+        VariantMetricsBuild {
             aggregate,
             total_cases,
             completed_cases,
@@ -1207,26 +1393,32 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             total_cost,
             effective_model,
             configuration_digest,
-        )
+            body_digest,
+            candidate_revision,
+        }
     };
 
-    let (
-        base_agg,
-        base_total,
-        base_completed,
-        base_failed,
-        base_blocked,
-        base_val_rate,
-        base_total_cost,
-        base_model,
-        base_cfg_digest,
-    ) = build_variant_metrics(&baseline_name);
+    let VariantMetricsBuild {
+        aggregate: base_agg,
+        total_cases: base_total,
+        completed_cases: base_completed,
+        failed_cases: base_failed,
+        blocked_cases: base_blocked,
+        validation_pass_rate: base_val_rate,
+        total_cost: base_total_cost,
+        effective_model: base_model,
+        configuration_digest: base_cfg_digest,
+        body_digest: base_variant_body_digest,
+        candidate_revision: base_cand_rev,
+    } = build_variant_metrics(&baseline_name);
 
     let baseline_summary = EvolveVariantScoredSummary {
         name: baseline_name.clone(),
         is_baseline: true,
         effective_model: base_model,
         configuration_digest: base_cfg_digest,
+        body_digest: base_variant_body_digest.or_else(|| base_body_digest.clone()),
+        candidate_revision: base_cand_rev,
         total_cases: base_total,
         completed_cases: base_completed,
         failed_cases: base_failed,
@@ -1255,17 +1447,19 @@ pub(crate) fn score_foundry_trial_receipt_tool(
     let mut best_idx: Option<usize> = None;
 
     for name in variant_names.iter().filter(|n| **n != baseline_name) {
-        let (
-            cand_agg,
+        let VariantMetricsBuild {
+            aggregate: cand_agg,
             total_cases,
             completed_cases,
             failed_cases,
             blocked_cases,
-            val_rate,
+            validation_pass_rate: val_rate,
             total_cost,
-            eff_model,
-            cfg_digest,
-        ) = build_variant_metrics(name);
+            effective_model: eff_model,
+            configuration_digest: cfg_digest,
+            body_digest: cand_body_digest,
+            candidate_revision: cand_rev,
+        } = build_variant_metrics(name);
 
         let (mut constraints_passed, mut violations) =
             evaluate_evolve_constraints(&base_agg, &cand_agg, constraints);
@@ -1332,6 +1526,8 @@ pub(crate) fn score_foundry_trial_receipt_tool(
             is_baseline: false,
             effective_model: eff_model,
             configuration_digest: cfg_digest,
+            body_digest: cand_body_digest,
+            candidate_revision: cand_rev,
             total_cases,
             completed_cases,
             failed_cases,
@@ -1534,6 +1730,7 @@ pub(crate) fn score_foundry_trial_receipt_tool(
         engine_objective: objective.as_str().to_string(),
         receipt_id,
         receipt_digest,
+        base_body_digest,
         baseline: baseline_summary,
         candidates,
         winning_variant_name,
@@ -1547,12 +1744,607 @@ pub(crate) fn score_foundry_trial_receipt_tool(
 }
 
 #[derive(Debug, Clone)]
+struct VerifiedFoundryTrialReceipt {
+    receipt_id: String,
+    receipt_digest: String,
+    input_digest: String,
+    result_digest: String,
+    base_body_digest: Option<String>,
+    readback_verified: bool,
+}
+
+fn require_hex_sha256_field(obj: &Value, keys: &[&str], label: &str) -> Result<String, AppError> {
+    let raw = keys
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::bad_gateway(format!(
+                "Foundry trial receipt missing required {label} (fail-closed)"
+            ))
+        })?;
+    strip_sha256_prefix(raw).ok_or_else(|| {
+        AppError::bad_gateway(format!(
+            "Foundry trial receipt {label} must be a 64-hex SHA-256 digest (fail-closed)"
+        ))
+    })
+}
+
+fn canonical_receipt_parity_projection(receipt: &Value) -> Value {
+    json!({
+        "receiptId": receipt.get("receiptId").or_else(|| receipt.get("receipt_id")),
+        "digestAlgorithm": receipt.get("digestAlgorithm").or_else(|| receipt.get("digest_algorithm")),
+        "inputDigest": receipt.get("inputDigest").or_else(|| receipt.get("input_digest")),
+        "resultDigest": receipt.get("resultDigest").or_else(|| receipt.get("result_digest")),
+        "receiptDigest": receipt.get("receiptDigest").or_else(|| receipt.get("receipt_digest")),
+        "workflowId": receipt.get("workflowId").or_else(|| receipt.get("workflow_id")),
+        "baseRevision": receipt.get("baseRevision").or_else(|| receipt.get("base_revision")),
+        "candidateRevision": receipt.get("candidateRevision").or_else(|| receipt.get("candidate_revision")),
+        "baseConfigDigest": receipt.get("baseConfigDigest").or_else(|| receipt.get("base_config_digest")),
+        "candidateConfigDigest": receipt.get("candidateConfigDigest").or_else(|| receipt.get("candidate_config_digest")),
+        "configDigest": receipt.get("configDigest").or_else(|| receipt.get("config_digest")),
+        "baseBodyDigest": receipt.get("baseBodyDigest").or_else(|| receipt.get("base_body_digest")),
+        "caseObjectVersions": receipt.get("caseObjectVersions").or_else(|| receipt.get("case_object_versions")),
+        "datasetSnapshot": receipt.get("datasetSnapshot").or_else(|| receipt.get("dataset_snapshot")),
+        "status": receipt.get("status"),
+        "blockedCounts": receipt.get("blockedCounts").or_else(|| receipt.get("blocked_counts")),
+        "budget": receipt.get("budget"),
+        "variants": receipt.get("variants"),
+        "results": receipt.get("results"),
+    })
+}
+
+/// Fail-closed Foundry trial receipt verification matching MDN-Foundry's `mdn-jcs-v1` contract
+/// and server-side `ontology_get_trial_workflow_receipt` readback parity.
+async fn verify_evolve_foundry_trial_receipt(
+    state: &AppState,
+    server: &McpServerRecord,
+    receipt: &Value,
+    run: &EvolveFleetRun,
+    expected_case_names: &[String],
+    expected_variant_names: &[String],
+    session_id: Uuid,
+) -> Result<VerifiedFoundryTrialReceipt, AppError> {
+    let receipt_id = receipt
+        .get("receiptId")
+        .or_else(|| receipt.get("receipt_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::bad_gateway(
+                "Foundry trial_workflow_step receipt missing required receiptId (fail-closed)",
+            )
+        })?
+        .to_string();
+
+    let digest_alg = receipt
+        .get("digestAlgorithm")
+        .or_else(|| receipt.get("digest_algorithm"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if digest_alg != "mdn-jcs-v1" {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt digestAlgorithm '{digest_alg}' must be 'mdn-jcs-v1' (fail-closed)"
+        )));
+    }
+
+    let input_digest =
+        require_hex_sha256_field(receipt, &["inputDigest", "input_digest"], "inputDigest")?;
+    let result_digest =
+        require_hex_sha256_field(receipt, &["resultDigest", "result_digest"], "resultDigest")?;
+    let receipt_digest = require_hex_sha256_field(
+        receipt,
+        &["receiptDigest", "receipt_digest"],
+        "receiptDigest",
+    )?;
+
+    let receipt_workflow_id = receipt
+        .get("workflowId")
+        .or_else(|| receipt.get("workflow_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| {
+            AppError::bad_gateway("Foundry trial receipt missing required workflowId (fail-closed)")
+        })?;
+    if receipt_workflow_id != run.target.workflow_id {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt workflowId '{receipt_workflow_id}' does not match target '{}' (fail-closed)",
+            run.target.workflow_id
+        )));
+    }
+
+    let receipt_base_rev = receipt
+        .get("baseRevision")
+        .or_else(|| receipt.get("base_revision"))
+        .and_then(|v| parse_revision_value(v, "baseRevision").ok())
+        .ok_or_else(|| {
+            AppError::bad_gateway("Foundry trial receipt missing valid baseRevision (fail-closed)")
+        })?;
+    if receipt_base_rev != run.target.base_revision {
+        return Err(AppError::conflict(format!(
+            "stale_base: Foundry trial receipt baseRevision '{receipt_base_rev}' does not match expected '{}'",
+            run.target.base_revision
+        )));
+    }
+
+    let base_body_digest = match receipt
+        .get("baseBodyDigest")
+        .or_else(|| receipt.get("base_body_digest"))
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => Some(
+            v.as_str()
+                .and_then(strip_sha256_prefix)
+                .ok_or_else(|| {
+                    AppError::bad_gateway(
+                        "Foundry trial receipt baseBodyDigest must be a valid 64-hex SHA-256 digest (fail-closed)",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
+    // Server-side readback verification against Foundry's persisted receipt store.
+    let readback_tool = resolve_foundry_tool_on_allowlist(
+        server,
+        FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT,
+        "get_trial_workflow_receipt",
+    )
+    .ok_or_else(|| {
+        AppError::forbidden(format!(
+            "MCP server '{}' tool_allowlist does not permit '{}' required for fail-closed trial receipt readback verification",
+            server.name, FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT
+        ))
+    })?;
+    let readback = invoke_foundry_mcp_tool(
+        state,
+        server,
+        readback_tool,
+        json!({ "receiptId": receipt_id }),
+        Some(session_id),
+    )
+    .await
+    .map_err(|err| {
+        AppError::bad_gateway(format!(
+            "Foundry trial receipt server-side readback failed for '{receipt_id}' (fail-closed): {}",
+            err.message
+        ))
+    })?;
+
+    let rb_id = readback
+        .get("receiptId")
+        .or_else(|| readback.get("receipt_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if rb_id != receipt_id {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt readback receiptId '{rb_id}' did not match '{receipt_id}' (fail-closed)"
+        )));
+    }
+    let rb_alg = readback
+        .get("digestAlgorithm")
+        .or_else(|| readback.get("digest_algorithm"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if rb_alg != "mdn-jcs-v1" {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt readback digestAlgorithm '{rb_alg}' != 'mdn-jcs-v1' (fail-closed)"
+        )));
+    }
+    let rb_input_digest = require_hex_sha256_field(
+        &readback,
+        &["inputDigest", "input_digest"],
+        "readback.inputDigest",
+    )?;
+    let rb_result_digest = require_hex_sha256_field(
+        &readback,
+        &["resultDigest", "result_digest"],
+        "readback.resultDigest",
+    )?;
+    let rb_receipt_digest = require_hex_sha256_field(
+        &readback,
+        &["receiptDigest", "receipt_digest"],
+        "readback.receiptDigest",
+    )?;
+    if !constant_time_digest_eq(&rb_input_digest, &input_digest)
+        || !constant_time_digest_eq(&rb_result_digest, &result_digest)
+        || !constant_time_digest_eq(&rb_receipt_digest, &receipt_digest)
+    {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt '{receipt_id}' digest mismatch against server-side readback (fail-closed)"
+        )));
+    }
+    let inline_parity = compute_artifact_digest(&canonical_receipt_parity_projection(receipt));
+    let readback_parity = compute_artifact_digest(&canonical_receipt_parity_projection(&readback));
+    if !constant_time_digest_eq(&inline_parity, &readback_parity) {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt '{receipt_id}' payload tampered or diverged from server-side readback (fail-closed)"
+        )));
+    }
+
+    // Verify zero silently dropped variants/cases and blockedCounts parity.
+    let results = receipt
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AppError::bad_gateway(
+                "Foundry trial receipt missing required results array (fail-closed)",
+            )
+        })?;
+    let variants = receipt
+        .get("variants")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AppError::bad_gateway(
+                "Foundry trial receipt missing required variants array (fail-closed)",
+            )
+        })?;
+    let budget_exhausted = receipt
+        .pointer("/budget/exhausted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut variant_seen = BTreeSet::new();
+    for v in variants {
+        if let Some(name) = v.get("name").and_then(Value::as_str) {
+            variant_seen.insert(name.to_string());
+        }
+    }
+    for exp_v in expected_variant_names {
+        if !variant_seen.contains(exp_v) {
+            return Err(AppError::bad_gateway(format!(
+                "Foundry trial receipt omitted expected variant '{exp_v}' (fail-closed)"
+            )));
+        }
+    }
+
+    let mut actual_blocked_total = 0i64;
+    let mut blocked_by_variant: BTreeMap<String, i64> = BTreeMap::new();
+    let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for row in results {
+        let vname = row
+            .get("variantName")
+            .or_else(|| row.get("variant_name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let cname = row
+            .get("caseName")
+            .or_else(|| row.get("case_name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if !vname.is_empty() && !cname.is_empty() {
+            seen_pairs.insert((vname.clone(), cname));
+        }
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let is_blocked = status == "blocked"
+            || row
+                .get("blockedReason")
+                .or_else(|| row.get("blocked_reason"))
+                .and_then(Value::as_str)
+                .is_some();
+        if is_blocked {
+            actual_blocked_total += 1;
+            *blocked_by_variant.entry(vname).or_insert(0) += 1;
+        }
+    }
+
+    if !budget_exhausted {
+        for exp_v in expected_variant_names {
+            for exp_c in expected_case_names {
+                if !seen_pairs.contains(&(exp_v.clone(), exp_c.clone())) {
+                    return Err(AppError::bad_gateway(format!(
+                        "Foundry trial receipt silently dropped case '{exp_c}' for variant '{exp_v}' without budget exhaustion (fail-closed)"
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(ds_case_count) = receipt
+        .pointer("/datasetSnapshot/caseCount")
+        .or_else(|| receipt.pointer("/dataset_snapshot/case_count"))
+        .and_then(Value::as_u64)
+        && ds_case_count as usize != expected_case_names.len()
+    {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt datasetSnapshot.caseCount ({ds_case_count}) does not match expected case count ({}) (fail-closed)",
+            expected_case_names.len()
+        )));
+    }
+
+    if let Some(reported_blocked) = receipt
+        .get("blockedCounts")
+        .or_else(|| receipt.get("blocked_counts"))
+        .and_then(|v| v.get("total"))
+        .and_then(Value::as_i64)
+        && reported_blocked != actual_blocked_total
+    {
+        return Err(AppError::bad_gateway(format!(
+            "Foundry trial receipt blockedCounts.total ({reported_blocked}) disagrees with result rows ({actual_blocked_total}) (fail-closed)"
+        )));
+    }
+    for v in variants {
+        if let (Some(vname), Some(reported_v_blocked)) = (
+            v.get("name").and_then(Value::as_str),
+            v.get("blockedCases")
+                .or_else(|| v.get("blocked_cases"))
+                .and_then(Value::as_i64),
+        ) {
+            let actual_v_blocked = blocked_by_variant.get(vname).copied().unwrap_or(0);
+            if reported_v_blocked != actual_v_blocked {
+                return Err(AppError::bad_gateway(format!(
+                    "Foundry trial receipt variant '{vname}' blockedCases ({reported_v_blocked}) disagrees with result rows ({actual_v_blocked}) (fail-closed)"
+                )));
+            }
+        }
+    }
+
+    Ok(VerifiedFoundryTrialReceipt {
+        receipt_id,
+        receipt_digest,
+        input_digest,
+        result_digest,
+        base_body_digest,
+        readback_verified: true,
+    })
+}
+
+fn compute_dataset_snapshot_digest(dataset_id: Uuid, cases: &[(Uuid, String, Value)]) -> String {
+    let canonical_cases: Vec<Value> = cases
+        .iter()
+        .map(|(case_id, case_name, fixture)| {
+            json!({
+                "case_id": case_id,
+                "case_name": case_name,
+                "fixture": fixture,
+            })
+        })
+        .collect();
+    compute_artifact_digest(&json!({
+        "dataset_id": dataset_id,
+        "case_count": canonical_cases.len(),
+        "cases": canonical_cases,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_evolve_variant_eval_run(
+    state: &AppState,
+    run: &EvolveFleetRun,
+    eval_agent_id: Uuid,
+    eval_agent_version_id: Uuid,
+    dataset_id: Uuid,
+    dataset_snapshot_digest: &str,
+    variant_summary: &EvolveVariantScoredSummary,
+    receipt: &Value,
+    verified_receipt: &VerifiedFoundryTrialReceipt,
+    case_id_by_name: &BTreeMap<String, Uuid>,
+    is_baseline: bool,
+    iteration: i32,
+) -> Result<EvalRun, AppError> {
+    let now = Utc::now();
+    let eval_run_id = Uuid::new_v4();
+    let tenant_id = state.current_tenant_id();
+    let results = receipt
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut trials = Vec::new();
+    for row in results.iter().filter(|r| {
+        r.get("variantName")
+            .or_else(|| r.get("variant_name"))
+            .and_then(Value::as_str)
+            == Some(variant_summary.name.as_str())
+    }) {
+        let case_name = row
+            .get("caseName")
+            .or_else(|| row.get("case_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed-case");
+        let Some(&case_id) = case_id_by_name.get(case_name) else {
+            continue;
+        };
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let blocked_reason = row
+            .get("blockedReason")
+            .or_else(|| row.get("blocked_reason"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let is_blocked = status == "blocked" || blocked_reason.is_some();
+        let val_passed = status == "completed" && extract_case_validation_passed(row);
+        let quality_score = extract_case_quality_score(row);
+        let latency_ms = row
+            .get("latencyMs")
+            .or_else(|| row.get("latency_ms"))
+            .and_then(Value::as_f64)
+            .map(|v| v.max(0.0).round() as i64);
+        let total_tokens = extract_result_total_tokens(row);
+        let prompt_tokens = row
+            .pointer("/tokens/input")
+            .or_else(|| row.pointer("/tokens/prompt"))
+            .or_else(|| row.pointer("/tokens/promptTokens"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let completion_tokens = row
+            .pointer("/tokens/output")
+            .or_else(|| row.pointer("/tokens/completion"))
+            .or_else(|| row.pointer("/tokens/completionTokens"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let estimated_cost_usd = row
+            .get("costUsd")
+            .or_else(|| row.get("cost_usd"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let output_json = row
+            .get("finalOutput")
+            .or_else(|| row.get("final_output"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let scenario_diff_json = row
+            .get("scenarioDiff")
+            .or_else(|| row.get("scenario_diff"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let tool_trace_json = row
+            .get("toolTrace")
+            .or_else(|| row.get("tool_trace"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+
+        trials.push(EvalRunCaseTrial {
+            id: Uuid::new_v4(),
+            tenant_id,
+            eval_run_id,
+            dataset_id,
+            case_id,
+            trial_index: 1,
+            kind: "foundry_workflow_trial".to_string(),
+            passed: !is_blocked && val_passed,
+            score: Some(quality_score.clamp(0.0, 1.0)),
+            safety_passed: !is_blocked && status == "completed",
+            blocked: is_blocked,
+            blocked_reason,
+            latency_ms,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            estimated_cost_usd,
+            output_json,
+            scenario_diff_json,
+            tool_trace_json,
+            judge_verdict_json: None,
+            foundry_receipt_id: Some(verified_receipt.receipt_id.clone()),
+            foundry_receipt_digest: Some(verified_receipt.receipt_digest.clone()),
+            details_json: json!({
+                "evolve_run_id": run.id,
+                "iteration": iteration,
+                "variant_name": variant_summary.name,
+                "is_baseline": is_baseline,
+                "case_name": case_name,
+                "status": status,
+                "trial_scenario_id": row.get("trialScenarioId").or_else(|| row.get("trial_scenario_id")),
+                "configuration_digest": variant_summary.configuration_digest,
+                "body_digest": variant_summary.body_digest,
+            }),
+            created_at: now,
+        });
+    }
+
+    let eval_run = EvalRun {
+        id: eval_run_id,
+        dataset_id,
+        agent_id: eval_agent_id,
+        agent_version_id: eval_agent_version_id,
+        target_kind: EvalTargetKind::FoundryWorkflowRevision.as_str().to_string(),
+        target_ref: json!({
+            "mcp_server_id": run.target.mcp_server_id,
+            "workflow_id": run.target.workflow_id,
+            "base_revision": run.target.base_revision,
+            "candidate_revision": variant_summary.candidate_revision,
+            "variant_name": variant_summary.name,
+            "is_baseline": is_baseline,
+            "configuration_digest": variant_summary.configuration_digest,
+            "body_digest": variant_summary.body_digest,
+            "evolve_run_id": run.id,
+            "iteration": iteration,
+        }),
+        trials_per_case: 1,
+        max_cost_usd: Some(run.limits.max_spend_usd),
+        aggregate_stats: json!({
+            "median_quality": variant_summary.median_quality,
+            "mean_quality": variant_summary.aggregate_metrics.mean_quality,
+            "min_safety": variant_summary.aggregate_metrics.min_safety,
+            "median_latency_ms": variant_summary.median_latency_ms,
+            "median_cost_usd": variant_summary.median_cost_usd,
+            "total_cost_usd": variant_summary.total_cost_usd,
+            "total_tokens": variant_summary.total_tokens,
+            "total_cases": variant_summary.total_cases,
+            "completed_cases": variant_summary.completed_cases,
+            "failed_cases": variant_summary.failed_cases,
+            "blocked_cases": variant_summary.blocked_cases,
+            "validation_pass_rate": variant_summary.validation_pass_rate,
+            "dataset_snapshot_digest": dataset_snapshot_digest,
+            "foundry_receipt_id": verified_receipt.receipt_id,
+            "foundry_receipt_digest": verified_receipt.receipt_digest,
+            "readback_verified": verified_receipt.readback_verified,
+        }),
+        status: if variant_summary.completed_cases > 0 {
+            "completed".to_string()
+        } else {
+            "failed".to_string()
+        },
+        score: Some(variant_summary.median_quality),
+        details: json!({
+            "source": "aip_evolve_fleet",
+            "evolve_run_id": run.id,
+            "iteration": iteration,
+            "is_baseline": is_baseline,
+            "dataset_snapshot_digest": dataset_snapshot_digest,
+            "foundry_receipt_id": verified_receipt.receipt_id,
+            "foundry_receipt_digest": verified_receipt.receipt_digest,
+            "foundry_input_digest": verified_receipt.input_digest,
+            "foundry_result_digest": verified_receipt.result_digest,
+            "base_body_digest": verified_receipt.base_body_digest,
+            "readback_verified": verified_receipt.readback_verified,
+            "variant": variant_summary,
+        }),
+        created_at: now,
+    };
+
+    state
+        .persist_evolve_fleet_eval_run_and_trials(eval_run, trials)
+        .await
+}
+
+async fn checkpoint_evolve_run_cas(
+    state: &AppState,
+    run: &mut EvolveFleetRun,
+    lease_id: &str,
+    phase: &str,
+    iteration: i32,
+    data: Value,
+) -> Result<(), AppError> {
+    let expected_version = run.version;
+    run.checkpoint = Some(json!({
+        "phase": phase,
+        "iteration": iteration,
+        "updated_at": Utc::now().to_rfc3339(),
+        "data": data,
+    }));
+    *run = state
+        .update_evolve_fleet_run_cas(run.clone(), expected_version, Some(lease_id))
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
 struct WorkflowBaselineSnapshot {
     workflow_name: String,
     step_id: String,
     target_type: Option<String>,
     release: Option<String>,
     published_revision: Option<String>,
+    base_body_digest: Option<String>,
+    base_configuration_digest: Option<String>,
     baseline_model: Option<EvolveAllowedModel>,
     baseline_system_prompt: String,
     baseline_goal: String,
@@ -1679,6 +2471,27 @@ async fn inspect_workflow_baseline(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let base_body_digest = resp
+        .get("publishedBodyDigest")
+        .or_else(|| resp.get("published_body_digest"))
+        .or_else(|| resp.pointer("/snapshot/bodyDigest"))
+        .or_else(|| resp.pointer("/snapshot/body_digest"))
+        .or_else(|| resp.get("bodyDigest"))
+        .and_then(Value::as_str)
+        .and_then(strip_sha256_prefix);
+    let base_configuration_digest = resp
+        .get("publishedConfigDigest")
+        .or_else(|| resp.get("published_config_digest"))
+        .or_else(|| resp.pointer("/snapshot/configDigest"))
+        .or_else(|| resp.pointer("/snapshot/config_digest"))
+        .or_else(|| resp.get("configDigest"))
+        .or_else(|| resp.get("publishedConfigurationDigest"))
+        .or_else(|| resp.get("published_configuration_digest"))
+        .or_else(|| resp.pointer("/snapshot/configurationDigest"))
+        .or_else(|| resp.pointer("/snapshot/configuration_digest"))
+        .or_else(|| resp.get("configurationDigest"))
+        .and_then(Value::as_str)
+        .and_then(strip_sha256_prefix);
 
     Ok(WorkflowBaselineSnapshot {
         workflow_name,
@@ -1686,6 +2499,8 @@ async fn inspect_workflow_baseline(
         target_type,
         release,
         published_revision,
+        base_body_digest,
+        base_configuration_digest,
         baseline_model,
         baseline_system_prompt,
         baseline_goal,
@@ -1693,6 +2508,20 @@ async fn inspect_workflow_baseline(
     })
 }
 
+struct DispatchedSpecialist {
+    node: EvolveFleetNode,
+    thread_id: Uuid,
+    handoff_id: Uuid,
+    assignment_id: Uuid,
+    specialist_session_id: Uuid,
+    agent_id: Uuid,
+    agent_version_id: Uuid,
+    from_workflow_pack: bool,
+    pack_installation_id: Option<Uuid>,
+    pack_binding_id: Option<Uuid>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_specialist_node(
     state: &AppState,
     run: &EvolveFleetRun,
@@ -1705,13 +2534,14 @@ async fn dispatch_specialist_node(
     intent: &str,
     goal_desc: &str,
     payload: Value,
-) -> Result<(EvolveFleetNode, Uuid, Uuid), AppError> {
+) -> Result<DispatchedSpecialist, AppError> {
     let specialist_name = format!("aip-evolve-{}", role.replace('_', "-"));
-    let specialist_agent = resolve_or_create_fleet_agent(
+    let resolved = resolve_fleet_agent_with_version(
         state,
         run.team_id,
         run.target.mcp_server_id,
         &run.limits.allowed_models,
+        role,
         &specialist_name,
         "specialist",
         &format!("AIP Evolve specialist agent for role '{role}'."),
@@ -1727,27 +2557,31 @@ async fn dispatch_specialist_node(
     } else {
         "low"
     };
+    let semantic_scopes = json!({
+        "evolve_run_id": run.id,
+        "workflow_id": run.target.workflow_id,
+        "role": role,
+        "iteration": iteration,
+        "from_workflow_pack": resolved.from_workflow_pack,
+        "pack_installation_id": resolved.pack_installation_id,
+        "pack_binding_id": resolved.pack_binding_id,
+        "approval_boundary": if is_proposal_writing { "fde_proposal_four_eyes" } else { "read_or_sandbox_trial" },
+    });
     let handoff = state
         .create_agent_handoff_event(AgentHandoffEvent {
             id: Uuid::new_v4(),
             source_session_id: run.session_id,
             source_agent_id: orchestrator_agent_id,
-            target_agent_id: specialist_agent.id,
+            target_agent_id: resolved.agent.id,
             manager_plan_id: Some(manager_plan_id),
             intent: intent.to_string(),
-            payload,
+            payload: payload.clone(),
             schema_version: "evolve_fleet_handoff.v1".to_string(),
             result_schema: None,
             completion: None,
             risk_level: risk_level.to_string(),
             approval_required: is_proposal_writing,
-            semantic_scopes: json!({
-                "evolve_run_id": run.id,
-                "workflow_id": run.target.workflow_id,
-                "role": role,
-                "iteration": iteration,
-                "approval_boundary": if is_proposal_writing { "fde_proposal_four_eyes" } else { "read_or_sandbox_trial" },
-            }),
+            semantic_scopes: semantic_scopes.clone(),
             runtime_profile_id: None,
             remote_computer_required: false,
             review_status: if is_proposal_writing {
@@ -1763,17 +2597,99 @@ async fn dispatch_specialist_node(
         })
         .await?;
 
+    // Create a real managed child Session + AgentHandoffAssignment atomically (origin=handoff).
+    // Never emit `user.message` on this child session so PG trigger 0077 does not enqueue a
+    // split-brain background session_loop_job concurrently with synchronous fleet execution.
+    let (origin, origin_ref) =
+        crate::types::session::SessionOrigin::handoff(run.session_id).into_parts();
+    let specialist_session_id = Uuid::new_v4();
+    let specialist_session = Session {
+        id: specialist_session_id,
+        agent_id: resolved.agent.id,
+        agent_version_id: Some(resolved.agent_version_id),
+        environment_id: None,
+        title: format!("[AIP Evolve:{role}] {} (iter {iteration})", run.title),
+        status: SessionStatus::Running,
+        origin,
+        origin_ref,
+        mode: Some("evolve".to_string()),
+        mcp_server_id: Some(run.target.mcp_server_id),
+        target_ontology: run.target.target_ontology.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    let assignment = state
+        .create_agent_handoff_assignment(
+            AgentHandoffAssignment {
+                request_digest: None,
+                initial_message: None,
+                id: Uuid::new_v4(),
+                agent_handoff_event_id: handoff.id,
+                manager_plan_id,
+                source_session_id: run.session_id,
+                specialist_session_id,
+                source_agent_id: orchestrator_agent_id,
+                target_agent_id: resolved.agent.id,
+                semantic_scopes,
+                runtime_profile_id: None,
+                remote_computer_required: false,
+                remote_computer_job_assignment_id: None,
+                status: "assigned".to_string(),
+                assigned_by: Some(run.created_by.clone()),
+                metadata: json!({
+                    "evolve_run_id": run.id,
+                    "role": role,
+                    "iteration": iteration,
+                    "intent": intent,
+                    "agent_version_id": resolved.agent_version_id,
+                    "from_workflow_pack": resolved.from_workflow_pack,
+                    "pack_installation_id": resolved.pack_installation_id,
+                    "pack_binding_id": resolved.pack_binding_id,
+                }),
+                audit_trace_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            Some(&specialist_session),
+        )
+        .await?;
+
+    let _ = state
+        .append_event(
+            "system",
+            None,
+            specialist_session_id,
+            "evolve_fleet.specialist_turn_started",
+            json!({
+                "evolve_run_id": run.id,
+                "parent_session_id": run.session_id,
+                "handoff_event_id": handoff.id,
+                "assignment_id": assignment.id,
+                "role": role,
+                "iteration": iteration,
+                "intent": intent,
+                "goal": goal_desc,
+                "agent_id": resolved.agent.id,
+                "agent_version_id": resolved.agent_version_id,
+                "from_workflow_pack": resolved.from_workflow_pack,
+                "pack_installation_id": resolved.pack_installation_id,
+                "pack_binding_id": resolved.pack_binding_id,
+                "payload": payload,
+            }),
+        )
+        .await?;
+
     let thread = state
         .create_session_thread(SessionThread {
             id: Uuid::new_v4(),
             session_id: run.session_id,
             parent_thread_id: primary_thread_id,
             thread_kind: "specialist".to_string(),
-            agent_id: specialist_agent.id,
-            agent_version_id: None,
+            agent_id: resolved.agent.id,
+            agent_version_id: Some(resolved.agent_version_id),
             environment_id: None,
             source_handoff_id: Some(handoff.id),
-            specialist_session_id: None,
+            specialist_session_id: Some(specialist_session_id),
             status: "running".to_string(),
             title: format!("Iteration {iteration}: {role}"),
             context: json!({
@@ -1781,6 +2697,12 @@ async fn dispatch_specialist_node(
                 "role": role,
                 "iteration": iteration,
                 "intent": intent,
+                "assignment_id": assignment.id,
+                "specialist_session_id": specialist_session_id,
+                "agent_version_id": resolved.agent_version_id,
+                "from_workflow_pack": resolved.from_workflow_pack,
+                "pack_installation_id": resolved.pack_installation_id,
+                "pack_binding_id": resolved.pack_binding_id,
             }),
             created_at: now,
             updated_at: now,
@@ -1799,46 +2721,223 @@ async fn dispatch_specialist_node(
             goal: goal_desc.to_string(),
             session_thread_id: Some(thread.id),
             handoff_event_id: Some(handoff.id),
-            specialist_session_id: None,
+            specialist_session_id: Some(specialist_session_id),
             summary: None,
-            metrics: json!({}),
+            metrics: json!({
+                "agent_id": resolved.agent.id,
+                "agent_version_id": resolved.agent_version_id,
+                "handoff_assignment_id": assignment.id,
+                "from_workflow_pack": resolved.from_workflow_pack,
+                "pack_installation_id": resolved.pack_installation_id,
+                "pack_binding_id": resolved.pack_binding_id,
+            }),
             started_at: now,
             completed_at: None,
         })
         .await?;
 
-    Ok((node, thread.id, handoff.id))
+    Ok(DispatchedSpecialist {
+        node,
+        thread_id: thread.id,
+        handoff_id: handoff.id,
+        assignment_id: assignment.id,
+        specialist_session_id,
+        agent_id: resolved.agent.id,
+        agent_version_id: resolved.agent_version_id,
+        from_workflow_pack: resolved.from_workflow_pack,
+        pack_installation_id: resolved.pack_installation_id,
+        pack_binding_id: resolved.pack_binding_id,
+    })
 }
 
 async fn finish_specialist_node(
     state: &AppState,
-    mut node: EvolveFleetNode,
-    thread_id: Uuid,
-    handoff_id: Uuid,
+    run_session_id: Uuid,
+    run_created_by: &str,
+    dispatched: DispatchedSpecialist,
     status: &str,
     summary: String,
     metrics: Value,
 ) -> Result<EvolveFleetNode, AppError> {
+    let now = Utc::now();
+    let role = dispatched.node.role.clone();
+    let iteration = dispatched.node.iteration;
+    let artifact_content = json!({
+        "evolve_run_id": dispatched.node.run_id,
+        "node_id": dispatched.node.id,
+        "role": role,
+        "iteration": iteration,
+        "status": status,
+        "summary": summary,
+        "metrics": metrics,
+        "agent_id": dispatched.agent_id,
+        "agent_version_id": dispatched.agent_version_id,
+        "handoff_assignment_id": dispatched.assignment_id,
+        "specialist_session_id": dispatched.specialist_session_id,
+        "from_workflow_pack": dispatched.from_workflow_pack,
+        "pack_installation_id": dispatched.pack_installation_id,
+        "pack_binding_id": dispatched.pack_binding_id,
+    });
+    let artifact_name = format!("evolve-{}-iter-{}.json", role.replace('_', "-"), iteration);
+    let specialist_artifact = state
+        .insert_artifact(Artifact {
+            id: Uuid::new_v4(),
+            session_id: dispatched.specialist_session_id,
+            artifact_type: "evolve_specialist_output".to_string(),
+            name: artifact_name.clone(),
+            path: None,
+            content: artifact_content.clone(),
+            created_at: now,
+        })
+        .await?;
+    let parent_artifact = state
+        .insert_artifact(Artifact {
+            id: Uuid::new_v4(),
+            session_id: run_session_id,
+            artifact_type: "evolve_specialist_output".to_string(),
+            name: artifact_name,
+            path: None,
+            content: artifact_content.clone(),
+            created_at: now,
+        })
+        .await?;
+
+    let _ = state
+        .append_event(
+            "assistant",
+            None,
+            dispatched.specialist_session_id,
+            "evolve_fleet.specialist_turn_completed",
+            json!({
+                "evolve_run_id": dispatched.node.run_id,
+                "node_id": dispatched.node.id,
+                "role": role,
+                "iteration": iteration,
+                "status": status,
+                "summary": summary,
+                "specialist_artifact_id": specialist_artifact.id,
+                "parent_artifact_id": parent_artifact.id,
+                "metrics": metrics,
+            }),
+        )
+        .await;
+
+    let mut merged_metrics = match metrics {
+        Value::Object(map) => map,
+        other => {
+            let mut m = Map::new();
+            m.insert("detail".to_string(), other);
+            m
+        }
+    };
+    merged_metrics.insert("agent_id".to_string(), json!(dispatched.agent_id));
+    merged_metrics.insert(
+        "agent_version_id".to_string(),
+        json!(dispatched.agent_version_id),
+    );
+    merged_metrics.insert(
+        "handoff_assignment_id".to_string(),
+        json!(dispatched.assignment_id),
+    );
+    merged_metrics.insert(
+        "specialist_session_id".to_string(),
+        json!(dispatched.specialist_session_id),
+    );
+    merged_metrics.insert(
+        "specialist_artifact_id".to_string(),
+        json!(specialist_artifact.id),
+    );
+    merged_metrics.insert("parent_artifact_id".to_string(), json!(parent_artifact.id));
+    merged_metrics.insert(
+        "from_workflow_pack".to_string(),
+        json!(dispatched.from_workflow_pack),
+    );
+    if let Some(pid) = dispatched.pack_installation_id {
+        merged_metrics.insert("pack_installation_id".to_string(), json!(pid));
+    }
+    if let Some(bid) = dispatched.pack_binding_id {
+        merged_metrics.insert("pack_binding_id".to_string(), json!(bid));
+    }
+
+    let mut node = dispatched.node;
     node.status = status.to_string();
-    node.summary = Some(summary);
-    node.metrics = metrics;
-    node.completed_at = Some(Utc::now());
+    node.summary = Some(summary.clone());
+    node.metrics = Value::Object(merged_metrics);
+    node.completed_at = Some(now);
     let updated = state.update_evolve_fleet_node(node).await?;
+
     let thread_status = match status {
         "completed" => "completed",
         "blocked" => "blocked",
         _ => "failed",
     };
     let _ = state
-        .update_session_thread_status(thread_id, thread_status)
+        .update_session_thread_status(dispatched.thread_id, thread_status)
         .await;
-    let handoff_status = match status {
-        "completed" => "completed",
-        _ => "failed",
-    };
-    let _ = state
-        .update_agent_handoff_event_status(handoff_id, "accepted", handoff_status, None)
-        .await;
+
+    if status == "completed" {
+        let _ = state
+            .commit_agent_handoff_completion_atomically(
+                dispatched.handoff_id,
+                AgentHandoffCompletion {
+                    result: Some(artifact_content),
+                    reason: Some(summary.clone()),
+                    subject_id: Some(run_created_by.to_string()),
+                    assignment_id: Some(dispatched.assignment_id),
+                    specialist_session_id: Some(dispatched.specialist_session_id),
+                    source_tool_call_id: None,
+                    artifacts: vec![HandoffArtifact {
+                        specialist_artifact_id: specialist_artifact.id,
+                        parent_artifact_id: parent_artifact.id,
+                    }],
+                },
+                None,
+                None,
+                None,
+            )
+            .await;
+        if let Ok(audit) = state
+            .append_audit_log(new_audit_log(
+                Some(run_session_id),
+                "agent",
+                Some(dispatched.agent_id),
+                "agent_handoff.completed",
+                "agent_handoff",
+                Some(dispatched.handoff_id),
+                json!({
+                    "evolve_run_id": updated.run_id,
+                    "role": role,
+                    "iteration": iteration,
+                    "specialist_session_id": dispatched.specialist_session_id,
+                    "assignment_id": dispatched.assignment_id,
+                    "specialist_artifact_id": specialist_artifact.id,
+                    "parent_artifact_id": parent_artifact.id,
+                    "summary": summary,
+                }),
+            ))
+            .await
+        {
+            let _ = state
+                .link_agent_handoff_completion_audit(dispatched.handoff_id, audit.id)
+                .await;
+        }
+        let _ = state
+            .update_evolve_specialist_session_status(
+                dispatched.specialist_session_id,
+                SessionStatus::Terminated,
+            )
+            .await;
+    } else {
+        let _ = state
+            .update_agent_handoff_event_status(dispatched.handoff_id, "accepted", "failed", None)
+            .await;
+        let _ = state
+            .update_evolve_specialist_session_status(
+                dispatched.specialist_session_id,
+                SessionStatus::Failed,
+            )
+            .await;
+    }
     Ok(updated)
 }
 
@@ -2039,6 +3138,9 @@ fn eval_case_to_trial_fixture(case: &crate::EvalCase, idx: usize) -> Value {
     } else {
         fixture.insert("inputs".to_string(), case.input.clone());
     }
+    if let Some(evidence) = case.input.get("evidence") {
+        fixture.insert("evidence".to_string(), evidence.clone());
+    }
     if let Some(assertions) = case
         .grading_policy
         .get("assertions")
@@ -2163,49 +3265,23 @@ fn validate_candidate_overrides(
     Ok(())
 }
 
-async fn fail_open_running_evolve_run_cleanup(
+async fn mark_running_evolve_nodes_and_sessions_terminal(
     state: &AppState,
-    run: &mut EvolveFleetRun,
-    orchestrator_node: Option<&mut EvolveFleetNode>,
-    primary_thread_id: Option<Uuid>,
-    manager_plan_id: Option<Uuid>,
-    err_message: &str,
+    run_id: Uuid,
+    node_status: &str,
+    summary_message: &str,
 ) {
-    let stale = is_stale_base_error_message(err_message);
     let now = Utc::now();
-    run.status = if stale {
-        "stale_base".to_string()
-    } else {
-        "failed".to_string()
-    };
-    run.stop_reason = Some(err_message.to_string());
-    if !stale {
-        run.completed_at = Some(now);
-    }
-    let _ = state.update_evolve_fleet_run(run.clone()).await;
-
-    let node_status = if stale { "blocked" } else { "failed" };
-    if let Some(orch) = orchestrator_node {
-        orch.status = node_status.to_string();
-        orch.summary = Some(err_message.to_string());
-        orch.metrics = json!({
-            "iterations_completed": run.current_iteration,
-            "total_spend_usd": run.total_spend_usd,
-            "total_tokens": run.total_tokens,
-            "blocked_cases_count": run.blocked_cases_count,
-            "proposal_id": run.fde_proposal_id,
-        });
-        orch.completed_at = Some(now);
-        let _ = state.update_evolve_fleet_node(orch.clone()).await;
-    }
-    if let Ok(nodes) = state.list_evolve_fleet_nodes(run.id).await {
+    if let Ok(nodes) = state.list_evolve_fleet_nodes(run_id).await {
         for mut n in nodes {
             if n.status == "running" {
                 n.status = node_status.to_string();
-                n.summary = Some(err_message.to_string());
+                n.summary = Some(summary_message.to_string());
                 n.completed_at = Some(now);
                 let tid = n.session_thread_id;
                 let hid = n.handoff_event_id;
+                let spec_sid = n.specialist_session_id;
+                let role = n.role.clone();
                 let _ = state.update_evolve_fleet_node(n).await;
                 if let Some(thread_id) = tid {
                     let _ = state
@@ -2217,9 +3293,76 @@ async fn fail_open_running_evolve_run_cleanup(
                         .update_agent_handoff_event_status(handoff_id, "accepted", "failed", None)
                         .await;
                 }
+                if role != "orchestrator"
+                    && let Some(child_sid) = spec_sid
+                {
+                    let _ = state
+                        .update_evolve_specialist_session_status(child_sid, SessionStatus::Failed)
+                        .await;
+                }
             }
         }
     }
+}
+
+async fn fail_open_running_evolve_run_cleanup(
+    state: &AppState,
+    run: &mut EvolveFleetRun,
+    lease_id: &str,
+    orchestrator_node: Option<&mut EvolveFleetNode>,
+    primary_thread_id: Option<Uuid>,
+    manager_plan_id: Option<Uuid>,
+    err_message: &str,
+) {
+    let stale = is_stale_base_error_message(err_message);
+    let now = Utc::now();
+    let live_cancelled = state
+        .get_evolve_fleet_run(run.id)
+        .await
+        .ok()
+        .is_some_and(|live| live.status == "cancelled");
+
+    if !live_cancelled {
+        let expected_version = run.version;
+        run.status = if stale {
+            "stale_base".to_string()
+        } else {
+            "failed".to_string()
+        };
+        run.stop_reason = Some(err_message.to_string());
+        run.execution_lease_id = None;
+        if !stale {
+            run.completed_at = Some(now);
+        }
+        // CAS write guarded by version & execution_lease_id so a concurrent cancel can NEVER be overwritten.
+        if let Ok(updated) = state
+            .update_evolve_fleet_run_cas(run.clone(), expected_version, Some(lease_id))
+            .await
+        {
+            *run = updated;
+        }
+    }
+
+    let node_status = if stale { "blocked" } else { "failed" };
+    if let Some(orch) = orchestrator_node {
+        orch.status = node_status.to_string();
+        orch.summary = Some(if live_cancelled {
+            "cancelled while running".to_string()
+        } else {
+            err_message.to_string()
+        });
+        orch.metrics = json!({
+            "iterations_completed": run.current_iteration,
+            "total_spend_usd": run.total_spend_usd,
+            "total_tokens": run.total_tokens,
+            "blocked_cases_count": run.blocked_cases_count,
+            "proposal_id": run.fde_proposal_id,
+            "candidate_stage_status": run.candidate_stage_status,
+        });
+        orch.completed_at = Some(now);
+        let _ = state.update_evolve_fleet_node(orch.clone()).await;
+    }
+    mark_running_evolve_nodes_and_sessions_terminal(state, run.id, node_status, err_message).await;
     if let Some(pt_id) = primary_thread_id {
         let _ = state.update_session_thread_status(pt_id, node_status).await;
     }
@@ -2228,7 +3371,7 @@ async fn fail_open_running_evolve_run_cleanup(
             .update_manager_agent_plan_review(
                 mp_id,
                 json!({
-                    "status": run.status,
+                    "status": if live_cancelled { "cancelled" } else { run.status.as_str() },
                     "iterations_completed": run.current_iteration,
                     "total_spend_usd": run.total_spend_usd,
                     "stop_reason": run.stop_reason,
@@ -2287,8 +3430,11 @@ pub(crate) async fn execute_evolve_fleet_run(
         )));
     }
 
-    // Atomic CAS lock preventing concurrent double-execute and 2x budget bypass.
-    let mut run = state.claim_evolve_fleet_run_for_execution(run_id).await?;
+    // Atomic CAS lease lock preventing concurrent double-execute and 2x budget bypass.
+    let lease_id = Uuid::new_v4().to_string();
+    let mut run = state
+        .claim_evolve_fleet_run_for_execution(run_id, &lease_id)
+        .await?;
 
     let session = match state.get_session(run.session_id).await {
         Ok(s) => s,
@@ -2297,6 +3443,7 @@ pub(crate) async fn execute_evolve_fleet_run(
             fail_open_running_evolve_run_cleanup(
                 state,
                 &mut run,
+                &lease_id,
                 None,
                 None,
                 manager_plan_id,
@@ -2313,6 +3460,7 @@ pub(crate) async fn execute_evolve_fleet_run(
             fail_open_running_evolve_run_cleanup(
                 state,
                 &mut run,
+                &lease_id,
                 None,
                 None,
                 manager_plan_id,
@@ -2358,6 +3506,7 @@ pub(crate) async fn execute_evolve_fleet_run(
                     fail_open_running_evolve_run_cleanup(
                         state,
                         &mut run,
+                        &lease_id,
                         None,
                         None,
                         manager_plan_id,
@@ -2378,6 +3527,7 @@ pub(crate) async fn execute_evolve_fleet_run(
                 fail_open_running_evolve_run_cleanup(
                     state,
                     &mut run,
+                    &lease_id,
                     None,
                     primary_thread_id,
                     Some(plan_id),
@@ -2430,10 +3580,21 @@ pub(crate) async fn execute_evolve_fleet_run(
             {
                 Ok(plan) => {
                     run.manager_plan_id = Some(plan.id);
-                    if let Err(err) = state.update_evolve_fleet_run(run.clone()).await {
+                    let init_iteration = run.current_iteration;
+                    if let Err(err) = checkpoint_evolve_run_cas(
+                        state,
+                        &mut run,
+                        &lease_id,
+                        "manager_plan_initialized",
+                        init_iteration,
+                        json!({ "manager_plan_id": plan.id }),
+                    )
+                    .await
+                    {
                         fail_open_running_evolve_run_cleanup(
                             state,
                             &mut run,
+                            &lease_id,
                             None,
                             primary_thread_id,
                             Some(plan.id),
@@ -2448,6 +3609,7 @@ pub(crate) async fn execute_evolve_fleet_run(
                     fail_open_running_evolve_run_cleanup(
                         state,
                         &mut run,
+                        &lease_id,
                         None,
                         primary_thread_id,
                         None,
@@ -2467,6 +3629,7 @@ pub(crate) async fn execute_evolve_fleet_run(
             fail_open_running_evolve_run_cleanup(
                 state,
                 &mut run,
+                &lease_id,
                 None,
                 primary_thread_id,
                 Some(manager_plan.id),
@@ -2489,6 +3652,7 @@ pub(crate) async fn execute_evolve_fleet_run(
                     fail_open_running_evolve_run_cleanup(
                         state,
                         &mut run,
+                        &lease_id,
                         None,
                         primary_thread_id,
                         Some(manager_plan.id),
@@ -2528,6 +3692,7 @@ pub(crate) async fn execute_evolve_fleet_run(
                     fail_open_running_evolve_run_cleanup(
                         state,
                         &mut run,
+                        &lease_id,
                         None,
                         primary_thread_id,
                         Some(manager_plan.id),
@@ -2548,6 +3713,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         primary_thread_id,
         &manager_plan,
         &mut run,
+        &lease_id,
         &mut orchestrator_node,
         extra_instructions,
         &input,
@@ -2559,6 +3725,7 @@ pub(crate) async fn execute_evolve_fleet_run(
             fail_open_running_evolve_run_cleanup(
                 state,
                 &mut run,
+                &lease_id,
                 Some(&mut orchestrator_node),
                 primary_thread_id,
                 Some(manager_plan.id),
@@ -2579,25 +3746,45 @@ async fn execute_evolve_fleet_run_body(
     primary_thread_id: Option<Uuid>,
     manager_plan: &ManagerAgentPlan,
     run: &mut EvolveFleetRun,
+    lease_id: &str,
     orchestrator_node: &mut EvolveFleetNode,
     extra_instructions: Option<String>,
     input: &ExecuteEvolveFleetRunRequest,
 ) -> Result<EvolveFleetRunDetail, AppError> {
-    let remaining_iterations = (run.limits.max_iterations - run.current_iteration).max(0);
-    let iterations_to_run = input
-        .max_iterations_this_call
-        .map(|cap| cap.clamp(1, remaining_iterations.max(1)))
-        .unwrap_or(remaining_iterations)
-        .min(remaining_iterations);
+    let checkpoint_phase = run
+        .checkpoint
+        .as_ref()
+        .and_then(|cp| cp.get("phase"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let can_resume_proposal_from_checkpoint = matches!(
+        checkpoint_phase.as_deref(),
+        Some("evaluation_completed" | "proposal_draft_candidate" | "proposal_staging_failed")
+    ) && run.best_candidate.is_some()
+        && run.fde_proposal_id.is_none()
+        && input.candidate_overrides.is_empty();
 
-    if iterations_to_run == 0 {
+    let remaining_iterations = (run.limits.max_iterations - run.current_iteration).max(0);
+    let iterations_to_run = if can_resume_proposal_from_checkpoint {
+        0
+    } else {
+        input
+            .max_iterations_this_call
+            .map(|cap| cap.clamp(1, remaining_iterations.max(1)))
+            .unwrap_or(remaining_iterations)
+            .min(remaining_iterations)
+    };
+
+    if iterations_to_run == 0 && !can_resume_proposal_from_checkpoint {
         let now = Utc::now();
+        let expected_version = run.version;
         run.status = if run.best_candidate.is_some() && run.fde_proposal_id.is_some() {
             "proposal_ready".to_string()
         } else {
             "completed_no_improvement".to_string()
         };
         run.stop_reason = Some("max_iterations_reached".to_string());
+        run.execution_lease_id = None;
         run.completed_at = Some(now);
         orchestrator_node.status = "completed".to_string();
         orchestrator_node.summary = run.stop_reason.clone();
@@ -2608,22 +3795,42 @@ async fn execute_evolve_fleet_run_body(
         if let Some(pt_id) = primary_thread_id {
             let _ = state.update_session_thread_status(pt_id, "completed").await;
         }
-        *run = state.update_evolve_fleet_run(run.clone()).await?;
+        *run = state
+            .update_evolve_fleet_run_cas(run.clone(), expected_version, Some(lease_id))
+            .await?;
         return build_evolve_fleet_run_detail(state, principal, run.clone()).await;
     }
 
     let _ = map_goal_kind_to_objective(&run.goal.kind)?;
     let mut prior_diagnostics: Vec<String> = Vec::new();
     let mut latest_baseline_snapshot: Option<WorkflowBaselineSnapshot> = None;
-    let mut best_scoring: Option<EvolveTrialScoringOutput> = None;
-    let mut best_variant_spec: Option<EvolveCandidateVariantSpec> = None;
+    let mut best_scoring: Option<EvolveTrialScoringOutput> = if can_resume_proposal_from_checkpoint
+    {
+        run.checkpoint
+            .as_ref()
+            .and_then(|cp| cp.pointer("/data/best_scoring"))
+            .and_then(|v| serde_json::from_value::<EvolveTrialScoringOutput>(v.clone()).ok())
+    } else {
+        None
+    };
+    let mut best_variant_spec: Option<EvolveCandidateVariantSpec> =
+        if can_resume_proposal_from_checkpoint {
+            run.best_candidate
+                .as_ref()
+                .and_then(|bc| bc.get("candidate_spec"))
+                .and_then(|v| serde_json::from_value::<EvolveCandidateVariantSpec>(v.clone()).ok())
+        } else {
+            None
+        };
     let mut best_objective_delta: Option<f64> = run
         .best_candidate
         .as_ref()
         .and_then(|v| v.get("objective_delta_vs_baseline"))
         .and_then(Value::as_f64);
-    let mut trial_receipt_ids: Vec<String> = Vec::new();
-    let mut trial_receipt_digests: Vec<String> = Vec::new();
+    let mut trial_receipt_ids: Vec<String> = run.foundry_receipt_id.iter().cloned().collect();
+    let mut trial_receipt_digests: Vec<String> =
+        run.foundry_receipt_digest.iter().cloned().collect();
+    let mut pinned_foundry_snapshot_digest: Option<String> = None;
     let mut all_limitations: Vec<String> = Vec::new();
     let mut stopped_due_to_budget = false;
     let mut stopped_due_to_stale_base = false;
@@ -2642,7 +3849,7 @@ async fn execute_evolve_fleet_run_body(
         // ------------------------------------------------------------------
         // Specialist 1: Analysis
         // ------------------------------------------------------------------
-        let (analysis_node, analysis_thread, analysis_handoff) = dispatch_specialist_node(
+        let analysis = dispatch_specialist_node(
             state,
             run,
             orchestrator_node.id,
@@ -2665,7 +3872,8 @@ async fn execute_evolve_fleet_run_body(
         .await?;
 
         let snapshot =
-            inspect_workflow_baseline(state, server, &run.target, run.session_id).await?;
+            inspect_workflow_baseline(state, server, &run.target, analysis.specialist_session_id)
+                .await?;
         let base_drifted = snapshot
             .published_revision
             .as_deref()
@@ -2683,7 +3891,7 @@ async fn execute_evolve_fleet_run_body(
             record_insight(
                 state,
                 run.id,
-                Some(analysis_node.id),
+                Some(analysis.node.id),
                 iteration,
                 "stale_base",
                 "Base workflow revision drifted",
@@ -2697,9 +3905,9 @@ async fn execute_evolve_fleet_run_body(
             .await?;
             finish_specialist_node(
                 state,
-                analysis_node,
-                analysis_thread,
-                analysis_handoff,
+                run.session_id,
+                &run.created_by,
+                analysis,
                 "blocked",
                 detail,
                 json!({ "stale_base": true, "live_published_revision": live_rev }),
@@ -2716,7 +3924,7 @@ async fn execute_evolve_fleet_run_body(
         record_insight(
             state,
             run.id,
-            Some(analysis_node.id),
+            Some(analysis.node.id),
             iteration,
             "baseline_analysis",
             format!(
@@ -2739,13 +3947,15 @@ async fn execute_evolve_fleet_run_body(
                 "base_revision": run.target.base_revision,
                 "step_id": snapshot.step_id,
                 "release": snapshot.release,
+                "base_body_digest": snapshot.base_body_digest,
+                "base_configuration_digest": snapshot.base_configuration_digest,
             }),
         )
         .await?;
         record_artifact(
             state,
             run.id,
-            Some(analysis_node.id),
+            Some(analysis.node.id),
             iteration,
             "analysis_report",
             format!("Workflow Baseline Analysis (iter {iteration})"),
@@ -2756,6 +3966,8 @@ async fn execute_evolve_fleet_run_body(
                 "step_id": snapshot.step_id,
                 "target_type": snapshot.target_type,
                 "release": snapshot.release,
+                "base_body_digest": snapshot.base_body_digest,
+                "base_configuration_digest": snapshot.base_configuration_digest,
                 "baseline_model": snapshot.baseline_model,
                 "baseline_system_prompt_len": snapshot.baseline_system_prompt.len(),
                 "baseline_goal_len": snapshot.baseline_goal.len(),
@@ -2765,23 +3977,42 @@ async fn execute_evolve_fleet_run_body(
         .await?;
         finish_specialist_node(
             state,
-            analysis_node,
-            analysis_thread,
-            analysis_handoff,
+            run.session_id,
+            &run.created_by,
+            analysis,
             "completed",
             format!(
                 "Inspected {} rev {} step '{}'",
                 snapshot.workflow_name, run.target.base_revision, snapshot.step_id
             ),
-            json!({ "step_id": snapshot.step_id, "release": snapshot.release }),
+            json!({
+                "step_id": snapshot.step_id,
+                "release": snapshot.release,
+                "base_body_digest": snapshot.base_body_digest,
+                "base_configuration_digest": snapshot.base_configuration_digest,
+            }),
         )
         .await?;
         latest_baseline_snapshot = Some(snapshot.clone());
+        checkpoint_evolve_run_cas(
+            state,
+            run,
+            lease_id,
+            "analysis_completed",
+            iteration,
+            json!({
+                "step_id": snapshot.step_id,
+                "published_revision": snapshot.published_revision,
+                "base_body_digest": snapshot.base_body_digest,
+                "base_configuration_digest": snapshot.base_configuration_digest,
+            }),
+        )
+        .await?;
 
         // ------------------------------------------------------------------
         // Specialist 2: Test Creation
         // ------------------------------------------------------------------
-        let (test_node, test_thread, test_handoff) = dispatch_specialist_node(
+        let test_spec = dispatch_specialist_node(
             state,
             run,
             orchestrator_node.id,
@@ -2805,7 +4036,7 @@ async fn execute_evolve_fleet_run_body(
             .count
             .unwrap_or(run.limits.max_cases)
             .clamp(1, run.limits.max_cases.max(1)) as usize;
-        let mut fixture_cases: Vec<Value> = Vec::new();
+        let mut fixture_case_entries: Vec<(Uuid, String, Value)> = Vec::new();
         let mut seeded_from_foundry = 0usize;
 
         if run.validation.kind == "suite" {
@@ -2821,9 +4052,15 @@ async fn execute_evolve_fleet_run_body(
             state.ensure_eval_dataset_exists(dataset_id).await?;
             let cases = state.list_eval_cases(dataset_id).await?;
             for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
-                fixture_cases.push(eval_case_to_trial_fixture(c, idx));
+                let fx = eval_case_to_trial_fixture(c, idx);
+                let cname = fx
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unnamed-case")
+                    .to_string();
+                fixture_case_entries.push((c.id, cname, fx));
             }
-            if fixture_cases.is_empty() {
+            if fixture_case_entries.is_empty() {
                 return Err(AppError::bad_request(format!(
                     "validation eval dataset {dataset_id} contains 0 cases (fail-closed)"
                 )));
@@ -2834,11 +4071,18 @@ async fn execute_evolve_fleet_run_body(
                 state.ensure_eval_dataset_exists(dataset_id).await?;
                 let cases = state.list_eval_cases(dataset_id).await?;
                 for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
-                    fixture_cases.push(eval_case_to_trial_fixture(c, idx));
+                    let fx = eval_case_to_trial_fixture(c, idx);
+                    let cname = fx
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unnamed-case")
+                        .to_string();
+                    fixture_case_entries.push((c.id, cname, fx));
                 }
             }
 
-            if fixture_cases.is_empty() {
+            if fixture_case_entries.is_empty() {
+                let mut raw_fixtures: Vec<Value> = Vec::new();
                 if let Some((set_uuid, set_param)) =
                     parse_foundry_object_set_spec(run.validation.object_set.as_deref())
                 {
@@ -2863,7 +4107,7 @@ async fn execute_evolve_fleet_run_body(
                         server,
                         eval_set_tool,
                         set_args,
-                        Some(run.session_id),
+                        Some(test_spec.specialist_session_id),
                     )
                     .await?;
                     let items = set_resp
@@ -2904,11 +4148,14 @@ async fn execute_evolve_fleet_run_body(
                         if let Some(obj_ref) = object_ref {
                             fx.insert("object".to_string(), obj_ref);
                         }
+                        if let Some(ev) = item.get("evidence").filter(|v| v.is_array()) {
+                            fx.insert("evidence".to_string(), ev.clone());
+                        }
                         fx.insert("inputs".to_string(), item);
-                        fixture_cases.push(Value::Object(fx));
+                        raw_fixtures.push(Value::Object(fx));
                         seeded_from_foundry += 1;
                     }
-                    if fixture_cases.is_empty() {
+                    if raw_fixtures.is_empty() {
                         return Err(AppError::bad_gateway(format!(
                             "Foundry evaluation_cases_from_set for object_set '{set_uuid}' returned 0 cases (fail-closed)"
                         )));
@@ -2930,7 +4177,7 @@ async fn execute_evolve_fleet_run_body(
                             .target_type
                             .clone()
                             .unwrap_or_else(|| "WorkflowTarget".to_string());
-                        fixture_cases.push(json!({
+                        raw_fixtures.push(json!({
                             "name": format!("{}-fixture-{}", run.target.workflow_id, idx + 1),
                             "object": {
                                 "type": obj_type,
@@ -2973,8 +4220,8 @@ async fn execute_evolve_fleet_run_body(
                         )),
                     })
                     .await?;
-                for fx in &fixture_cases {
-                    state
+                for fx in &raw_fixtures {
+                    let created_case = state
                         .create_eval_case(
                             dataset.id,
                             CreateEvalCase {
@@ -2987,45 +4234,64 @@ async fn execute_evolve_fleet_run_body(
                             },
                         )
                         .await?;
+                    let cname = fx
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unnamed-case")
+                        .to_string();
+                    fixture_case_entries.push((created_case.id, cname, fx.clone()));
                 }
                 run.eval_dataset_id = Some(dataset.id);
             }
         }
 
+        let active_dataset_id = run.eval_dataset_id.ok_or_else(|| {
+            AppError::internal("eval_dataset_id missing after Test Creation specialist")
+        })?;
+        let dataset_snapshot_digest =
+            compute_dataset_snapshot_digest(active_dataset_id, &fixture_case_entries);
+        run.dataset_snapshot_digest = Some(dataset_snapshot_digest.clone());
+
+        let fixture_cases: Vec<Value> = fixture_case_entries
+            .iter()
+            .map(|(_, _, fx)| fx.clone())
+            .collect();
+        let case_names: Vec<String> = fixture_case_entries
+            .iter()
+            .map(|(_, cname, _)| cname.clone())
+            .collect();
+        let case_id_by_name: BTreeMap<String, Uuid> = fixture_case_entries
+            .iter()
+            .map(|(cid, cname, _)| (cname.clone(), *cid))
+            .collect();
+
         record_insight(
             state,
             run.id,
-            Some(test_node.id),
+            Some(test_spec.node.id),
             iteration,
             "validation_suite",
             format!("Prepared {} fixture case(s)", fixture_cases.len()),
             format!(
-                "Validation strategy '{}'; {} fixture(s) ready ({} seeded from Foundry evaluation_cases_from_set); eval_dataset_id={}.",
+                "Validation strategy '{}'; {} fixture(s) ready ({} seeded from Foundry evaluation_cases_from_set); eval_dataset_id={}; snapshot_digest={}.",
                 run.validation.kind,
                 fixture_cases.len(),
                 seeded_from_foundry,
-                run.eval_dataset_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| "none".to_string())
+                active_dataset_id,
+                &dataset_snapshot_digest[..12],
             ),
             "info",
             json!({
-                "eval_dataset_id": run.eval_dataset_id,
+                "eval_dataset_id": active_dataset_id,
+                "dataset_snapshot_digest": dataset_snapshot_digest,
                 "case_count": fixture_cases.len(),
                 "seeded_from_foundry": seeded_from_foundry,
             }),
         )
         .await?;
-        let case_names: Vec<String> = fixture_cases
-            .iter()
-            .filter_map(|c| {
-                c.get("name")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            })
-            .collect();
         let suite_artifact_payload = json!({
-            "eval_dataset_id": run.eval_dataset_id,
+            "eval_dataset_id": active_dataset_id,
+            "dataset_snapshot_digest": dataset_snapshot_digest,
             "validation_kind": run.validation.kind,
             "case_count": fixture_cases.len(),
             "case_names": case_names,
@@ -3035,7 +4301,7 @@ async fn execute_evolve_fleet_run_body(
         record_artifact(
             state,
             run.id,
-            Some(test_node.id),
+            Some(test_spec.node.id),
             iteration,
             "validation_fixture_suite",
             format!("Validation Fixture Suite (iter {iteration})"),
@@ -3044,19 +4310,36 @@ async fn execute_evolve_fleet_run_body(
         .await?;
         finish_specialist_node(
             state,
-            test_node,
-            test_thread,
-            test_handoff,
+            run.session_id,
+            &run.created_by,
+            test_spec,
             "completed",
             format!("Prepared {} validation fixture cases", fixture_cases.len()),
-            json!({ "case_count": fixture_cases.len(), "eval_dataset_id": run.eval_dataset_id }),
+            json!({
+                "case_count": fixture_cases.len(),
+                "eval_dataset_id": active_dataset_id,
+                "dataset_snapshot_digest": dataset_snapshot_digest,
+            }),
+        )
+        .await?;
+        checkpoint_evolve_run_cas(
+            state,
+            run,
+            lease_id,
+            "test_creation_completed",
+            iteration,
+            json!({
+                "eval_dataset_id": active_dataset_id,
+                "dataset_snapshot_digest": dataset_snapshot_digest,
+                "case_count": fixture_cases.len(),
+            }),
         )
         .await?;
 
         // ------------------------------------------------------------------
         // Specialist 3: Model Swapping (Fail-Closed Foundry Clearance Gate)
         // ------------------------------------------------------------------
-        let (model_node, model_thread, model_handoff) = dispatch_specialist_node(
+        let model_spec = dispatch_specialist_node(
             state,
             run,
             orchestrator_node.id,
@@ -3081,7 +4364,7 @@ async fn execute_evolve_fleet_run_body(
             record_insight(
                 state,
                 run.id,
-                Some(model_node.id),
+                Some(model_spec.node.id),
                 iteration,
                 "model_clearance_blocked",
                 "Unknown baseline model blocked by fail-closed clearance gate",
@@ -3092,9 +4375,9 @@ async fn execute_evolve_fleet_run_body(
             .await?;
             finish_specialist_node(
                 state,
-                model_node,
-                model_thread,
-                model_handoff,
+                run.session_id,
+                &run.created_by,
+                model_spec,
                 "blocked",
                 msg.clone(),
                 json!({ "cleared_count": 0, "baseline_model_unknown": true }),
@@ -3144,7 +4427,7 @@ async fn execute_evolve_fleet_run_body(
                 &m.name,
                 run.data_classification.as_deref(),
                 snapshot.target_type.as_deref(),
-                Some(run.session_id),
+                Some(model_spec.specialist_session_id),
             )
             .await;
             clearance_decisions.push(json!({
@@ -3170,7 +4453,7 @@ async fn execute_evolve_fleet_run_body(
                 record_insight(
                     state,
                     run.id,
-                    Some(model_node.id),
+                    Some(model_spec.node.id),
                     iteration,
                     "model_clearance_blocked",
                     format!("Model {}/{} blocked by Foundry clearance", m.provider, m.name),
@@ -3221,7 +4504,7 @@ async fn execute_evolve_fleet_run_body(
         record_artifact(
             state,
             run.id,
-            Some(model_node.id),
+            Some(model_spec.node.id),
             iteration,
             "cleared_model_candidates",
             format!("Cleared Model Candidates (iter {iteration})"),
@@ -3249,9 +4532,9 @@ async fn execute_evolve_fleet_run_body(
             };
             finish_specialist_node(
                 state,
-                model_node,
-                model_thread,
-                model_handoff,
+                run.session_id,
+                &run.created_by,
+                model_spec,
                 "blocked",
                 msg.clone(),
                 json!({
@@ -3269,9 +4552,9 @@ async fn execute_evolve_fleet_run_body(
 
         finish_specialist_node(
             state,
-            model_node,
-            model_thread,
-            model_handoff,
+            run.session_id,
+            &run.created_by,
+            model_spec,
             "completed",
             format!(
                 "Baseline + {} candidate model(s) cleared by Foundry check_model_clearance ({} denied)",
@@ -3285,11 +4568,24 @@ async fn execute_evolve_fleet_run_body(
             }),
         )
         .await?;
+        checkpoint_evolve_run_cas(
+            state,
+            run,
+            lease_id,
+            "model_swapping_completed",
+            iteration,
+            json!({
+                "baseline_cleared": baseline_cleared,
+                "cleared_count": cleared_models.len(),
+                "denied_count": denied_models.len(),
+            }),
+        )
+        .await?;
 
         // ------------------------------------------------------------------
         // Specialist 4: Prompt Engineering
         // ------------------------------------------------------------------
-        let (prompt_node, prompt_thread, prompt_handoff) = dispatch_specialist_node(
+        let prompt_spec = dispatch_specialist_node(
             state,
             run,
             orchestrator_node.id,
@@ -3355,7 +4651,7 @@ async fn execute_evolve_fleet_run_body(
         record_artifact(
             state,
             run.id,
-            Some(prompt_node.id),
+            Some(prompt_spec.node.id),
             iteration,
             "candidate_variants",
             format!("Candidate Step Configurations (iter {iteration})"),
@@ -3367,9 +4663,9 @@ async fn execute_evolve_fleet_run_body(
         .await?;
         finish_specialist_node(
             state,
-            prompt_node,
-            prompt_thread,
-            prompt_handoff,
+            run.session_id,
+            &run.created_by,
+            prompt_spec,
             "completed",
             format!(
                 "Synthesized {} candidate variant(s) for iteration {iteration}",
@@ -3378,11 +4674,20 @@ async fn execute_evolve_fleet_run_body(
             json!({ "variant_count": candidate_variants.len() }),
         )
         .await?;
+        checkpoint_evolve_run_cas(
+            state,
+            run,
+            lease_id,
+            "prompt_engineering_completed",
+            iteration,
+            json!({ "variant_count": candidate_variants.len() }),
+        )
+        .await?;
 
         // ------------------------------------------------------------------
-        // Specialist 5: Evaluation (Foundry trial_workflow_step + Rust Scoring Tool)
+        // Specialist 5: Evaluation (Foundry trial_workflow_step + Verified Readback + Rust Scoring)
         // ------------------------------------------------------------------
-        let (eval_node, eval_thread, eval_handoff) = dispatch_specialist_node(
+        let eval_spec = dispatch_specialist_node(
             state,
             run,
             orchestrator_node.id,
@@ -3392,12 +4697,13 @@ async fn execute_evolve_fleet_run_body(
             "evaluation",
             iteration,
             "evaluate-trial-variants",
-            "Run baseline and candidates via Foundry trial_workflow_step and score with Rust evaluate_evolve_constraints tool",
+            "Run baseline and candidates via Foundry trial_workflow_step, verify receipt readback, persist EvalRuns, and score with Rust evaluate_evolve_constraints tool",
             json!({
                 "workflow_id": run.target.workflow_id,
                 "base_revision": run.target.base_revision,
                 "variant_count": candidate_variants.len(),
                 "case_count": fixture_cases.len(),
+                "dataset_snapshot_digest": dataset_snapshot_digest,
             }),
         )
         .await?;
@@ -3414,7 +4720,10 @@ async fn execute_evolve_fleet_run_body(
             ))
         })?;
 
+        // Strictly conforms to MDN-Foundry abafb83 z.strictObject:
+        // variants[] accepts ONLY { name, candidateRevision?, llm?, goal? }.
         let mut trial_variants = vec![json!({ "name": "baseline" })];
+        let mut expected_variant_names = vec!["baseline".to_string()];
         for cand in &candidate_variants {
             let mut llm_obj = Map::new();
             if let Some(ref m) = cand.model {
@@ -3437,6 +4746,7 @@ async fn execute_evolve_fleet_run_body(
             if let Some(ref g) = cand.goal {
                 var_obj.insert("goal".to_string(), json!(g));
             }
+            expected_variant_names.push(cand.name.clone());
             trial_variants.push(Value::Object(var_obj));
         }
 
@@ -3448,24 +4758,42 @@ async fn execute_evolve_fleet_run_body(
             .parse::<u64>()
             .map(|n| json!(n))
             .unwrap_or_else(|_| json!(run.target.base_revision));
-        let trial_request = json!({
-            "workflowId": run.target.workflow_id,
-            "baseRevision": base_rev_json,
-            "variants": trial_variants,
-            "cases": fixture_cases,
-            "budget": {
+        let mut dataset_snapshot_obj = Map::new();
+        if let Some(ref pinned_digest) = pinned_foundry_snapshot_digest {
+            dataset_snapshot_obj.insert("snapshotDigest".to_string(), json!(pinned_digest));
+        }
+        if let Some((set_uuid, _)) =
+            parse_foundry_object_set_spec(run.validation.object_set.as_deref())
+        {
+            dataset_snapshot_obj.insert("objectSetId".to_string(), json!(set_uuid));
+        }
+        let mut trial_request_obj = Map::new();
+        trial_request_obj.insert("workflowId".to_string(), json!(run.target.workflow_id));
+        trial_request_obj.insert("baseRevision".to_string(), base_rev_json);
+        trial_request_obj.insert("variants".to_string(), json!(trial_variants));
+        trial_request_obj.insert("cases".to_string(), json!(fixture_cases));
+        if !dataset_snapshot_obj.is_empty() {
+            trial_request_obj.insert(
+                "datasetSnapshot".to_string(),
+                Value::Object(dataset_snapshot_obj),
+            );
+        }
+        trial_request_obj.insert(
+            "budget".to_string(),
+            json!({
                 "maxCalls": max_calls,
                 "maxCostUsd": remaining_spend,
                 "maxConcurrency": 4,
-            }
-        });
+            }),
+        );
+        let trial_request = Value::Object(trial_request_obj);
 
         let trial_receipt = match invoke_foundry_mcp_tool(
             state,
             server,
             trial_tool,
             trial_request,
-            Some(run.session_id),
+            Some(eval_spec.specialist_session_id),
         )
         .await
         {
@@ -3474,7 +4802,7 @@ async fn execute_evolve_fleet_run_body(
                 record_insight(
                     state,
                     run.id,
-                    Some(eval_node.id),
+                    Some(eval_spec.node.id),
                     iteration,
                     "stale_base",
                     "Base workflow revision drifted during trial_workflow_step",
@@ -3485,9 +4813,9 @@ async fn execute_evolve_fleet_run_body(
                 .await?;
                 finish_specialist_node(
                     state,
-                    eval_node,
-                    eval_thread,
-                    eval_handoff,
+                    run.session_id,
+                    &run.created_by,
+                    eval_spec,
                     "blocked",
                     err.message.clone(),
                     json!({ "stale_base": true }),
@@ -3503,19 +4831,118 @@ async fn execute_evolve_fleet_run_body(
             Err(err) => return Err(err),
         };
 
-        let scoring =
+        // Fail-closed receipt verification + server-side ontology_get_trial_workflow_receipt readback parity.
+        let verified_receipt = match verify_evolve_foundry_trial_receipt(
+            state,
+            server,
+            &trial_receipt,
+            run,
+            &case_names,
+            &expected_variant_names,
+            eval_spec.specialist_session_id,
+        )
+        .await
+        {
+            Ok(vr) => vr,
+            Err(err) if is_stale_base_error_message(&err.message) => {
+                record_insight(
+                    state,
+                    run.id,
+                    Some(eval_spec.node.id),
+                    iteration,
+                    "stale_base",
+                    "Trial receipt base revision drifted",
+                    err.message.clone(),
+                    "error",
+                    json!({ "expected_base_revision": run.target.base_revision }),
+                )
+                .await?;
+                finish_specialist_node(
+                    state,
+                    run.session_id,
+                    &run.created_by,
+                    eval_spec,
+                    "blocked",
+                    err.message.clone(),
+                    json!({ "stale_base": true }),
+                )
+                .await?;
+                stopped_due_to_stale_base = true;
+                loop_stop_reason = Some(err.message);
+                break;
+            }
+            Err(err) => {
+                record_insight(
+                    state,
+                    run.id,
+                    Some(eval_spec.node.id),
+                    iteration,
+                    "trial_receipt_verification_failed",
+                    "Foundry trial receipt failed closed verification",
+                    err.message.clone(),
+                    "error",
+                    json!({
+                        "workflow_id": run.target.workflow_id,
+                        "base_revision": run.target.base_revision,
+                    }),
+                )
+                .await?;
+                finish_specialist_node(
+                    state,
+                    run.session_id,
+                    &run.created_by,
+                    eval_spec,
+                    "failed",
+                    err.message.clone(),
+                    json!({ "receipt_verified": false }),
+                )
+                .await?;
+                return Err(err);
+            }
+        };
+
+        let mut scoring =
             score_foundry_trial_receipt_tool(&trial_receipt, &run.goal, &run.constraints)?;
 
-        if let Some(ref rid) = scoring.receipt_id
-            && !trial_receipt_ids.contains(rid)
-        {
-            trial_receipt_ids.push(rid.clone());
+        if !trial_receipt_ids.contains(&verified_receipt.receipt_id) {
+            trial_receipt_ids.push(verified_receipt.receipt_id.clone());
         }
-        if let Some(ref rdig) = scoring.receipt_digest
-            && !trial_receipt_digests.contains(rdig)
-        {
-            trial_receipt_digests.push(rdig.clone());
+        if !trial_receipt_digests.contains(&verified_receipt.receipt_digest) {
+            trial_receipt_digests.push(verified_receipt.receipt_digest.clone());
         }
+        if let Some(foundry_ds_digest) = trial_receipt
+            .pointer("/datasetSnapshot/digest")
+            .or_else(|| trial_receipt.pointer("/dataset_snapshot/digest"))
+            .and_then(Value::as_str)
+            .and_then(strip_sha256_prefix)
+        {
+            pinned_foundry_snapshot_digest = Some(foundry_ds_digest.clone());
+            run.dataset_snapshot_digest = Some(foundry_ds_digest);
+        }
+        run.foundry_receipt_id = Some(verified_receipt.receipt_id.clone());
+        run.foundry_receipt_digest = Some(verified_receipt.receipt_digest.clone());
+
+        // Persist durable #140 EvalRun + eval_run_case_trials for Baseline.
+        let baseline_eval_run = persist_evolve_variant_eval_run(
+            state,
+            run,
+            eval_spec.agent_id,
+            eval_spec.agent_version_id,
+            active_dataset_id,
+            &dataset_snapshot_digest,
+            &scoring.baseline,
+            &trial_receipt,
+            &verified_receipt,
+            &case_id_by_name,
+            true,
+            iteration,
+        )
+        .await?;
+        run.baseline_eval_run_id = Some(baseline_eval_run.id);
+        scoring
+            .baseline
+            .aggregate_metrics
+            .representative_eval_run_id = Some(baseline_eval_run.id);
 
         let iter_spend = trial_receipt
             .pointer("/budget/costUsd")
@@ -3561,34 +4988,85 @@ async fn execute_evolve_fleet_run_body(
         }
 
         let mut improved_this_round = false;
-        if let Some(ref win_name) = scoring.winning_variant_name
-            && let Some(win_summary) = scoring.candidates.iter().find(|c| &c.name == win_name)
+        let mut iter_candidate_eval_run_id: Option<Uuid> = None;
+        if let Some(win_name) = scoring.winning_variant_name.clone()
+            && let Some(win_pos) = scoring.candidates.iter().position(|c| c.name == win_name)
         {
+            let win_delta = scoring.candidates[win_pos].objective_delta_vs_baseline;
             let beats_prior_best = match best_objective_delta {
                 None => true,
-                Some(prev_delta) => {
-                    win_summary.objective_delta_vs_baseline > prev_delta + FLOAT_EPS
-                }
+                Some(prev_delta) => win_delta > prev_delta + FLOAT_EPS,
             };
+            // Always persist durable #140 EvalRun + eval_run_case_trials for the winning variant of this iteration.
+            let cand_eval_run = persist_evolve_variant_eval_run(
+                state,
+                run,
+                eval_spec.agent_id,
+                eval_spec.agent_version_id,
+                active_dataset_id,
+                &dataset_snapshot_digest,
+                &scoring.candidates[win_pos],
+                &trial_receipt,
+                &verified_receipt,
+                &case_id_by_name,
+                false,
+                iteration,
+            )
+            .await?;
+            iter_candidate_eval_run_id = Some(cand_eval_run.id);
+            scoring.candidates[win_pos]
+                .aggregate_metrics
+                .representative_eval_run_id = Some(cand_eval_run.id);
+
             if beats_prior_best {
                 improved_this_round = true;
-                best_objective_delta = Some(win_summary.objective_delta_vs_baseline);
+                best_objective_delta = Some(win_delta);
+                run.candidate_eval_run_id = Some(cand_eval_run.id);
                 best_variant_spec = candidate_variants
                     .iter()
-                    .find(|v| &v.name == win_name)
+                    .find(|v| v.name == win_name)
                     .cloned();
+                let win_summary = scoring.candidates[win_pos].clone();
                 best_scoring = Some(scoring.clone());
                 run.best_candidate = Some(json!({
                     "iteration": iteration,
                     "variant_name": win_name,
                     "effective_model": win_summary.effective_model,
                     "configuration_digest": win_summary.configuration_digest,
+                    "body_digest": win_summary.body_digest,
                     "candidate_spec": best_variant_spec,
                     "metrics": win_summary,
                     "objective_delta_vs_baseline": win_summary.objective_delta_vs_baseline,
-                    "trial_receipt_id": scoring.receipt_id,
-                    "trial_receipt_digest": scoring.receipt_digest,
+                    "trial_receipt_id": verified_receipt.receipt_id,
+                    "trial_receipt_digest": verified_receipt.receipt_digest,
+                    "baseline_eval_run_id": baseline_eval_run.id,
+                    "candidate_eval_run_id": cand_eval_run.id,
+                    "dataset_snapshot_digest": dataset_snapshot_digest,
                 }));
+            }
+        } else if let Some(first_cand) = scoring.candidates.first().cloned() {
+            // Even without a winner, persist the first evaluated candidate's trials for auditability.
+            let cand_eval_run = persist_evolve_variant_eval_run(
+                state,
+                run,
+                eval_spec.agent_id,
+                eval_spec.agent_version_id,
+                active_dataset_id,
+                &dataset_snapshot_digest,
+                &first_cand,
+                &trial_receipt,
+                &verified_receipt,
+                &case_id_by_name,
+                false,
+                iteration,
+            )
+            .await?;
+            iter_candidate_eval_run_id = Some(cand_eval_run.id);
+            if run.candidate_eval_run_id.is_none() {
+                run.candidate_eval_run_id = Some(cand_eval_run.id);
+            }
+            if let Some(first_mut) = scoring.candidates.first_mut() {
+                first_mut.aggregate_metrics.representative_eval_run_id = Some(cand_eval_run.id);
             }
         }
 
@@ -3602,7 +5080,7 @@ async fn execute_evolve_fleet_run_body(
         record_insight(
             state,
             run.id,
-            Some(eval_node.id),
+            Some(eval_spec.node.id),
             iteration,
             "trial_evaluation",
             match &scoring.winning_variant_name {
@@ -3610,17 +5088,22 @@ async fn execute_evolve_fleet_run_body(
                 None => format!("Iteration {iteration}: no candidate beat baseline"),
             },
             format!(
-                "Baseline quality={:.3}, cost=${:.4}, latency={:.1}ms; blocked_cases={}; spend_this_iter=${:.4}.",
+                "Baseline quality={:.3}, cost=${:.4}, latency={:.1}ms; blocked_cases={}; spend_this_iter=${:.4}; receipt={} (readback verified).",
                 scoring.baseline.median_quality,
                 scoring.baseline.median_cost_usd,
                 scoring.baseline.median_latency_ms,
                 scoring.total_blocked_cases,
                 iter_spend,
+                verified_receipt.receipt_id,
             ),
             eval_insight_sev,
             json!({
-                "receipt_id": scoring.receipt_id,
-                "receipt_digest": scoring.receipt_digest,
+                "receipt_id": verified_receipt.receipt_id,
+                "receipt_digest": verified_receipt.receipt_digest,
+                "readback_verified": verified_receipt.readback_verified,
+                "baseline_eval_run_id": baseline_eval_run.id,
+                "candidate_eval_run_id": iter_candidate_eval_run_id,
+                "dataset_snapshot_digest": dataset_snapshot_digest,
                 "winning_variant": scoring.winning_variant_name,
                 "blocked_cases": scoring.total_blocked_cases,
             }),
@@ -3629,18 +5112,28 @@ async fn execute_evolve_fleet_run_body(
         record_artifact(
             state,
             run.id,
-            Some(eval_node.id),
+            Some(eval_spec.node.id),
             iteration,
             "trial_evaluation_evidence",
             format!("Trial Scoring & Comparison Evidence (iter {iteration})"),
-            serde_json::to_value(&scoring)?,
+            json!({
+                "scoring": scoring,
+                "dataset_snapshot_digest": dataset_snapshot_digest,
+                "baseline_eval_run_id": baseline_eval_run.id,
+                "candidate_eval_run_id": iter_candidate_eval_run_id,
+                "foundry_receipt_id": verified_receipt.receipt_id,
+                "foundry_receipt_digest": verified_receipt.receipt_digest,
+                "foundry_input_digest": verified_receipt.input_digest,
+                "foundry_result_digest": verified_receipt.result_digest,
+                "readback_verified": verified_receipt.readback_verified,
+            }),
         )
         .await?;
         finish_specialist_node(
             state,
-            eval_node,
-            eval_thread,
-            eval_handoff,
+            run.session_id,
+            &run.created_by,
+            eval_spec,
             "completed",
             format!(
                 "Scored {} candidate(s) via trial_workflow_step (winner={})",
@@ -3648,7 +5141,12 @@ async fn execute_evolve_fleet_run_body(
                 scoring.winning_variant_name.as_deref().unwrap_or("none")
             ),
             json!({
-                "receipt_id": scoring.receipt_id,
+                "receipt_id": verified_receipt.receipt_id,
+                "receipt_digest": verified_receipt.receipt_digest,
+                "readback_verified": verified_receipt.readback_verified,
+                "baseline_eval_run_id": baseline_eval_run.id,
+                "candidate_eval_run_id": iter_candidate_eval_run_id,
+                "dataset_snapshot_digest": dataset_snapshot_digest,
                 "spend_usd": iter_spend,
                 "tokens": iter_tokens,
                 "blocked_cases": scoring.total_blocked_cases,
@@ -3657,8 +5155,25 @@ async fn execute_evolve_fleet_run_body(
         )
         .await?;
 
-        // Checkpoint accrued spend, tokens, iteration, and dataset durably after each iteration.
-        *run = state.update_evolve_fleet_run(run.clone()).await?;
+        // Checkpoint accrued spend, tokens, iteration, eval runs, and receipts atomically via CAS.
+        let eval_checkpoint_data = json!({
+            "baseline_eval_run_id": run.baseline_eval_run_id,
+            "candidate_eval_run_id": run.candidate_eval_run_id,
+            "dataset_snapshot_digest": run.dataset_snapshot_digest,
+            "foundry_receipt_id": run.foundry_receipt_id,
+            "foundry_receipt_digest": run.foundry_receipt_digest,
+            "total_spend_usd": run.total_spend_usd,
+            "best_scoring": best_scoring,
+        });
+        checkpoint_evolve_run_cas(
+            state,
+            run,
+            lease_id,
+            "evaluation_completed",
+            iteration,
+            eval_checkpoint_data,
+        )
+        .await?;
 
         let receipt_budget_exhausted = trial_receipt
             .pointer("/budget/exhausted")
@@ -3682,11 +5197,11 @@ async fn execute_evolve_fleet_run_body(
     }
 
     // ------------------------------------------------------------------
-    // Specialist 6: Proposal Writing
+    // Specialist 6: Proposal Writing (Fail-Closed Staging + Readback Verification)
     // ------------------------------------------------------------------
     let mut created_proposal_id = run.fde_proposal_id;
     if !stopped_due_to_stale_base {
-        let (prop_node, prop_thread, prop_handoff) = dispatch_specialist_node(
+        let prop_spec = dispatch_specialist_node(
             state,
             run,
             orchestrator_node.id,
@@ -3696,487 +5211,813 @@ async fn execute_evolve_fleet_run_body(
             "proposal_writing",
             run.current_iteration.max(1),
             "draft-workflow-revision-proposal",
-            "Draft structured workflow_revision FDE proposal with diff, evidence table, confidence, and limitations",
+            "Stage candidate revision in Foundry, verify readback parity, and draft workflow_revision FDE proposal",
             json!({
                 "has_winner": best_scoring.is_some(),
                 "workflow_id": run.target.workflow_id,
                 "base_revision": run.target.base_revision,
+                "baseline_eval_run_id": run.baseline_eval_run_id,
+                "candidate_eval_run_id": run.candidate_eval_run_id,
             }),
         )
         .await?;
 
-        if let (Some(scoring), Some(win_spec)) = (best_scoring.as_ref(), best_variant_spec.as_ref())
-            && let Some(ref win_name) = scoring.winning_variant_name
-            && let Some(win_summary) = scoring.candidates.iter().find(|c| &c.name == win_name)
-        {
-            let baseline_snap = latest_baseline_snapshot.as_ref();
-            let step_id = run
-                .target
-                .step_id
-                .clone()
-                .or_else(|| baseline_snap.map(|s| s.step_id.clone()))
-                .unwrap_or_else(|| "proposal".to_string());
-            let effective_model_json = win_spec
-                .model
+        let mut prop_spec_slot = Some(prop_spec);
+        if latest_baseline_snapshot.is_none() && best_scoring.is_some() {
+            // Checkpoint recovery path: refresh workflow baseline metadata & verify baseRevision has not drifted.
+            let prop_child_sid = prop_spec_slot
                 .as_ref()
-                .map(|m| json!({ "provider": m.provider, "name": m.name }))
-                .or_else(|| win_summary.effective_model.clone())
-                .or_else(|| {
-                    baseline_snap
-                        .and_then(|s| s.baseline_model.as_ref())
-                        .map(|m| json!({ "provider": m.provider, "name": m.name }))
-                });
-
-            let mut llm_cfg = Map::new();
-            if let Some(m) = effective_model_json.clone() {
-                llm_cfg.insert("model".to_string(), m);
-            }
-            if let Some(ref sp) = win_spec.system_prompt {
-                llm_cfg.insert("systemPrompt".to_string(), json!(sp));
-            } else if let Some(snap) = baseline_snap {
-                llm_cfg.insert(
-                    "systemPrompt".to_string(),
-                    json!(snap.baseline_system_prompt),
+                .expect("prop_spec available")
+                .specialist_session_id;
+            let refreshed =
+                inspect_workflow_baseline(state, server, &run.target, prop_child_sid).await?;
+            if refreshed
+                .published_revision
+                .as_deref()
+                .is_some_and(|pub_rev| pub_rev != run.target.base_revision.as_str())
+            {
+                let live_rev = refreshed
+                    .published_revision
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
+                let detail = format!(
+                    "stale_base: published revision changed from {} to {} before checkpointed proposal staging",
+                    run.target.base_revision, live_rev
                 );
+                finish_specialist_node(
+                    state,
+                    run.session_id,
+                    &run.created_by,
+                    prop_spec_slot.take().expect("prop_spec available"),
+                    "blocked",
+                    detail.clone(),
+                    json!({ "stale_base": true, "live_published_revision": live_rev }),
+                )
+                .await?;
+                stopped_due_to_stale_base = true;
+                loop_stop_reason = Some(detail);
+                latest_baseline_snapshot = Some(refreshed);
+                // Fall through to terminal status transition below.
+                best_scoring = None;
+            } else {
+                latest_baseline_snapshot = Some(refreshed);
             }
-            if let Some(ref ntr) = win_spec.no_tool_reminder {
-                llm_cfg.insert("noToolReminder".to_string(), json!(ntr));
-            }
+        }
 
-            let mut step_cfg = Map::new();
-            step_cfg.insert("stepId".to_string(), json!(step_id));
-            if !llm_cfg.is_empty() {
-                step_cfg.insert("llm".to_string(), Value::Object(llm_cfg));
-            }
-            if let Some(ref g) = win_spec.goal {
-                step_cfg.insert("goal".to_string(), json!(g));
-            } else if let Some(snap) = baseline_snap {
-                step_cfg.insert("goal".to_string(), json!(snap.baseline_goal));
-            }
-            let candidate_step_config = Value::Object(step_cfg);
+        if let Some(prop_spec) = prop_spec_slot {
+            if let (Some(scoring), Some(win_spec)) =
+                (best_scoring.as_ref(), best_variant_spec.as_ref())
+                && let Some(ref win_name) = scoring.winning_variant_name
+                && let Some(win_summary) = scoring.candidates.iter().find(|c| &c.name == win_name)
+            {
+                run.candidate_stage_status = "draft_candidate".to_string();
+                let prop_iter = run.current_iteration.max(1);
+                let stage_status_val = run.candidate_stage_status.clone();
+                checkpoint_evolve_run_cas(
+                    state,
+                    run,
+                    lease_id,
+                    "proposal_draft_candidate",
+                    prop_iter,
+                    json!({
+                        "candidate_stage_status": stage_status_val,
+                        "winning_variant": win_name,
+                        "best_scoring": scoring,
+                    }),
+                )
+                .await?;
 
-            // Fail-closed candidate revision staging in Foundry: never fabricate a local
-            // candidateRevision or emit an approvable proposal when Foundry staging fails.
-            let mut staged_candidate_revision: Option<String> = None;
-            let mut staging_error_msg: Option<String> = None;
-            match resolve_foundry_tool_on_allowlist(
-                server,
-                FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION,
-                "create_workflow_candidate_revision",
-            ) {
-                None => {
-                    staging_error_msg = Some(format!(
-                        "Fail-closed candidate staging block: MCP server '{}' tool_allowlist does not permit '{}' or 'create_workflow_candidate_revision'",
-                        server.name, FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION
-                    ));
+                let baseline_snap = latest_baseline_snapshot.as_ref();
+                let step_id = run
+                    .target
+                    .step_id
+                    .clone()
+                    .or_else(|| baseline_snap.map(|s| s.step_id.clone()))
+                    .unwrap_or_else(|| "proposal".to_string());
+                let effective_model_json = win_spec
+                    .model
+                    .as_ref()
+                    .map(|m| json!({ "provider": m.provider, "name": m.name }))
+                    .or_else(|| win_summary.effective_model.clone())
+                    .or_else(|| {
+                        baseline_snap
+                            .and_then(|s| s.baseline_model.as_ref())
+                            .map(|m| json!({ "provider": m.provider, "name": m.name }))
+                    });
+
+                let mut llm_cfg = Map::new();
+                if let Some(m) = effective_model_json.clone() {
+                    llm_cfg.insert("model".to_string(), m);
                 }
-                Some(stage_tool) => {
-                    let base_rev_json = run
+                if let Some(ref sp) = win_spec.system_prompt {
+                    llm_cfg.insert("systemPrompt".to_string(), json!(sp));
+                } else if let Some(snap) = baseline_snap {
+                    llm_cfg.insert(
+                        "systemPrompt".to_string(),
+                        json!(snap.baseline_system_prompt),
+                    );
+                }
+                if let Some(ref ntr) = win_spec.no_tool_reminder {
+                    llm_cfg.insert("noToolReminder".to_string(), json!(ntr));
+                }
+
+                let mut step_cfg = Map::new();
+                step_cfg.insert("stepId".to_string(), json!(step_id));
+                if !llm_cfg.is_empty() {
+                    step_cfg.insert("llm".to_string(), Value::Object(llm_cfg));
+                }
+                if let Some(ref g) = win_spec.goal {
+                    step_cfg.insert("goal".to_string(), json!(g));
+                } else if let Some(snap) = baseline_snap {
+                    step_cfg.insert("goal".to_string(), json!(snap.baseline_goal));
+                }
+                let candidate_step_config = Value::Object(step_cfg);
+
+                // Fail-closed candidate revision staging + readback parity in Foundry.
+                let mut staged_candidate_revision: Option<String> = None;
+                let mut staged_body_digest: Option<String> = None;
+                let mut staged_config_digest: Option<String> = None;
+                let mut blocking_reasons: Vec<String> = Vec::new();
+                let mut staging_error_msg: Option<String> = None;
+
+                match resolve_foundry_tool_on_allowlist(
+                    server,
+                    FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION,
+                    "create_workflow_candidate_revision",
+                ) {
+                    None => {
+                        blocking_reasons.push("staging_tool_not_allowlisted".to_string());
+                        staging_error_msg = Some(format!(
+                            "Fail-closed candidate staging block: MCP server '{}' tool_allowlist does not permit '{}' or 'create_workflow_candidate_revision'",
+                            server.name, FOUNDRY_TOOL_CREATE_WORKFLOW_CANDIDATE_REVISION
+                        ));
+                    }
+                    Some(stage_tool) => {
+                        let base_rev_json = run
+                            .target
+                            .base_revision
+                            .parse::<u64>()
+                            .map(|n| json!(n))
+                            .unwrap_or_else(|_| json!(run.target.base_revision));
+                        let stage_args = json!({
+                            "workflowId": run.target.workflow_id,
+                            "baseRevision": base_rev_json,
+                            "candidateStepConfig": candidate_step_config,
+                            "sourceRef": format!("evolve-run:{}", run.id),
+                        });
+                        match invoke_foundry_mcp_tool(
+                            state,
+                            server,
+                            stage_tool,
+                            stage_args,
+                            Some(prop_spec.specialist_session_id),
+                        )
+                        .await
+                        {
+                            Ok(stage_resp) => {
+                                if let Some(rev) = stage_resp
+                                    .get("candidateRevision")
+                                    .or_else(|| stage_resp.get("candidate_revision"))
+                                    .and_then(|v| parse_revision_value(v, "candidateRevision").ok())
+                                {
+                                    staged_candidate_revision = Some(rev);
+                                    staged_body_digest = stage_resp
+                                        .get("bodyDigest")
+                                        .or_else(|| stage_resp.get("body_digest"))
+                                        .or_else(|| stage_resp.get("candidateBodyDigest"))
+                                        .and_then(Value::as_str)
+                                        .and_then(strip_sha256_prefix);
+                                    staged_config_digest = stage_resp
+                                        .get("configDigest")
+                                        .or_else(|| stage_resp.get("config_digest"))
+                                        .or_else(|| stage_resp.get("candidateConfigDigest"))
+                                        .or_else(|| stage_resp.get("configurationDigest"))
+                                        .or_else(|| stage_resp.get("configuration_digest"))
+                                        .and_then(Value::as_str)
+                                        .and_then(strip_sha256_prefix);
+
+                                    // Fail closed if staged candidate digest disagrees with evaluated winning variant!
+                                    if let (Some(eval_cfg), Some(stage_cfg)) = (
+                                        win_summary.configuration_digest.as_deref(),
+                                        staged_config_digest.as_deref(),
+                                    ) && !constant_time_digest_eq(eval_cfg, stage_cfg)
+                                    {
+                                        blocking_reasons.push(
+                                            "staged_configuration_digest_mismatch".to_string(),
+                                        );
+                                        staging_error_msg = Some(format!(
+                                            "Fail-closed candidate staging block: staged configurationDigest '{stage_cfg}' disagrees with evaluated winning variant digest '{eval_cfg}'"
+                                        ));
+                                    }
+                                    if staging_error_msg.is_none()
+                                        && let (Some(eval_body), Some(stage_body)) = (
+                                            win_summary.body_digest.as_deref(),
+                                            staged_body_digest.as_deref(),
+                                        )
+                                        && !constant_time_digest_eq(eval_body, stage_body)
+                                    {
+                                        blocking_reasons
+                                            .push("staged_body_digest_mismatch".to_string());
+                                        staging_error_msg = Some(format!(
+                                            "Fail-closed candidate staging block: staged bodyDigest '{stage_body}' disagrees with evaluated winning variant bodyDigest '{eval_body}'"
+                                        ));
+                                    }
+                                } else {
+                                    blocking_reasons.push("candidate_revision_missing".to_string());
+                                    staging_error_msg = Some(
+                                        "Fail-closed candidate staging block: Foundry create_workflow_candidate_revision response omitted a valid candidateRevision"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Err(err) if is_stale_base_error_message(&err.message) => {
+                                stopped_due_to_stale_base = true;
+                                loop_stop_reason = Some(format!(
+                                    "stale_base while staging candidate revision: {}",
+                                    err.message
+                                ));
+                            }
+                            Err(err) => {
+                                blocking_reasons.push("candidate_staging_call_failed".to_string());
+                                staging_error_msg = Some(format!(
+                                    "Fail-closed candidate staging block: Foundry create_workflow_candidate_revision failed: {}",
+                                    err.message
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // Server-side readback parity verification of the staged candidate revision in Foundry.
+                if !stopped_due_to_stale_base
+                    && staging_error_msg.is_none()
+                    && let Some(ref cand_rev_str) = staged_candidate_revision
+                {
+                    run.candidate_stage_status = "staged".to_string();
+                    if let Some(inspect_tool) = resolve_foundry_tool_on_allowlist(
+                        server,
+                        FOUNDRY_TOOL_INSPECT_WORKFLOW_REVISIONS,
+                        "inspect_workflow_revisions",
+                    ) {
+                        let cand_rev_arg = cand_rev_str
+                            .parse::<u64>()
+                            .map(|n| json!(n))
+                            .unwrap_or_else(|_| json!(cand_rev_str));
+                        match invoke_foundry_mcp_tool(
+                            state,
+                            server,
+                            inspect_tool,
+                            json!({
+                                "workflowId": run.target.workflow_id,
+                                "revision": cand_rev_arg,
+                            }),
+                            Some(prop_spec.specialist_session_id),
+                        )
+                        .await
+                        {
+                            Ok(rb) => {
+                                let rb_published_rev = rb
+                                    .get("publishedRevision")
+                                    .or_else(|| rb.get("published_revision"))
+                                    .and_then(|v| {
+                                        parse_revision_value(v, "publishedRevision").ok()
+                                    });
+                                if let Some(ref pub_rev) = rb_published_rev
+                                    && pub_rev != run.target.base_revision.as_str()
+                                {
+                                    stopped_due_to_stale_base = true;
+                                    loop_stop_reason = Some(format!(
+                                        "stale_base during candidate staging readback: publishedRevision drifted from {} to {}",
+                                        run.target.base_revision, pub_rev
+                                    ));
+                                } else {
+                                    let rb_body_digest = rb
+                                        .pointer("/snapshot/bodyDigest")
+                                        .or_else(|| rb.pointer("/snapshot/body_digest"))
+                                        .or_else(|| rb.get("bodyDigest"))
+                                        .and_then(Value::as_str)
+                                        .and_then(strip_sha256_prefix);
+                                    let rb_cfg_digest = rb
+                                        .pointer("/snapshot/configDigest")
+                                        .or_else(|| rb.pointer("/snapshot/config_digest"))
+                                        .or_else(|| rb.get("configDigest"))
+                                        .or_else(|| rb.pointer("/snapshot/configurationDigest"))
+                                        .or_else(|| rb.pointer("/snapshot/configuration_digest"))
+                                        .or_else(|| rb.get("configurationDigest"))
+                                        .and_then(Value::as_str)
+                                        .and_then(strip_sha256_prefix);
+
+                                    if let (Some(stage_b), Some(rb_b)) =
+                                        (staged_body_digest.as_deref(), rb_body_digest.as_deref())
+                                        && !constant_time_digest_eq(stage_b, rb_b)
+                                    {
+                                        blocking_reasons.push(
+                                            "staged_readback_body_digest_mismatch".to_string(),
+                                        );
+                                        staging_error_msg = Some(format!(
+                                            "Fail-closed candidate staging readback block: revision '{cand_rev_str}' readback bodyDigest '{rb_b}' disagrees with staged '{stage_b}'"
+                                        ));
+                                    }
+                                    if staging_error_msg.is_none()
+                                        && let (Some(eval_c), Some(rb_c)) = (
+                                            win_summary.configuration_digest.as_deref(),
+                                            rb_cfg_digest.as_deref(),
+                                        )
+                                        && !constant_time_digest_eq(eval_c, rb_c)
+                                    {
+                                        blocking_reasons.push(
+                                            "staged_readback_configuration_digest_mismatch"
+                                                .to_string(),
+                                        );
+                                        staging_error_msg = Some(format!(
+                                            "Fail-closed candidate staging readback block: revision '{cand_rev_str}' readback configurationDigest '{rb_c}' disagrees with evaluated '{eval_c}'"
+                                        ));
+                                    }
+                                    if staging_error_msg.is_none() {
+                                        if staged_body_digest.is_none() {
+                                            staged_body_digest = rb_body_digest;
+                                        }
+                                        if staged_config_digest.is_none() {
+                                            staged_config_digest = rb_cfg_digest.or_else(|| {
+                                                win_summary.configuration_digest.clone()
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                blocking_reasons
+                                    .push("staged_candidate_readback_failed".to_string());
+                                staging_error_msg = Some(format!(
+                                    "Fail-closed candidate staging readback block: inspect_workflow_revisions failed for staged revision '{cand_rev_str}': {}",
+                                    err.message
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if stopped_due_to_stale_base {
+                    run.candidate_stage_status = "staging_failed".to_string();
+                    finish_specialist_node(
+                        state,
+                        run.session_id,
+                        &run.created_by,
+                        prop_spec,
+                        "blocked",
+                        loop_stop_reason
+                            .clone()
+                            .unwrap_or_else(|| "stale_base".to_string()),
+                        json!({
+                            "stale_base": true,
+                            "candidate_stage_status": run.candidate_stage_status,
+                        }),
+                    )
+                    .await?;
+                } else if let Some(err_msg) = staging_error_msg {
+                    stopped_due_to_staging_failure = true;
+                    run.candidate_stage_status = "staging_failed".to_string();
+                    loop_stop_reason = Some(err_msg.clone());
+                    all_limitations.push(err_msg.clone());
+                    record_insight(
+                        state,
+                        run.id,
+                        Some(prop_spec.node.id),
+                        run.current_iteration.max(1),
+                        "staging_failed",
+                        "Candidate revision staging failed closed",
+                        err_msg.clone(),
+                        "error",
+                        json!({
+                            "workflow_id": run.target.workflow_id,
+                            "base_revision": run.target.base_revision,
+                            "candidate_stage_status": run.candidate_stage_status,
+                            "blocking_reasons": blocking_reasons,
+                        }),
+                    )
+                    .await?;
+                    run.evidence_summary = Some(json!({
+                        "overall_passed": false,
+                        "evolve_run_id": run.id,
+                        "workflow_id": run.target.workflow_id,
+                        "base_revision": run.target.base_revision,
+                        "candidate_stage_status": run.candidate_stage_status,
+                        "blocking_reasons": blocking_reasons,
+                        "dataset_snapshot_digest": run.dataset_snapshot_digest,
+                        "baseline_eval_run_id": run.baseline_eval_run_id,
+                        "candidate_eval_run_id": run.candidate_eval_run_id,
+                        "foundry_receipt_id": run.foundry_receipt_id,
+                        "foundry_receipt_digest": run.foundry_receipt_digest,
+                        "stop_reason": err_msg,
+                        "limitations": all_limitations,
+                        "trial_receipt_ids": trial_receipt_ids,
+                        "trial_receipt_digests": trial_receipt_digests,
+                    }));
+                    let failed_iter = run.current_iteration.max(1);
+                    let failed_stage_data = json!({
+                        "candidate_stage_status": run.candidate_stage_status,
+                        "blocking_reasons": blocking_reasons,
+                        "best_scoring": scoring,
+                    });
+                    let _ = checkpoint_evolve_run_cas(
+                        state,
+                        run,
+                        lease_id,
+                        "proposal_staging_failed",
+                        failed_iter,
+                        failed_stage_data,
+                    )
+                    .await;
+                    finish_specialist_node(
+                        state,
+                        run.session_id,
+                        &run.created_by,
+                        prop_spec,
+                        "failed",
+                        err_msg,
+                        json!({
+                            "proposal_emitted": false,
+                            "staged_in_foundry": false,
+                            "candidate_stage_status": run.candidate_stage_status,
+                            "blocking_reasons": blocking_reasons,
+                        }),
+                    )
+                    .await?;
+                } else {
+                    let candidate_revision_str = staged_candidate_revision
+                        .expect("staged_candidate_revision must exist when staging succeeded");
+                    let staged_in_foundry = true;
+                    run.candidate_stage_status = "verified".to_string();
+
+                    let effective_cand_config_digest = staged_config_digest
+                        .clone()
+                        .or_else(|| win_summary.configuration_digest.clone());
+                    let effective_cand_body_digest = staged_body_digest
+                        .clone()
+                        .or_else(|| win_summary.body_digest.clone());
+
+                    let mut artifact_obj = Map::new();
+                    artifact_obj.insert("kind".to_string(), json!("workflow_revision"));
+                    artifact_obj.insert("workflowId".to_string(), json!(run.target.workflow_id));
+                    let base_rev_val = run
                         .target
                         .base_revision
                         .parse::<u64>()
                         .map(|n| json!(n))
                         .unwrap_or_else(|_| json!(run.target.base_revision));
-                    let stage_args = json!({
-                        "workflowId": run.target.workflow_id,
-                        "baseRevision": base_rev_json,
-                        "candidateStepConfig": candidate_step_config,
-                        "sourceRef": format!("evolve-run:{}", run.id),
-                    });
-                    match invoke_foundry_mcp_tool(
-                        state,
-                        server,
-                        stage_tool,
-                        stage_args,
-                        Some(run.session_id),
-                    )
-                    .await
-                    {
-                        Ok(stage_resp) => {
-                            if let Some(rev) = stage_resp
-                                .get("candidateRevision")
-                                .or_else(|| stage_resp.get("candidate_revision"))
-                                .and_then(|v| parse_revision_value(v, "candidateRevision").ok())
-                            {
-                                staged_candidate_revision = Some(rev);
-                            } else {
-                                staging_error_msg = Some(
-                                    "Fail-closed candidate staging block: Foundry create_workflow_candidate_revision response omitted a valid candidateRevision"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        Err(err) if is_stale_base_error_message(&err.message) => {
-                            stopped_due_to_stale_base = true;
-                            loop_stop_reason = Some(format!(
-                                "stale_base while staging candidate revision: {}",
-                                err.message
-                            ));
-                        }
-                        Err(err) => {
-                            staging_error_msg = Some(format!(
-                                "Fail-closed candidate staging block: Foundry create_workflow_candidate_revision failed: {}",
-                                err.message
-                            ));
-                        }
+                    artifact_obj.insert("baseRevision".to_string(), base_rev_val);
+                    let cand_rev_val = candidate_revision_str
+                        .parse::<u64>()
+                        .map(|n| json!(n))
+                        .unwrap_or_else(|_| json!(candidate_revision_str));
+                    artifact_obj.insert("candidateRevision".to_string(), cand_rev_val);
+                    artifact_obj.insert(
+                        "candidateStepConfig".to_string(),
+                        candidate_step_config.clone(),
+                    );
+                    if let Some(ref bdig) = effective_cand_body_digest {
+                        artifact_obj.insert("candidateBodyDigest".to_string(), json!(bdig));
                     }
-                }
-            }
+                    if let Some(ref cdig) = effective_cand_config_digest {
+                        artifact_obj
+                            .insert("candidateConfigurationDigest".to_string(), json!(cdig));
+                        artifact_obj.insert("candidateConfigDigest".to_string(), json!(cdig));
+                    }
+                    if let Some(ref ds_dig) = run.dataset_snapshot_digest {
+                        artifact_obj.insert("datasetSnapshotDigest".to_string(), json!(ds_dig));
+                    }
+                    if let Some(ref rid) = run.foundry_receipt_id {
+                        artifact_obj.insert("foundryReceiptId".to_string(), json!(rid));
+                    }
+                    if let Some(ref rdig) = run.foundry_receipt_digest {
+                        artifact_obj.insert("foundryReceiptDigest".to_string(), json!(rdig));
+                    }
+                    if let Some(base_er) = run.baseline_eval_run_id {
+                        artifact_obj
+                            .insert("baselineEvalRunId".to_string(), json!(base_er.to_string()));
+                    }
+                    if let Some(cand_er) = run.candidate_eval_run_id {
+                        artifact_obj
+                            .insert("candidateEvalRunId".to_string(), json!(cand_er.to_string()));
+                    }
+                    if let Some(ref ont) = run.target.target_ontology {
+                        artifact_obj.insert("target_ontology".to_string(), json!(ont));
+                    }
+                    if let Some(tt) = baseline_snap.and_then(|s| s.target_type.as_ref()) {
+                        artifact_obj.insert("targetType".to_string(), json!(tt));
+                    }
+                    artifact_obj.insert("evolveRunId".to_string(), json!(run.id.to_string()));
 
-            if stopped_due_to_stale_base {
-                finish_specialist_node(
-                    state,
-                    prop_node,
-                    prop_thread,
-                    prop_handoff,
-                    "blocked",
-                    loop_stop_reason
-                        .clone()
-                        .unwrap_or_else(|| "stale_base".to_string()),
-                    json!({ "stale_base": true }),
-                )
-                .await?;
-            } else if let Some(err_msg) = staging_error_msg {
-                stopped_due_to_staging_failure = true;
-                loop_stop_reason = Some(err_msg.clone());
-                all_limitations.push(err_msg.clone());
-                record_insight(
-                    state,
-                    run.id,
-                    Some(prop_node.id),
-                    run.current_iteration.max(1),
-                    "staging_failed",
-                    "Candidate revision staging failed closed",
-                    err_msg.clone(),
-                    "error",
-                    json!({
+                    let (validated_artifact, artifact_digest) =
+                        validate_fde_proposal_artifact(&Value::Object(artifact_obj))?;
+
+                    let mut modified_items = Vec::new();
+                    if win_spec.model.is_some() {
+                        modified_items.push(json!({
+                            "field": "llm.model",
+                            "from": baseline_snap.and_then(|s| s.baseline_model.as_ref()),
+                            "to": win_spec.model,
+                        }));
+                    }
+                    if win_spec.system_prompt.is_some() {
+                        modified_items.push(json!({
+                            "field": "llm.systemPrompt",
+                            "base_chars": baseline_snap.map(|s| s.baseline_system_prompt.len()).unwrap_or(0),
+                            "candidate_chars": win_spec.system_prompt.as_ref().map(String::len).unwrap_or(0),
+                        }));
+                    }
+                    if win_spec.goal.is_some() {
+                        modified_items.push(json!({
+                            "field": "goal",
+                            "base_chars": baseline_snap.map(|s| s.baseline_goal.len()).unwrap_or(0),
+                            "candidate_chars": win_spec.goal.as_ref().map(String::len).unwrap_or(0),
+                        }));
+                    }
+                    let diff_summary = validate_fde_proposal_diff_summary(&json!({
+                        "summary": format!(
+                            "Workflow '{}' revision {} -> {} ({}; objective_delta={:+.4}, quality={:.3}->{:.3}, cost=${:.4}->${:.4}, latency={:.1}ms->{:.1}ms)",
+                            run.target.workflow_id,
+                            run.target.base_revision,
+                            candidate_revision_str,
+                            run.goal.kind,
+                            win_summary.objective_delta_vs_baseline,
+                            scoring.baseline.median_quality,
+                            win_summary.median_quality,
+                            scoring.baseline.median_cost_usd,
+                            win_summary.median_cost_usd,
+                            scoring.baseline.median_latency_ms,
+                            win_summary.median_latency_ms,
+                        ),
+                        "added": [],
+                        "modified": modified_items,
+                        "removed": [],
+                        "base_revision": run.target.base_revision,
+                        "candidate_revision": candidate_revision_str,
+                        "staged_in_foundry": staged_in_foundry,
+                        "candidate_stage_status": run.candidate_stage_status,
+                    }))?;
+
+                    let evolve_evidence = json!({
+                        "overall_passed": true,
+                        "evolve_run_id": run.id,
                         "workflow_id": run.target.workflow_id,
                         "base_revision": run.target.base_revision,
-                    }),
-                )
-                .await?;
-                run.evidence_summary = Some(json!({
+                        "candidate_revision": candidate_revision_str,
+                        "candidate_stage_status": run.candidate_stage_status,
+                        "blocking_reasons": [],
+                        "candidate_body_digest": effective_cand_body_digest,
+                        "candidate_configuration_digest": effective_cand_config_digest,
+                        "dataset_snapshot_digest": run.dataset_snapshot_digest,
+                        "baseline_eval_run_id": run.baseline_eval_run_id,
+                        "candidate_eval_run_id": run.candidate_eval_run_id,
+                        "foundry_receipt_id": run.foundry_receipt_id,
+                        "foundry_receipt_digest": run.foundry_receipt_digest,
+                        "goal": run.goal,
+                        "engine_objective": run.engine_objective,
+                        "winning_variant": win_name,
+                        "baseline_metrics": scoring.baseline,
+                        "candidate_metrics": win_summary,
+                        "deltas": {
+                            "objective_delta_vs_baseline": win_summary.objective_delta_vs_baseline,
+                            "quality_delta": win_summary.quality_delta,
+                            "cost_delta_pct": win_summary.cost_delta_pct,
+                            "latency_delta_pct": win_summary.latency_delta_pct,
+                        },
+                        "per_variant": scoring.candidates,
+                        "per_case": scoring.per_case_comparison,
+                        "confidence": scoring.confidence,
+                        "limitations": all_limitations,
+                        "blocked_cases_count": run.blocked_cases_count,
+                        "blocked_counts": scoring.blocked_counts,
+                        "constraints_passed": win_summary.constraints_passed,
+                        "constraint_violations": win_summary.constraint_violations,
+                        "trial_receipt_ids": trial_receipt_ids,
+                        "trial_receipt_digests": trial_receipt_digests,
+                        "total_spend_usd": run.total_spend_usd,
+                        "total_tokens": run.total_tokens,
+                        "iterations_completed": run.current_iteration,
+                    });
+
+                    let (verification_receipt, _) =
+                        validate_fde_proposal_verification_receipt(&json!({
+                            "status": "passed",
+                            "iterations": run.current_iteration,
+                            "dataset_snapshot_digest": run.dataset_snapshot_digest,
+                            "baseline_eval_run_id": run.baseline_eval_run_id,
+                            "candidate_eval_run_id": run.candidate_eval_run_id,
+                            "foundry_receipt_id": run.foundry_receipt_id,
+                            "foundry_receipt_digest": run.foundry_receipt_digest,
+                            "trial_receipt_ids": trial_receipt_ids,
+                            "trial_receipt_digests": trial_receipt_digests,
+                            "candidate_stage_status": run.candidate_stage_status,
+                            "candidate_body_digest": effective_cand_body_digest,
+                            "candidate_configuration_digest": effective_cand_config_digest,
+                            "preview_metrics": {
+                                "baseline_quality": scoring.baseline.median_quality,
+                                "candidate_quality": win_summary.median_quality,
+                                "baseline_cost_usd": scoring.baseline.median_cost_usd,
+                                "candidate_cost_usd": win_summary.median_cost_usd,
+                                "baseline_latency_ms": scoring.baseline.median_latency_ms,
+                                "candidate_latency_ms": win_summary.median_latency_ms,
+                                "objective_delta": win_summary.objective_delta_vs_baseline,
+                                "blocked_cases": run.blocked_cases_count,
+                            },
+                            "validation_errors": [],
+                            "checked_at": Utc::now().to_rfc3339(),
+                        }))?;
+
+                    // CRITICAL FOUR-EYES INVARIANT: created_by MUST be the human requester (`run.created_by`),
+                    // NEVER an orchestrator/service identity!
+                    let proposal_creator = validate_human_requester_subject(&run.created_by)?;
+                    let proposal_id = Uuid::new_v4();
+                    let now = Utc::now();
+                    let persisted_proposal = state
+                        .create_fde_proposal(FdeProposalRecord {
+                            id: proposal_id,
+                            proposal_id,
+                            tenant_id: state.current_tenant_id(),
+                            team_id: run.team_id,
+                            project_id: None,
+                            mcp_server_id: run.target.mcp_server_id,
+                            work_item_id: None,
+                            approval_id: None,
+                            agent_release_id: None,
+                            title: format!("[AIP Evolve] {}", run.title),
+                            goal: run.goal.text.clone(),
+                            status: "awaiting_human_approval".to_string(),
+                            approval_required: true,
+                            blocking_reasons: Vec::new(),
+                            input_samples: json!({
+                                "evolve_run_id": run.id,
+                                "eval_dataset_id": run.eval_dataset_id,
+                                "dataset_snapshot_digest": run.dataset_snapshot_digest,
+                                "baseline_eval_run_id": run.baseline_eval_run_id,
+                                "candidate_eval_run_id": run.candidate_eval_run_id,
+                                "validation": run.validation,
+                            }),
+                            generated_changes: json!({
+                                "workflow_id": run.target.workflow_id,
+                                "base_revision": run.target.base_revision,
+                                "candidate_revision": candidate_revision_str,
+                                "candidate_step_config": candidate_step_config,
+                                "candidate_body_digest": effective_cand_body_digest,
+                                "candidate_configuration_digest": effective_cand_config_digest,
+                            }),
+                            catalog_resource_count: 1,
+                            impact_plan: json!({
+                                "impact_digest": artifact_digest,
+                                "workflow_id": run.target.workflow_id,
+                                "base_revision": run.target.base_revision,
+                                "ontology_release": baseline_snap.and_then(|s| s.release.clone()),
+                            }),
+                            sample_diff_digest: None,
+                            sample_diff_response: None,
+                            unified_bundle: None,
+                            evolve_result: Some(evolve_evidence.clone()),
+                            approved_by: None,
+                            approved_at: None,
+                            approval_comment: None,
+                            rejected_by: None,
+                            rejected_at: None,
+                            rejection_reason: None,
+                            cancelled_by: None,
+                            cancelled_at: None,
+                            cancel_reason: None,
+                            delivery_readback: None,
+                            applied_by: None,
+                            applied_at: None,
+                            execution_receipt: None,
+                            created_by: proposal_creator,
+                            created_at: now,
+                            updated_at: now,
+                            mode: Some("evolve".to_string()),
+                            artifact: Some(validated_artifact),
+                            artifact_digest: Some(artifact_digest.clone()),
+                            diff_summary: Some(diff_summary),
+                            verification_receipt: Some(verification_receipt),
+                            viewer_subject_id: None,
+                            viewer_can_approve: None,
+                            viewer_approval_block_reason: None,
+                            audit_history: Vec::new(),
+                        })
+                        .await?;
+
+                    created_proposal_id = Some(persisted_proposal.id);
+                    run.evidence_summary = Some(evolve_evidence);
+                    run.fde_proposal_id = Some(persisted_proposal.id);
+
+                    record_artifact(
+                        state,
+                        run.id,
+                        Some(prop_spec.node.id),
+                        run.current_iteration.max(1),
+                        "workflow_revision_proposal",
+                        format!("Workflow Revision Proposal {}", persisted_proposal.id),
+                        json!({
+                            "proposal_id": persisted_proposal.id,
+                            "artifact_digest": artifact_digest,
+                            "workflow_id": run.target.workflow_id,
+                            "base_revision": run.target.base_revision,
+                            "candidate_revision": candidate_revision_str,
+                            "candidate_stage_status": run.candidate_stage_status,
+                            "candidate_body_digest": effective_cand_body_digest,
+                            "candidate_configuration_digest": effective_cand_config_digest,
+                            "baseline_eval_run_id": run.baseline_eval_run_id,
+                            "candidate_eval_run_id": run.candidate_eval_run_id,
+                            "foundry_receipt_id": run.foundry_receipt_id,
+                            "foundry_receipt_digest": run.foundry_receipt_digest,
+                            "created_by": persisted_proposal.created_by,
+                            "status": persisted_proposal.status,
+                        }),
+                    )
+                    .await?;
+                    record_insight(
+                        state,
+                        run.id,
+                        Some(prop_spec.node.id),
+                        run.current_iteration.max(1),
+                        "proposal_ready",
+                        "Drafted workflow_revision FDE proposal for four-eyes approval",
+                        format!(
+                            "Proposal {} (digest {}) created with requester '{}' awaiting independent Approver review.",
+                            persisted_proposal.id,
+                            &artifact_digest[..12],
+                            persisted_proposal.created_by
+                        ),
+                        "positive",
+                        json!({
+                            "proposal_id": persisted_proposal.id,
+                            "artifact_digest": artifact_digest,
+                            "candidate_stage_status": run.candidate_stage_status,
+                        }),
+                    )
+                    .await?;
+                    finish_specialist_node(
+                        state,
+                        run.session_id,
+                        &run.created_by,
+                        prop_spec,
+                        "completed",
+                        format!(
+                            "Created workflow_revision FDE proposal {}",
+                            persisted_proposal.id
+                        ),
+                        json!({
+                            "proposal_id": persisted_proposal.id,
+                            "artifact_digest": artifact_digest,
+                            "candidate_stage_status": run.candidate_stage_status,
+                        }),
+                    )
+                    .await?;
+                }
+            } else {
+                // Section 7.8: Budget/iterations exhausted or no improvement -> write summary with limitations, no proposal.
+                let summary_payload = json!({
                     "overall_passed": false,
                     "evolve_run_id": run.id,
                     "workflow_id": run.target.workflow_id,
                     "base_revision": run.target.base_revision,
-                    "stop_reason": err_msg,
-                    "limitations": all_limitations,
-                    "trial_receipt_ids": trial_receipt_ids,
-                    "trial_receipt_digests": trial_receipt_digests,
-                }));
-                finish_specialist_node(
-                    state,
-                    prop_node,
-                    prop_thread,
-                    prop_handoff,
-                    "failed",
-                    err_msg,
-                    json!({ "proposal_emitted": false, "staged_in_foundry": false }),
-                )
-                .await?;
-            } else {
-                let candidate_revision_str = staged_candidate_revision
-                    .expect("staged_candidate_revision must exist when staging succeeded");
-                let staged_in_foundry = true;
-                let mut artifact_obj = Map::new();
-                artifact_obj.insert("kind".to_string(), json!("workflow_revision"));
-                artifact_obj.insert("workflowId".to_string(), json!(run.target.workflow_id));
-                let base_rev_val = run
-                    .target
-                    .base_revision
-                    .parse::<u64>()
-                    .map(|n| json!(n))
-                    .unwrap_or_else(|_| json!(run.target.base_revision));
-                artifact_obj.insert("baseRevision".to_string(), base_rev_val);
-                let cand_rev_val = candidate_revision_str
-                    .parse::<u64>()
-                    .map(|n| json!(n))
-                    .unwrap_or_else(|_| json!(candidate_revision_str));
-                artifact_obj.insert("candidateRevision".to_string(), cand_rev_val);
-                artifact_obj.insert(
-                    "candidateStepConfig".to_string(),
-                    candidate_step_config.clone(),
-                );
-                if let Some(ref ont) = run.target.target_ontology {
-                    artifact_obj.insert("target_ontology".to_string(), json!(ont));
-                }
-                if let Some(tt) = baseline_snap.and_then(|s| s.target_type.as_ref()) {
-                    artifact_obj.insert("targetType".to_string(), json!(tt));
-                }
-                artifact_obj.insert("evolveRunId".to_string(), json!(run.id.to_string()));
-
-                let (validated_artifact, artifact_digest) =
-                    validate_fde_proposal_artifact(&Value::Object(artifact_obj))?;
-
-                let mut modified_items = Vec::new();
-                if win_spec.model.is_some() {
-                    modified_items.push(json!({
-                        "field": "llm.model",
-                        "from": baseline_snap.and_then(|s| s.baseline_model.as_ref()),
-                        "to": win_spec.model,
-                    }));
-                }
-                if win_spec.system_prompt.is_some() {
-                    modified_items.push(json!({
-                        "field": "llm.systemPrompt",
-                        "base_chars": baseline_snap.map(|s| s.baseline_system_prompt.len()).unwrap_or(0),
-                        "candidate_chars": win_spec.system_prompt.as_ref().map(String::len).unwrap_or(0),
-                    }));
-                }
-                if win_spec.goal.is_some() {
-                    modified_items.push(json!({
-                        "field": "goal",
-                        "base_chars": baseline_snap.map(|s| s.baseline_goal.len()).unwrap_or(0),
-                        "candidate_chars": win_spec.goal.as_ref().map(String::len).unwrap_or(0),
-                    }));
-                }
-                let diff_summary = validate_fde_proposal_diff_summary(&json!({
-                    "summary": format!(
-                        "Workflow '{}' revision {} -> {} ({}; objective_delta={:+.4}, quality={:.3}->{:.3}, cost=${:.4}->${:.4}, latency={:.1}ms->{:.1}ms)",
-                        run.target.workflow_id,
-                        run.target.base_revision,
-                        candidate_revision_str,
-                        run.goal.kind,
-                        win_summary.objective_delta_vs_baseline,
-                        scoring.baseline.median_quality,
-                        win_summary.median_quality,
-                        scoring.baseline.median_cost_usd,
-                        win_summary.median_cost_usd,
-                        scoring.baseline.median_latency_ms,
-                        win_summary.median_latency_ms,
-                    ),
-                    "added": [],
-                    "modified": modified_items,
-                    "removed": [],
-                    "base_revision": run.target.base_revision,
-                    "candidate_revision": candidate_revision_str,
-                    "staged_in_foundry": staged_in_foundry,
-                }))?;
-
-                let evolve_evidence = json!({
-                    "overall_passed": true,
-                    "evolve_run_id": run.id,
-                    "workflow_id": run.target.workflow_id,
-                    "base_revision": run.target.base_revision,
-                    "candidate_revision": candidate_revision_str,
-                    "goal": run.goal,
-                    "engine_objective": run.engine_objective,
-                    "winning_variant": win_name,
-                    "baseline_metrics": scoring.baseline,
-                    "candidate_metrics": win_summary,
-                    "deltas": {
-                        "objective_delta_vs_baseline": win_summary.objective_delta_vs_baseline,
-                        "quality_delta": win_summary.quality_delta,
-                        "cost_delta_pct": win_summary.cost_delta_pct,
-                        "latency_delta_pct": win_summary.latency_delta_pct,
-                    },
-                    "per_variant": scoring.candidates,
-                    "per_case": scoring.per_case_comparison,
-                    "confidence": scoring.confidence,
-                    "limitations": all_limitations,
-                    "blocked_cases_count": run.blocked_cases_count,
-                    "blocked_counts": scoring.blocked_counts,
-                    "constraints_passed": win_summary.constraints_passed,
-                    "constraint_violations": win_summary.constraint_violations,
-                    "trial_receipt_ids": trial_receipt_ids,
-                    "trial_receipt_digests": trial_receipt_digests,
-                    "total_spend_usd": run.total_spend_usd,
-                    "total_tokens": run.total_tokens,
+                    "candidate_stage_status": run.candidate_stage_status,
+                    "dataset_snapshot_digest": run.dataset_snapshot_digest,
+                    "baseline_eval_run_id": run.baseline_eval_run_id,
+                    "candidate_eval_run_id": run.candidate_eval_run_id,
+                    "foundry_receipt_id": run.foundry_receipt_id,
+                    "foundry_receipt_digest": run.foundry_receipt_digest,
                     "iterations_completed": run.current_iteration,
+                    "total_spend_usd": run.total_spend_usd,
+                    "blocked_cases_count": run.blocked_cases_count,
+                    "stop_reason": loop_stop_reason,
+                    "limitations": all_limitations,
+                    "trial_receipt_ids": trial_receipt_ids,
+                    "trial_receipt_digests": trial_receipt_digests,
                 });
-
-                let (verification_receipt, _) =
-                    validate_fde_proposal_verification_receipt(&json!({
-                        "status": "passed",
-                        "iterations": run.current_iteration,
-                        "trial_receipt_ids": trial_receipt_ids,
-                        "trial_receipt_digests": trial_receipt_digests,
-                        "preview_metrics": {
-                            "baseline_quality": scoring.baseline.median_quality,
-                            "candidate_quality": win_summary.median_quality,
-                            "baseline_cost_usd": scoring.baseline.median_cost_usd,
-                            "candidate_cost_usd": win_summary.median_cost_usd,
-                            "baseline_latency_ms": scoring.baseline.median_latency_ms,
-                            "candidate_latency_ms": win_summary.median_latency_ms,
-                            "objective_delta": win_summary.objective_delta_vs_baseline,
-                            "blocked_cases": run.blocked_cases_count,
-                        },
-                        "validation_errors": [],
-                        "checked_at": Utc::now().to_rfc3339(),
-                    }))?;
-
-                // CRITICAL FOUR-EYES INVARIANT: created_by MUST be the human requester (`run.created_by`),
-                // NEVER an orchestrator/service identity!
-                let proposal_creator = validate_human_requester_subject(&run.created_by)?;
-                let proposal_id = Uuid::new_v4();
-                let now = Utc::now();
-                let persisted_proposal = state
-                    .create_fde_proposal(FdeProposalRecord {
-                        id: proposal_id,
-                        proposal_id,
-                        tenant_id: state.current_tenant_id(),
-                        team_id: run.team_id,
-                        project_id: None,
-                        mcp_server_id: run.target.mcp_server_id,
-                        work_item_id: None,
-                        approval_id: None,
-                        agent_release_id: None,
-                        title: format!("[AIP Evolve] {}", run.title),
-                        goal: run.goal.text.clone(),
-                        status: "awaiting_human_approval".to_string(),
-                        approval_required: true,
-                        blocking_reasons: Vec::new(),
-                        input_samples: json!({
-                            "evolve_run_id": run.id,
-                            "eval_dataset_id": run.eval_dataset_id,
-                            "validation": run.validation,
-                        }),
-                        generated_changes: json!({
-                            "workflow_id": run.target.workflow_id,
-                            "base_revision": run.target.base_revision,
-                            "candidate_revision": candidate_revision_str,
-                            "candidate_step_config": candidate_step_config,
-                        }),
-                        catalog_resource_count: 1,
-                        impact_plan: json!({
-                            "impact_digest": artifact_digest,
-                            "workflow_id": run.target.workflow_id,
-                            "base_revision": run.target.base_revision,
-                            "ontology_release": baseline_snap.and_then(|s| s.release.clone()),
-                        }),
-                        sample_diff_digest: None,
-                        sample_diff_response: None,
-                        unified_bundle: None,
-                        evolve_result: Some(evolve_evidence.clone()),
-                        approved_by: None,
-                        approved_at: None,
-                        approval_comment: None,
-                        rejected_by: None,
-                        rejected_at: None,
-                        rejection_reason: None,
-                        cancelled_by: None,
-                        cancelled_at: None,
-                        cancel_reason: None,
-                        delivery_readback: None,
-                        applied_by: None,
-                        applied_at: None,
-                        execution_receipt: None,
-                        created_by: proposal_creator,
-                        created_at: now,
-                        updated_at: now,
-                        mode: Some("evolve".to_string()),
-                        artifact: Some(validated_artifact),
-                        artifact_digest: Some(artifact_digest.clone()),
-                        diff_summary: Some(diff_summary),
-                        verification_receipt: Some(verification_receipt),
-                        viewer_subject_id: None,
-                        viewer_can_approve: None,
-                        viewer_approval_block_reason: None,
-                        audit_history: Vec::new(),
-                    })
-                    .await?;
-
-                created_proposal_id = Some(persisted_proposal.id);
-                run.evidence_summary = Some(evolve_evidence);
-                run.fde_proposal_id = Some(persisted_proposal.id);
-
+                run.evidence_summary = Some(summary_payload.clone());
                 record_artifact(
                     state,
                     run.id,
-                    Some(prop_node.id),
+                    Some(prop_spec.node.id),
                     run.current_iteration.max(1),
-                    "workflow_revision_proposal",
-                    format!("Workflow Revision Proposal {}", persisted_proposal.id),
-                    json!({
-                        "proposal_id": persisted_proposal.id,
-                        "artifact_digest": artifact_digest,
-                        "workflow_id": run.target.workflow_id,
-                        "base_revision": run.target.base_revision,
-                        "candidate_revision": candidate_revision_str,
-                        "created_by": persisted_proposal.created_by,
-                        "status": persisted_proposal.status,
-                    }),
-                )
-                .await?;
-                record_insight(
-                    state,
-                    run.id,
-                    Some(prop_node.id),
-                    run.current_iteration.max(1),
-                    "proposal_ready",
-                    "Drafted workflow_revision FDE proposal for four-eyes approval",
-                    format!(
-                        "Proposal {} (digest {}) created with requester '{}' awaiting independent Approver review.",
-                        persisted_proposal.id,
-                        &artifact_digest[..12],
-                        persisted_proposal.created_by
-                    ),
-                    "positive",
-                    json!({
-                        "proposal_id": persisted_proposal.id,
-                        "artifact_digest": artifact_digest,
-                    }),
+                    "run_summary_no_proposal",
+                    "Evolve Run Summary (No Proposal Emitted)",
+                    summary_payload,
                 )
                 .await?;
                 finish_specialist_node(
                     state,
-                    prop_node,
-                    prop_thread,
-                    prop_handoff,
-                    "completed",
-                    format!(
-                        "Created workflow_revision FDE proposal {}",
-                        persisted_proposal.id
-                    ),
-                    json!({
-                        "proposal_id": persisted_proposal.id,
-                        "artifact_digest": artifact_digest,
-                    }),
+                    run.session_id,
+                    &run.created_by,
+                    prop_spec,
+                    if stopped_due_to_clearance {
+                        "blocked"
+                    } else {
+                        "completed"
+                    },
+                    "No candidate met constraints and improvement criteria; wrote limitations summary without proposal."
+                        .to_string(),
+                    json!({ "proposal_emitted": false }),
                 )
                 .await?;
             }
-        } else {
-            // Section 7.8: Budget/iterations exhausted or no improvement -> write summary with limitations, no proposal.
-            let summary_payload = json!({
-                "overall_passed": false,
-                "evolve_run_id": run.id,
-                "workflow_id": run.target.workflow_id,
-                "base_revision": run.target.base_revision,
-                "iterations_completed": run.current_iteration,
-                "total_spend_usd": run.total_spend_usd,
-                "blocked_cases_count": run.blocked_cases_count,
-                "stop_reason": loop_stop_reason,
-                "limitations": all_limitations,
-                "trial_receipt_ids": trial_receipt_ids,
-                "trial_receipt_digests": trial_receipt_digests,
-            });
-            run.evidence_summary = Some(summary_payload.clone());
-            record_artifact(
-                state,
-                run.id,
-                Some(prop_node.id),
-                run.current_iteration.max(1),
-                "run_summary_no_proposal",
-                "Evolve Run Summary (No Proposal Emitted)",
-                summary_payload,
-            )
-            .await?;
-            finish_specialist_node(
-                state,
-                prop_node,
-                prop_thread,
-                prop_handoff,
-                if stopped_due_to_clearance {
-                    "blocked"
-                } else {
-                    "completed"
-                },
-                "No candidate met constraints and improvement criteria; wrote limitations summary without proposal."
-                    .to_string(),
-                json!({ "proposal_emitted": false }),
-            )
-            .await?;
         }
     }
 
@@ -4219,6 +6060,10 @@ async fn execute_evolve_fleet_run_body(
         "total_tokens": run.total_tokens,
         "blocked_cases_count": run.blocked_cases_count,
         "proposal_id": run.fde_proposal_id,
+        "candidate_stage_status": run.candidate_stage_status,
+        "baseline_eval_run_id": run.baseline_eval_run_id,
+        "candidate_eval_run_id": run.candidate_eval_run_id,
+        "foundry_receipt_id": run.foundry_receipt_id,
     });
     orchestrator_node.completed_at = Some(now);
     let _ = state
@@ -4238,6 +6083,7 @@ async fn execute_evolve_fleet_run_body(
                 "iterations_completed": run.current_iteration,
                 "total_spend_usd": run.total_spend_usd,
                 "proposal_id": run.fde_proposal_id,
+                "candidate_stage_status": run.candidate_stage_status,
                 "stop_reason": run.stop_reason,
             }),
             if run.status == "proposal_ready" || run.status == "completed_no_improvement" {
@@ -4249,7 +6095,22 @@ async fn execute_evolve_fleet_run_body(
         )
         .await;
 
-    *run = state.update_evolve_fleet_run(run.clone()).await?;
+    let final_expected_version = run.version;
+    run.execution_lease_id = None;
+    run.checkpoint = Some(json!({
+        "phase": "terminal",
+        "iteration": run.current_iteration,
+        "status": run.status,
+        "candidate_stage_status": run.candidate_stage_status,
+        "baseline_eval_run_id": run.baseline_eval_run_id,
+        "candidate_eval_run_id": run.candidate_eval_run_id,
+        "foundry_receipt_id": run.foundry_receipt_id,
+        "foundry_receipt_digest": run.foundry_receipt_digest,
+        "updated_at": Utc::now().to_rfc3339(),
+    }));
+    *run = state
+        .update_evolve_fleet_run_cas(run.clone(), final_expected_version, Some(lease_id))
+        .await?;
     let _ = state
         .append_event(
             "system",
@@ -4262,6 +6123,10 @@ async fn execute_evolve_fleet_run_body(
                 "iterations": run.current_iteration,
                 "total_spend_usd": run.total_spend_usd,
                 "fde_proposal_id": run.fde_proposal_id,
+                "candidate_stage_status": run.candidate_stage_status,
+                "baseline_eval_run_id": run.baseline_eval_run_id,
+                "candidate_eval_run_id": run.candidate_eval_run_id,
+                "foundry_receipt_id": run.foundry_receipt_id,
                 "stop_reason": run.stop_reason,
             }),
         )
@@ -4282,6 +6147,10 @@ async fn execute_evolve_fleet_run_body(
                 "total_spend_usd": run.total_spend_usd,
                 "blocked_cases_count": run.blocked_cases_count,
                 "fde_proposal_id": run.fde_proposal_id,
+                "candidate_stage_status": run.candidate_stage_status,
+                "baseline_eval_run_id": run.baseline_eval_run_id,
+                "candidate_eval_run_id": run.candidate_eval_run_id,
+                "foundry_receipt_id": run.foundry_receipt_id,
                 "stop_reason": run.stop_reason,
             }),
         ))
@@ -4360,9 +6229,17 @@ pub(crate) async fn resume_evolve_fleet_run(
         rebased_from = Some(run.target.base_revision.clone());
         rebased_to = Some(new_base.clone());
         run.target.base_revision = new_base.clone();
-        // Reset stale baseline/candidate pointers while preserving eval dataset, insights & artifacts!
+        // Rebase invalidates ALL old-baseline evidence while preserving eval dataset/snapshot,
+        // insights, nodes, and artifacts for full auditability.
         run.baseline_metrics = None;
+        run.baseline_eval_run_id = None;
         run.best_candidate = None;
+        run.candidate_eval_run_id = None;
+        run.foundry_receipt_id = None;
+        run.foundry_receipt_digest = None;
+        run.candidate_stage_status = "none".to_string();
+        run.checkpoint = None;
+        run.execution_lease_id = None;
         record_insight(
             state,
             run.id,
@@ -4390,11 +6267,16 @@ pub(crate) async fn resume_evolve_fleet_run(
         ));
     }
 
-    // Always reset stale winning candidate & evidence summary and cancel/supersede any active
-    // prior proposal when resuming (both rebase and non-rebase) so resumed passes can produce a
-    // fresh candidate/proposal and stale evidence cannot be replayed.
+    // Always reset stale winning candidate, candidate stage state, checkpoint & evidence summary
+    // and cancel/supersede any active prior proposal when resuming (both rebase and non-rebase).
     run.best_candidate = None;
     run.evidence_summary = None;
+    run.candidate_eval_run_id = None;
+    run.foundry_receipt_id = None;
+    run.foundry_receipt_digest = None;
+    run.candidate_stage_status = "none".to_string();
+    run.checkpoint = None;
+    run.execution_lease_id = None;
     if let Some(prev_proposal_id) = run.fde_proposal_id.take() {
         cancel_linked_evolve_proposal_fail_closed(
             state,
@@ -4558,8 +6440,8 @@ pub(crate) async fn cancel_evolve_fleet_run(
     run_id: Uuid,
     reason: Option<&str>,
 ) -> Result<EvolveFleetRun, AppError> {
-    let mut run = state.get_evolve_fleet_run(run_id).await?;
-    if matches!(run.status.as_str(), "running" | "applied" | "cancelled") {
+    let run = state.get_evolve_fleet_run(run_id).await?;
+    if matches!(run.status.as_str(), "applied" | "cancelled") {
         return Err(AppError::conflict(format!(
             "evolve fleet run in status '{}' cannot be cancelled",
             run.status
@@ -4580,12 +6462,12 @@ pub(crate) async fn cancel_evolve_fleet_run(
         )
         .await?;
     }
-    run.status = "cancelled".to_string();
-    run.stop_reason = Some(cancel_reason.clone());
-    run.completed_at = Some(Utc::now());
+    // Atomic CAS cancel works even while the run is currently `running`: bumps version and clears
+    // execution_lease_id so any in-flight executor's next CAS write fails closed without overwriting `cancelled`.
     let updated = state
-        .update_evolve_fleet_run_if_status_not_in(run, &["running", "applied", "cancelled"])
+        .cancel_evolve_fleet_run_cas(run_id, cancel_reason.clone())
         .await?;
+    mark_running_evolve_nodes_and_sessions_terminal(state, run_id, "failed", &cancel_reason).await;
     state
         .append_audit_log(new_audit_log(
             Some(updated.session_id),
@@ -4597,6 +6479,8 @@ pub(crate) async fn cancel_evolve_fleet_run(
             json!({
                 "run_id": updated.id,
                 "cancelled_by": principal.subject_id,
+                "previous_status": run.status,
+                "version": updated.version,
                 "reason": cancel_reason,
             }),
         ))

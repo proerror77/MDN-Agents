@@ -20,6 +20,22 @@ pub(crate) const EVOLVE_FLEET_RUN_STATUSES: &[&str] = &[
     "cancelled",
 ];
 
+pub(crate) const EVOLVE_CANDIDATE_STAGE_STATUSES: &[&str] = &[
+    "none",
+    "draft_candidate",
+    "staging_failed",
+    "staged",
+    "verified",
+];
+
+fn default_evolve_run_version() -> i64 {
+    1
+}
+
+fn default_candidate_stage_status() -> String {
+    "none".to_string()
+}
+
 pub(crate) const EVOLVE_FLEET_GOAL_KINDS: &[&str] = &[
     "migrate_model",
     "reduce_cost",
@@ -523,6 +539,12 @@ pub(crate) struct EvolveFleetRun {
     pub(crate) manager_plan_id: Option<Uuid>,
     pub(crate) title: String,
     pub(crate) status: String,
+    #[serde(default = "default_evolve_run_version")]
+    pub(crate) version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) execution_lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint: Option<Value>,
     pub(crate) target: EvolveFleetTarget,
     pub(crate) goal: EvolveFleetGoal,
     pub(crate) engine_objective: String,
@@ -538,6 +560,18 @@ pub(crate) struct EvolveFleetRun {
     pub(crate) blocked_cases_count: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) eval_dataset_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) baseline_eval_run_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_eval_run_id: Option<Uuid>,
+    #[serde(default = "default_candidate_stage_status")]
+    pub(crate) candidate_stage_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dataset_snapshot_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) foundry_receipt_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) baseline_metrics: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -775,6 +809,10 @@ pub(crate) struct EvolveVariantScoredSummary {
     pub(crate) effective_model: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) configuration_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) body_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_revision: Option<String>,
     pub(crate) total_cases: i64,
     pub(crate) completed_cases: i64,
     pub(crate) failed_cases: i64,
@@ -800,6 +838,8 @@ pub(crate) struct EvolveTrialScoringOutput {
     pub(crate) engine_objective: String,
     pub(crate) receipt_id: Option<String>,
     pub(crate) receipt_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_body_digest: Option<String>,
     pub(crate) baseline: EvolveVariantScoredSummary,
     pub(crate) candidates: Vec<EvolveVariantScoredSummary>,
     pub(crate) winning_variant_name: Option<String>,

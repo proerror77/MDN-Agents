@@ -19,6 +19,7 @@ pub(crate) const FDE_PROPOSAL_STATUSES: &[&str] = &[
     "continued",
     "completed",
     "cancelled",
+    "awaiting_verification",
     "applied",
     "execution_failed",
 ];
@@ -459,7 +460,10 @@ impl AppState {
                             existing.status, target_status
                         )));
                     }
-                    if update.execution_receipt.is_some() && existing.execution_receipt.is_some() {
+                    if update.execution_receipt.is_some()
+                        && existing.execution_receipt.is_some()
+                        && existing.status != "awaiting_verification"
+                    {
                         return Err(AppError::conflict(
                             "FDE proposal already has an immutable execution_receipt",
                         ));
@@ -515,6 +519,7 @@ impl AppState {
                         {
                             run.status = next_run_status.to_string();
                             run.stop_reason = Some(stop_reason.to_string());
+                            run.version = run.version.saturating_add(1);
                             run.updated_at = update.updated_at;
                             if next_run_status == "applied" {
                                 run.completed_at = Some(update.updated_at);
@@ -576,7 +581,9 @@ impl AppState {
                     current.delivery_readback = update.delivery_readback;
                 }
                 if update.execution_receipt.is_some() {
-                    if current.execution_receipt.is_some() {
+                    if current.execution_receipt.is_some()
+                        && current.status != "awaiting_verification"
+                    {
                         return Err(AppError::conflict(
                             "FDE proposal already has an immutable execution_receipt",
                         ));
@@ -635,6 +642,7 @@ impl AppState {
                         "UPDATE evolve_fleet_runs
                          SET status = $3,
                              stop_reason = $4,
+                             version = version + 1,
                              updated_at = $5,
                              completed_at = CASE WHEN $3 = 'applied' THEN $5 ELSE completed_at END
                          WHERE tenant_id = $1
