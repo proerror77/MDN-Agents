@@ -3941,6 +3941,11 @@ pub(crate) fn json_field_present(value: Option<&Value>) -> bool {
 }
 
 pub(crate) fn resolve_workflow_pack_manifest_path(input: &str) -> Result<PathBuf, AppError> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    resolve_pack_path_for_executable(input, &executable)
+}
+
+fn resolve_pack_path_for_executable(input: &str, executable: &FsPath) -> Result<PathBuf, AppError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(AppError::bad_request("manifest_path is required"));
@@ -3953,6 +3958,14 @@ pub(crate) fn resolve_workflow_pack_manifest_path(input: &str) -> Result<PathBuf
         return Err(AppError::bad_request(
             "manifest_path must not contain parent directory components",
         ));
+    }
+    // The native launcher verifies and mounts an immutable site. Never let its
+    // pack requests fall back to the build checkout or the current directory.
+    if let Some(root) = executable.parent().and_then(FsPath::parent)
+        && executable == root.join("bin/mdn-agents-api")
+        && (root.join("site-manifest.json").try_exists()? || root.join("packs").try_exists()?)
+    {
+        return native_pack_manifest(root, &path);
     }
     let path = if path.is_file() {
         path
@@ -3984,6 +3997,44 @@ pub(crate) fn resolve_workflow_pack_manifest_path(input: &str) -> Result<PathBuf
         ));
     }
     Ok(canonical)
+}
+
+fn native_pack_manifest(root: &FsPath, path: &FsPath) -> Result<PathBuf, AppError> {
+    use sha2::{Digest, Sha256};
+
+    let invalid = || {
+        AppError::bad_request("Expected a verified workflow manifest in the installed native site")
+    };
+    let site_path = root.join("site-manifest.json");
+    let path = root.join(path);
+    if !path.starts_with(root.join("packs"))
+        || !path.ends_with("package.yaml")
+        || !path.is_file()
+        || path.canonicalize().map_err(|_| invalid())? != path
+        || !site_path.is_file()
+        || site_path.is_symlink()
+    {
+        return Err(invalid());
+    }
+    let site: Value = serde_json::from_slice(&std::fs::read(site_path)?).map_err(|_| invalid())?;
+    let key = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(FsPath::to_str)
+        .ok_or_else(invalid)?;
+    let expected = site["files"]
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if site["format"] != "mdn-agents-native-site-v1"
+        || site["solution"] != "mdn-agents"
+        || site["kind"] != "agent"
+        || site["workerEntrypoint"] != "bin/mdn-agents-api"
+        || hex::encode(Sha256::digest(std::fs::read(&path)?)) != expected
+    {
+        return Err(invalid());
+    }
+    Ok(path)
 }
 
 pub(crate) fn workflow_pack_kind_label(kind: &workflow_pack::PackKind) -> &'static str {
@@ -4134,4 +4185,84 @@ pub(crate) async fn record_workflow_pack_profile_asset_bootstrap_audit(
         ))
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod native_pack_tests {
+    use super::resolve_pack_path_for_executable;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    #[test]
+    fn relocated_native_pack_uses_only_the_executable_site() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let exe = root.join("bin/mdn-agents-api");
+        let manifest = "packs/aip-evolve/package.yaml";
+        let bundled = root.join(manifest);
+        let marker = root.join("site-manifest.json");
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"fixture").unwrap();
+        fs::write(&bundled, b"original").unwrap();
+        let resolve = |input: &str| resolve_pack_path_for_executable(input, &exe);
+        let mut site = json!({
+            "format":"mdn-agents-native-site-v1", "solution":"mdn-agents",
+            "kind":"agent", "workerEntrypoint":"bin/mdn-agents-api",
+            "files":{(manifest):hex::encode(Sha256::digest(b"original"))}
+        });
+        assert!(resolve(manifest).is_err());
+        fs::write(&marker, site.to_string()).unwrap();
+        assert_eq!(resolve(manifest).unwrap(), bundled);
+        assert_eq!(resolve(bundled.to_str().unwrap()).unwrap(), bundled);
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/aip-evolve/package.yaml")
+            .canonicalize()
+            .unwrap();
+        assert!(resolve(source.to_str().unwrap()).is_err());
+        assert!(resolve("packs/legal/package.yaml").is_err());
+        assert!(resolve("packs/../packs/aip-evolve/package.yaml").is_err());
+        assert_eq!(
+            resolve_pack_path_for_executable(manifest, &root.join("target/debug/mdn-agents-api"))
+                .unwrap(),
+            source
+        );
+
+        fs::write(&bundled, b"changed").unwrap();
+        assert!(resolve(manifest).is_err());
+        fs::write(&bundled, b"original").unwrap();
+        site["format"] = json!("unrecognized");
+        fs::write(&marker, site.to_string()).unwrap();
+        assert!(resolve(manifest).is_err());
+        site["format"] = json!("mdn-agents-native-site-v1");
+        site["files"] = json!({});
+        fs::write(&marker, site.to_string()).unwrap();
+        assert!(resolve(manifest).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_pack_cannot_resolve_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let manifest = "packs/test/package.yaml";
+        fs::create_dir_all(root.join("packs/test")).unwrap();
+        let outside = root.join("package.yaml");
+        fs::write(&outside, b"original").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(manifest)).unwrap();
+        fs::write(
+            root.join("site-manifest.json"),
+            json!({
+                "format":"mdn-agents-native-site-v1","kind":"agent","solution":"mdn-agents",
+                "workerEntrypoint":"bin/mdn-agents-api",
+                "files":{(manifest):hex::encode(Sha256::digest(b"original"))}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            resolve_pack_path_for_executable(manifest, &root.join("bin/mdn-agents-api")).is_err()
+        );
+    }
 }
