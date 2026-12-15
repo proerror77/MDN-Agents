@@ -29,10 +29,13 @@ struct Change {
 }
 
 fn identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 80
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    s.len() <= 80
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn label(s: &str) -> bool {
+    !s.trim().is_empty() && s.encode_utf16().count() <= 80 && !s.chars().any(char::is_control)
 }
 
 fn valid_structure(s: Structure) -> bool {
@@ -54,11 +57,11 @@ fn valid_structure(s: Structure) -> bool {
     let steps = s.steps.unwrap_or_default();
     steps.len() <= 20
         && steps.iter().all(|step| {
-            identifier(&step.name)
+            label(&step.name)
                 && identifier(&step.action)
                 && step.input.len() <= 64
                 && step.input.iter().all(|(param, binding)| {
-                    identifier(param)
+                    label(param)
                         && binding.as_object().is_some_and(|obj| {
                             obj.len() == 1
                                 && (obj.contains_key("literal")
@@ -151,7 +154,7 @@ fn revision(v: &Value) -> Result<u64, AppError> {
 fn adoption_query(
     run: &EvolveFleetRun,
     proposal: &FdeProposalRecord,
-) -> Result<(u64, Option<String>), AppError> {
+) -> Result<(u64, String), AppError> {
     let invalid = || AppError::conflict("adoption requires a verified publication of this run");
     let receipt = proposal.execution_receipt.as_ref().ok_or_else(invalid)?;
     let candidate = revision(&receipt["verified_published_revision"])?;
@@ -171,16 +174,13 @@ fn adoption_query(
     {
         return Err(invalid());
     }
-    let generation = receipt["result"]
-        .get("publication_generation")
-        .or_else(|| receipt["result"].get("publicationGeneration"))
-        .map(|g| {
-            g.as_str()
-                .filter(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
-                .map(String::from)
-                .ok_or_else(invalid)
-        })
-        .transpose()?;
+    let generation = receipt["verified_publication_generation"]
+        .as_str()
+        .filter(|s| s.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == *s))
+        .ok_or_else(|| {
+            AppError::conflict("adoption requires a server-verified publication generation")
+        })?
+        .to_owned();
     Ok((candidate, generation))
 }
 
@@ -188,7 +188,7 @@ fn check_adoption(
     reply: &Value,
     base: u64,
     candidate: u64,
-    expected: Option<&str>,
+    expected: &str,
 ) -> Result<(), AppError> {
     let invalid = || AppError::bad_gateway("invalid workflow adoption readback");
     let status = reply["status"].as_str().ok_or_else(invalid)?;
@@ -201,8 +201,7 @@ fn check_adoption(
             "published" | "consumed" | "regression" | "stale_publication" | "insufficient_evidence"
         )
         || (status != "stale_publication"
-            && (expected.is_some_and(|s| s != generation)
-                || reply["publishedRevision"] != candidate))
+            && (expected != generation || reply["publishedRevision"] != candidate))
     {
         return Err(invalid());
     }
@@ -416,9 +415,7 @@ pub(crate) async fn dispatch(
                     .await?;
                 let (candidate, generation) = adoption_query(run, &proposal)?;
                 args["candidateRevision"] = json!(candidate);
-                if generation.is_some() {
-                    args["expectedGeneration"] = json!(generation);
-                }
+                args["expectedGeneration"] = json!(generation);
                 adoption = Some((candidate, generation));
                 resolve_foundry_tool_on_allowlist(
                     &server,
@@ -435,7 +432,7 @@ pub(crate) async fn dispatch(
                 ));
             }
             if let Some((candidate, generation)) = adoption {
-                check_adoption(&reply, base, candidate, generation.as_deref())?;
+                check_adoption(&reply, base, candidate, &generation)?;
             } else {
                 let evidence = run
                     .evidence_summary
@@ -495,6 +492,10 @@ mod tests {
     fn evolve_fleet_advice_is_bounded_and_cannot_grant_tools() {
         assert!(valid_advice(
             "workflow_structure",
+            &json!({"steps":[{"name":"步骤 1","action":"Check","input":{"one-param":{"object":true}}}]})
+        ));
+        assert!(valid_advice(
+            "workflow_structure",
             &json!({"steps":[
                 {"name":"a","action":"Read","input":{"object":{"object":true}}},
                 {"name":"b","action":"Check","input":{"value":{"step":"a"}}}
@@ -506,6 +507,9 @@ mod tests {
             json!({"reviewers":["me"]}),
             json!({"actions":["Read"],"_ontology":"other"}),
             json!({"actions":["Read","Read"]}),
+            json!({"functions":["read.lead"]}),
+            json!({"actions":["1Read"]}),
+            json!({"steps":[{"name":"step 1","action":"not-a-tool","input":{}}]}),
             json!({"steps":[{"name":"a","action":"Do","input":{"x":{"step":"b"}}}]}),
             json!({"steps":[{"name":"a","action":"Do","input":{"x":{"literal":1,"object":true}}}]}),
         ] {
@@ -513,6 +517,8 @@ mod tests {
         }
         for invalid in [
             json!({"kind":"property","name":"score","rationale":"missing object"}),
+            json!({"kind":"property","name":"score","object_type":"Lead_Type","rationale":"invalid object"}),
+            json!({"kind":"function","name":"read-id","rationale":"invalid tool"}),
             json!({"kind":"link","name":"Buyer","rationale":"x","branch":"main"}),
             json!({"kind":"action","name":"Do","rationale":"x".repeat(2001)}),
         ] {
@@ -557,9 +563,9 @@ mod tests {
         let mut report = json!({"workflowId":"w","baseRevision":1,"candidateRevision":2,"publishedRevision":2,
              "publicationGeneration":"3","status":"regression","rollback":{"service":"rollback_workflow",
              "requiresHumanApproval":true,"input":{"id":"w","revision":1,"expectedGeneration":"3"}}});
-        assert!(check_adoption(&report, 1, 2, Some("3")).is_ok());
-        assert!(check_adoption(&report, 1, 2, Some("2")).is_err());
+        assert!(check_adoption(&report, 1, 2, "3").is_ok());
+        assert!(check_adoption(&report, 1, 2, "2").is_err());
         report["rollback"]["requiresHumanApproval"] = json!(false);
-        assert!(check_adoption(&report, 1, 2, Some("3")).is_err());
+        assert!(check_adoption(&report, 1, 2, "3").is_err());
     }
 }

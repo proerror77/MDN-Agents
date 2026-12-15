@@ -72,6 +72,7 @@ async fn mock_evolve_foundry_mcp(
                     assert_eq!(args["_ontology"], "MDNCompany");
                     assert_eq!(args["baseRevision"], 3);
                     assert_eq!(args["candidateRevision"], 4);
+                    assert_eq!(args["expectedGeneration"], "9");
                     json!({"workflowId":args["workflowId"],"baseRevision":3,"candidateRevision":4,
                         "publicationGeneration":"9","publishedRevision":4,"status":"published",
                         "baseline":null,"candidate":{"started":0},"rollback":null})
@@ -119,6 +120,7 @@ async fn mock_evolve_foundry_mcp(
                         "name": "OutreachFollowUpProposalWorkflow",
                         "draftRevision": pub_rev.max(req_rev),
                         "publishedRevision": pub_rev,
+                        "publicationGeneration": if mode=="republished" {"10"} else {"9"},
                         "publishedRelease": "rel-company-v20",
                         "publishedTarget": { "targetType": "CustomerLead" },
                         "revisions": revisions
@@ -1164,7 +1166,7 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
                 "workflow_id": "OutreachFollowUpProposalWorkflow",
                 "base_revision": 3,
                 "candidate_revision": 4,
-                "published_revision": 4
+                "published_revision": 4, "result":{"publicationGeneration":"9"}
             }),
             &requester_headers,
         ),
@@ -1183,6 +1185,26 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
     // Linked run MUST NOT be marked applied yet!
     let run_unverified = state.get_evolve_fleet_run(run_id).await.unwrap();
     assert_eq!(run_unverified.status, "proposal_ready");
+
+    // A republish of the exact same revision must not verify the original receipt.
+    *foundry_state.published_revision.lock().await = 4;
+    *foundry_state.trial_mode.lock().await = "republished".into();
+    let (mismatch, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop_id}/verify-apply"),
+            json!({"expected_artifact_digest":prop_digest}),
+            &requester_headers,
+        ),
+    )
+    .await;
+    assert_eq!(mismatch, StatusCode::CONFLICT);
+    assert_eq!(
+        state.get_evolve_fleet_run(run_id).await.unwrap().status,
+        "proposal_ready"
+    );
+    *foundry_state.trial_mode.lock().await = "normal".into();
 
     // Now Foundry actually publishes revision 4 -> POST /api/fde/proposals/{id}/verify-apply verifies
     // live readback and promotes BOTH proposal AND linked evolve_fleet_run to 'applied'!
@@ -1220,6 +1242,10 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
         json!("4")
     );
     assert_eq!(applied["execution_receipt"]["stale_base"], json!(false));
+    assert_eq!(
+        applied["execution_receipt"]["verified_publication_generation"],
+        "9"
+    );
 
     let (run_after_st, run_after) = request_value(
         app.clone(),
