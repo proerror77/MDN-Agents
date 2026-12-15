@@ -192,7 +192,15 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
                     match result {
                         Ok(true) => { processed += 1; refresh_after_completion = true; },
                         Ok(false) => {},
-                        Err(error) => { processed += 1; eprintln!("worker attempt failed: {error:#}"); last_failure = Some(error); },
+                        Err(error) => {
+                            processed += 1;
+                            eprintln!("worker attempt failed: {error:#}");
+                            // Batches report all failures. A long-lived daemon's
+                            // exit status describes only its final drain.
+                            if run_once || max_jobs > 0 {
+                                last_failure = Some(error);
+                            }
+                        },
                     }
                     continue;
                 }
@@ -244,6 +252,7 @@ mod tests {
         jobs: usize,
         fail_first: bool,
         hold_discovery: bool,
+        empty_on_refresh: bool,
         stop_after_discovery: bool,
         shutdown: Notify,
         release: Notify,
@@ -263,6 +272,9 @@ mod tests {
 
         async fn discover(&self) -> Result<VecDeque<Work>> {
             let previous = self.discoveries.fetch_add(1, Ordering::Relaxed);
+            if previous > 0 && self.empty_on_refresh {
+                return Ok(VecDeque::new());
+            }
             if self.hold_discovery || previous > 0 {
                 self.refreshing.notify_one();
                 return std::future::pending().await;
@@ -285,7 +297,7 @@ mod tests {
             self.release.notified().await;
             self.finishes.fetch_add(1, Ordering::Relaxed);
             if self.fail_first && work.id == "0" {
-                bail!("attempt failed during drain");
+                bail!("test attempt failed");
             }
             Ok(true)
         }
@@ -350,16 +362,52 @@ mod tests {
                 .await
                 .unwrap();
             if fail_first {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "attempt failed during drain"
-                );
+                assert_eq!(result.unwrap_err().to_string(), "test attempt failed");
             } else {
                 assert_eq!(result.unwrap(), 2);
             }
             assert_eq!(worker.starts.load(Ordering::Relaxed), 2);
             assert_eq!(worker.finishes.load(Ordering::Relaxed), 2);
             assert_eq!(worker.discoveries.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_bounded_batches_report_failures_from_before_shutdown() {
+        for (max_jobs, run_once) in [(0, false), (3, false), (2, false), (0, true)] {
+            let worker = DrainWorker {
+                jobs: 2,
+                fail_first: true,
+                empty_on_refresh: true,
+                ..Default::default()
+            };
+            let mut task = std::pin::pin!(run_worker(
+                &worker,
+                1,
+                Duration::from_secs(60),
+                max_jobs,
+                run_once
+            ));
+            // Finish a failed attempt, then a successful independent job.
+            for started in 1..=2 {
+                assert!(futures_util::poll!(&mut task).is_pending());
+                assert_eq!(worker.starts.load(Ordering::Relaxed), started);
+                worker.release.notify_one();
+            }
+            if !run_once && max_jobs != 2 {
+                assert!(futures_util::poll!(&mut task).is_pending());
+                assert!(worker.idle.load(Ordering::Relaxed));
+                worker.shutdown.notify_one();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap();
+            assert_eq!(worker.finishes.load(Ordering::Relaxed), 2);
+            if run_once || max_jobs > 0 {
+                assert_eq!(result.unwrap_err().to_string(), "test attempt failed");
+            } else {
+                assert_eq!(result.unwrap(), 2);
+            }
         }
     }
 
