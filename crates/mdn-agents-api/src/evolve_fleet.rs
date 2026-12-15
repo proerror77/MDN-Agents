@@ -30,6 +30,7 @@ use crate::{
     validate_governed_foundry_server,
 };
 
+mod specialists;
 const FLOAT_EPS: f64 = 1e-9;
 
 fn is_stale_base_error_message(message: &str) -> bool {
@@ -3397,6 +3398,11 @@ pub(crate) async fn execute_evolve_fleet_run(
             existing_run.created_by, existing_run.id
         )));
     }
+    if existing_run.limits.specialist_model.is_some() && !input.candidate_overrides.is_empty() {
+        return Err(AppError::bad_request(
+            "model-driven fleet does not accept candidate_overrides",
+        ));
+    }
     validate_candidate_overrides(&existing_run, &input.candidate_overrides)?;
 
     let extra_instructions = match input
@@ -3838,6 +3844,10 @@ async fn execute_evolve_fleet_run_body(
     let mut stopped_due_to_staging_failure = false;
     let mut loop_stop_reason: Option<String> = None;
 
+    let mut collaboration = specialists::Collaboration::default();
+    if run.limits.specialist_model.is_some() && run.current_iteration > 0 {
+        collaboration.restore(state.list_evolve_fleet_artifacts(run.id).await?)?;
+    }
     for step_idx in 0..iterations_to_run {
         let iteration = run.current_iteration + 1;
         if run.total_spend_usd >= run.limits.max_spend_usd - FLOAT_EPS {
@@ -3921,6 +3931,20 @@ async fn execute_evolve_fleet_run_body(
             break;
         }
 
+        if run.limits.specialist_model.is_some() {
+            let context = json!({"workflow":snapshot.workflow_name, "step":snapshot.step_id,
+                "baseline_model":snapshot.baseline_model, "system_prompt":snapshot.baseline_system_prompt,
+                "goal":snapshot.baseline_goal, "diagnostics":prior_diagnostics, "instructions":extra_instructions});
+            Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &analysis,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+        }
         record_insight(
             state,
             run.id,
@@ -4265,6 +4289,19 @@ async fn execute_evolve_fleet_run_body(
             .map(|(cid, cname, _)| (cname.clone(), *cid))
             .collect();
 
+        if run.limits.specialist_model.is_some() {
+            let context = json!({"case_count":case_names.len(),"dataset_digest":dataset_snapshot_digest,
+                "case_assertions":fixture_cases.iter().map(|c| &c["assertions"]).collect::<Vec<_>>()});
+            Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &test_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+        }
         record_insight(
             state,
             run.id,
@@ -4550,6 +4587,22 @@ async fn execute_evolve_fleet_run_body(
             break;
         }
 
+        let selected_model = if run.limits.specialist_model.is_some() {
+            let context = json!({"baseline":baseline_model,"eligible_models":cleared_models});
+            let selected = Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &model_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+            Some(specialists::selected_model(&selected, &cleared_models)?)
+        } else {
+            None
+        };
+
         finish_specialist_node(
             state,
             run.session_id,
@@ -4604,11 +4657,26 @@ async fn execute_evolve_fleet_run_body(
         )
         .await?;
 
-        let candidate_variants: Vec<EvolveCandidateVariantSpec> = if !input
-            .candidate_overrides
-            .is_empty()
-            && step_idx == 0
+        let candidate_variants: Vec<EvolveCandidateVariantSpec> = if let Some(model) =
+            selected_model
         {
+            let context = json!({"allowed_prompt_fields":run.limits.allowed_prompt_fields,
+                "baseline_system_prompt":snapshot.baseline_system_prompt,"baseline_goal":snapshot.baseline_goal,
+                "baseline_model":baseline_model,"selected_model":model,"instructions":extra_instructions,
+                "prior_diagnostics":prior_diagnostics});
+            let result = Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &prompt_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+            let variant = specialists::candidate(run, &snapshot, model, iteration, &result)?;
+            validate_candidate_overrides(run, std::slice::from_ref(&variant))?;
+            vec![variant]
+        } else if !input.candidate_overrides.is_empty() && step_idx == 0 {
             let mut validated_overrides = Vec::new();
             for ov in &input.candidate_overrides {
                 if let Some(ref ov_model) = ov.model {
@@ -4750,6 +4818,13 @@ async fn execute_evolve_fleet_run_body(
             trial_variants.push(Value::Object(var_obj));
         }
 
+        if run.limits.specialist_model.is_some()
+            && run.limits.max_spend_usd - run.total_spend_usd < 0.0001
+        {
+            return Err(AppError::forbidden(
+                "insufficient remaining spend for a Foundry trial",
+            ));
+        }
         let remaining_spend = (run.limits.max_spend_usd - run.total_spend_usd).clamp(0.0001, 100.0);
         let max_calls = (fixture_cases.len() * (candidate_variants.len() + 1)).clamp(1, 500);
         let base_rev_json = run
@@ -4984,6 +5059,27 @@ async fn execute_evolve_fleet_run_body(
             }
             for diag in &cand.aggregate_metrics.failure_diagnostics {
                 prior_diagnostics.push(diag.message.clone());
+            }
+        }
+
+        if run.limits.specialist_model.is_some() {
+            let context = json!({"verified_receipt_digest":run.foundry_receipt_digest,
+                "baseline":scoring.baseline,"candidates":scoring.candidates,
+                "case_comparison":scoring.per_case_comparison, "deterministic_winner":scoring.winning_variant_name});
+            let verdict = Box::pin(collaboration.turn(
+                state,
+                server,
+                run,
+                &eval_spec,
+                snapshot.target_type.as_deref(),
+                context,
+            ))
+            .await?;
+            if verdict["accept"] != true {
+                scoring.winning_variant_name = None;
+                let reason = format!("Evaluation specialist veto: {}", verdict["reason"]);
+                prior_diagnostics.push(reason.clone());
+                all_limitations.push(reason);
             }
         }
 
@@ -5265,6 +5361,32 @@ async fn execute_evolve_fleet_run_body(
         }
 
         if let Some(prop_spec) = prop_spec_slot {
+            let recommendation = if run.limits.specialist_model.is_some()
+                && !stopped_due_to_clearance
+                && !stopped_due_to_budget
+            {
+                let context = json!({"best_candidate":run.best_candidate, "baseline":run.baseline_metrics,
+                    "stop_reason":loop_stop_reason,"limitations":all_limitations});
+                Box::pin(
+                    collaboration.turn(
+                        state,
+                        server,
+                        run,
+                        &prop_spec,
+                        latest_baseline_snapshot
+                            .as_ref()
+                            .and_then(|s| s.target_type.as_deref()),
+                        context,
+                    ),
+                )
+                .await?
+            } else if run.limits.specialist_model.is_some() && best_scoring.is_some() {
+                return Err(AppError::forbidden(
+                    "cannot request model proposal after clearance or spend stop",
+                ));
+            } else {
+                Value::Null
+            };
             if let (Some(scoring), Some(win_spec)) =
                 (best_scoring.as_ref(), best_variant_spec.as_ref())
                 && let Some(ref win_name) = scoring.winning_variant_name
@@ -5758,6 +5880,7 @@ async fn execute_evolve_fleet_run_body(
                     }))?;
 
                     let evolve_evidence = json!({
+                        "specialist_recommendation": recommendation,
                         "overall_passed": true,
                         "evolve_run_id": run.id,
                         "workflow_id": run.target.workflow_id,
@@ -5973,6 +6096,7 @@ async fn execute_evolve_fleet_run_body(
             } else {
                 // Section 7.8: Budget/iterations exhausted or no improvement -> write summary with limitations, no proposal.
                 let summary_payload = json!({
+                    "specialist_recommendation": recommendation,
                     "overall_passed": false,
                     "evolve_run_id": run.id,
                     "workflow_id": run.target.workflow_id,

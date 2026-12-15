@@ -3152,3 +3152,107 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
         .execute(format!("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {rls_role}; REVOKE USAGE ON SCHEMA public FROM {rls_role}; DROP ROLE IF EXISTS {rls_role};").as_str())
         .await;
 }
+
+#[tokio::test]
+async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let _key = EnvVarGuard::set("MDN_TEST_FLEET_MODEL_KEY", "local-test-key");
+    let (foundry_addr, foundry, foundry_handle) =
+        spawn_mock_evolve_foundry(3, true, "normal").await;
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let log = requests.clone();
+    let llm=axum::Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
+        let log=log.clone();
+        async move{
+            let input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let output=match input["role"].as_str().unwrap(){
+                "analysis"=>json!({"analysis":"cut verbosity","criterion":"preserve lead facts"}),
+                "test_creation"=>json!({"rubric":"check lead facts","failure_condition":"hallucinated outreach"}),
+                "model_swapping"=>json!({"model_index":0,"reason":"smaller model"}),
+                "prompt_engineering"=>json!({"system_prompt":"Use verified facts only.","rationale":"concise"}),
+                "evaluation"=>json!({"accept":true,"reason":"checks passed"}),
+                "proposal_writing"=>json!({"summary":"Use flash for review."}),
+                _=>panic!("unexpected role"),
+            };
+            log.lock().await.push(input);
+            Json(json!({"choices":[{"message":{"content":output.to_string()}}],"usage":{"prompt_tokens":72,"completion_tokens":18,"total_tokens":90}}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let provider_handle = tokio::spawn(async move { axum::serve(listener, llm).await.unwrap() });
+    let headers = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "alice-requester"),
+    ];
+    let (status,provider)=request_value(app.clone(),json_request_with_headers("POST","/api/providers",json!({
+        "name":"deepseek","provider_type":"openai_compatible","default_model":"deepseek-flash","base_url":format!("http://{addr}"),
+        "config":{"api_key_env":"MDN_TEST_FLEET_MODEL_KEY"}
+    }),&headers)).await;
+    assert_eq!(status, StatusCode::OK, "{provider}");
+    let (_, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
+    let model = json!({"provider":"deepseek","name":"deepseek-flash"});
+    let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
+        "target":{"mcp_server_id":server.id,"workflow_id":"OutreachFollowUpProposalWorkflow","base_revision":3},
+        "goal":{"kind":"reduce_cost","text":"Reduce cost"},
+        "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3},
+        "limits":{"specialist_model":model,"allowed_models":[model],"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
+        "data_classification":"confidential"
+    }),&headers)).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let id = run["id"].as_str().unwrap();
+    let (status, detail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/runs/{id}/execute"),
+            json!({}),
+            &headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let inputs = requests.lock().await;
+    assert_eq!(inputs.len(), 6);
+    let turns: Vec<_> = detail["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["artifact_kind"] == "specialist_model_turn")
+        .collect();
+    assert_eq!(turns.len(), 6);
+    for (index, turn) in turns.iter().enumerate() {
+        let payload = &turn["payload"];
+        assert_eq!(payload["role"], inputs[index]["role"]);
+        assert_eq!(payload["usage"]["total_tokens"], 90);
+        assert!(payload["usage"]["estimated_cost_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(payload["upstream_digests"].as_array().unwrap().len(), index);
+        if index > 0 {
+            let prev = turns[index - 1];
+            let role = prev["payload"]["role"].as_str().unwrap();
+            assert_eq!(inputs[index]["upstream"][role]["digest"], prev["digest"]);
+            assert_eq!(
+                inputs[index]["upstream"][role]["result"],
+                prev["payload"]["result"]
+            );
+        }
+    }
+    assert_eq!(detail["run"]["status"], "proposal_ready");
+    assert_eq!(
+        detail["run"]["evidence_summary"]["specialist_recommendation"]["summary"],
+        "Use flash for review."
+    );
+    assert!(detail["run"]["total_tokens"].as_i64().unwrap() >= 540);
+    assert!(foundry.calls.lock().await.iter().any(|(tool, args)| {
+        tool.contains("trial_workflow_step")
+            && args.pointer("/variants/0/llm/systemPrompt")
+                == Some(&json!("Use verified facts only."))
+    }));
+    foundry_handle.abort();
+    provider_handle.abort();
+}
