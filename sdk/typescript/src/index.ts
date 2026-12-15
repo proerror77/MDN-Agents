@@ -85,3 +85,4 @@ export {
 } from "./testing/index.ts";
 
 export * from "./types.ts";
+export * from "./process-improvement.ts";
