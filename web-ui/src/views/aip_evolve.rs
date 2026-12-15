@@ -1,17 +1,19 @@
+use gloo_timers::callback::Interval;
 use serde_json::{Map, Value, json};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
+use super::aip_evals::{EVAL_JUMP_BASELINE_RUN_KEY, EVAL_JUMP_CANDIDATE_RUN_KEY};
 use crate::api::{
-    EvalDatasetInfo, EvolveComputeReleaseInfo, EvolveFleetAgentGraphInfo, EvolveFleetNodeInfo,
-    EvolveFleetRunDetailInfo, EvolveFleetRunInfo, EvolveJobDetailInfo, EvolveJobInfo,
-    EvolvePreviewBriefInfo, FdeChangeProposalReceiptInfo, api_get, api_post,
-    build_fde_approve_body, build_fde_reject_body, format_fde_action_error,
+    EvalDatasetInfo, EvolveComputeReleaseInfo, EvolveFleetAgentGraphInfo, EvolveFleetGraphEdgeInfo,
+    EvolveFleetNodeInfo, EvolveFleetRunDetailInfo, EvolveFleetRunInfo, EvolveJobDetailInfo,
+    EvolveJobInfo, EvolvePreviewBriefInfo, FdeApplyReceiptInfo, FdeChangeProposalReceiptInfo,
+    api_get, api_post, build_fde_approve_body, build_fde_reject_body, format_fde_action_error,
     parse_tool_allowlist_csv,
 };
 use crate::components::{JsonPreview, KeyMetrics, Panel, StatusLogo};
-use crate::state::{ConsoleData, UiLang};
+use crate::state::{ConsoleData, UiLang, View, storage_set};
 use crate::{compact_json, label_or, short_id, status_tone};
 
 const EVOLVE_RUNS_ROUTE: &str = "/api/evolve/runs";
@@ -26,6 +28,7 @@ const FDE_PROPOSAL_DETAIL_ROUTE: &str = "/api/fde/proposals/{id}";
 const FDE_PROPOSAL_APPROVE_ROUTE: &str = "/api/fde/proposals/{id}/approve";
 const FDE_PROPOSAL_REJECT_ROUTE: &str = "/api/fde/proposals/{id}/reject";
 const FDE_PROPOSAL_APPLY_RECEIPT_ROUTE: &str = "/api/fde/proposals/{id}/apply-receipt";
+const FDE_PROPOSAL_VERIFY_APPLY_ROUTE: &str = "/api/fde/proposals/{id}/verify-apply";
 
 const EVOLVE_JOBS_ROUTE: &str = "/api/evolve/jobs";
 const EVOLVE_JOB_DETAIL_ROUTE: &str = "/api/evolve/jobs/{id}";
@@ -117,21 +120,69 @@ impl Default for FleetRunDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GraphNodePosition {
+    pub(crate) id: String,
     pub(crate) role: String,
     pub(crate) title: String,
     pub(crate) status: String,
     pub(crate) goal: String,
     pub(crate) summary: String,
     pub(crate) iteration: i32,
+    pub(crate) specialist_session_id: Option<String>,
     pub(crate) x_pct: f64,
     pub(crate) y_pct: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GraphEdgePosition {
+    pub(crate) from_id: String,
+    pub(crate) to_id: String,
+    pub(crate) from_role: String,
+    pub(crate) to_role: String,
+    pub(crate) x1: f64,
+    pub(crate) y1: f64,
+    pub(crate) x2: f64,
+    pub(crate) y2: f64,
+    pub(crate) kind: String,
+    pub(crate) label: String,
+    pub(crate) is_backend_edge: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AgentGraphLayout {
+    pub(crate) active_iteration: Option<i32>,
+    pub(crate) available_iterations: Vec<i32>,
     pub(crate) orchestrator: GraphNodePosition,
     pub(crate) specialists: Vec<GraphNodePosition>,
-    pub(crate) edges: Vec<(f64, f64, f64, f64)>,
+    pub(crate) edges: Vec<GraphEdgePosition>,
+    pub(crate) backend_edge_count: usize,
+}
+
+pub(crate) fn available_graph_iterations(nodes: &[EvolveFleetNodeInfo]) -> Vec<i32> {
+    let mut iters: Vec<i32> = nodes
+        .iter()
+        .map(|n| n.iteration)
+        .filter(|i| *i > 0)
+        .collect();
+    iters.sort_unstable();
+    iters.dedup();
+    iters
+}
+
+pub(crate) fn select_graph_iteration(
+    nodes: &[EvolveFleetNodeInfo],
+    selected: Option<i32>,
+    current_iteration: i32,
+) -> Option<i32> {
+    let available = available_graph_iterations(nodes);
+    if let Some(sel) = selected
+        && available.contains(&sel)
+    {
+        return Some(sel);
+    }
+    if let Some(&latest) = available.last() {
+        return Some(latest);
+    }
+    (current_iteration > 0).then_some(current_iteration)
 }
 
 pub(crate) fn specialist_role_label(role: &str, lang: UiLang) -> &'static str {
@@ -149,11 +200,35 @@ pub(crate) fn specialist_role_label(role: &str, lang: UiLang) -> &'static str {
 
 pub(crate) fn compute_agent_graph_layout(
     nodes: &[EvolveFleetNodeInfo],
+    backend_edges: &[EvolveFleetGraphEdgeInfo],
+    selected_iteration: Option<i32>,
+    current_iteration: i32,
     lang: UiLang,
 ) -> AgentGraphLayout {
-    let find_node = |role: &str| nodes.iter().find(|n| n.role == role);
+    let available_iterations = available_graph_iterations(nodes);
+    let active_iteration = select_graph_iteration(nodes, selected_iteration, current_iteration);
+    let scoped_nodes: Vec<&EvolveFleetNodeInfo> = match active_iteration {
+        Some(target_it) => nodes
+            .iter()
+            .filter(|n| n.iteration == target_it || n.iteration == 0)
+            .collect(),
+        None => nodes.iter().collect(),
+    };
+    let find_node = |role: &str| {
+        // Prefer exact match in active_iteration, picking the latest record for that role.
+        active_iteration
+            .and_then(|it| {
+                scoped_nodes
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|n| n.role == role && n.iteration == it)
+            })
+            .or_else(|| scoped_nodes.iter().rev().copied().find(|n| n.role == role))
+    };
     let orch_src = find_node("orchestrator");
     let orchestrator = GraphNodePosition {
+        id: orch_src.map(|n| n.id.clone()).unwrap_or_default(),
         role: "orchestrator".to_string(),
         title: orch_src
             .map(|n| label_or(&n.title, specialist_role_label("orchestrator", lang)).to_string())
@@ -163,7 +238,10 @@ pub(crate) fn compute_agent_graph_layout(
             .unwrap_or_else(|| "pending".to_string()),
         goal: orch_src.map(|n| n.goal.clone()).unwrap_or_default(),
         summary: orch_src.and_then(|n| n.summary.clone()).unwrap_or_default(),
-        iteration: orch_src.map(|n| n.iteration).unwrap_or(0),
+        iteration: orch_src
+            .map(|n| n.iteration)
+            .unwrap_or_else(|| active_iteration.unwrap_or(0)),
+        specialist_session_id: orch_src.and_then(|n| n.specialist_session_id.clone()),
         x_pct: 50.0,
         y_pct: 16.0,
     };
@@ -178,11 +256,11 @@ pub(crate) fn compute_agent_graph_layout(
     ];
 
     let mut specialists = Vec::with_capacity(SPECIALIST_ROLES.len());
-    let mut edges = Vec::with_capacity(SPECIALIST_ROLES.len());
     for (idx, role) in SPECIALIST_ROLES.iter().enumerate() {
         let (x, y) = coords[idx];
         let src = find_node(role);
         specialists.push(GraphNodePosition {
+            id: src.map(|n| n.id.clone()).unwrap_or_default(),
             role: (*role).to_string(),
             title: src
                 .map(|n| label_or(&n.title, specialist_role_label(role, lang)).to_string())
@@ -192,17 +270,131 @@ pub(crate) fn compute_agent_graph_layout(
                 .unwrap_or_else(|| "pending".to_string()),
             goal: src.map(|n| n.goal.clone()).unwrap_or_default(),
             summary: src.and_then(|n| n.summary.clone()).unwrap_or_default(),
-            iteration: src.map(|n| n.iteration).unwrap_or(0),
+            iteration: src
+                .map(|n| n.iteration)
+                .unwrap_or_else(|| active_iteration.unwrap_or(0)),
+            specialist_session_id: src.and_then(|n| n.specialist_session_id.clone()),
             x_pct: x,
             y_pct: y,
         });
-        edges.push((orchestrator.x_pct, orchestrator.y_pct, x, y));
+    }
+
+    let lookup_pos = |id_or_role: &str| -> Option<(&str, f64, f64)> {
+        let key = id_or_role.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if (!orchestrator.id.is_empty() && orchestrator.id == key) || orchestrator.role == key {
+            return Some((
+                orchestrator.role.as_str(),
+                orchestrator.x_pct,
+                orchestrator.y_pct,
+            ));
+        }
+        for sp in &specialists {
+            if (!sp.id.is_empty() && sp.id == key) || sp.role == key {
+                return Some((sp.role.as_str(), sp.x_pct, sp.y_pct));
+            }
+        }
+        None
+    };
+
+    let mut edges = Vec::new();
+    for edge in backend_edges {
+        if let (Some((from_role, x1, y1)), Some((to_role, x2, y2))) =
+            (lookup_pos(&edge.from), lookup_pos(&edge.to))
+        {
+            edges.push(GraphEdgePosition {
+                from_id: edge.from.clone(),
+                to_id: edge.to.clone(),
+                from_role: from_role.to_string(),
+                to_role: to_role.to_string(),
+                x1,
+                y1,
+                x2,
+                y2,
+                kind: label_or(&edge.kind, "handoff").to_string(),
+                label: edge.label.clone(),
+                is_backend_edge: true,
+            });
+        }
+    }
+    let backend_edge_count = edges.len();
+    if edges.is_empty() && backend_edges.is_empty() && nodes.is_empty() {
+        for sp in &specialists {
+            edges.push(GraphEdgePosition {
+                from_id: orchestrator.id.clone(),
+                to_id: sp.id.clone(),
+                from_role: "orchestrator".to_string(),
+                to_role: sp.role.clone(),
+                x1: orchestrator.x_pct,
+                y1: orchestrator.y_pct,
+                x2: sp.x_pct,
+                y2: sp.y_pct,
+                kind: "planned".to_string(),
+                label: String::new(),
+                is_backend_edge: false,
+            });
+        }
     }
 
     AgentGraphLayout {
+        active_iteration,
+        available_iterations,
         orchestrator,
         specialists,
         edges,
+        backend_edge_count,
+    }
+}
+
+pub(crate) fn can_cancel_fleet_run(
+    run_id: &str,
+    run_status: Option<&str>,
+    executing: bool,
+    cancelling: bool,
+) -> bool {
+    if run_id.trim().is_empty() || cancelling {
+        return false;
+    }
+    if executing {
+        return true;
+    }
+    !matches!(run_status, Some("applied" | "cancelled"))
+}
+
+pub(crate) fn format_fleet_confidence(val: &Value) -> String {
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    if let Some(obj) = val.as_object() {
+        let level = obj
+            .get("level")
+            .or_else(|| obj.get("rating"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let note = obj
+            .get("rationale")
+            .or_else(|| obj.get("summary"))
+            .or_else(|| obj.get("reason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match (level, note) {
+            (Some(l), Some(n)) => format!("{l} — {n}"),
+            (Some(l), None) => l.to_string(),
+            (None, Some(n)) => n.to_string(),
+            (None, None) => "—".to_string(),
+        };
+    }
+    "—".to_string()
+}
+
+pub(crate) fn format_signed_pct(val: Option<f64>) -> String {
+    match val {
+        Some(v) if v.is_finite() => format!("{v:+.1}%"),
+        _ => "—".to_string(),
     }
 }
 
@@ -435,6 +627,7 @@ pub(crate) fn build_fde_apply_receipt_body(
             );
         }
         body.insert("published_revision".to_string(), json!(pub_rev));
+        body.insert("verify_immediately".to_string(), json!(true));
     } else {
         let reason = failure_reason.trim();
         if reason.is_empty() {
@@ -450,6 +643,19 @@ pub(crate) fn build_fde_apply_receipt_body(
         body.insert("result".to_string(), json!({ "notes": trimmed_notes }));
     }
     Ok(Value::Object(body))
+}
+
+pub(crate) fn build_fde_verify_apply_body(prop: &FdeChangeProposalReceiptInfo) -> Value {
+    let mut body = Map::new();
+    if let Some(digest) = prop
+        .artifact_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("expected_artifact_digest".to_string(), json!(digest));
+    }
+    Value::Object(body)
 }
 
 pub(crate) fn build_evolve_resume_body(
@@ -660,6 +866,7 @@ pub(crate) struct AipEvolveProps {
     pub(crate) data: ConsoleData,
     pub(crate) lang: UiLang,
     pub(crate) on_status: Callback<String>,
+    pub(crate) on_view: Callback<View>,
 }
 
 #[component]
@@ -674,12 +881,16 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
     // Surface A: Evolve Fleet state
     let fleet_runs = use_state(Vec::<EvolveFleetRunInfo>::new);
     let selected_fleet_id = use_state(String::new);
+    let loaded_fleet_id = use_state(String::new);
     let fleet_detail = use_state(|| None::<EvolveFleetRunDetailInfo>);
     let fleet_graph = use_state(|| None::<EvolveFleetAgentGraphInfo>);
     let linked_proposal = use_state(|| None::<FdeChangeProposalReceiptInfo>);
     let selected_role_filter = use_state(String::new);
+    let selected_graph_iteration = use_state(|| None::<i32>);
     let fleet_draft = use_state(FleetRunDraft::default);
-    let fleet_busy = use_state(|| false);
+    let fleet_executing = use_state(|| false);
+    let fleet_cancelling = use_state(|| false);
+    let fleet_mutating = use_state(|| false);
     let fleet_notice = use_state(String::new);
     let resume_instructions = use_state(String::new);
     let resume_rebase_rev = use_state(String::new);
@@ -768,34 +979,42 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
             fleet_runs.first().map(|r| r.id.clone()).unwrap_or_default()
         };
 
-    // Clear out-of-band proposal review/receipt inputs whenever selected Fleet Run changes.
+    // Clear out-of-band proposal review/receipt inputs and graph iteration selection whenever selected Fleet Run changes.
     {
         let fid = effective_fleet_id.clone();
         let review_comment = review_comment.clone();
         let receipt_outcome = receipt_outcome.clone();
         let receipt_published_rev = receipt_published_rev.clone();
         let receipt_failure_reason = receipt_failure_reason.clone();
+        let selected_graph_iteration = selected_graph_iteration.clone();
+        let selected_role_filter = selected_role_filter.clone();
         use_effect_with(fid, move |_| {
             review_comment.set(String::new());
             receipt_outcome.set("applied".to_string());
             receipt_published_rev.set(String::new());
             receipt_failure_reason.set(String::new());
+            selected_graph_iteration.set(None);
+            selected_role_filter.set(String::new());
             || ()
         });
     }
 
-    // Load Fleet Run detail + Agent Graph + linked FDE proposal
+    // Load Fleet Run detail + Agent Graph + linked FDE proposal (preserving existing state across same-run refreshes)
     {
         let fid = effective_fleet_id.clone();
+        let loaded_fleet_id = loaded_fleet_id.clone();
         let fleet_detail = fleet_detail.clone();
         let fleet_graph = fleet_graph.clone();
         let linked_proposal = linked_proposal.clone();
         let read_error = read_error.clone();
         use_effect_with((fid, *refresh), move |(fid, _)| {
             let active = std::rc::Rc::new(std::cell::Cell::new(true));
-            fleet_detail.set(None);
-            fleet_graph.set(None);
-            linked_proposal.set(None);
+            if *loaded_fleet_id != *fid {
+                fleet_detail.set(None);
+                fleet_graph.set(None);
+                linked_proposal.set(None);
+                loaded_fleet_id.set(fid.clone());
+            }
             if !fid.is_empty() {
                 let detail_path = EVOLVE_RUN_DETAIL_ROUTE.replace("{id}", fid);
                 let graph_path = EVOLVE_RUN_GRAPH_ROUTE.replace("{id}", fid);
@@ -831,8 +1050,6 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                             }
                         }
                         Err(error) if active_task.get() => {
-                            fleet_detail.set(None);
-                            linked_proposal.set(None);
                             read_error.set(format!("Fleet run detail failed: {error}"));
                         }
                         _ => {}
@@ -840,7 +1057,6 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     match api_get::<EvolveFleetAgentGraphInfo>(&graph_path).await {
                         Ok(graph) if active_task.get() => fleet_graph.set(Some(graph)),
                         Err(error) if active_task.get() => {
-                            fleet_graph.set(None);
                             read_error.set(format!("Agent graph readback failed: {error}"));
                         }
                         _ => {}
@@ -848,6 +1064,29 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                 });
             }
             move || active.set(false)
+        });
+    }
+
+    // Live polling readback while Execute is in-flight or selected run status is 'running'
+    {
+        let should_poll = !effective_fleet_id.is_empty()
+            && (*fleet_executing
+                || fleet_detail
+                    .as_ref()
+                    .is_some_and(|d| d.run.status == "running")
+                || fleet_runs
+                    .iter()
+                    .any(|r| r.id == effective_fleet_id && r.status == "running"));
+        let refresh = refresh.clone();
+        use_effect_with(should_poll, move |poll| {
+            let interval = if *poll {
+                Some(Interval::new(2_500, move || {
+                    refresh.set(refresh.wrapping_add(1));
+                }))
+            } else {
+                None
+            };
+            move || drop(interval)
         });
     }
 
@@ -915,11 +1154,11 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
 
     let on_preview_brief = {
         let fleet_draft = fleet_draft.clone();
-        let fleet_busy = fleet_busy.clone();
+        let fleet_mutating = fleet_mutating.clone();
         let fleet_notice = fleet_notice.clone();
         let wizard_step = wizard_step.clone();
         Callback::from(move |_| {
-            if *fleet_busy {
+            if *fleet_mutating {
                 return;
             }
             let body = match build_evolve_fleet_run_body(&fleet_draft) {
@@ -929,7 +1168,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     return;
                 }
             };
-            fleet_busy.set(true);
+            fleet_mutating.set(true);
             fleet_notice.set(
                 lang.text(
                     "Generating editable orchestrator brief…",
@@ -938,7 +1177,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                 .to_string(),
             );
             let fleet_draft = fleet_draft.clone();
-            let fleet_busy = fleet_busy.clone();
+            let fleet_mutating = fleet_mutating.clone();
             let fleet_notice = fleet_notice.clone();
             let wizard_step = wizard_step.clone();
             spawn_local(async move {
@@ -961,21 +1200,21 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     }
                     Err(error) => fleet_notice.set(format!("Preview brief failed: {error}")),
                 }
-                fleet_busy.set(false);
+                fleet_mutating.set(false);
             });
         })
     };
 
     let on_create_and_evolve = {
         let fleet_draft = fleet_draft.clone();
-        let fleet_busy = fleet_busy.clone();
+        let fleet_executing = fleet_executing.clone();
         let fleet_notice = fleet_notice.clone();
         let selected_fleet_id = selected_fleet_id.clone();
         let wizard_open = wizard_open.clone();
         let refresh = refresh.clone();
         let on_status = props.on_status.clone();
         Callback::from(move |_| {
-            if *fleet_busy {
+            if *fleet_executing {
                 return;
             }
             let body = match build_evolve_fleet_run_body(&fleet_draft) {
@@ -985,7 +1224,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     return;
                 }
             };
-            fleet_busy.set(true);
+            fleet_executing.set(true);
             fleet_notice.set(
                 lang.text(
                     "Creating Evolve Fleet run…",
@@ -993,7 +1232,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                 )
                 .to_string(),
             );
-            let fleet_busy = fleet_busy.clone();
+            let fleet_executing = fleet_executing.clone();
             let fleet_notice = fleet_notice.clone();
             let selected_fleet_id = selected_fleet_id.clone();
             let wizard_open = wizard_open.clone();
@@ -1004,6 +1243,8 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     Ok(created) => {
                         let run_id = created.id.clone();
                         selected_fleet_id.set(run_id.clone());
+                        wizard_open.set(false);
+                        refresh.set(refresh.wrapping_add(1));
                         let exec_path = EVOLVE_RUN_EXECUTE_ROUTE.replace("{id}", &run_id);
                         match api_post::<EvolveFleetRunDetailInfo, _>(&exec_path, &json!({})).await
                         {
@@ -1027,36 +1268,35 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                 on_status.emit(msg);
                             }
                         }
-                        wizard_open.set(false);
                         refresh.set(refresh.wrapping_add(1));
                     }
                     Err(error) => fleet_notice.set(format!("Create Evolve run failed: {error}")),
                 }
-                fleet_busy.set(false);
+                fleet_executing.set(false);
             });
         })
     };
 
     let on_execute_fleet = {
         let fid = effective_fleet_id.clone();
-        let fleet_busy = fleet_busy.clone();
+        let fleet_executing = fleet_executing.clone();
         let fleet_notice = fleet_notice.clone();
         let refresh = refresh.clone();
         let on_status = props.on_status.clone();
         Callback::from(move |_| {
-            if *fleet_busy || fid.is_empty() {
+            if *fleet_executing || fid.is_empty() {
                 return;
             }
-            fleet_busy.set(true);
+            fleet_executing.set(true);
             fleet_notice.set(
                 lang.text(
-                    "Executing Orchestrator + 6 Specialist Fleet…",
-                    "正在驱动编排器与 6 专家集群…",
+                    "Executing Orchestrator + 6 Specialist Fleet… (Cancel remains enabled while running)",
+                    "正在驱动编排器与 6 专家集群…（运行期间可随时取消）",
                 )
                 .to_string(),
             );
             let path = EVOLVE_RUN_EXECUTE_ROUTE.replace("{id}", &fid);
-            let fleet_busy = fleet_busy.clone();
+            let fleet_executing = fleet_executing.clone();
             let fleet_notice = fleet_notice.clone();
             let refresh = refresh.clone();
             let on_status = on_status.clone();
@@ -1074,26 +1314,37 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                         on_status.emit(msg);
                         refresh.set(refresh.wrapping_add(1));
                     }
-                    Err(error) => fleet_notice.set(format!("Execute failed: {error}")),
+                    Err(error) => {
+                        fleet_notice.set(format!("Execute failed: {error}"));
+                        refresh.set(refresh.wrapping_add(1));
+                    }
                 }
-                fleet_busy.set(false);
+                fleet_executing.set(false);
             });
         })
     };
 
     let on_cancel_fleet = {
         let fid = effective_fleet_id.clone();
-        let fleet_busy = fleet_busy.clone();
+        let fleet_cancelling = fleet_cancelling.clone();
         let fleet_notice = fleet_notice.clone();
         let refresh = refresh.clone();
         let on_status = props.on_status.clone();
         Callback::from(move |_| {
-            if *fleet_busy || fid.is_empty() {
+            // Independent of fleet_executing so operators can always cancel an in-flight execute call.
+            if *fleet_cancelling || fid.is_empty() {
                 return;
             }
-            fleet_busy.set(true);
+            fleet_cancelling.set(true);
+            fleet_notice.set(
+                lang.text(
+                    "Requesting cooperative cancellation of Evolve Fleet run…",
+                    "正在请求取消 Evolve 集群运行…",
+                )
+                .to_string(),
+            );
             let path = EVOLVE_RUN_CANCEL_ROUTE.replace("{id}", &fid);
-            let fleet_busy = fleet_busy.clone();
+            let fleet_cancelling = fleet_cancelling.clone();
             let fleet_notice = fleet_notice.clone();
             let refresh = refresh.clone();
             let on_status = on_status.clone();
@@ -1113,7 +1364,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     }
                     Err(error) => fleet_notice.set(format!("Cancel failed: {error}")),
                 }
-                fleet_busy.set(false);
+                fleet_cancelling.set(false);
             });
         })
     };
@@ -1122,13 +1373,13 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         let fid = effective_fleet_id.clone();
         let resume_instructions = resume_instructions.clone();
         let resume_rebase_rev = resume_rebase_rev.clone();
-        let fleet_busy = fleet_busy.clone();
+        let fleet_executing = fleet_executing.clone();
         let fleet_notice = fleet_notice.clone();
         let refresh = refresh.clone();
         let on_status = props.on_status.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
-            if *fleet_busy || fid.is_empty() {
+            if *fleet_executing || fid.is_empty() {
                 return;
             }
             let body =
@@ -1139,10 +1390,10 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                         return;
                     }
                 };
-            fleet_busy.set(true);
+            fleet_executing.set(true);
             let path = EVOLVE_RUN_RESUME_ROUTE.replace("{id}", &fid);
             let resume_instructions = resume_instructions.clone();
-            let fleet_busy = fleet_busy.clone();
+            let fleet_executing = fleet_executing.clone();
             let fleet_notice = fleet_notice.clone();
             let refresh = refresh.clone();
             let on_status = on_status.clone();
@@ -1163,7 +1414,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                     }
                     Err(error) => fleet_notice.set(format!("Resume failed: {error}")),
                 }
-                fleet_busy.set(false);
+                fleet_executing.set(false);
             });
         })
     };
@@ -1174,7 +1425,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         let receipt_outcome = receipt_outcome.clone();
         let receipt_published_rev = receipt_published_rev.clone();
         let receipt_failure_reason = receipt_failure_reason.clone();
-        let fleet_busy = fleet_busy.clone();
+        let fleet_mutating = fleet_mutating.clone();
         let fleet_notice = fleet_notice.clone();
         let refresh = refresh.clone();
         let on_status = props.on_status.clone();
@@ -1183,7 +1434,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                 return;
             };
             let pid = prop.effective_id().to_string();
-            if *fleet_busy || pid.is_empty() {
+            if *fleet_mutating || pid.is_empty() {
                 return;
             }
             let (path, body) = match action {
@@ -1211,10 +1462,14 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                         return;
                     }
                 },
+                "verify-apply" => (
+                    FDE_PROPOSAL_VERIFY_APPLY_ROUTE.replace("{id}", &pid),
+                    build_fde_verify_apply_body(prop),
+                ),
                 _ => return,
             };
-            fleet_busy.set(true);
-            let fleet_busy = fleet_busy.clone();
+            fleet_mutating.set(true);
+            let fleet_mutating = fleet_mutating.clone();
             let fleet_notice = fleet_notice.clone();
             let refresh = refresh.clone();
             let on_status = on_status.clone();
@@ -1224,8 +1479,15 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
             spawn_local(async move {
                 match api_post::<FdeChangeProposalReceiptInfo, _>(&path, &body).await {
                     Ok(updated) => {
+                        let receipt_status = updated
+                            .execution_receipt
+                            .as_ref()
+                            .map(|r| {
+                                format!(" (verification={})", r.effective_verification_status())
+                            })
+                            .unwrap_or_default();
                         let msg = format!(
-                            "Proposal {} -> {}.",
+                            "Proposal {} -> {}{receipt_status}.",
                             short_id(updated.effective_id()),
                             updated.status
                         );
@@ -1242,7 +1504,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                         on_status.emit(formatted);
                     }
                 }
-                fleet_busy.set(false);
+                fleet_mutating.set(false);
             });
         })
     };
@@ -1459,7 +1721,29 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         .map(|g| g.nodes.as_slice())
         .or_else(|| fleet_detail.as_ref().map(|d| d.nodes.as_slice()))
         .unwrap_or(&[]);
-    let graph_layout = compute_agent_graph_layout(graph_nodes, lang);
+    let graph_backend_edges = fleet_graph
+        .as_ref()
+        .map(|g| g.edges.as_slice())
+        .unwrap_or(&[]);
+    let current_run_iteration = fleet_graph
+        .as_ref()
+        .map(|g| g.current_iteration)
+        .or_else(|| fleet_detail.as_ref().map(|d| d.run.current_iteration))
+        .unwrap_or(0);
+    let graph_layout = compute_agent_graph_layout(
+        graph_nodes,
+        graph_backend_edges,
+        *selected_graph_iteration,
+        current_run_iteration,
+        lang,
+    );
+    let selected_run_status = fleet_detail.as_ref().map(|d| d.run.status.as_str());
+    let cancel_enabled = can_cancel_fleet_run(
+        &effective_fleet_id,
+        selected_run_status,
+        *fleet_executing,
+        *fleet_cancelling,
+    );
 
     let insights = fleet_graph
         .as_ref()
@@ -1471,6 +1755,24 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
         .map(|g| g.artifacts.as_slice())
         .or_else(|| fleet_detail.as_ref().map(|d| d.artifacts.as_slice()))
         .unwrap_or(&[]);
+
+    let open_eval_runs = {
+        let on_view = props.on_view.clone();
+        move |baseline_id: Option<String>, candidate_id: Option<String>| {
+            let on_view = on_view.clone();
+            Callback::from(move |_: MouseEvent| {
+                storage_set(
+                    EVAL_JUMP_BASELINE_RUN_KEY,
+                    baseline_id.as_deref().unwrap_or(""),
+                );
+                storage_set(
+                    EVAL_JUMP_CANDIDATE_RUN_KEY,
+                    candidate_id.as_deref().unwrap_or(""),
+                );
+                on_view.emit(View::AipEvals);
+            })
+        }
+    };
 
     html! {
         <div class="page-stack aip-evolve-shell">
@@ -1717,7 +2019,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                         />
                                     </label>
                                     <div class="stack-actions-row stack-span-full">
-                                        <button type="button" disabled={*fleet_busy} onclick={on_preview_brief}>
+                                        <button type="button" disabled={*fleet_mutating} onclick={on_preview_brief}>
                                             { lang.text("Generate Brief & Review →", "生成 Brief 并进入审阅 →") }
                                         </button>
                                     </div>
@@ -1880,10 +2182,10 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                         />
                                     </label>
                                     <div class="stack-actions-row stack-span-full">
-                                        <button type="button" disabled={*fleet_busy} onclick={on_create_and_evolve}>
-                                            { if *fleet_busy { lang.text("Evolving…", "演进执行中…") } else { lang.text("Evolve (Create & Execute Fleet)", "开始演进（创建并执行集群）") } }
+                                        <button type="button" disabled={*fleet_executing} onclick={on_create_and_evolve}>
+                                            { if *fleet_executing { lang.text("Evolving…", "演进执行中…") } else { lang.text("Evolve (Create & Execute Fleet)", "开始演进（创建并执行集群）") } }
                                         </button>
-                                        <button type="button" class="secondary" disabled={*fleet_busy} onclick={on_preview_brief}>
+                                        <button type="button" class="secondary" disabled={*fleet_mutating} onclick={on_preview_brief}>
                                             { lang.text("Regenerate Brief", "重新生成 Brief") }
                                         </button>
                                     </div>
@@ -1940,14 +2242,45 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             <span class={classes!("stack-pill", status_tone(&detail.run.status))}>{ &detail.run.status }</span>
                                         </div>
                                         <div class="stack-actions-row">
-                                            <button type="button" disabled={*fleet_busy} onclick={on_execute_fleet}>
-                                                { lang.text("Execute / Step Fleet", "驱动执行集群") }
+                                            <button type="button" disabled={*fleet_executing} onclick={on_execute_fleet}>
+                                                { if *fleet_executing { lang.text("Executing…", "执行中…") } else { lang.text("Execute / Step Fleet", "驱动执行集群") } }
                                             </button>
-                                            <button type="button" class="action-danger" disabled={*fleet_busy} onclick={on_cancel_fleet}>
-                                                { lang.text("Cancel Run", "取消运行") }
+                                            <button type="button" class="action-danger" disabled={!cancel_enabled} onclick={on_cancel_fleet}>
+                                                { if *fleet_cancelling { lang.text("Cancelling…", "取消中…") } else { lang.text("Cancel Run", "取消运行") } }
                                             </button>
                                         </div>
                                     </div>
+                                    if !graph_layout.available_iterations.is_empty() {
+                                        <div class="stack-actions-row graph-iteration-bar" role="group" aria-label={lang.text("Graph Iteration", "图谱迭代轮次")}>
+                                            <span class="mono-meta">{ lang.text("Iteration view:", "查看轮次：") }</span>
+                                            <button
+                                                type="button"
+                                                class={classes!("secondary", "stack-mini-btn", selected_graph_iteration.is_none().then_some("selected"))}
+                                                aria-pressed={selected_graph_iteration.is_none().to_string()}
+                                                onclick={{
+                                                    let selected_graph_iteration = selected_graph_iteration.clone();
+                                                    Callback::from(move |_| selected_graph_iteration.set(None))
+                                                }}
+                                            >
+                                                { format!("{} (it {})", lang.text("Latest", "最新"), graph_layout.available_iterations.last().copied().unwrap_or(1)) }
+                                            </button>
+                                            { for graph_layout.available_iterations.iter().copied().map(|it| {
+                                                let active = *selected_graph_iteration == Some(it);
+                                                let selected_graph_iteration = selected_graph_iteration.clone();
+                                                html! {
+                                                    <button
+                                                        key={it}
+                                                        type="button"
+                                                        class={classes!("secondary", "stack-mini-btn", active.then_some("selected"))}
+                                                        aria-pressed={active.to_string()}
+                                                        onclick={move |_| selected_graph_iteration.set(Some(it))}
+                                                    >
+                                                        { format!("it {it}") }
+                                                    </button>
+                                                }
+                                            }) }
+                                        </div>
+                                    }
                                     <KeyMetrics values={vec![
                                         (
                                             lang.text("Iteration", "迭代轮次").to_string(),
@@ -1973,28 +2306,50 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                                     .unwrap_or_else(|| detail.run.effective_max_spend_usd())
                                             ),
                                         ),
-                                        (lang.text("Insights", "洞察数").to_string(), insights.len().to_string()),
-                                        (lang.text("Artifacts", "产物数").to_string(), artifacts.len().to_string()),
+                                        (
+                                            lang.text("Stage status", "暂存状态").to_string(),
+                                            detail
+                                                .run
+                                                .candidate_stage_status
+                                                .clone()
+                                                .unwrap_or_else(|| "none".to_string()),
+                                        ),
+                                        (
+                                            lang.text("Backend edges", "真实边数").to_string(),
+                                            graph_layout.backend_edge_count.to_string(),
+                                        ),
                                     ]} />
                                 }
 
                                 <div class="agent-graph-stage" aria-label={lang.text("Evolve Agent Graph", "演进智能体图谱")}>
                                     <svg class="agent-graph-edges" viewBox="0 0 100 100" preserveAspectRatio="none">
-                                        { for graph_layout.edges.iter().map(|(x1, y1, x2, y2)| html! {
-                                            <line
-                                                x1={format!("{x1}")}
-                                                y1={format!("{y1}")}
-                                                x2={format!("{x2}")}
-                                                y2={format!("{y2}")}
-                                                stroke="#9db1a8"
-                                                stroke-width="0.6"
-                                                stroke-dasharray="1.8 1.2"
-                                            />
+                                        { for graph_layout.edges.iter().enumerate().map(|(idx, edge)| html! {
+                                            <g key={format!("edge-{idx}-{}-{}", edge.from_id, edge.to_id)}>
+                                                <line
+                                                    x1={format!("{:.1}", edge.x1)}
+                                                    y1={format!("{:.1}", edge.y1)}
+                                                    x2={format!("{:.1}", edge.x2)}
+                                                    y2={format!("{:.1}", edge.y2)}
+                                                    stroke={if edge.is_backend_edge { "#11785f" } else { "#b5c4bd" }}
+                                                    stroke-width={if edge.is_backend_edge { "0.85" } else { "0.5" }}
+                                                    stroke-dasharray={if edge.is_backend_edge { "" } else { "1.8 1.2" }}
+                                                />
+                                                <title>{ format!("{} -> {} [{}] {}", edge.from_role, edge.to_role, edge.kind, edge.label) }</title>
+                                            </g>
                                         }) }
                                     </svg>
                                     { render_graph_node(&graph_layout.orchestrator, true, &selected_role_filter, lang) }
                                     { for graph_layout.specialists.iter().map(|node| render_graph_node(node, false, &selected_role_filter, lang)) }
                                 </div>
+                                if graph_layout.backend_edge_count > 0 {
+                                    <div class="graph-edge-legend">
+                                        { for graph_layout.edges.iter().filter(|e| e.is_backend_edge).enumerate().map(|(idx, edge)| html! {
+                                            <span key={idx} class="stack-pill info">
+                                                { format!("{} → {} · {}{}", edge.from_role, edge.to_role, edge.kind, if edge.label.trim().is_empty() { String::new() } else { format!(": {}", edge.label) }) }
+                                            </span>
+                                        }) }
+                                    </div>
+                                }
 
                                 <div class="page-grid">
                                     <div class="stack-subcard">
@@ -2108,23 +2463,177 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             </details>
                                         }
 
-                                        if let Some(ev) = &prop.evolve_result {
-                                            <details open=true class="stack-collapsible">
-                                                <summary>{ lang.text("Evolve Evidence Table, Per-Case Outputs, Confidence & Limitations", "演进证据表、逐用例输出、置信度与局限说明") }</summary>
-                                                <KeyMetrics values={vec![
-                                                    (lang.text("Overall passed", "整体通过").to_string(), if ev.overall_passed { "PASS" } else { "CHECK" }.to_string()),
-                                                    (lang.text("Min score", "最低门槛").to_string(), format!("{:.2}", ev.min_score)),
-                                                    (lang.text("Executions", "验证项").to_string(), ev.executions.len().to_string()),
-                                                    (lang.text("Confidence", "置信度").to_string(), ev.extra.get("confidence").and_then(|c| c.as_str().or_else(|| c.get("level").and_then(Value::as_str))).unwrap_or("see evidence").to_string()),
-                                                ]} />
-                                                <JsonPreview value={json!({
-                                                    "overall_passed": ev.overall_passed,
-                                                    "min_score": ev.min_score,
-                                                    "eval_suite_digest": ev.eval_suite_digest,
-                                                    "executions_count": ev.executions.len(),
-                                                    "evidence": ev.extra,
-                                                })} />
-                                            </details>
+                                        {{
+                                            let fleet_evidence = prop
+                                                .evolve_fleet_evidence()
+                                                .or_else(|| fleet_detail.as_ref().and_then(|d| d.run.parse_evidence_summary()));
+                                            if let Some(ev) = fleet_evidence {
+                                                let stage_status = ev
+                                                    .candidate_stage_status
+                                                    .clone()
+                                                    .or_else(|| fleet_detail.as_ref().and_then(|d| d.run.candidate_stage_status.clone()))
+                                                    .unwrap_or_else(|| "draft_candidate".to_string());
+                                                let base_eval_id = ev
+                                                    .baseline_eval_run_id
+                                                    .clone()
+                                                    .or_else(|| fleet_detail.as_ref().and_then(|d| d.run.baseline_eval_run_id.clone()));
+                                                let cand_eval_id = ev
+                                                    .candidate_eval_run_id
+                                                    .clone()
+                                                    .or_else(|| fleet_detail.as_ref().and_then(|d| d.run.candidate_eval_run_id.clone()));
+                                                let receipt_id = ev
+                                                    .foundry_receipt_id
+                                                    .clone()
+                                                    .or_else(|| fleet_detail.as_ref().and_then(|d| d.run.foundry_receipt_id.clone()))
+                                                    .or_else(|| ev.trial_receipt_ids.first().cloned());
+                                                let receipt_digest = ev
+                                                    .foundry_receipt_digest
+                                                    .clone()
+                                                    .or_else(|| fleet_detail.as_ref().and_then(|d| d.run.foundry_receipt_digest.clone()))
+                                                    .or_else(|| ev.trial_receipt_digests.first().cloned());
+                                                let pass_rate_label = match (&ev.baseline_metrics, &ev.candidate_metrics) {
+                                                    (Some(b), Some(c)) => format!("{:.1}% → {:.1}%", b.validation_pass_rate * 100.0, c.validation_pass_rate * 100.0),
+                                                    (None, Some(c)) => format!("{:.1}%", c.validation_pass_rate * 100.0),
+                                                    (Some(b), None) => format!("{:.1}%", b.validation_pass_rate * 100.0),
+                                                    (None, None) => "—".to_string(),
+                                                };
+                                                let quality_delta_label = ev
+                                                    .deltas
+                                                    .as_ref()
+                                                    .and_then(|d| d.quality_delta)
+                                                    .or_else(|| ev.candidate_metrics.as_ref().map(|c| c.quality_delta))
+                                                    .map(|v| format!("{:+.1}pp", v * 100.0))
+                                                    .unwrap_or_else(|| "—".to_string());
+                                                let cost_delta_label = format_signed_pct(
+                                                    ev.deltas
+                                                        .as_ref()
+                                                        .and_then(|d| d.cost_delta_pct)
+                                                        .or_else(|| ev.candidate_metrics.as_ref().and_then(|c| c.cost_delta_pct)),
+                                                );
+                                                let latency_delta_label = format_signed_pct(
+                                                    ev.deltas
+                                                        .as_ref()
+                                                        .and_then(|d| d.latency_delta_pct)
+                                                        .or_else(|| ev.candidate_metrics.as_ref().and_then(|c| c.latency_delta_pct)),
+                                                );
+                                                html! {
+                                                    <details open=true class="stack-collapsible">
+                                                        <summary>{ lang.text("Evolve Fleet Evidence, Eval Runs, Confidence & Limitations", "演进集群证据、评测运行链接、置信度与局限说明") }</summary>
+                                                        <div class="stack-vertical-gap">
+                                                            <KeyMetrics values={vec![
+                                                                (lang.text("Overall passed", "整体通过").to_string(), if ev.overall_passed { "PASS" } else { "CHECK" }.to_string()),
+                                                                (lang.text("Candidate stage", "暂存状态").to_string(), stage_status.clone()),
+                                                                (lang.text("Pass rate", "验证通过率").to_string(), pass_rate_label),
+                                                                (lang.text("Quality Δ", "质量变化").to_string(), quality_delta_label),
+                                                                (lang.text("Cost Δ", "成本变化").to_string(), cost_delta_label),
+                                                                (lang.text("Latency Δ", "延迟变化").to_string(), latency_delta_label),
+                                                            ]} />
+
+                                                            <p class="mono-meta">
+                                                                { format!(
+                                                                    "confidence={} · blocked_cases={} · foundry_receipt={} · receipt_digest={} · receipt_verified={} · dataset_snapshot={}",
+                                                                    format_fleet_confidence(&ev.confidence),
+                                                                    ev.blocked_cases_count,
+                                                                    receipt_id.as_deref().map(short_id).unwrap_or_else(|| "—".to_string()),
+                                                                    receipt_digest.as_deref().map(short_id).unwrap_or_else(|| "—".to_string()),
+                                                                    ev.foundry_receipt_verified.map(|b| if b { "true" } else { "false" }).unwrap_or("—"),
+                                                                    ev.dataset_snapshot_digest.as_deref().map(short_id).unwrap_or_else(|| "—".to_string())
+                                                                ) }
+                                                            </p>
+
+                                                            if base_eval_id.is_some() || cand_eval_id.is_some() {
+                                                                <div class="stack-actions-row">
+                                                                    if let Some(ref bid) = base_eval_id {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="secondary stack-mini-btn"
+                                                                            onclick={open_eval_runs(Some(bid.clone()), cand_eval_id.clone())}
+                                                                        >
+                                                                            { format!("{} ({})", lang.text("Open Baseline EvalRun", "打开基线 EvalRun"), short_id(bid)) }
+                                                                        </button>
+                                                                    }
+                                                                    if let Some(ref cid) = cand_eval_id {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="secondary stack-mini-btn"
+                                                                            onclick={open_eval_runs(base_eval_id.clone(), Some(cid.clone()))}
+                                                                        >
+                                                                            { format!("{} ({})", lang.text("Open Candidate EvalRun", "打开候选 EvalRun"), short_id(cid)) }
+                                                                        </button>
+                                                                    }
+                                                                </div>
+                                                            }
+
+                                                            if !ev.blocking_reasons.is_empty() || stage_status == "staging_failed" {
+                                                                <div class="stack-alert" role="alert">
+                                                                    <strong>{ lang.text("Blocking / Staging Issues:", "阻断 / 暂存异常：") }</strong>
+                                                                    <ul class="stack-failure-list">
+                                                                        { for ev.blocking_reasons.iter().map(|r| html! { <li>{ r }</li> }) }
+                                                                    </ul>
+                                                                </div>
+                                                            }
+
+                                                            if !ev.limitations.is_empty() {
+                                                                <div class="stack-subcard">
+                                                                    <strong>{ lang.text("Limitations & Caveats", "局限与风险提示") }</strong>
+                                                                    <ul class="stack-failure-list">
+                                                                        { for ev.limitations.iter().map(|l| html! { <li>{ l }</li> }) }
+                                                                    </ul>
+                                                                </div>
+                                                            }
+
+                                                            if !ev.per_variant.is_empty() {
+                                                                <div class="stack-table-wrap">
+                                                                    <table class="stack-table">
+                                                                        <thead>
+                                                                            <tr>
+                                                                                <th>{ lang.text("Variant", "变体") }</th>
+                                                                                <th>{ lang.text("Pass Rate", "通过率") }</th>
+                                                                                <th>{ lang.text("Median Quality", "质量中位") }</th>
+                                                                                <th>{ lang.text("Median Cost / Latency", "中位成本 / 延迟") }</th>
+                                                                                <th>{ lang.text("Constraints", "约束") }</th>
+                                                                            </tr>
+                                                                        </thead>
+                                                                        <tbody>
+                                                                            { for ev.per_variant.iter().map(|v| html! {
+                                                                                <tr key={v.name.clone()}>
+                                                                                    <td>
+                                                                                        <strong>{ &v.name }</strong>
+                                                                                        if let Some(ref d) = v.configuration_digest {
+                                                                                            <div class="mono-meta">{ format!("cfg={}", short_id(d)) }</div>
+                                                                                        }
+                                                                                    </td>
+                                                                                    <td>{ format!("{:.1}% ({}/{})", v.validation_pass_rate * 100.0, v.completed_cases, v.total_cases) }</td>
+                                                                                    <td>{ format!("{:.3} ({:+.1}pp)", v.median_quality, v.quality_delta * 100.0) }</td>
+                                                                                    <td>{ format!("${:.4} ({}) · {:.0}ms ({})", v.median_cost_usd, format_signed_pct(v.cost_delta_pct), v.median_latency_ms, format_signed_pct(v.latency_delta_pct)) }</td>
+                                                                                    <td>
+                                                                                        <span class={classes!("stack-pill", if v.constraints_passed { "good" } else { "bad" })}>
+                                                                                            { if v.constraints_passed { "PASS" } else { "FAIL" } }
+                                                                                        </span>
+                                                                                    </td>
+                                                                                </tr>
+                                                                            }) }
+                                                                        </tbody>
+                                                                    </table>
+                                                                </div>
+                                                            }
+
+                                                            if !ev.per_case.is_empty() {
+                                                                <details class="stack-collapsible">
+                                                                    <summary>{ format!("{} ({})", lang.text("Per-Case Trial Outputs", "逐用例试验输出"), ev.per_case.len()) }</summary>
+                                                                    <JsonPreview value={Value::Array(ev.per_case.clone())} />
+                                                                </details>
+                                                            }
+                                                        </div>
+                                                    </details>
+                                                }
+                                            } else {
+                                                Html::default()
+                                            }
+                                        }}
+
+                                        if let Some(receipt) = prop.execution_receipt.as_ref() {
+                                            { render_apply_receipt_provenance(receipt, prop, lang) }
                                         }
 
                                         <label>
@@ -2149,7 +2658,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             <button
                                                 type="button"
                                                 class="action-success"
-                                                disabled={*fleet_busy || prop.status != "awaiting_human_approval" || prop.is_self_approval_blocked()}
+                                                disabled={*fleet_mutating || prop.status != "awaiting_human_approval" || prop.is_self_approval_blocked()}
                                                 onclick={make_proposal_action("approve")}
                                             >
                                                 { lang.text("Approve (Independent Approver)", "批准（独立审批人）") }
@@ -2157,18 +2666,34 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             <button
                                                 type="button"
                                                 class="action-danger"
-                                                disabled={*fleet_busy || prop.status != "awaiting_human_approval"}
+                                                disabled={*fleet_mutating || prop.status != "awaiting_human_approval"}
                                                 onclick={make_proposal_action("reject")}
                                             >
                                                 { lang.text("Reject Proposal", "拒绝提案") }
                                             </button>
+                                            if prop.status == "awaiting_verification"
+                                                || (prop.status == "approved"
+                                                    && prop
+                                                        .artifact
+                                                        .as_ref()
+                                                        .is_some_and(|a| a.kind == "workflow_revision"))
+                                            {
+                                                <button
+                                                    type="button"
+                                                    class="secondary"
+                                                    disabled={*fleet_mutating}
+                                                    onclick={make_proposal_action("verify-apply")}
+                                                >
+                                                    { lang.text("Verify Publication Readback", "服务端回读验证发布") }
+                                                </button>
+                                            }
                                         </div>
                                         if prop.status == "approved" {
                                             <div class="stack-subcard stack-form-grid">
                                                 <small class="mono-meta stack-span-full">
                                                     { lang.text(
-                                                        "Out-of-band Foundry Gateway Receipt Recording: this form does NOT execute Foundry Gateway. After an authorized operator applies the approved revision via Foundry Gateway (manage_definition), enter the returned receipt evidence below.",
-                                                        "带外 Foundry Gateway 回执登记：本表单不会自动向 Foundry 发布。请在操作者使用 manage_definition 权限通过 Foundry Gateway 实际执行发布后，据实录入回执结果。"
+                                                        "Out-of-band Foundry Gateway Receipt Recording: this form does NOT execute Foundry Gateway. After an authorized operator publishes via Foundry Gateway (manage_definition), record the receipt here — the backend verifies publishedRevision & digest via Foundry readback before promoting to applied.",
+                                                        "带外 Foundry Gateway 回执登记：本表单不会自动向 Foundry 发布。请在操作者通过 Foundry Gateway（manage_definition）实际发布后登记回执，后端将通过服务端回读验证 publishedRevision 与摘要一致后才会转为 applied。"
                                                     ) }
                                                 </small>
                                                 <label>
@@ -2213,7 +2738,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                                     <button
                                                         type="button"
                                                         class="secondary"
-                                                        disabled={*fleet_busy || (*receipt_outcome == "applied" && receipt_published_rev.trim().is_empty()) || (*receipt_outcome == "execution_failed" && receipt_failure_reason.trim().is_empty())}
+                                                        disabled={*fleet_mutating || (*receipt_outcome == "applied" && receipt_published_rev.trim().is_empty()) || (*receipt_outcome == "execution_failed" && receipt_failure_reason.trim().is_empty())}
                                                         onclick={make_proposal_action("apply-receipt")}
                                                     >
                                                         { lang.text("Record Out-of-Band Apply Receipt", "登记带外发布回执") }
@@ -2254,7 +2779,7 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
                                             />
                                         </label>
                                         <div class="stack-actions-row">
-                                            <button type="submit" disabled={*fleet_busy || resume_instructions.trim().is_empty()}>
+                                            <button type="submit" disabled={*fleet_executing || resume_instructions.trim().is_empty()}>
                                                 { lang.text("Resume Fleet Run", "继续演进运行") }
                                             </button>
                                         </div>
@@ -2659,6 +3184,82 @@ pub(crate) fn AipEvolveView(props: &AipEvolveProps) -> Html {
     }
 }
 
+fn render_apply_receipt_provenance(
+    receipt: &FdeApplyReceiptInfo,
+    prop: &FdeChangeProposalReceiptInfo,
+    lang: UiLang,
+) -> Html {
+    let wf_id = receipt
+        .effective_workflow_id(
+            prop.artifact
+                .as_ref()
+                .and_then(|a| a.workflow_id.as_deref()),
+        )
+        .unwrap_or("—");
+    let base_rev = receipt
+        .effective_base_revision(
+            prop.artifact
+                .as_ref()
+                .and_then(|a| a.base_revision.as_ref()),
+        )
+        .unwrap_or_else(|| "—".to_string());
+    let cand_rev = receipt
+        .effective_candidate_revision(
+            prop.artifact
+                .as_ref()
+                .and_then(|a| a.candidate_revision.as_ref()),
+        )
+        .unwrap_or_else(|| "—".to_string());
+    let pub_rev = receipt
+        .effective_published_revision()
+        .unwrap_or_else(|| "—".to_string());
+    let ver_status = receipt.effective_verification_status();
+    let verified_label = match receipt.verified_by_readback {
+        Some(true) => lang.text(
+            "Verified by Foundry readback",
+            "已通过 Foundry 服务端回读验证",
+        ),
+        Some(false) => lang.text("Not yet verified by readback", "尚未通过服务端回读验证"),
+        None => lang.text("Readback status pending", "等待回读验证"),
+    };
+    let applied_by = receipt
+        .applied_by
+        .as_deref()
+        .or(prop.applied_by.as_deref())
+        .unwrap_or("—");
+    html! {
+        <div class="stack-subcard">
+            <div class="stack-panel-head">
+                <h4>{ lang.text("Apply Receipt & Publication Readback Provenance", "发布回执与服务端回读溯源") }</h4>
+                <span class={classes!("stack-pill", status_tone(ver_status))}>{ ver_status }</span>
+            </div>
+            <KeyMetrics values={vec![
+                (lang.text("Workflow", "工作流").to_string(), wf_id.to_string()),
+                (lang.text("Base → Candidate", "基线 → 候选").to_string(), format!("{base_rev} → {cand_rev}")),
+                (lang.text("Published Rev", "已发布版本").to_string(), pub_rev),
+                (lang.text("Readback", "回读验证").to_string(), verified_label.to_string()),
+            ]} />
+            <p class="mono-meta">
+                { format!(
+                    "applied_by={} · applied_at={} · verified_by={} · verified_at={} · verified_published_digest={}",
+                    applied_by,
+                    receipt.applied_at.as_deref().or(prop.applied_at.as_deref()).unwrap_or("—"),
+                    receipt.verified_by.as_deref().unwrap_or("—"),
+                    receipt.verified_at.as_deref().unwrap_or("—"),
+                    receipt.verified_published_digest.as_deref().map(short_id).unwrap_or_else(|| "—".to_string())
+                ) }
+            </p>
+            if let Some(reason) = receipt.failure_reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                <p class="stack-alert" role="alert">
+                    { format!("failure_reason={reason}{}", receipt.error.as_deref().map(|e| format!(" · {e}")).unwrap_or_default()) }
+                </p>
+            } else if let Some(err) = receipt.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                <p class="stack-alert" role="alert">{ err }</p>
+            }
+        </div>
+    }
+}
+
 fn render_graph_node(
     node: &GraphNodePosition,
     is_orchestrator: bool,
@@ -2705,14 +3306,33 @@ mod tests {
     fn agent_graph_layout_places_orchestrator_and_all_six_specialists() {
         let nodes = vec![
             EvolveFleetNodeInfo {
+                id: "node-orch-it1".into(),
                 role: "orchestrator".into(),
-                title: "Evolve Manager".into(),
+                title: "Evolve Manager it1".into(),
+                status: "completed".into(),
+                goal: "Iteration 1".into(),
+                iteration: 1,
+                ..Default::default()
+            },
+            EvolveFleetNodeInfo {
+                id: "node-eval-it1".into(),
+                role: "evaluation".into(),
+                status: "failed".into(),
+                goal: "Old eval".into(),
+                iteration: 1,
+                ..Default::default()
+            },
+            EvolveFleetNodeInfo {
+                id: "node-orch-it2".into(),
+                role: "orchestrator".into(),
+                title: "Evolve Manager it2".into(),
                 status: "running".into(),
                 goal: "Cut cost by 40%".into(),
                 iteration: 2,
                 ..Default::default()
             },
             EvolveFleetNodeInfo {
+                id: "node-eval-it2".into(),
                 role: "evaluation".into(),
                 status: "completed".into(),
                 goal: "Trial 10 cases".into(),
@@ -2720,23 +3340,132 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let layout = compute_agent_graph_layout(&nodes, UiLang::En);
-        assert_eq!(layout.orchestrator.role, "orchestrator");
+        let backend_edges = vec![
+            EvolveFleetGraphEdgeInfo {
+                from: "node-orch-it1".into(),
+                to: "node-eval-it1".into(),
+                kind: "handoff".into(),
+                label: "iter1 trial".into(),
+            },
+            EvolveFleetGraphEdgeInfo {
+                from: "node-orch-it2".into(),
+                to: "node-eval-it2".into(),
+                kind: "handoff".into(),
+                label: "iter2 trial".into(),
+            },
+        ];
+        // Defaults to latest iteration (it 2) and maps ONLY real backend edges in that iteration
+        let layout = compute_agent_graph_layout(&nodes, &backend_edges, None, 2, UiLang::En);
+        assert_eq!(layout.active_iteration, Some(2));
+        assert_eq!(layout.available_iterations, vec![1, 2]);
+        assert_eq!(layout.orchestrator.id, "node-orch-it2");
         assert_eq!(layout.orchestrator.status, "running");
         assert_eq!(layout.specialists.len(), 6);
-        assert_eq!(layout.edges.len(), 6);
+        assert_eq!(layout.backend_edge_count, 1);
+        assert_eq!(layout.edges.len(), 1);
+        assert_eq!(layout.edges[0].from_role, "orchestrator");
+        assert_eq!(layout.edges[0].to_role, "evaluation");
+        assert_eq!(layout.edges[0].label, "iter2 trial");
+        assert!(layout.edges[0].is_backend_edge);
         let eval_node = layout
             .specialists
             .iter()
             .find(|n| n.role == "evaluation")
             .unwrap();
         assert_eq!(eval_node.status, "completed");
-        let analysis_node = layout
+        assert_eq!(eval_node.iteration, 2);
+
+        // Explicit historical iteration selector switches back to iteration 1 cleanly
+        let it1_layout = compute_agent_graph_layout(&nodes, &backend_edges, Some(1), 2, UiLang::En);
+        assert_eq!(it1_layout.active_iteration, Some(1));
+        assert_eq!(it1_layout.orchestrator.id, "node-orch-it1");
+        assert_eq!(it1_layout.edges.len(), 1);
+        assert_eq!(it1_layout.edges[0].label, "iter1 trial");
+        let it1_eval = it1_layout
             .specialists
             .iter()
-            .find(|n| n.role == "analysis")
+            .find(|n| n.role == "evaluation")
             .unwrap();
-        assert_eq!(analysis_node.status, "pending");
+        assert_eq!(it1_eval.status, "failed");
+    }
+
+    #[test]
+    fn cancel_stays_enabled_during_in_flight_execute_and_typed_evidence_and_receipt_deserialize() {
+        // Finding #10 / A20: Cancel must stay enabled while Execute is in-flight
+        assert!(can_cancel_fleet_run("run-1", Some("running"), true, false));
+        assert!(can_cancel_fleet_run("run-1", Some("created"), true, false));
+        assert!(!can_cancel_fleet_run("run-1", Some("running"), true, true));
+        assert!(!can_cancel_fleet_run("", Some("running"), true, false));
+        assert!(!can_cancel_fleet_run(
+            "run-1",
+            Some("applied"),
+            false,
+            false
+        ));
+
+        // Finding #11.2 / A23: Typed EvolveFleetEvidenceInfo deserializes real Fleet evidence
+        let prop: FdeChangeProposalReceiptInfo = serde_json::from_value(json!({
+            "id": "prop-1",
+            "status": "awaiting_verification",
+            "artifact_digest": "sha256:art123",
+            "evolve_result": {
+                "overall_passed": true,
+                "candidate_stage_status": "staged",
+                "baseline_eval_run_id": "eval-base-1",
+                "candidate_eval_run_id": "eval-cand-2",
+                "dataset_snapshot_digest": "sha256:ds999",
+                "foundry_receipt_id": "rcpt-42",
+                "foundry_receipt_digest": "sha256:rcpt42",
+                "foundry_receipt_verified": true,
+                "baseline_metrics": {"name": "baseline", "is_baseline": true, "validation_pass_rate": 0.8, "median_quality": 0.82, "median_cost_usd": 0.02, "median_latency_ms": 900.0},
+                "candidate_metrics": {"name": "flash-v1", "is_baseline": false, "validation_pass_rate": 0.95, "median_quality": 0.91, "median_cost_usd": 0.006, "median_latency_ms": 380.0, "constraints_passed": true, "quality_delta": 0.09, "cost_delta_pct": -70.0, "latency_delta_pct": -57.8},
+                "deltas": {"objective_delta_vs_baseline": 0.42, "quality_delta": 0.09, "cost_delta_pct": -70.0, "latency_delta_pct": -57.8},
+                "confidence": {"level": "high", "rationale": "10/10 cases passed"},
+                "limitations": ["Fixture-only cases"]
+            },
+            "execution_receipt": {
+                "outcome": "applied",
+                "workflow_id": "OutreachWorkflow",
+                "base_revision": "4",
+                "candidate_revision": "5",
+                "published_revision": "5",
+                "verification_status": "awaiting_verification",
+                "verified_by_readback": false,
+                "verified_published_digest": "sha256:pub555",
+                "applied_by": "ops@company.com"
+            }
+        }))
+        .unwrap();
+        let ev = prop.evolve_fleet_evidence().unwrap();
+        assert!(ev.overall_passed);
+        assert_eq!(ev.candidate_stage_status.as_deref(), Some("staged"));
+        assert_eq!(ev.baseline_eval_run_id.as_deref(), Some("eval-base-1"));
+        assert_eq!(ev.candidate_eval_run_id.as_deref(), Some("eval-cand-2"));
+        assert_eq!(ev.foundry_receipt_verified, Some(true));
+        assert_eq!(ev.limitations, vec!["Fixture-only cases"]);
+
+        // Finding #11.3 / A23: Full FdeApplyReceiptInfo readback provenance + verify-apply payload
+        let receipt = prop.execution_receipt.as_ref().unwrap();
+        assert_eq!(
+            receipt.effective_workflow_id(None),
+            Some("OutreachWorkflow")
+        );
+        assert_eq!(receipt.effective_base_revision(None).as_deref(), Some("4"));
+        assert_eq!(
+            receipt.effective_candidate_revision(None).as_deref(),
+            Some("5")
+        );
+        assert_eq!(receipt.effective_published_revision().as_deref(), Some("5"));
+        assert_eq!(
+            receipt.effective_verification_status(),
+            "awaiting_verification"
+        );
+        assert_eq!(receipt.verified_by_readback, Some(false));
+        assert_eq!(receipt.applied_by.as_deref(), Some("ops@company.com"));
+        assert_eq!(
+            build_fde_verify_apply_body(&prop),
+            json!({"expected_artifact_digest": "sha256:art123"})
+        );
     }
 
     #[test]

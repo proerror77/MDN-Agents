@@ -6,13 +6,14 @@ use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 use crate::api::{
-    EvalCaseInfo, EvalComparisonMatrix, EvalDatasetInfo, EvalDatasetMetricsHistoryInfo,
-    EvalDriftDecisionInfo, EvalGateDecisionInfo, EvalJudgeProfileInfo, EvalRunCaseDetailInfo,
-    EvalRunDetailInfo, EvalRunInfo, EvalRunTracesInfo, EvalSuiteBootstrapInfo,
-    GenerateEvalCasesResponseInfo, api_get, api_get_text, api_post, percent_encode,
+    EvalCaseInfo, EvalComparisonEntry, EvalComparisonMatrix, EvalDatasetInfo,
+    EvalDatasetMetricsHistoryInfo, EvalDriftDecisionInfo, EvalGateDecisionInfo,
+    EvalJudgeProfileInfo, EvalRunCaseDetailInfo, EvalRunDetailInfo, EvalRunInfo, EvalRunTracesInfo,
+    EvalSuiteBootstrapInfo, GenerateEvalCasesResponseInfo, api_get, api_get_text, api_post,
+    percent_encode,
 };
 use crate::components::{JsonPreview, KeyMetrics, Panel, StatusLogo};
-use crate::state::{ConsoleData, UiLang};
+use crate::state::{ConsoleData, UiLang, storage_get, storage_set};
 use crate::{compact_json, label_or, short_id, status_tone};
 
 const EVAL_DATASETS_ROUTE: &str = "/api/eval/datasets";
@@ -39,6 +40,9 @@ enum EvalsWorkbenchTab {
     Results,
 }
 
+pub(crate) const EVAL_JUMP_BASELINE_RUN_KEY: &str = "mdn-agents.evalJumpBaselineRunId";
+pub(crate) const EVAL_JUMP_CANDIDATE_RUN_KEY: &str = "mdn-agents.evalJumpCandidateRunId";
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EvalCandidateDraft {
     pub(crate) label: String,
@@ -48,9 +52,14 @@ pub(crate) struct EvalCandidateDraft {
     pub(crate) model: String,
     pub(crate) workflow_id: String,
     pub(crate) base_revision: String,
+    pub(crate) candidate_revision: String,
+    pub(crate) expected_body_digest: String,
+    pub(crate) expected_configuration_digest: String,
     pub(crate) mcp_server_id: String,
     pub(crate) function_name: String,
     pub(crate) system_prompt: String,
+    pub(crate) no_tool_reminder: String,
+    pub(crate) goal: String,
 }
 
 impl Default for EvalCandidateDraft {
@@ -59,15 +68,205 @@ impl Default for EvalCandidateDraft {
             label: "baseline".to_string(),
             agent_id: String::new(),
             runtime_adapter: String::new(),
-            provider: "deepseek".to_string(),
-            model: "deepseek-chat".to_string(),
+            provider: String::new(),
+            model: String::new(),
             workflow_id: String::new(),
             base_revision: String::new(),
+            candidate_revision: String::new(),
+            expected_body_digest: String::new(),
+            expected_configuration_digest: String::new(),
             mcp_server_id: String::new(),
             function_name: String::new(),
             system_prompt: String::new(),
+            no_tool_reminder: String::new(),
+            goal: String::new(),
         }
     }
+}
+
+pub(crate) fn format_effective_model_value(val: Option<&Value>) -> Option<String> {
+    let val = val.filter(|v| !v.is_null())?;
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if let Some(obj) = val.as_object() {
+        let provider = obj
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match (provider, name) {
+            (Some(p), Some(n)) => Some(format!("{p}/{n}")),
+            (None, Some(n)) => Some(n.to_string()),
+            (Some(p), None) => Some(p.to_string()),
+            (None, None) => None,
+        };
+    }
+    None
+}
+
+fn format_scalar_value(val: Option<&Value>) -> Option<String> {
+    let val = val.filter(|v| !v.is_null())?;
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if let Some(n) = val.as_i64() {
+        return Some(n.to_string());
+    }
+    if let Some(n) = val.as_u64() {
+        return Some(n.to_string());
+    }
+    None
+}
+
+fn non_empty_json_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) fn extract_case_effective_model(case: &EvalRunCaseDetailInfo) -> Option<String> {
+    format_effective_model_value(case.effective_model.as_ref())
+        .or_else(|| format_effective_model_value(case.details.get("effective_model")))
+        .or_else(|| format_effective_model_value(case.output.get("effective_model")))
+}
+
+pub(crate) fn extract_case_configuration_digest(case: &EvalRunCaseDetailInfo) -> Option<String> {
+    case.configuration_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| non_empty_json_str(case.details.get("configuration_digest")))
+        .or_else(|| non_empty_json_str(case.details.get("configurationDigest")))
+        .or_else(|| non_empty_json_str(case.details.get("config_digest")))
+        .or_else(|| non_empty_json_str(case.details.get("configDigest")))
+}
+
+pub(crate) fn extract_eval_run_info_configuration_digest(run: &EvalRunInfo) -> Option<String> {
+    run.configuration_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| non_empty_json_str(run.details.get("configuration_digest")))
+        .or_else(|| non_empty_json_str(run.details.get("configurationDigest")))
+        .or_else(|| non_empty_json_str(run.details.get("config_digest")))
+        .or_else(|| non_empty_json_str(run.details.get("configDigest")))
+        .or_else(|| non_empty_json_str(run.details.get("candidate_config_digest")))
+        .or_else(|| {
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/candidate_config_digest"),
+            )
+        })
+        .or_else(|| {
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/config_digest"),
+            )
+        })
+        .or_else(|| {
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/configuration_digest"),
+            )
+        })
+        .or_else(|| {
+            non_empty_json_str(
+                run.details
+                    .pointer("/foundry_trial/receipts/0/base_config_digest"),
+            )
+        })
+        .or_else(|| non_empty_json_str(run.target_ref.get("expected_config_digest")))
+        .or_else(|| non_empty_json_str(run.target_ref.get("expected_configuration_digest")))
+        .or_else(|| non_empty_json_str(run.target_ref.get("config_digest")))
+        .or_else(|| non_empty_json_str(run.target_ref.get("configuration_digest")))
+}
+
+pub(crate) fn extract_run_effective_model(detail: &EvalRunDetailInfo) -> Option<String> {
+    format_effective_model_value(detail.run.effective_model.as_ref())
+        .or_else(|| format_effective_model_value(detail.run.details.get("effective_model")))
+        .or_else(|| format_effective_model_value(detail.target_ref.pointer("/llm/model")))
+        .or_else(|| detail.cases.iter().find_map(extract_case_effective_model))
+}
+
+pub(crate) fn extract_run_configuration_digest(detail: &EvalRunDetailInfo) -> Option<String> {
+    extract_eval_run_info_configuration_digest(&detail.run)
+        .or_else(|| non_empty_json_str(detail.target_ref.get("expected_config_digest")))
+        .or_else(|| non_empty_json_str(detail.target_ref.get("expected_configuration_digest")))
+        .or_else(|| non_empty_json_str(detail.target_ref.get("config_digest")))
+        .or_else(|| non_empty_json_str(detail.target_ref.get("configuration_digest")))
+        .or_else(|| {
+            detail
+                .cases
+                .iter()
+                .find_map(extract_case_configuration_digest)
+        })
+}
+
+pub(crate) fn extract_run_candidate_revision(
+    explicit: Option<&Value>,
+    target_ref: &Value,
+    details: &Value,
+) -> Option<String> {
+    format_scalar_value(explicit)
+        .or_else(|| format_scalar_value(target_ref.get("candidate_revision")))
+        .or_else(|| format_scalar_value(target_ref.get("candidateRevision")))
+        .or_else(|| format_scalar_value(details.get("candidate_revision")))
+        .or_else(|| format_scalar_value(details.get("candidateRevision")))
+        .or_else(|| format_scalar_value(details.pointer("/foundry_trial/candidate_revision")))
+        .or_else(|| format_scalar_value(details.pointer("/foundry_trial/candidateRevision")))
+        .or_else(|| {
+            format_scalar_value(details.pointer("/foundry_trial/receipts/0/candidate_revision"))
+        })
+        .or_else(|| {
+            format_scalar_value(details.pointer("/foundry_trial/receipts/0/candidateRevision"))
+        })
+}
+
+pub(crate) fn extract_comparison_entry_configuration_digest(
+    entry: &EvalComparisonEntry,
+    runs: &[EvalRunInfo],
+) -> Option<String> {
+    entry
+        .configuration_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            runs.iter()
+                .find(|r| r.id == entry.eval_run_id)
+                .and_then(extract_eval_run_info_configuration_digest)
+        })
+        .or_else(|| non_empty_json_str(entry.target_ref.get("expected_config_digest")))
+        .or_else(|| non_empty_json_str(entry.target_ref.get("expected_configuration_digest")))
+        .or_else(|| non_empty_json_str(entry.target_ref.get("config_digest")))
+        .or_else(|| non_empty_json_str(entry.target_ref.get("configuration_digest")))
+}
+
+pub(crate) fn extract_comparison_entry_candidate_revision(
+    entry: &EvalComparisonEntry,
+    runs: &[EvalRunInfo],
+) -> Option<String> {
+    let matched_details = runs
+        .iter()
+        .find(|r| r.id == entry.eval_run_id)
+        .map(|r| &r.details)
+        .unwrap_or(&Value::Null);
+    extract_run_candidate_revision(
+        entry.candidate_revision.as_ref(),
+        &entry.target_ref,
+        matched_details,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,18 +382,118 @@ pub(crate) fn build_candidate_run_payload(
     }
 
     let mut target_ref = Map::new();
-    for (key, value) in [
-        ("mcp_server_id", &candidate.mcp_server_id),
-        ("workflow_id", &candidate.workflow_id),
-        ("base_revision", &candidate.base_revision),
-        ("function_name", &candidate.function_name),
-        ("provider", &candidate.provider),
-        ("model", &candidate.model),
-        ("system_prompt", &candidate.system_prompt),
-    ] {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            target_ref.insert(key.to_string(), json!(trimmed));
+    match target_kind {
+        "foundry_workflow_revision" => {
+            if candidate.workflow_id.trim().is_empty() {
+                return Err(
+                    "workflow_id is required when target_kind is foundry_workflow_revision."
+                        .to_string(),
+                );
+            }
+            for (key, value) in [
+                ("mcp_server_id", &candidate.mcp_server_id),
+                ("workflow_id", &candidate.workflow_id),
+                ("base_revision", &candidate.base_revision),
+                ("candidate_revision", &candidate.candidate_revision),
+                ("expected_body_digest", &candidate.expected_body_digest),
+                (
+                    "expected_configuration_digest",
+                    &candidate.expected_configuration_digest,
+                ),
+                ("goal", &candidate.goal),
+            ] {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    target_ref.insert(key.to_string(), json!(trimmed));
+                }
+            }
+            let provider = candidate.provider.trim();
+            let model = candidate.model.trim();
+            let system_prompt = candidate.system_prompt.trim();
+            let no_tool_reminder = candidate.no_tool_reminder.trim();
+            let goal = candidate.goal.trim();
+            let has_candidate_rev = !candidate.candidate_revision.trim().is_empty();
+            let has_inline_override = !provider.is_empty()
+                || !model.is_empty()
+                || !system_prompt.is_empty()
+                || !no_tool_reminder.is_empty()
+                || !goal.is_empty();
+            if has_candidate_rev && has_inline_override {
+                return Err(
+                    "Cannot combine immutable candidate_revision with inline llm or goal overrides; evaluate either a staged candidate_revision or inline overrides."
+                        .to_string(),
+                );
+            }
+            if !provider.is_empty() && model.is_empty() {
+                return Err(
+                    "Model name is required alongside provider for foundry_workflow_revision target_ref.llm.model."
+                        .to_string(),
+                );
+            }
+            let mut llm = Map::new();
+            if !model.is_empty() {
+                let mut model_obj = Map::new();
+                if !provider.is_empty() {
+                    model_obj.insert("provider".to_string(), json!(provider));
+                }
+                model_obj.insert("name".to_string(), json!(model));
+                llm.insert("model".to_string(), Value::Object(model_obj));
+            }
+            if !system_prompt.is_empty() {
+                llm.insert("systemPrompt".to_string(), json!(system_prompt));
+            }
+            if !no_tool_reminder.is_empty() {
+                llm.insert("noToolReminder".to_string(), json!(no_tool_reminder));
+            }
+            if !llm.is_empty() {
+                target_ref.insert("llm".to_string(), Value::Object(llm));
+            }
+        }
+        "foundry_function" => {
+            if candidate.function_name.trim().is_empty() {
+                return Err(
+                    "function_name is required when target_kind is foundry_function.".to_string(),
+                );
+            }
+            for (key, value) in [
+                ("mcp_server_id", &candidate.mcp_server_id),
+                ("function_name", &candidate.function_name),
+                ("base_revision", &candidate.base_revision),
+            ] {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    target_ref.insert(key.to_string(), json!(trimmed));
+                }
+            }
+        }
+        "model_config" => {
+            if candidate.model.trim().is_empty() {
+                return Err("model is required when target_kind is model_config.".to_string());
+            }
+            for (key, value) in [
+                ("mcp_server_id", &candidate.mcp_server_id),
+                ("provider", &candidate.provider),
+                ("model", &candidate.model),
+                ("system_prompt", &candidate.system_prompt),
+            ] {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    target_ref.insert(key.to_string(), json!(trimmed));
+                }
+            }
+        }
+        _ => {
+            for (key, value) in [
+                ("mcp_server_id", &candidate.mcp_server_id),
+                ("provider", &candidate.provider),
+                ("model", &candidate.model),
+                ("system_prompt", &candidate.system_prompt),
+            ] {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    target_ref.insert(key.to_string(), json!(trimmed));
+                }
+            }
         }
     }
     if !target_ref.is_empty() {
@@ -405,6 +704,7 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
     });
     let challenger_candidate = use_state(|| EvalCandidateDraft {
         label: "candidate-b".to_string(),
+        provider: "deepseek".to_string(),
         model: "deepseek-flash".to_string(),
         ..Default::default()
     });
@@ -430,6 +730,33 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
     let trace_trial_index = use_state(|| None::<i32>);
     let trace_response = use_state(|| None::<EvalRunTracesInfo>);
     let trace_notice = use_state(String::new);
+
+    // Consume deep-link jump from AIP Evolve (baseline_eval_run_id / candidate_eval_run_id)
+    {
+        let active_tab = active_tab.clone();
+        let baseline_run_id = baseline_run_id.clone();
+        let candidate_run_id = candidate_run_id.clone();
+        use_effect_with((), move |_| {
+            let jump_base = storage_get(EVAL_JUMP_BASELINE_RUN_KEY)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let jump_cand = storage_get(EVAL_JUMP_CANDIDATE_RUN_KEY)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if jump_base.is_some() || jump_cand.is_some() {
+                storage_set(EVAL_JUMP_BASELINE_RUN_KEY, "");
+                storage_set(EVAL_JUMP_CANDIDATE_RUN_KEY, "");
+                if let Some(id) = jump_base {
+                    baseline_run_id.set(id);
+                }
+                if let Some(id) = jump_cand {
+                    candidate_run_id.set(id);
+                }
+                active_tab.set(EvalsWorkbenchTab::Results);
+            }
+            || ()
+        });
+    }
 
     // Load top-level eval datasets, runs, judge profiles
     {
@@ -1746,8 +2073,8 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                         </Panel>
 
                         <div class="page-grid">
-                            { render_candidate_editor(lang.text("Baseline Candidate (Single Run & Compare Base)", "基线候选（单次运行与对比基准）"), baseline_candidate.clone(), data, lang) }
-                            { render_candidate_editor(lang.text("Challenger Candidate (Compare Target)", "挑战者候选（横向对比目标）"), challenger_candidate.clone(), data, lang) }
+                            { render_candidate_editor(lang.text("Baseline Candidate (Single Run & Compare Base)", "基线候选（单次运行与对比基准）"), &target_kind, baseline_candidate.clone(), data, lang) }
+                            { render_candidate_editor(lang.text("Challenger Candidate (Compare Target)", "挑战者候选（横向对比目标）"), &target_kind, challenger_candidate.clone(), data, lang) }
                         </div>
 
                         <div class="stack-actions-row">
@@ -1781,8 +2108,8 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                         <thead>
                                             <tr>
                                                 <th>{ lang.text("Candidate", "候选") }</th>
-                                                <th>{ lang.text("Target / Mode", "目标 / 模式") }</th>
-                                                <th>{ lang.text("Model", "模型") }</th>
+                                                <th>{ lang.text("Target / Rev / Mode", "目标 / 版本 / 模式") }</th>
+                                                <th>{ lang.text("Effective Model / Digest", "实际模型 / 配置摘要") }</th>
                                                 <th>{ lang.text("Score (Δ)", "得分（变化）") }</th>
                                                 <th>{ lang.text("Pass@1 / Pass@k / σ", "Pass@1 / Pass@k / 标准差") }</th>
                                                 <th>{ lang.text("Latency / Cost", "延迟 / 成本") }</th>
@@ -1798,14 +2125,29 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                                 let latency_p50 = entry.latency_p50_ms.or_else(|| stats.and_then(|s| s.latency_p50_ms)).or(entry.avg_latency_ms);
                                                 let est_cost = entry.estimated_cost_usd.or_else(|| stats.map(|s| s.estimated_cost_usd));
                                                 let blocked_cases = entry.blocked_cases.or_else(|| stats.map(|s| s.blocked_cases)).unwrap_or(0);
+                                                let effective_model_label = format_effective_model_value(entry.effective_model.as_ref())
+                                                    .or_else(|| format_effective_model_value(entry.target_ref.pointer("/llm/model")))
+                                                    .unwrap_or_else(|| format!("{} / {}", label_or(&entry.provider, "-"), label_or(&entry.model, "-")));
+                                                let cand_rev_label = extract_comparison_entry_candidate_revision(entry, &runs);
+                                                let cfg_digest_label = extract_comparison_entry_configuration_digest(entry, &runs);
                                                 html! {
                                                     <tr key={entry.eval_run_id.clone()}>
                                                         <td>
                                                             <strong>{ label_or(&entry.label, &short_id(&entry.eval_run_id)) }</strong>
                                                             <div class="mono-meta">{ short_id(&entry.eval_run_id) }</div>
                                                         </td>
-                                                        <td>{ format!("{} · {}", label_or(&entry.target_kind, "agent_version"), label_or(&entry.execution_mode, "trajectory_replay")) }</td>
-                                                        <td>{ format!("{} / {}", label_or(&entry.provider, "-"), label_or(&entry.model, "-")) }</td>
+                                                        <td>
+                                                            <div>{ format!("{} · {}", label_or(&entry.target_kind, "agent_version"), label_or(&entry.execution_mode, "trajectory_replay")) }</div>
+                                                            if let Some(rev) = cand_rev_label {
+                                                                <div class="mono-meta">{ format!("candidate_rev={rev}") }</div>
+                                                            }
+                                                        </td>
+                                                        <td>
+                                                            <div>{ effective_model_label }</div>
+                                                            if let Some(ref digest) = cfg_digest_label {
+                                                                <div class="mono-meta">{ format!("cfg={}", short_id(digest)) }</div>
+                                                            }
+                                                        </td>
                                                         <td>
                                                             <strong>{ format!("{:.1}%", entry.score * 100.0) }</strong>
                                                             { " " }
@@ -1950,6 +2292,40 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
                                     <summary>{ format!("{} ({fmt}, {} bytes)", lang.text("Export Preview", "导出内容预览"), content.len()) }</summary>
                                     <pre class="json-preview">{ content.chars().take(6000).collect::<String>() }</pre>
                                 </details>
+                            }
+
+                            if baseline_detail.is_some() || candidate_detail.is_some() {
+                                <div class="page-grid">
+                                    { for [
+                                        (lang.text("Baseline Identity", "基线执行身份"), baseline_detail.as_ref()),
+                                        (lang.text("Candidate Identity", "候选执行身份"), candidate_detail.as_ref()),
+                                    ].into_iter().filter_map(|(heading, det_opt)| {
+                                        let det = det_opt?;
+                                        let eff_model = extract_run_effective_model(det).unwrap_or_else(|| "—".to_string());
+                                        let cfg_digest = extract_run_configuration_digest(det);
+                                        let cand_rev = extract_run_candidate_revision(
+                                            det.run.candidate_revision.as_ref(),
+                                            &det.target_ref,
+                                            &det.run.details,
+                                        );
+                                        Some(html! {
+                                            <div class="stack-subcard">
+                                                <div class="stack-panel-head">
+                                                    <strong>{ format!("{heading} · {}", short_id(&det.run.id)) }</strong>
+                                                    <span class={classes!("stack-pill", status_tone(&det.run.status))}>{ &det.run.status }</span>
+                                                </div>
+                                                <p class="mono-meta">
+                                                    { format!(
+                                                        "effective_model={} · candidate_revision={} · configuration_digest={}",
+                                                        eff_model,
+                                                        cand_rev.as_deref().unwrap_or("base"),
+                                                        cfg_digest.as_deref().map(short_id).unwrap_or_else(|| "—".to_string())
+                                                    ) }
+                                                </p>
+                                            </div>
+                                        })
+                                    }) }
+                                </div>
                             }
 
                             if aligned_cases.is_empty() {
@@ -2194,6 +2570,7 @@ pub(crate) fn AipEvalsView(props: &AipEvalsProps) -> Html {
 
 fn render_candidate_editor(
     title: &'static str,
+    target_kind: &str,
     candidate: UseStateHandle<EvalCandidateDraft>,
     data: &ConsoleData,
     lang: UiLang,
@@ -2215,134 +2592,293 @@ fn render_candidate_editor(
                         }}
                     />
                 </label>
-                <label>
-                    <span>{ lang.text("Agent (for agent_version)", "智能体（agent_version 必填）") }</span>
-                    <select
-                        value={candidate.agent_id.clone()}
-                        onchange={{
-                            let candidate = candidate.clone();
-                            Callback::from(move |e: Event| {
-                                let mut next = (*candidate).clone();
-                                next.agent_id = e.target_unchecked_into::<HtmlSelectElement>().value();
-                                candidate.set(next);
-                            })
-                        }}
-                    >
-                        <option value="">{ lang.text("None / non-agent target", "无 / 非智能体目标") }</option>
-                        { for data.agents.data.iter().map(|agent| html! {
-                            <option value={agent.id.clone()} selected={candidate.agent_id == agent.id}>
-                                { format!("{} ({})", agent.name, short_id(&agent.id)) }
-                            </option>
-                        }) }
-                    </select>
-                </label>
-                <label>
-                    <span>{ lang.text("Runtime Adapter (optional)", "运行时适配器（可选）") }</span>
-                    <select
-                        value={candidate.runtime_adapter.clone()}
-                        onchange={{
-                            let candidate = candidate.clone();
-                            Callback::from(move |e: Event| {
-                                let mut next = (*candidate).clone();
-                                next.runtime_adapter = e.target_unchecked_into::<HtmlSelectElement>().value();
-                                candidate.set(next);
-                            })
-                        }}
-                    >
-                        <option value="">{ lang.text("Default", "默认") }</option>
-                        { for data.runtime_adapters.data.iter().map(|a| html! {
-                            <option value={a.name.clone()} selected={candidate.runtime_adapter == a.name}>{ &a.name }</option>
-                        }) }
-                    </select>
-                </label>
-                <label>
-                    <span>{ lang.text("Provider / Model override", "模型提供商 / 模型覆盖") }</span>
-                    <div class="stack-two-col">
+
+                if target_kind == "agent_version" {
+                    <label>
+                        <span>{ lang.text("Agent (required)", "智能体（必填）") }</span>
+                        <select
+                            value={candidate.agent_id.clone()}
+                            onchange={{
+                                let candidate = candidate.clone();
+                                Callback::from(move |e: Event| {
+                                    let mut next = (*candidate).clone();
+                                    next.agent_id = e.target_unchecked_into::<HtmlSelectElement>().value();
+                                    candidate.set(next);
+                                })
+                            }}
+                        >
+                            <option value="">{ lang.text("Select managed agent…", "选择托管智能体…") }</option>
+                            { for data.agents.data.iter().map(|agent| html! {
+                                <option value={agent.id.clone()} selected={candidate.agent_id == agent.id}>
+                                    { format!("{} ({})", agent.name, short_id(&agent.id)) }
+                                </option>
+                            }) }
+                        </select>
+                    </label>
+                    <label>
+                        <span>{ lang.text("Runtime Adapter (optional)", "运行时适配器（可选）") }</span>
+                        <select
+                            value={candidate.runtime_adapter.clone()}
+                            onchange={{
+                                let candidate = candidate.clone();
+                                Callback::from(move |e: Event| {
+                                    let mut next = (*candidate).clone();
+                                    next.runtime_adapter = e.target_unchecked_into::<HtmlSelectElement>().value();
+                                    candidate.set(next);
+                                })
+                            }}
+                        >
+                            <option value="">{ lang.text("Default", "默认") }</option>
+                            { for data.runtime_adapters.data.iter().map(|a| html! {
+                                <option value={a.name.clone()} selected={candidate.runtime_adapter == a.name}>{ &a.name }</option>
+                            }) }
+                        </select>
+                    </label>
+                    <label>
+                        <span>{ lang.text("Foundry MCP Server ID (optional)", "Foundry MCP 服务器 ID（可选）") }</span>
                         <input
-                            value={candidate.provider.clone()}
-                            placeholder="deepseek"
+                            value={candidate.mcp_server_id.clone()}
+                            placeholder="optional UUID"
                             oninput={{
                                 let candidate = candidate.clone();
                                 Callback::from(move |e: InputEvent| {
                                     let mut next = (*candidate).clone();
-                                    next.provider = e.target_unchecked_into::<HtmlInputElement>().value();
+                                    next.mcp_server_id = e.target_unchecked_into::<HtmlInputElement>().value();
                                     candidate.set(next);
                                 })
                             }}
                         />
+                    </label>
+                }
+
+                if target_kind == "foundry_workflow_revision" {
+                    <label>
+                        <span>{ lang.text("Foundry MCP Server ID", "Foundry MCP 服务器 ID") }</span>
                         <input
-                            value={candidate.model.clone()}
-                            placeholder="deepseek-flash"
+                            value={candidate.mcp_server_id.clone()}
+                            placeholder="Foundry MCP UUID"
                             oninput={{
                                 let candidate = candidate.clone();
                                 Callback::from(move |e: InputEvent| {
                                     let mut next = (*candidate).clone();
-                                    next.model = e.target_unchecked_into::<HtmlInputElement>().value();
+                                    next.mcp_server_id = e.target_unchecked_into::<HtmlInputElement>().value();
                                     candidate.set(next);
                                 })
                             }}
                         />
-                    </div>
-                </label>
-                <label>
-                    <span>{ lang.text("Foundry MCP Server ID", "Foundry MCP 服务器 ID") }</span>
-                    <input
-                        value={candidate.mcp_server_id.clone()}
-                        placeholder="optional UUID"
-                        oninput={{
-                            let candidate = candidate.clone();
-                            Callback::from(move |e: InputEvent| {
-                                let mut next = (*candidate).clone();
-                                next.mcp_server_id = e.target_unchecked_into::<HtmlInputElement>().value();
-                                candidate.set(next);
-                            })
-                        }}
-                    />
-                </label>
-                <label>
-                    <span>{ lang.text("Workflow ID / Base Rev", "工作流 ID / 基线版本") }</span>
-                    <div class="stack-two-col">
+                    </label>
+                    <label>
+                        <span>{ lang.text("Workflow ID / Base Rev", "工作流 ID / 基线版本") }</span>
+                        <div class="stack-two-col">
+                            <input
+                                value={candidate.workflow_id.clone()}
+                                placeholder="workflow_id (required)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.workflow_id = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                            <input
+                                value={candidate.base_revision.clone()}
+                                placeholder="base_revision"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.base_revision = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                        </div>
+                    </label>
+                    <label>
+                        <span>{ lang.text("Candidate Rev / Expected Config Digest (optional)", "候选版本号 / 预期配置摘要（可选）") }</span>
+                        <div class="stack-two-col">
+                            <input
+                                value={candidate.candidate_revision.clone()}
+                                placeholder="candidate_revision (staged)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.candidate_revision = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                            <input
+                                value={candidate.expected_configuration_digest.clone()}
+                                placeholder="expected_configuration_digest"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.expected_configuration_digest = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                        </div>
+                    </label>
+                    <label>
+                        <span>{ lang.text("Nested target_ref.llm.model (Provider / Name)", "嵌套 llm.model（提供商 / 模型名，留空即评测基线）") }</span>
+                        <div class="stack-two-col">
+                            <input
+                                value={candidate.provider.clone()}
+                                placeholder="provider (e.g. deepseek)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.provider = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                            <input
+                                value={candidate.model.clone()}
+                                placeholder="model name (e.g. deepseek-flash)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.model = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                        </div>
+                    </label>
+                    <label>
+                        <span>{ lang.text("Nested llm.systemPrompt / llm.noToolReminder", "嵌套 llm.systemPrompt / llm.noToolReminder") }</span>
+                        <div class="stack-two-col">
+                            <input
+                                value={candidate.system_prompt.clone()}
+                                placeholder="llm.systemPrompt (optional)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.system_prompt = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                            <input
+                                value={candidate.no_tool_reminder.clone()}
+                                placeholder="llm.noToolReminder (optional)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.no_tool_reminder = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                        </div>
+                    </label>
+                    <label class="stack-span-full">
+                        <span>{ lang.text("Workflow Step Goal Override (target_ref.goal)", "工作流步骤目标覆盖（target_ref.goal，可选）") }</span>
                         <input
-                            value={candidate.workflow_id.clone()}
-                            placeholder="workflow_id"
+                            value={candidate.goal.clone()}
+                            placeholder="optional step goal override"
                             oninput={{
                                 let candidate = candidate.clone();
                                 Callback::from(move |e: InputEvent| {
                                     let mut next = (*candidate).clone();
-                                    next.workflow_id = e.target_unchecked_into::<HtmlInputElement>().value();
+                                    next.goal = e.target_unchecked_into::<HtmlInputElement>().value();
                                     candidate.set(next);
                                 })
                             }}
                         />
+                    </label>
+                }
+
+                if target_kind == "foundry_function" {
+                    <label>
+                        <span>{ lang.text("Foundry MCP Server ID", "Foundry MCP 服务器 ID") }</span>
                         <input
-                            value={candidate.base_revision.clone()}
-                            placeholder="base_revision"
+                            value={candidate.mcp_server_id.clone()}
+                            placeholder="Foundry MCP UUID"
                             oninput={{
                                 let candidate = candidate.clone();
                                 Callback::from(move |e: InputEvent| {
                                     let mut next = (*candidate).clone();
-                                    next.base_revision = e.target_unchecked_into::<HtmlInputElement>().value();
+                                    next.mcp_server_id = e.target_unchecked_into::<HtmlInputElement>().value();
                                     candidate.set(next);
                                 })
                             }}
                         />
-                    </div>
-                </label>
-                <label>
-                    <span>{ lang.text("Function Name / System Prompt Override", "函数名 / 系统提示词覆盖") }</span>
-                    <div class="stack-two-col">
-                        <input
-                            value={candidate.function_name.clone()}
-                            placeholder="function_name (foundry_function)"
-                            oninput={{
-                                let candidate = candidate.clone();
-                                Callback::from(move |e: InputEvent| {
-                                    let mut next = (*candidate).clone();
-                                    next.function_name = e.target_unchecked_into::<HtmlInputElement>().value();
-                                    candidate.set(next);
-                                })
-                            }}
-                        />
+                    </label>
+                    <label>
+                        <span>{ lang.text("Function Name / Base Rev", "函数名 / 基线版本") }</span>
+                        <div class="stack-two-col">
+                            <input
+                                value={candidate.function_name.clone()}
+                                placeholder="function_name (required)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.function_name = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                            <input
+                                value={candidate.base_revision.clone()}
+                                placeholder="optional base_revision"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.base_revision = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                        </div>
+                    </label>
+                }
+
+                if target_kind == "model_config" {
+                    <label>
+                        <span>{ lang.text("Provider / Model", "模型提供商 / 模型") }</span>
+                        <div class="stack-two-col">
+                            <input
+                                value={candidate.provider.clone()}
+                                placeholder="deepseek"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.provider = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                            <input
+                                value={candidate.model.clone()}
+                                placeholder="deepseek-flash (required)"
+                                oninput={{
+                                    let candidate = candidate.clone();
+                                    Callback::from(move |e: InputEvent| {
+                                        let mut next = (*candidate).clone();
+                                        next.model = e.target_unchecked_into::<HtmlInputElement>().value();
+                                        candidate.set(next);
+                                    })
+                                }}
+                            />
+                        </div>
+                    </label>
+                    <label class="stack-span-full">
+                        <span>{ lang.text("System Prompt Override", "系统提示词覆盖") }</span>
                         <input
                             value={candidate.system_prompt.clone()}
                             placeholder="optional system_prompt"
@@ -2355,8 +2891,8 @@ fn render_candidate_editor(
                                 })
                             }}
                         />
-                    </div>
-                </label>
+                    </label>
+                }
             </div>
         </Panel>
     }
@@ -2366,6 +2902,8 @@ fn render_case_cell(case: Option<&EvalRunCaseDetailInfo>, lang: UiLang) -> Html 
     let Some(c) = case else {
         return html! { <span class="mono-meta">{ "—" }</span> };
     };
+    let eff_model = extract_case_effective_model(c);
+    let cfg_digest = extract_case_configuration_digest(c);
     html! {
         <div class="stack-vertical-gap">
             <div class="stack-actions-row">
@@ -2375,6 +2913,15 @@ fn render_case_cell(case: Option<&EvalRunCaseDetailInfo>, lang: UiLang) -> Html 
                     <span class="stack-pill warn">{ c.blocked_reason.as_deref().unwrap_or("blocked") }</span>
                 }
             </div>
+            if eff_model.is_some() || cfg_digest.is_some() {
+                <small class="mono-meta">
+                    { format!(
+                        "{}{}",
+                        eff_model.as_deref().map(|m| format!("model={m}")).unwrap_or_default(),
+                        cfg_digest.as_deref().map(|d| format!("{}cfg={}", if eff_model.is_some() { " · " } else { "" }, short_id(d))).unwrap_or_default()
+                    ) }
+                </small>
+            }
             <pre class="mini-code">{ compact_json(&c.output).chars().take(180).collect::<String>() }</pre>
             if let Some(rationale) = &c.judge_rationale {
                 <small class="mono-meta">{ format!("{}: {}", lang.text("Judge", "评审"), rationale.chars().take(120).collect::<String>()) }</small>
@@ -2453,8 +3000,221 @@ mod tests {
         assert_eq!(foundry_payload["execution_mode"], "foundry_trial");
         assert_eq!(foundry_payload["trials_per_case"], 3);
         assert_eq!(foundry_payload["target_ref"]["workflow_id"], "wf-1");
+        assert!(foundry_payload["target_ref"].get("provider").is_none());
+        assert!(foundry_payload["target_ref"].get("model").is_none());
+        assert!(foundry_payload["target_ref"].get("system_prompt").is_none());
+        assert!(foundry_payload["target_ref"].get("llm").is_none());
         assert_eq!(foundry_payload["use_judge"], true);
         assert_eq!(foundry_payload["judge_profile"], "governed-deepseek");
+
+        let mut override_cand = cand.clone();
+        override_cand.provider = "deepseek".into();
+        override_cand.model = "deepseek-flash".into();
+        override_cand.system_prompt = "Be concise and grounded.".into();
+        override_cand.no_tool_reminder = "Use read-only tools.".into();
+        override_cand.goal = "Draft concise reply".into();
+        let override_payload = build_candidate_run_payload(
+            &override_cand,
+            "foundry_workflow_revision",
+            "foundry_trial",
+            2,
+            Some(5.0),
+            None,
+            None,
+            None,
+            false,
+            "",
+        )
+        .unwrap();
+        let tr = &override_payload["target_ref"];
+        assert!(tr.get("provider").is_none());
+        assert!(tr.get("model").is_none());
+        assert!(tr.get("system_prompt").is_none());
+        assert_eq!(tr["llm"]["model"]["provider"], "deepseek");
+        assert_eq!(tr["llm"]["model"]["name"], "deepseek-flash");
+        assert_eq!(tr["llm"]["systemPrompt"], "Be concise and grounded.");
+        assert_eq!(tr["llm"]["noToolReminder"], "Use read-only tools.");
+        assert_eq!(tr["goal"], "Draft concise reply");
+
+        // Immutable staged candidate_revision with expected digest (no inline overrides)
+        let mut staged_cand = cand.clone();
+        staged_cand.candidate_revision = "7".into();
+        staged_cand.expected_configuration_digest = "sha256:cfg777".into();
+        let staged_payload = build_candidate_run_payload(
+            &staged_cand,
+            "foundry_workflow_revision",
+            "foundry_trial",
+            2,
+            Some(5.0),
+            None,
+            None,
+            None,
+            false,
+            "",
+        )
+        .unwrap();
+        assert_eq!(staged_payload["target_ref"]["candidate_revision"], "7");
+        assert_eq!(
+            staged_payload["target_ref"]["expected_configuration_digest"],
+            "sha256:cfg777"
+        );
+        assert!(staged_payload["target_ref"].get("llm").is_none());
+
+        // Combining immutable candidate_revision with inline llm/goal fails closed (matches Foundry #161)
+        let mut conflicting_cand = override_cand.clone();
+        conflicting_cand.candidate_revision = "7".into();
+        assert!(
+            build_candidate_run_payload(
+                &conflicting_cand,
+                "foundry_workflow_revision",
+                "foundry_trial",
+                1,
+                None,
+                None,
+                None,
+                None,
+                false,
+                ""
+            )
+            .is_err()
+        );
+
+        // Provider without model fails closed for foundry_workflow_revision
+        let mut bad_cand = cand.clone();
+        bad_cand.provider = "deepseek".into();
+        bad_cand.model.clear();
+        assert!(
+            build_candidate_run_payload(
+                &bad_cand,
+                "foundry_workflow_revision",
+                "foundry_trial",
+                1,
+                None,
+                None,
+                None,
+                None,
+                false,
+                ""
+            )
+            .is_err()
+        );
+
+        // Results identity helpers extract effective_model, configuration_digest, candidate_revision
+        let case = EvalRunCaseDetailInfo {
+            case_id: "c-1".into(),
+            details: json!({
+                "effective_model": {"provider": "deepseek", "name": "deepseek-flash"},
+                "configuration_digest": "sha256:abcdef123456"
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_case_effective_model(&case).as_deref(),
+            Some("deepseek/deepseek-flash")
+        );
+        assert_eq!(
+            extract_case_configuration_digest(&case).as_deref(),
+            Some("sha256:abcdef123456")
+        );
+        let run_detail = EvalRunDetailInfo {
+            target_ref: json!({"workflow_id": "wf-1", "candidate_revision": 7}),
+            cases: vec![case],
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_run_effective_model(&run_detail).as_deref(),
+            Some("deepseek/deepseek-flash")
+        );
+        assert_eq!(
+            extract_run_configuration_digest(&run_detail).as_deref(),
+            Some("sha256:abcdef123456")
+        );
+        assert_eq!(
+            extract_run_candidate_revision(None, &run_detail.target_ref, &run_detail.run.details)
+                .as_deref(),
+            Some("7")
+        );
+
+        // #174 parity: Foundry abafb83 / eval_foundry_trial.rs config_digest + nested details.foundry_trial.receipts[0]
+        let foundry_case: EvalRunCaseDetailInfo = serde_json::from_value(json!({
+            "case_id": "c-foundry",
+            "details": {
+                "configuration_digest": null,
+                "config_digest": "sha256:jcs_case_999"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_case_configuration_digest(&foundry_case).as_deref(),
+            Some("sha256:jcs_case_999")
+        );
+
+        let foundry_run: EvalRunInfo = serde_json::from_value(json!({
+            "id": "run-foundry-1",
+            "details": {
+                "foundry_trial": {
+                    "candidate_revision": 9,
+                    "receipts": [
+                        {
+                            "candidate_revision": 9,
+                            "candidate_config_digest": "sha256:cand_cfg_888",
+                            "config_digest": "sha256:cfg_888",
+                            "base_config_digest": "sha256:base_cfg_777"
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let foundry_detail = EvalRunDetailInfo {
+            run: foundry_run.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_run_configuration_digest(&foundry_detail).as_deref(),
+            Some("sha256:cand_cfg_888")
+        );
+        assert_eq!(
+            extract_run_candidate_revision(None, &Value::Null, &foundry_run.details).as_deref(),
+            Some("9")
+        );
+
+        // Comparison matrix falls back to matched EvalRunInfo details["foundry_trial"] and target_ref
+        let matrix_entry: EvalComparisonEntry = serde_json::from_value(json!({
+            "eval_run_id": "run-foundry-1",
+            "target_kind": "foundry_workflow_revision",
+            "target_ref": { "workflow_id": "wf-1" }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_comparison_entry_configuration_digest(&matrix_entry, &[foundry_run.clone()])
+                .as_deref(),
+            Some("sha256:cand_cfg_888")
+        );
+        assert_eq!(
+            extract_comparison_entry_candidate_revision(&matrix_entry, &[foundry_run]).as_deref(),
+            Some("9")
+        );
+
+        // Serde config_digest / candidate_config_digest aliases in api.rs
+        let alias_entry: EvalComparisonEntry = serde_json::from_value(json!({
+            "eval_run_id": "run-alias",
+            "config_digest": "sha256:alias_cfg"
+        }))
+        .unwrap();
+        assert_eq!(
+            alias_entry.configuration_digest.as_deref(),
+            Some("sha256:alias_cfg")
+        );
+        let alias_ev: crate::api::EvolveFleetEvidenceInfo = serde_json::from_value(json!({
+            "overall_passed": true,
+            "candidate_config_digest": "sha256:ev_cand_cfg"
+        }))
+        .unwrap();
+        assert_eq!(
+            alias_ev.candidate_configuration_digest.as_deref(),
+            Some("sha256:ev_cand_cfg")
+        );
     }
 
     #[test]
