@@ -34,6 +34,7 @@ use crate::{
     validate_governed_foundry_server,
 };
 
+pub(crate) mod process;
 pub(crate) mod recommendations;
 mod specialists;
 const FLOAT_EPS: f64 = 1e-9;

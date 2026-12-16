@@ -144,7 +144,7 @@ pub(super) fn valid_advice(key: &str, value: &Value) -> bool {
     }
 }
 
-async fn verified_advice<'a>(
+pub(super) async fn verified_advice<'a>(
     state: &AppState,
     run: &'a EvolveFleetRun,
     key: &str,
