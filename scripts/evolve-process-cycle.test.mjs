@@ -116,6 +116,61 @@ test('explicit policy uses the organization and separate credentials and dispatc
   assert.equal(f.count('promote_workflow_graph'),1);
 });
 
+test('Chinese labels survive trial, receipt and publication without a second dispatch',async t=>{
+  const f=await fixture(t);
+  const name='仅处理 新线索';
+  f.target.variants=[{name,steps:[{name:'A',action:'Stamp',input:{}}]}];
+  const trial=f.responses.trial();
+  f.responses.trial=()=>({...trial,winner:name,proposal:{...trial.proposal,variant:name}});
+  const receipt=f.responses.get_workflow_graph_receipt();
+  f.responses.get_workflow_graph_receipt=()=>({...receipt,variants:[{...receipt.variants[0],name}]});
+  const first=(await f.run()).workflows[0];
+  assert.equal(first.phase,'review');
+  assert.equal(first.variant,name);
+  assert.equal(first.receiptId,f.proof.receiptId);
+  f.target.automatic={...f.automatic,variant:name};
+  assert.equal((await f.run()).workflows[0].phase,'monitoring');
+  assert.equal(f.calls.find(c=>c.method==='promote_workflow_graph').body.variant,name);
+  assert.equal(f.count('trial'),1);
+  assert.equal(f.count('promote_workflow_graph'),1);
+});
+
+test('invalid and colliding candidate names fail before discovery or journal claims',async t=>{
+  const f=await fixture(t);
+  for (const name of ['', '  ', ' 新线索', '过长'.repeat(41), 'baseline', 'bad\0name', 123]) {
+    f.target.variants=[{name,steps:[]}];
+    await assert.rejects(f.run(),/invalid cycle configuration/);
+  }
+  f.target.variants=[{name:'重复'},{name:'重复'}];
+  await assert.rejects(f.run(),/invalid cycle configuration/);
+  f.target.variants=[{name:'guard0'}];
+  f.target.guard_candidates=[{step:'First',property:'status',equals:'new'}];
+  await assert.rejects(f.run(),/invalid cycle configuration/);
+  assert.equal(f.calls.length,0);
+});
+
+test('paired outcomes never confirm an interrupted or mismatched automatic publication',async t=>{
+  for (const interrupted of [true,false]) {
+    const f=await fixture(t);
+    f.target.automatic=f.automatic;
+    const publish=f.responses.promote_workflow_graph;
+    f.responses.promote_workflow_graph=body=>interrupted?undefined:{...publish(body),approvedBy:'different'};
+    assert.equal((await f.run()).ok,false);
+    const request=f.calls.find(c=>c.method==='promote_workflow_graph').body.requestId;
+    f.responses.followup=()=>({receiptId:f.proof.receiptId,publicationGeneration:'2',status:'improved',pairedObjects:3,consumedRuns:3});
+    for (const generation of ['2','3']) {
+      f.finding.expectedGeneration=generation;
+      const result=await f.run();
+      assert.equal(result.ok,false);
+      assert.equal(result.workflows[0].phase,'blocked');
+      assert.equal(result.workflows[0].requestId,request);
+      assert.equal(result.workflows[0].outcome,undefined);
+    }
+    assert.equal(f.count('trial'),1);
+    assert.equal(f.count('promote_workflow_graph'),1);
+  }
+});
+
 test('no ambiguous trial or publication is repeated, including concurrent ticks',async t=>{
   const f=await fixture(t);
   const trial=f.responses.trial;

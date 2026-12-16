@@ -11,6 +11,10 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const sha = /^[0-9a-f]{64}$/;
 const token = /^[a-zA-Z0-9_.:@-]{1,128}$/;
 const valid = (pattern, v) => typeof v === 'string' && pattern.test(v);
+// Foundry trims graph labels. Require their canonical spelling before pinning a receipt.
+const label = v => typeof v === 'string' && v.length > 0 && v.length <= 80
+  && v === v.trim() && v.isWellFormed() && !/\p{Cc}/u.test(v);
+const candidateName = v => label(v) && v !== 'baseline';
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 class Rejected extends Error {}
 function requireThat(condition, message = 'invalid cycle configuration') {
@@ -45,7 +49,7 @@ function validate(config) {
       && new Set(t.cases.map(c => JSON.stringify([c.object.type, c.object.id]))).size === t.cases.length);
     for (const c of t.cases) {
       fields(c, ['name', 'object', 'revision', 'split', 'assertions']);
-      requireThat(['train', 'holdout'].includes(c.split) && typeof c.name === 'string' && c.name.trim()
+      requireThat(['train', 'holdout'].includes(c.split) && label(c.name)
         && typeof c.object.id === 'string' && c.object.id && valid(token, c.object.type)
         && Number.isSafeInteger(c.revision) && c.revision > 0 && Array.isArray(c.assertions) && c.assertions.length);
     }
@@ -53,12 +57,18 @@ function validate(config) {
       if (candidates !== undefined) requireThat(Array.isArray(candidates) && candidates.length > 0);
     }
     requireThat((t.guard_candidates?.length ?? 0) + (t.variants?.length ?? 0) <= 5);
+    const names = new Set((t.guard_candidates ?? []).map((_, i) => 'guard'+i));
+    for (const v of t.variants ?? []) {
+      requireThat(candidateName(v?.name) && !names.has(v.name));
+      names.add(v.name);
+    }
     if (t.automatic !== undefined) {
       const p = t.automatic;
       fields(p, ['foundryOrigin', 'actor', 'organization', 'approvedBy', 'variant', 'candidateBodyDigest', 'expiresAt']);
       origin(p.foundryOrigin);
       requireThat(t.expectedGeneration !== '0' && valid(token, p.actor) && valid(token, p.approvedBy)
-        && p.actor !== p.approvedBy && valid(sha, p.candidateBodyDigest) && valid(token, p.variant)
+        && p.actor !== p.approvedBy && valid(sha, p.candidateBodyDigest) && candidateName(p.variant)
+        && (!names.size || names.has(p.variant))
         && (p.organization === undefined || valid(token, p.organization))
         && typeof p.expiresAt === 'string' && p.expiresAt.endsWith('Z') && Number.isFinite(Date.parse(p.expiresAt)));
     }
@@ -182,7 +192,7 @@ async function tick(config, target, workflow, release, api, store, env) {
     const winner = trial.proposal?.variant ?? null;
     if (trial.proposal !== null) {
       requireThat(trial.status === 'replay_only' && trial.baselineExecutionFailed === false
-        && valid(token, winner) && trial.winner === winner && trial.proposal.receiptId === trial.receiptId
+        && candidateName(winner) && trial.winner === winner && trial.proposal.receiptId === trial.receiptId
         && Object.entries(pin(target)).every(([k,v]) => trial.proposal[k] === v), 'invalid proposal');
     }
     row = store.transition(key, 'trial_pending', winner ? 'review' : trial.status,
@@ -195,7 +205,12 @@ async function tick(config, target, workflow, release, api, store, env) {
     row = await promote(config, target, row, store, env);
   }
   const summary = { phase: row.phase, receiptId: row.receipt, requestId: row.request, variant: row.winner };
-  if (!['monitoring', 'review', 'promotion_pending'].includes(row.phase)) return summary;
+  // An independent publication can use the same receipt. Only the original
+  // verified response proves which request, mode and approver authorized it.
+  if (row.phase === 'promotion_pending') {
+    return { ...summary, phase: 'blocked', reason: 'publication outcome unknown; inspect original request' };
+  }
+  if (!['monitoring', 'review'].includes(row.phase)) return summary;
   const next = String(BigInt(target.expectedGeneration) + 1n);
   if (!current && workflow.expectedGeneration !== next) return { ...summary, phase: 'superseded' };
   const observed = await api('followup', { workflow_id: target.workflowId, receipt_id: row.receipt });
@@ -207,9 +222,6 @@ async function tick(config, target, workflow, release, api, store, env) {
       && Number.isSafeInteger(observed.consumedRuns) && observed.consumedRuns >= observed.pairedObjects,
     'missing independent outcome evidence');
     return { ...summary, outcome: observed.status, pairedObjects: observed.pairedObjects };
-  }
-  if (row.phase === 'promotion_pending') {
-    return { ...summary, phase: 'blocked', reason: 'publication outcome unknown; inspect original request' };
   }
   if (!current && observed.reason === 'no_matching_publication') return { ...summary, phase: 'superseded' };
   return { ...summary, outcome: 'replay_only' };

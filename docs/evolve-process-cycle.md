@@ -56,7 +56,11 @@ revision and generation. Use independent disposable inputs with frozen assertion
 }
 ```
 
-Use `variants` entries with `name` and reviewed `steps` for explicit alternatives. Omit both
+Use `variants` entries with `name` and reviewed `steps` for explicit alternatives.
+Case and variant names accept Unicode and internal spaces, for example `仅处理 新线索`.
+Use unique, nonempty names of at most 80 UTF-16 code units without surrounding whitespace
+or control characters. Reserve `baseline` and the names generated for guards (`guard0`, etc.).
+Use the exact variant name in any automatic policy. Omit both
 lists to try only Agents' derived contractions, such as removing duplicate actions. The
 controller ranks on training cases and checks the winner against holdout. A baseline execution
 failure cannot trigger publication. Keep the original entry across later ticks so the controller
@@ -102,8 +106,10 @@ generation can use new reviewed inputs after the old observation period ends.
 A nonzero exit indicates failed discovery, missing targets, stale inputs or a blocked operation.
 Other targets can still progress. Preserve the journal. On an interrupted trial, reconcile the
 original trial against Foundry receipts and the Agents audit before an operator authorizes a new
-experiment. On a pending promotion, check the recorded request and receipt IDs against Foundry
-publication history. No second promotion is attempted. Later ticks can still observe independent
-outcomes. A superseded generation retires the old observation without assuming a rollback cause.
+experiment. On a pending promotion, check the recorded request and receipt IDs, automatic flag,
+publisher and approver against Foundry publication history. The cycle stays blocked for that
+target and never retries the write. Even later outcomes for that receipt cannot identify the
+original request. For a confirmed publication, a superseded generation retires the old observation
+without assuming a rollback cause.
 A successful command does not prove improvement. Only a followup with matching adoption,
 subsequent consumption and independently judged non-fixture pairs can report `improved`.
