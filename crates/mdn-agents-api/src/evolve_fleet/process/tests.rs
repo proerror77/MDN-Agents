@@ -126,6 +126,7 @@ fn related_receipt() -> Value {
     let mut r = receipt();
     r["relatedContractDigest"] = json!("a".repeat(64));
     r["variants"][0]["name"] = json!("related0");
+    r["variants"][0]["steps"][0]["input"] = json!({"lead":{"object":true}});
     r["variants"][0]["steps"][0]["skipIfUnrelated"] = json!({"property":"kind",
         "values":["optional"],"relatedType":"Ticket","idPrefix":"ticket-","maxIdLength":80});
     let mut cases = vec![];
@@ -227,8 +228,8 @@ fn related_changes_are_bounded_to_one_preserved_step_and_independent_cases() {
     let guard = &r["variants"][0]["steps"][0]["skipIfUnrelated"];
     let mut input = json!({"mcp_server_id":Uuid::new_v4(),"ontology":"CRM",
         "related_guard_candidates":[{"step":"Check","skipIfUnrelated":guard}],"related_counterexample_count":1});
-    let mut w = json!({"body":{"steps":[{"name":"Check","action":"Check","input":{}}]}});
-    let control = json!({"name":"guard0","steps":[{"name":"Check","action":"Check","input":{},
+    let mut w = json!({"body":{"steps":[{"name":"Check","action":"Check","input":{"lead":{"object":true}}}]}});
+    let control = json!({"name":"guard0","steps":[{"name":"Check","action":"Check","input":{"lead":{"object":true}},
         "when":{"property":"kind","equals":"required"}}]});
     let attempt = |input: &Value, w: &Value, fresh| {
         let mut variants = vec![control.clone()];
@@ -240,6 +241,18 @@ fn related_changes_are_bounded_to_one_preserved_step_and_independent_cases() {
         r["variants"][0]["steps"]
     );
     assert!(attempt(&input, &w, false).is_err());
+    for bindings in [
+        json!({}),
+        json!({"lead":{"property":"leadId"}}),
+        json!({"lead":{"literal":"fixed"}}),
+        json!({"lead":{"object":false}}),
+        json!({"lead":{"object":true},"extra":{"object":true}}),
+        json!({"lead":{"object":true},"extra":{"literal":1}}),
+    ] {
+        let mut altered = w.clone();
+        altered["body"]["steps"][0]["input"] = bindings.clone();
+        assert!(attempt(&input, &altered, true).is_err(), "{bindings}");
+    }
     for (path, bad) in [
         ("/related_counterexample_count", json!(0)),
         ("/related_counterexample_count", json!(2)),

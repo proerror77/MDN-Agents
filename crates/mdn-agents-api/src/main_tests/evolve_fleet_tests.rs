@@ -71,6 +71,8 @@ async fn mock_evolve_foundry_mcp(
                         "related" | "related_denied"
                     ) {
                         step["repeat"] = json!(2);
+                    } else {
+                        step["input"] = json!({"lead":{"object":true}});
                     }
                     json!({"owner":"org:demo","ontology":"MDNCompany","release":MOCK_EVOLVE_RELEASE,
                         "workflows":[{"workflowId":args["workflowId"],"name":"Triage","baseRevision":3,"expectedGeneration":"2",

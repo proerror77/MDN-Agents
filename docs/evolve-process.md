@@ -50,7 +50,8 @@ POST `/api/evolve/process/trial`. Replace identifiers and object revisions with 
 
 A fresh Action Fleet can compare a category condition against a guard that
 checks whether an associated object exists. The published graph must have
-one unconditional step, with no repeat, branch or cognitive proposal.
+one unconditional step with a single direct target binding such as
+`"input":{"lead":{"object":true}}` and no repeat, branch or cognitive proposal.
 Supply the following additional fields on the trial request. These names
 are synthetic. The related contract must already be authorized by Foundry.
 

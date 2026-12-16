@@ -42,6 +42,16 @@ fn contract(guard: &Value, cases: &[Value]) -> Result<(), AppError> {
     Ok(())
 }
 
+// Mirror Foundry’s direct target binding gate before spending any model budget.
+fn direct_target(step: &Value) -> bool {
+    step["input"].as_object().is_some_and(|bindings| {
+        bindings.len() == 1
+            && bindings
+                .values()
+                .all(|binding| binding == &json!({"object":true}))
+    })
+}
+
 pub(super) fn append(
     input: &Request,
     w: &Value,
@@ -64,6 +74,7 @@ pub(super) fn append(
             && input.branch.is_none()
             && w["body"]["proposal"].is_null()
             && steps.len() == 1
+            && direct_target(&steps[0])
             && steps[0].get("when").is_none()
             && steps[0].get("repeat").is_none()
             && recommendations::valid_advice("workflow_structure", &json!({"steps":steps}))
@@ -132,6 +143,7 @@ pub(super) fn verify(
     check(
         variant["name"] == "related0"
             && items(&variant["steps"])?.len() == 1
+            && direct_target(step)
             && step.get("when").is_none()
             && step.get("repeat").is_none()
             && digest(&r["relatedContractDigest"]),
