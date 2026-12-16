@@ -35,7 +35,15 @@ impl Experiment<'_> {
         let mut selected = None;
         let mut minimum = 0;
         let mut contract_safe = false;
-        let mut collaboration = specialists::Collaboration::default();
+        // Pin the validated assertion type before model selection can remove
+        // the related option. Even a control replay sees relation evidence.
+        let mut collaboration = if self.counterexamples.is_some() {
+            specialists::Collaboration::with_related_type(text(
+                &self.args["cases"][0]["relatedAssertion"]["type"],
+            )?)
+        } else {
+            specialists::Collaboration::default()
+        };
         let mut report = Value::Null;
         for &role in EVOLVE_FLEET_SPECIALIST_ROLES {
             if role == "evaluation" {

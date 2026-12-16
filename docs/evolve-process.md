@@ -77,6 +77,11 @@ guarded categories that require a related state transition. This aggregate
 is a planning hint. A mismatch with the measured training count blocks a
 recommendation.
 
+Before each specialist request, Foundry must clear the model for both
+the workflow target type and the associated object type. This also applies
+when the selector chooses the target-only control. A denial stops the turn
+before any request reaches the provider.
+
 The analysis specialist identifies a risk. The test specialist specifies a
 veto rubric and minimum retained counterexamples. The selector compares
 two options and chooses one before accessing replay results. The contract
@@ -92,8 +97,9 @@ Read `run.evidence_summary` on `GET /api/evolve/runs/{id}`. Inspect
 `selectedIndex`, `contractSafe`, `expertAccepted`, `relatedEvidence`,
 `savedActions` and the separate estimated model spend in `usage`.
 The target-only control cannot generate a related recommendation.
-The guarded option must pass both sets, retain required transitions and
-match baseline related outcomes while skipping work in each set.
+The guarded option must pass both sets and match the baseline target and
+related result digests for each case. Each set must include at least one
+retained related transition and one verified skip.
 Savings count actions, not money. A proposal still requires separate
 Foundry approval and publication. A downstream run and independent
 outcomes are necessary to evaluate business impact.

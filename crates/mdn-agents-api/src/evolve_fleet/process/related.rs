@@ -177,6 +177,7 @@ pub(super) fn verify(
         )?;
         verified &= base["passed"] == true
             && candidate["passed"] == true
+            && candidate["resultDigest"] == base["resultDigest"]
             && candidate["relatedAfterDigest"] == base["relatedAfterDigest"]
             && candidate["relatedCounterexample"] == base["relatedCounterexample"];
         if skip {
@@ -188,7 +189,7 @@ pub(super) fn verify(
             retained[part] += 1;
         }
     }
-    verified &= retained[0] > 0 && skipped.iter().all(|n| *n > 0);
+    verified &= retained.iter().all(|n| *n > 0) && skipped.iter().all(|n| *n > 0);
     Ok(Some(
         json!({"verified":verified,"retainedTrain":retained[0],"retainedHoldout":retained[1],
         "skippedTrain":skipped[0],"skippedHoldout":skipped[1]}),

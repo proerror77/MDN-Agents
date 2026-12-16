@@ -134,6 +134,7 @@ fn related_receipt() -> Value {
         ("empty", "train", false),
         ("linked", "train", true),
         ("held", "holdout", false),
+        ("held-linked", "holdout", true),
     ] {
         let mut case = r["cases"][0].clone();
         case["name"] = json!(name);
@@ -194,6 +195,29 @@ fn related_trials_require_matching_proof_of_skips_and_retained_transitions() {
         .unwrap()
         .remove("skipIfUnrelated");
     assert!(score(&control).unwrap()["proposal"].is_null());
+}
+
+#[test]
+fn related_replay_rejects_target_drift_even_with_passing_assertions() {
+    let mut r = related_receipt();
+    r["cells"][5]["resultDigest"] = json!("f".repeat(64));
+    let report = score(&r).unwrap();
+    assert_eq!(report["relatedEvidence"]["verified"], false);
+    assert!(report["proposal"].is_null());
+}
+
+#[test]
+fn related_replay_requires_a_witness_in_each_split() {
+    for index in [2, 6] {
+        let mut r = related_receipt();
+        // Match baseline and candidate flags to isolate the missing witness.
+        for i in index..=index + 1 {
+            r["cells"][i]["relatedCounterexample"] = json!(false);
+        }
+        let report = score(&r).unwrap();
+        assert_eq!(report["relatedEvidence"]["verified"], false);
+        assert!(report["proposal"].is_null());
+    }
 }
 
 #[test]

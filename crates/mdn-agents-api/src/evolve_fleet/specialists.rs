@@ -179,9 +179,17 @@ async fn call_model(
 #[derive(Default)]
 pub(super) struct Collaboration {
     turns: BTreeMap<String, Value>,
+    related_type: Option<String>,
 }
 
 impl Collaboration {
+    pub(super) fn with_related_type(related_type: &str) -> Self {
+        Self {
+            related_type: Some(related_type.to_owned()),
+            ..Self::default()
+        }
+    }
+
     pub(super) async fn turn(
         &mut self,
         state: &AppState,
@@ -215,20 +223,27 @@ impl Collaboration {
                 "specialist requires an active OpenAI-compatible provider",
             ));
         }
-        let clearance = check_foundry_model_clearance(
-            state,
-            server,
-            &model.provider,
-            &model.name,
-            run.data_classification.as_deref(),
-            target_type,
-            Some(specialist.specialist_session_id),
-        )
-        .await;
-        if !clearance.allowed {
-            return Err(AppError::forbidden(
-                "specialist model failed Foundry clearance",
-            ));
+        let relation = context["mode"] == "related_graph";
+        if relation && (target_type.is_none() || self.related_type.is_none()) {
+            return Err(AppError::forbidden("missing relation clearance scope"));
+        }
+        // Preserve the existing untyped clearance check for ordinary runs.
+        for scope in std::iter::once(target_type).chain(self.related_type.as_deref().map(Some)) {
+            let clearance = check_foundry_model_clearance(
+                state,
+                server,
+                &model.provider,
+                &model.name,
+                run.data_classification.as_deref(),
+                scope,
+                Some(specialist.specialist_session_id),
+            )
+            .await;
+            if !clearance.allowed {
+                return Err(AppError::forbidden(
+                    "specialist model failed Foundry clearance",
+                ));
+            }
         }
         crate::enforce_provider_budget(state, &provider).await?;
         let base = provider
@@ -245,7 +260,6 @@ impl Collaboration {
         authorize_live_eval_provider_api_key(state, &provider).await?;
         let key = crate::stored_provider_api_key(&provider).await?;
         let secrets = std::slice::from_ref(&key);
-        let relation = context["mode"] == "related_graph";
         let payload = if relation {
             json!({"role":role, "iteration":specialist.node.iteration, "goal":{"kind":run.goal.kind},
               "context":context,"upstream":self.turns})
