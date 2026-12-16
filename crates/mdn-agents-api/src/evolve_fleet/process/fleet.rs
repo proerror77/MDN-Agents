@@ -36,6 +36,21 @@ impl Experiment<'_> {
         for &role in EVOLVE_FLEET_SPECIALIST_ROLES {
             if role == "evaluation" {
                 report = compare(state, server, self.evidence, self.args.clone()).await?;
+                // A quality fix alone cannot meet a cost-reduction goal.
+                let saved_work = report["winner"].as_str().is_some_and(|winner| {
+                    ["train", "holdout"].iter().all(|&split| {
+                        let metrics = &report["metrics"];
+                        let candidate = metrics[winner][split]["actionCount"].as_u64();
+                        let baseline = metrics["baseline"][split]["actionCount"].as_u64();
+                        candidate
+                            .zip(baseline)
+                            .is_some_and(|(cost, base)| cost < base)
+                    })
+                });
+                report["goalMet"] = json!(saved_work);
+                if !saved_work {
+                    report["proposal"] = Value::Null;
+                }
                 run.foundry_receipt_id = Some(text(&report["receiptId"])?.to_owned());
                 run.foundry_receipt_digest = Some(text(&report["receiptDigest"])?.to_owned());
             }

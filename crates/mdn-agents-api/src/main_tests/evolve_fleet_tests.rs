@@ -3713,13 +3713,18 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     drop(inputs);
     requests.lock().await.clear();
     let workflow = Uuid::new_v4();
-    let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
+    let spec = json!({
         "target":{"mcp_server_id":server.id,"workflow_id":workflow,"base_revision":3},
         "goal":{"kind":"reduce_cost","text":"Remove duplicate work"},
-        "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":2},
+        "validation":{"kind":"representative_cases","count":2},
         "limits":{"specialist_model":model,"allowed_models":[model],"max_iterations":1,"max_cases":2,"max_spend_usd":5.0},
         "data_classification":"confidential"
-    }),&headers)).await;
+    });
+    let (status, run) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", "/api/evolve/runs", spec.clone(), &headers),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{run}");
     let cases = ["train", "holdout"].map(|split| {
         json!({"name":split,"split":split,
@@ -3729,6 +3734,51 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     let payload = json!({"mcp_server_id":server.id,"ontology":"MDNCompany","workflow_id":workflow,
         "base_revision":3,"expected_generation":"2","fleet_run_id":run["id"],"cases":cases});
     let url = "/api/evolve/process/trial";
+    for (field, value) in [
+        (
+            "validation",
+            json!({"kind":"representative_cases","object_set":Uuid::new_v4(),"count":2}),
+        ),
+        (
+            "target",
+            json!({"mcp_server_id":server.id,"workflow_id":workflow,"base_revision":3,"step_id":"Check"}),
+        ),
+        (
+            "constraints",
+            json!({"max_latency_ms":1.0,"max_quality_regression":0.0}),
+        ),
+        ("goal", json!({"kind":"reduce_latency"})),
+    ] {
+        let mut unsupported = spec.clone();
+        unsupported[field] = value;
+        let (status, restricted) = request_value(
+            app.clone(),
+            json_request_with_headers("POST", "/api/evolve/runs", unsupported, &headers),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{restricted}");
+        let id: Uuid = serde_json::from_value(restricted["id"].clone()).unwrap();
+        let mut attempt = payload.clone();
+        attempt["fleet_run_id"] = json!(id);
+        let (status, error) = request_value(
+            app.clone(),
+            json_request_with_headers("POST", url, attempt, &headers),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {error}");
+        let unchanged = state.get_evolve_fleet_run(id).await.unwrap();
+        assert_eq!(unchanged.status, "created");
+        assert!(unchanged.execution_lease_id.is_none());
+        assert!(requests.lock().await.is_empty());
+        assert!(
+            !foundry
+                .calls
+                .lock()
+                .await
+                .iter()
+                .any(|(tool, _)| tool == "ontology_trial_workflow_graph")
+        );
+    }
     let (status, _) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -3751,6 +3801,7 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["status"], "replay_only");
+    assert_eq!(reply["goalMet"], true);
     assert_eq!(reply["proposal"]["variant"], "reduceRepeat0");
     assert_eq!(reply["usage"]["totalTokens"], 540);
     let model_inputs = requests.lock().await;

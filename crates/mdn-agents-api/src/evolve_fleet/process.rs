@@ -418,6 +418,20 @@ async fn trial(
     }
     validate_governed_foundry_server(server, tool(server, TRIAL)?)?;
     if let Some(run) = run.filter(|r| r.status == "created") {
+        // Caller-pinned graph cases are not a Foundry Object Set sample.
+        // Reject any contract this path cannot enforce before acquiring a lease.
+        if run.target.step_id.is_some()
+            || run.validation.object_set.is_some()
+            || run.validation.dataset_id.is_some()
+            || run.goal.kind != "reduce_cost"
+            || run.goal.target_model.is_some()
+            || serde_json::to_value(&run.constraints)?
+                != serde_json::to_value(default_constraints_for_goal(&run.goal))?
+        {
+            return Err(AppError::bad_request(
+                "graph fleets support only whole-workflow cost reduction, default constraints and explicit representative cases without an object set or dataset",
+            ));
+        }
         if run.limits.specialist_model.is_none()
             || input.variants.is_some()
             || cases.len() > run.limits.max_cases as usize
@@ -583,6 +597,12 @@ fn followup(w: &Value, r: &Value) -> Result<Value, AppError> {
     let proposer = text(&p["proposer"])?;
     let approver = text(&p["approvedBy"])?;
     let publisher = text(&p["publisher"])?;
+    let previous_generation = text(&r["publicationGeneration"])?
+        .parse::<u64>()
+        .map_err(|_| invalid())?;
+    let generation = text(&p["generation"])?
+        .parse::<u64>()
+        .map_err(|_| invalid())?;
     check(
         w["attribution"]["status"] == "verified"
             && p["workflowId"] == w["workflowId"]
@@ -591,9 +611,7 @@ fn followup(w: &Value, r: &Value) -> Result<Value, AppError> {
             && p["variant"] == *winner
             && w["body"]["steps"] == variant["steps"]
             && p["generation"] == w["expectedGeneration"]
-            && text(&p["generation"])?
-                .parse::<u64>()
-                .is_ok_and(|n| n > 0 && (n - 1).to_string() == r["publicationGeneration"])
+            && previous_generation.checked_add(1) == Some(generation)
             && p["candidateRevision"] == w["baseRevision"]
             && p["baseRevision"] == r["baseRevision"]
             && p["expectedGeneration"] == r["publicationGeneration"]
