@@ -103,6 +103,17 @@ fn only_distinct_post_adoption_executions_and_independent_outcomes_count() {
         "runs":[run("2026-05-22T12:00:00Z","6",8,true)],
         "previousRuns":[run("2026-05-18T12:00:00Z","5",4,false)]});
     assert_eq!(followup(&w, &r).unwrap()["status"], "improved");
+    let mut stale = w.clone();
+    stale["promotion"]["receiptId"] = json!(Uuid::new_v4());
+    assert_eq!(
+        followup(&stale, &r).unwrap()["reason"],
+        "no_matching_publication"
+    );
+    stale = w.clone();
+    stale["promotion"]["generation"] = json!("7");
+    stale["expectedGeneration"] = json!("7");
+    stale["runs"][0]["publicationGeneration"] = json!("7");
+    assert!(followup(&stale, &r).is_err());
     w["runs"][0]["reviewer"] = json!("analyst");
     assert!(followup(&w, &r).is_err());
     w["runs"][0]["accepted"] = Value::Null;

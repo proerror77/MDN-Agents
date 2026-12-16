@@ -63,6 +63,42 @@ async fn mock_evolve_foundry_mcp(
                 .push((tool_name.clone(), args.clone()));
 
             let payload = match tool_name.as_str() {
+                "ontology_inspect_workflow_evidence" => {
+                    assert_eq!(args["_ontology"], "MDNCompany");
+                    json!({"owner":"org:demo","ontology":"MDNCompany","release":MOCK_EVOLVE_RELEASE,
+                        "workflows":[{"workflowId":args["workflowId"],"name":"Triage","baseRevision":3,"expectedGeneration":"2",
+                            "targetType":"Lead","bodyDigest":"b".repeat(64),"body":{"steps":[{"name":"Check","action":"Check","input":{},"repeat":2}]},"runs":[]}]})
+                }
+                "ontology_trial_workflow_graph" => {
+                    let variant = &args["variants"][0];
+                    let id = Uuid::new_v4();
+                    let mut cells = vec![];
+                    for case in args["cases"].as_array().unwrap() {
+                        for (name, count) in
+                            [("baseline", 2), (variant["name"].as_str().unwrap(), 1)]
+                        {
+                            cells.push(json!({"caseName":case["name"],"split":case["split"],"variant":name,"passed":true,
+                                "actionCount":count,"latencyMs":5,"failedAssertions":[],"skippedSteps":[],"status":"ok",
+                                "resultDigest":"c".repeat(64)}));
+                        }
+                    }
+                    let mut receipt = json!({"owner":"org:demo","actorOwner":"requester","createdAt":"2026-02-10T00:00:00Z",
+                        "receiptId":id,"workflowId":args["workflowId"],"baseRevision":3,"baseBodyDigest":"b".repeat(64),
+                        "publicationGeneration":"2","ontology":"MDNCompany","release":MOCK_EVOLVE_RELEASE,"targetType":"Lead",
+                        "variants":[{"name":variant["name"],"steps":variant["steps"],"candidateBodyDigest":"a".repeat(64)}],
+                        "cases":args["cases"],"cells":cells});
+                    receipt["receiptDigest"] =
+                        json!(crate::eval_foundry_trial::compute_jcs_sha256_hex(&receipt));
+                    state
+                        .receipts
+                        .lock()
+                        .await
+                        .insert(id.to_string(), receipt.clone());
+                    receipt
+                }
+                "ontology_get_workflow_graph_receipt" => {
+                    state.receipts.lock().await[args["receiptId"].as_str().unwrap()].clone()
+                }
                 "ontology_preview_workflow_structure" => {
                     assert_eq!(args["_ontology"], "MDNCompany");
                     assert_eq!(args["functions"], json!(["ReadLead"]));
@@ -680,6 +716,7 @@ async fn create_evolve_test_team_and_mcp(
                     "pinned_ontology": "MDNCompany"
                 },
                 "tool_allowlist": [
+                    "ontology_inspect_workflow_evidence","ontology_trial_workflow_graph","ontology_get_workflow_graph_receipt",
                     "ontology_analyze_change_impact",
                     "ontology_preview_workflow_structure",
                     "ontology_inspect_workflow_adoption",
@@ -3669,6 +3706,70 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
             .as_str()
             .unwrap()
             .contains("intent")
+    );
+
+    // Reuse this scoped provider through the process controller. A fresh
+    // lease drives all six model turns over a deterministic Action graph.
+    drop(inputs);
+    requests.lock().await.clear();
+    let workflow = Uuid::new_v4();
+    let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
+        "target":{"mcp_server_id":server.id,"workflow_id":workflow,"base_revision":3},
+        "goal":{"kind":"reduce_cost","text":"Remove duplicate work"},
+        "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":2},
+        "limits":{"specialist_model":model,"allowed_models":[model],"max_iterations":1,"max_cases":2,"max_spend_usd":5.0},
+        "data_classification":"confidential"
+    }),&headers)).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let cases = ["train", "holdout"].map(|split| {
+        json!({"name":split,"split":split,
+        "object":{"type":"Lead","id":format!("sensitive-{split}")},"revision":1,
+        "assertions":[{"property":"checked","equals":true}]})
+    });
+    let payload = json!({"mcp_server_id":server.id,"ontology":"MDNCompany","workflow_id":workflow,
+        "base_revision":3,"expected_generation":"2","fleet_run_id":run["id"],"cases":cases});
+    let url = "/api/evolve/process/trial";
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            url,
+            payload.clone(),
+            &[
+                ("x-mdn-agents-roles", "admin"),
+                ("x-mdn-agents-subject", "bob-approver"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(requests.lock().await.is_empty());
+    let (status, reply) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", url, payload, &headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["status"], "replay_only");
+    assert_eq!(reply["proposal"]["variant"], "reduceRepeat0");
+    assert_eq!(reply["usage"]["totalTokens"], 540);
+    let model_inputs = requests.lock().await;
+    assert_eq!(model_inputs.len(), 6);
+    for (index, msg) in model_inputs.iter().enumerate() {
+        assert_eq!(msg["upstream"].as_object().unwrap().len(), index);
+        assert!(!msg.to_string().contains("sensitive-"));
+    }
+    assert_eq!(
+        model_inputs[4]["context"]["metrics"]["reduceRepeat0"]["holdout"]["passed"],
+        1
+    );
+    assert!(
+        foundry
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|(tool, _)| tool != "ontology_promote_workflow_graph")
     );
     foundry_handle.abort();
     provider_handle.abort();

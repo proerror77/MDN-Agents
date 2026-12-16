@@ -19,6 +19,7 @@ pub(crate) struct Request {
     pub(crate) fleet_run_id: Option<Uuid>,
     guard_candidates: Option<Vec<Value>>,
     branch: Option<Value>,
+    cognitive_budget: Option<mixed::Budget>,
     receipt_id: Option<Uuid>,
 }
 
@@ -68,7 +69,8 @@ pub(crate) async fn dispatch(
             "process review requires a matching pinned ontology",
         ));
     }
-    let trial_args = input.branch.is_some()
+    let trial_args = input.cognitive_budget.is_some()
+        || input.branch.is_some()
         || input.guard_candidates.is_some()
         || input.base_revision.is_some()
         || input.expected_generation.is_some()
@@ -85,9 +87,18 @@ pub(crate) async fn dispatch(
             input.workflow_id.is_some()
                 && input.cursor.is_none()
                 && input.base_revision.is_some_and(|b| b > 0)
-                && input.expected_generation.is_some()
+                && input
+                    .expected_generation
+                    .as_ref()
+                    .is_some_and(|g| g.parse::<u64>().is_ok_and(|value| value.to_string() == *g))
                 && input.receipt_id.is_none()
-                && input.cases.as_ref().is_some_and(|c| !c.is_empty())
+                && input
+                    .cases
+                    .as_ref()
+                    .is_some_and(|c| (2..=20).contains(&c.len()))
+                && input.variants.as_ref().map_or(0, Vec::len)
+                    + input.guard_candidates.as_ref().map_or(0, Vec::len)
+                    <= 5
         }
         "followup" => {
             !trial_args
@@ -111,6 +122,9 @@ pub(crate) async fn dispatch(
         invoke_foundry_mcp_tool(state, &server, tool(&server, EVIDENCE)?, args, None).await?;
     let workflows = items(&evidence["workflows"])?;
     text(&evidence["owner"])?;
+    if let Some(org) = server.config["pinned_organization_id"].as_str() {
+        check(evidence["owner"] == format!("org:{org}"))?;
+    }
     text(&evidence["release"])?;
     check(evidence["ontology"] == ontology)?;
     if let Some(id) = input.workflow_id {
@@ -118,7 +132,7 @@ pub(crate) async fn dispatch(
     }
     let result = match action {
         "diagnose" => diagnose(&evidence)?,
-        "trial" => trial(state, &server, &input, &subject, run, &evidence).await?,
+        "trial" => trial(state, &server, &input, principal, run, &evidence).await?,
         _ => {
             let receipt =
                 read_receipt(state, &server, &evidence, input.receipt_id.unwrap()).await?;
@@ -277,8 +291,10 @@ fn validate_cases(cases: &[Value], target: &Value) -> Result<(), AppError> {
             names.insert(text(&case["name"])?)
                 && object["type"] == *target
                 && objects.insert(text(&object["id"])?)
-                && case["revision"].is_u64()
-                && !items(&case["assertions"])?.is_empty(),
+                && case["revision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision > 0)
+                && (1..=12).contains(&items(&case["assertions"])?.len()),
         )?;
         splits.insert(text(&case["split"])?);
     }
@@ -289,7 +305,7 @@ async fn trial(
     state: &AppState,
     server: &McpServerRecord,
     input: &Request,
-    subject: &str,
+    principal: &Principal,
     run: Option<&EvolveFleetRun>,
     evidence: &Value,
 ) -> Result<Value, AppError> {
@@ -331,25 +347,30 @@ async fn trial(
             || run.target.workflow_id != text(&w["workflowId"])?
             || run.target.base_revision != input.base_revision.unwrap().to_string()
             || run.target.target_ontology.as_deref() != Some(&input.ontology)
-            || !subject.eq_ignore_ascii_case(&run.created_by)
+            || !principal
+                .subject_id
+                .trim()
+                .eq_ignore_ascii_case(&run.created_by)
         {
             return Err(AppError::forbidden(
                 "Fleet advice requires the original requester and exact target",
             ));
         }
-        let advice = recommendations::verified_advice(state, run, "workflow_structure").await?;
-        let evidence_summary = run.evidence_summary.as_ref().ok_or_else(invalid)?;
-        if evidence_summary["structure_base_digest"] != w["bodyDigest"]
-            || evidence_summary["structure_base_release"] != evidence["release"]
-            || !advice["steps"].is_array()
-            || advice.get("actions").is_some()
-            || advice.get("functions").is_some()
-        {
-            return Err(AppError::conflict(
-                "Fleet suggestion must be a steps-only edit against this published body",
-            ));
+        if run.status != "created" {
+            let advice = recommendations::verified_advice(state, run, "workflow_structure").await?;
+            let evidence_summary = run.evidence_summary.as_ref().ok_or_else(invalid)?;
+            if evidence_summary["structure_base_digest"] != w["bodyDigest"]
+                || evidence_summary["structure_base_release"] != evidence["release"]
+                || !advice["steps"].is_array()
+                || advice.get("actions").is_some()
+                || advice.get("functions").is_some()
+            {
+                return Err(AppError::conflict(
+                    "Fleet suggestion must be a steps-only edit against this published body",
+                ));
+            }
+            variants.push(json!({"name":"fleet","steps":advice["steps"]}));
         }
-        variants.push(json!({"name":"fleet","steps":advice["steps"]}));
     }
     if variants.is_empty() {
         variants = derived(items(&w["body"]["steps"])?);
@@ -374,6 +395,19 @@ async fn trial(
             "no distinct bounded step variants available",
         ));
     }
+    if !w["body"]["proposal"].is_null() {
+        if input.branch.is_some() || run.is_some_and(|r| r.status == "created") {
+            return Err(AppError::bad_request(
+                "mixed graph trials require a live published definition and reviewed structure",
+            ));
+        }
+        return Box::pin(mixed::execute(state, server, evidence, input, &variants)).await;
+    }
+    if input.cognitive_budget.is_some() {
+        return Err(AppError::bad_request(
+            "deterministic trials do not consume a model budget",
+        ));
+    }
     // Check that readback is possible before creating any trial record.
     validate_governed_foundry_server(server, tool(server, RECEIPT)?)?;
     let mut args = json!({"_ontology":input.ontology,"workflowId":w["workflowId"],
@@ -382,19 +416,59 @@ async fn trial(
     if let Some(pin) = &input.branch {
         args["branch"] = pin.clone();
     }
-    let first = invoke_foundry_mcp_tool(state, server, tool(server, TRIAL)?, args, None).await?;
+    validate_governed_foundry_server(server, tool(server, TRIAL)?)?;
+    if let Some(run) = run.filter(|r| r.status == "created") {
+        if run.limits.specialist_model.is_none()
+            || input.variants.is_some()
+            || cases.len() > run.limits.max_cases as usize
+            || !w["body"]["proposal"].is_null()
+            || run.validation.kind != "representative_cases"
+            || run.validation.count != Some(cases.len() as i32)
+        {
+            return Err(AppError::bad_request(
+                "a graph fleet requires a specialist model, a matching representative case count, an Action workflow and bounded automatic edits",
+            ));
+        }
+        let experiment = Experiment {
+            args,
+            evidence,
+            version: run.version,
+        };
+        let detail = Box::pin(execute_fleet(
+            state,
+            principal,
+            run.id,
+            ExecuteEvolveFleetRunRequest::default(),
+            Some(experiment),
+        ))
+        .await?;
+        return detail.run.evidence_summary.ok_or_else(invalid);
+    }
+    compare(state, server, evidence, args).await
+}
+
+async fn compare(
+    state: &AppState,
+    server: &McpServerRecord,
+    evidence: &Value,
+    args: Value,
+) -> Result<Value, AppError> {
+    let w = &evidence["workflows"][0];
+    let variants = items(&args["variants"])?;
+    let first =
+        invoke_foundry_mcp_tool(state, server, tool(server, TRIAL)?, args.clone(), None).await?;
     let id = Uuid::parse_str(text(&first["receiptId"])?).map_err(|_| invalid())?;
     let r = read_receipt(state, server, evidence, id).await?;
     check(
         r == first
-            && r["branch"] == json!(input.branch)
+            && r["branch"] == args["branch"]
             && r["baseBodyDigest"] == w["bodyDigest"]
             && r["baseRevision"] == w["baseRevision"]
             && r["publicationGeneration"] == w["expectedGeneration"]
-            && r["cases"] == json!(cases)
+            && r["cases"] == args["cases"]
             && items(&r["variants"])?.len() == variants.len(),
     )?;
-    for (v, requested) in items(&r["variants"])?.iter().zip(&variants) {
+    for (v, requested) in items(&r["variants"])?.iter().zip(variants) {
         check(v["name"] == requested["name"] && v["steps"] == requested["steps"])?;
     }
     score(&r)
@@ -476,7 +550,12 @@ fn score(r: &Value) -> Result<Value, AppError> {
     }
     check(by_case.len() == summary.len() * items(&r["cases"])?.len())?;
     let winner = best.filter(|(_, _, safe)| *safe).map(|(_, name, _)| name);
-    let proposal=winner.filter(|_| !baseline_failed && r["publicationGeneration"]!="0" && r["branch"].is_null()).map(|name|
+    let eligible = !baseline_failed
+        && r["branch"].is_null()
+        && r["publicationGeneration"]
+            .as_str()
+            .is_some_and(|g| g.parse::<u64>().is_ok_and(|n| n > 0));
+    let proposal=winner.filter(|_| eligible).map(|name|
         json!({"workflowId":r["workflowId"],"baseRevision":r["baseRevision"],"expectedGeneration":r["publicationGeneration"],
             "receiptId":r["receiptId"],"variant":name}));
     Ok(
@@ -492,7 +571,7 @@ fn followup(w: &Value, r: &Value) -> Result<Value, AppError> {
     let p = &w["promotion"];
     let pending =
         |why: &str| json!({"status":"replay_only","reason":why,"receiptId":r["receiptId"]});
-    if p.is_null() {
+    if p.is_null() || p["receiptId"] != r["receiptId"] {
         return Ok(pending("no_matching_publication"));
     }
     let winner = &replay["proposal"]["variant"];
@@ -512,6 +591,9 @@ fn followup(w: &Value, r: &Value) -> Result<Value, AppError> {
             && p["variant"] == *winner
             && w["body"]["steps"] == variant["steps"]
             && p["generation"] == w["expectedGeneration"]
+            && text(&p["generation"])?
+                .parse::<u64>()
+                .is_ok_and(|n| n > 0 && (n - 1).to_string() == r["publicationGeneration"])
             && p["candidateRevision"] == w["baseRevision"]
             && p["baseRevision"] == r["baseRevision"]
             && p["expectedGeneration"] == r["publicationGeneration"]
@@ -592,5 +674,8 @@ fn followup(w: &Value, r: &Value) -> Result<Value, AppError> {
     )
 }
 
+mod fleet;
+mod mixed;
 #[cfg(test)]
 mod tests;
+pub(super) use fleet::{Experiment, Manager};

@@ -1,0 +1,53 @@
+# Evolve process review
+
+Use the three authenticated JSON endpoints below to diagnose published workflows, compare bounded changes and verify subsequent outcomes. No training endpoint is needed. The endpoints never change a publication, approve a proposal, adjudicate an outcome or dispatch a customer message.
+
+## Scope
+
+Use an active team-scoped streamable HTTP Foundry MCP server with `pinned_ontology`. For an organization set `pinned_organization_id` on the server. The gateway enforces those pins on every call. The process controller checks that the returned owner is the pinned organization and binds all receipts to that scope. Use the verified operator identity, Admin on the Fleet collection and MCP server, and a scoped Foundry principal authorized to inspect the definitions, tasks, trial objects and actions. Fleet inputs additionally require ownership and visibility of that run.
+
+Allowlist only the tools for the chosen paths.
+
+| Path | Foundry service tools |
+| --- | --- |
+| All | `ontology_inspect_workflow_evidence` |
+| Action graph and follow-up | `ontology_trial_workflow_graph`, `ontology_get_workflow_graph_receipt` |
+| Cognitive graph | `ontology_trial_workflow_step`, `ontology_get_trial_workflow_receipt` |
+| Model-driven Fleet | Existing Fleet permissions including `ontology_check_model_clearance` |
+
+## Discover
+
+POST `/api/evolve/process/diagnose` with `mcp_server_id`, `ontology` and optionally `workflow_id`. Omit the ID for discovery. Page forward with the returned `nextCursor` as `cursor`. Each page ranks execution failures, failed steps, retries, rejections and potential redundant actions. A run that lacks adjudication is recorded separately and has no positive or negative business score. Attribution gaps and sample counts are explicit. Priorities are incident counts and do not estimate return on investment.
+
+## Trial
+
+POST `/api/evolve/process/trial`. Replace identifiers and object revisions with authorized frozen examples and supply expected outcomes determined independently of the candidate. The following is a synthetic example.
+
+```json
+{
+  "mcp_server_id":"00000000-0000-4000-a000-000000000001",
+  "ontology":"Example",
+  "workflow_id":"00000000-0000-4000-a000-000000000002",
+  "base_revision":3,
+  "expected_generation":"2",
+  "guard_candidates":[{"step":"Triage","property":"triageState","equals":"ingested"}],
+  "cases":[
+    {"name":"a","split":"train","object":{"type":"Intake","id":"a"},"revision":1,
+     "assertions":[{"property":"triageState","equals":"archived"}]},
+    {"name":"b","split":"holdout","object":{"type":"Intake","id":"b"},"revision":2,
+     "assertions":[{"property":"triageState","equals":"archived"}]}
+  ]
+}
+```
+
+- Supply explicit `variants` with names and full step lists, or review one or more approved guard options for unconditional steps with `guard_candidates`. Omitting both derives adjacent duplicate and reduced-repeat candidates while checking dependencies. A single Action with no known safe edit needs an explicit option.
+- An authorized submitted Ontology branch can be pinned with `branch` containing `branchId`, `branchRevision` and `candidateDigest`. Branch trials are experimental only.
+- For an Action graph, an optional `fleet_run_id` may identify a fresh model-driven Fleet created via `POST /api/evolve/runs` with the exact requester, team, server, ontology, workflow, revision, specialist model and representative case count. Use automatic edits or guard options. Six roles share prior decisions under the ordinary execution lease, clearance, spend reservation and usage ledger. The selection role chooses one graph option before the replay. An evaluator may veto the result. The controller passes aggregate diagnostics and action counts to the model. Keep the user-authored Fleet goal and brief free of business records. The proposal lives in the Fleet evidence summary and the graph receipt. No cognitive FDE revision is created by this path.
+- To include a published cognitive proposal with explicit LLM, provide `cognitive_budget` with positive `max_calls` and `max_cost_usd`. Calls run serially. The prefix and the cognitive stage execute in one isolated Scenario. This path verifies the returned input, result and receipt digests with JCS, records model cost separately from Action work, and never generates a publishable Action-only proposal. It can compare a verified steps-only suggestion from a previous model-driven Fleet run on the same published body. It cannot combine a fresh Fleet or a branch with a cognitive trial.
+- The paired selector ranks on training performance, then checks the single winner on holdout. Every candidate case must pass, with no added actions on a previously passing case and strict improvement in both partitions. `replay_only` describes a successful experiment. If the baseline threw an execution error, `avoidedFailures` is diagnostic only and `proposal` remains null. A non-null proposal is an input for separate Foundry review. It contains no approval or publishing authority.
+
+## Verify adoption
+
+After the Foundry publication authority approves and promotes an eligible graph, POST `/api/evolve/process/followup` with `mcp_server_id`, `ontology`, `workflow_id` and `receipt_id`. The reader checks published provenance, the adjacent generation, exact steps, reviewer independence, timestamps and fresh executions. It compares the visible window of paired business objects across the two generations, excluding trial objects. Duplicates, incomplete pairs and missing outcomes cannot yield improvement. `improved` requires at least one independent rejection becoming acceptance and zero regressions in that window. The result does not establish population-wide causality. Rollback and automatic publication policies are enforced by Foundry.
+
+The synthetic mixed contract in `crates/mdn-agents-api/src/evolve_fleet/process/mixed.synthetic.json` came from the paired Foundry graph trial test with PostgreSQL and a synthetic driver. It is not a live model benchmark.
