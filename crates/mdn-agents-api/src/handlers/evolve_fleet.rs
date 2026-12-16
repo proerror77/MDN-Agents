@@ -61,6 +61,7 @@ async fn ensure_run_visible_to_principal(
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/evolve/process/{action}", post(process_handler))
         .route(
             "/api/evolve/runs/preview-brief",
             post(preview_evolve_fleet_brief_handler),
@@ -421,4 +422,46 @@ async fn recommendation_handler(
     Ok(Json(
         serde_json::json!({"run_id":id,"action":action,"result":result}),
     ))
+}
+
+async fn process_handler(
+    State(state): State<AppState>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<crate::evolve_fleet::process::Request>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_fleet_runs",
+        None,
+    )
+    .await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "mcp_server",
+        Some(input.mcp_server_id),
+    )
+    .await?;
+    let run = if let Some(id) = input.fleet_run_id {
+        authorize_evolve_fleet_permission(
+            &state,
+            &headers,
+            Permission::Admin,
+            "evolve_fleet_run",
+            Some(id),
+        )
+        .await?;
+        let run = state.get_evolve_fleet_run(id).await?;
+        ensure_run_visible_to_principal(&state, &principal, &run).await?;
+        Some(run)
+    } else {
+        None
+    };
+    crate::evolve_fleet::process::dispatch(&state, &principal, &action, input, run.as_ref())
+        .await
+        .map(Json)
 }

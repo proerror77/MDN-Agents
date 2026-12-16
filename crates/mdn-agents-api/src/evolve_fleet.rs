@@ -34,6 +34,7 @@ use crate::{
     validate_governed_foundry_server,
 };
 
+pub(crate) mod process;
 pub(crate) mod recommendations;
 mod specialists;
 const FLOAT_EPS: f64 = 1e-9;
@@ -3155,6 +3156,16 @@ pub(crate) async fn execute_evolve_fleet_run(
     run_id: Uuid,
     input: ExecuteEvolveFleetRunRequest,
 ) -> Result<EvolveFleetRunDetail, AppError> {
+    execute_fleet(state, principal, run_id, input, None).await
+}
+
+async fn execute_fleet(
+    state: &AppState,
+    principal: &Principal,
+    run_id: Uuid,
+    input: ExecuteEvolveFleetRunRequest,
+    experiment: Option<process::Experiment<'_>>,
+) -> Result<EvolveFleetRunDetail, AppError> {
     let executor = validate_human_requester_subject(&principal.subject_id)?;
     let existing_run = state.get_evolve_fleet_run(run_id).await?;
     if !executor.eq_ignore_ascii_case(existing_run.created_by.trim()) {
@@ -3203,10 +3214,21 @@ pub(crate) async fn execute_evolve_fleet_run(
 
     // Atomic CAS lease lock preventing concurrent double-execute and 2x budget bypass.
     let lease_id = Uuid::new_v4().to_string();
-    let mut run = state
-        .claim_evolve_fleet_run_for_execution(run_id, &lease_id)
-        .await?;
-
+    let mut run = if let Some(ref x) = experiment {
+        if existing_run.status != "created" || existing_run.version != x.version {
+            return Err(AppError::conflict("graph fleet was already executed"));
+        }
+        let mut claimed = existing_run;
+        claimed.status = "running".into();
+        claimed.execution_lease_id = Some(lease_id.clone());
+        state
+            .update_evolve_fleet_run_cas(claimed, x.version, None)
+            .await?
+    } else {
+        state
+            .claim_evolve_fleet_run_for_execution(run_id, &lease_id)
+            .await?
+    };
     let session = match state.get_session(run.session_id).await {
         Ok(s) => s,
         Err(err) => {
@@ -3476,7 +3498,7 @@ pub(crate) async fn execute_evolve_fleet_run(
         }
     };
 
-    match execute_evolve_fleet_run_body(
+    match Box::pin(execute_evolve_fleet_run_body(
         state,
         principal,
         &server,
@@ -3488,7 +3510,8 @@ pub(crate) async fn execute_evolve_fleet_run(
         &mut orchestrator_node,
         extra_instructions,
         &input,
-    )
+        experiment,
+    ))
     .await
     {
         Ok(detail) => Ok(detail),
@@ -3521,7 +3544,27 @@ async fn execute_evolve_fleet_run_body(
     orchestrator_node: &mut EvolveFleetNode,
     extra_instructions: Option<String>,
     input: &ExecuteEvolveFleetRunRequest,
+    experiment: Option<process::Experiment<'_>>,
 ) -> Result<EvolveFleetRunDetail, AppError> {
+    if let Some(experiment) = experiment {
+        let manager = process::Manager {
+            parent: orchestrator_node.id,
+            thread: primary_thread_id,
+            plan: manager_plan.id,
+            agent: session.agent_id,
+        };
+        Box::pin(experiment.review(state, server, run, manager)).await?;
+        return finish_execution(
+            state,
+            principal,
+            run,
+            lease_id,
+            orchestrator_node,
+            primary_thread_id,
+            manager_plan,
+        )
+        .await;
+    }
     let checkpoint_phase = run
         .checkpoint
         .as_ref()
@@ -5980,6 +6023,28 @@ async fn execute_evolve_fleet_run_body(
         run.completed_at = Some(now);
     }
 
+    finish_execution(
+        state,
+        principal,
+        run,
+        lease_id,
+        orchestrator_node,
+        primary_thread_id,
+        manager_plan,
+    )
+    .await
+}
+
+async fn finish_execution(
+    state: &AppState,
+    principal: &Principal,
+    run: &mut EvolveFleetRun,
+    lease_id: &str,
+    orchestrator_node: &mut EvolveFleetNode,
+    primary_thread_id: Option<Uuid>,
+    manager_plan: &ManagerAgentPlan,
+) -> Result<EvolveFleetRunDetail, AppError> {
+    let now = Utc::now();
     let final_thread_status = match run.status.as_str() {
         "proposal_ready" | "completed_no_improvement" => "completed",
         "stale_base" | "budget_exhausted" => "blocked",
