@@ -65,9 +65,18 @@ async fn mock_evolve_foundry_mcp(
             let payload = match tool_name.as_str() {
                 "ontology_inspect_workflow_evidence" => {
                     assert_eq!(args["_ontology"], "MDNCompany");
+                    let mut step = json!({"name":"Check","action":"Check","input":{}});
+                    if !matches!(
+                        state.trial_mode.lock().await.as_str(),
+                        "related" | "related_denied"
+                    ) {
+                        step["repeat"] = json!(2);
+                    } else {
+                        step["input"] = json!({"lead":{"object":true}});
+                    }
                     json!({"owner":"org:demo","ontology":"MDNCompany","release":MOCK_EVOLVE_RELEASE,
                         "workflows":[{"workflowId":args["workflowId"],"name":"Triage","baseRevision":3,"expectedGeneration":"2",
-                            "targetType":"Lead","bodyDigest":"b".repeat(64),"body":{"steps":[{"name":"Check","action":"Check","input":{},"repeat":2}]},"runs":[]}]})
+                            "targetType":"Lead","bodyDigest":"b".repeat(64),"body":{"steps":[step]},"runs":[]}]})
                 }
                 "ontology_trial_workflow_graph" => {
                     let variant = &args["variants"][0];
@@ -87,6 +96,23 @@ async fn mock_evolve_foundry_mcp(
                         "publicationGeneration":"2","ontology":"MDNCompany","release":MOCK_EVOLVE_RELEASE,"targetType":"Lead",
                         "variants":[{"name":variant["name"],"steps":variant["steps"],"candidateBodyDigest":"a".repeat(64)}],
                         "cases":args["cases"],"cells":cells});
+                    if variant["name"] == "related0" {
+                        receipt["relatedContractDigest"] = json!("a".repeat(64));
+                        for cell in receipt["cells"].as_array_mut().unwrap() {
+                            let important = cell["caseName"]
+                                .as_str()
+                                .unwrap()
+                                .ends_with("-counterexample");
+                            cell["relatedBeforeDigest"] = json!("d".repeat(64));
+                            cell["relatedAfterDigest"] = json!("e".repeat(64));
+                            cell["relatedCounterexample"] = json!(important);
+                            cell["actionCount"] = json!(1);
+                            if !important && cell["variant"] == "related0" {
+                                cell["actionCount"] = json!(0);
+                                cell["skippedSteps"] = json!(["Check"]);
+                            }
+                        }
+                    }
                     receipt["receiptDigest"] =
                         json!(crate::eval_foundry_trial::compute_jcs_sha256_hex(&receipt));
                     state
@@ -228,7 +254,9 @@ async fn mock_evolve_foundry_mcp(
                 "ontology_check_model_clearance" => {
                     let allowed = state
                         .clearance_allowed
-                        .load(std::sync::atomic::Ordering::SeqCst);
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        && !(args["targetType"] == "Dependency"
+                            && *state.trial_mode.lock().await == "related_denied");
                     let provider = args["provider"].as_str().unwrap_or("deepseek");
                     let model = args["model"].as_str().unwrap_or("deepseek-flash");
                     json!({
@@ -3440,7 +3468,13 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
         let log=log.clone();
         async move{
             let input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let related = input["context"]["mode"] == "related_graph";
             let output=match input["role"].as_str().unwrap(){
+                "analysis" if related=>json!({"analysis":"risk of missed closure","criterion":"retain all closures"}),
+                "test_creation" if related=>json!({"rubric":"retain closure","failure_condition":"missed closure","min_counterexamples":1}),
+                "model_swapping" if related=>json!({"model_index":1,"reason":"preserves active links"}),
+                "prompt_engineering" if related=>json!({"rationale":"guard respects links","contract_safe":true}),
+                "proposal_writing" if related=>json!({"summary":"4 to 2 actions, retained both closures","saved_actions":2}),
                 "analysis"=>json!({"analysis":"cut verbosity","criterion":"preserve lead facts"}),
                 "test_creation"=>json!({"rubric":"check lead facts","failure_condition":"hallucinated outreach"}),
                 "model_swapping"=>json!({"model_index":0,"reason":"smaller model"}),
@@ -3814,6 +3848,111 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
         model_inputs[4]["context"]["metrics"]["reduceRepeat0"]["holdout"]["passed"],
         1
     );
+    assert!(
+        foundry
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|(tool, _)| tool != "ontology_promote_workflow_graph")
+    );
+    drop(model_inputs);
+    requests.lock().await.clear();
+    *foundry.trial_mode.lock().await = "related_denied".into();
+    foundry.calls.lock().await.clear();
+    let mut spec = spec;
+    spec["goal"]["text"] = json!("sensitive-text");
+    spec["validation"]["count"] = json!(4);
+    spec["limits"]["max_cases"] = json!(4);
+    let (status, run) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", "/api/evolve/runs", spec.clone(), &headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let related_cases = ["train","holdout","train-counterexample","holdout-counterexample"].map(|name| {
+        json!({"name":format!("sensitive-{name}"),"split":if name.starts_with("holdout") {"holdout"} else {"train"},
+        "object":{"type":"Lead","id":format!("sensitive-{name}")},"revision":1,
+        "assertions":[{"property":"checked","equals":true}],
+        "relatedAssertion":{"type":"Dependency","idPrefix":"sensitive-prefix-","maxIdLength":80,
+            "property":"status","expected":name.ends_with("-counterexample").then_some("resolved")}})
+    });
+    let mut payload = json!({"mcp_server_id":server.id,"ontology":"MDNCompany","workflow_id":workflow,
+        "base_revision":3,"expected_generation":"2","fleet_run_id":run["id"],"cases":related_cases,
+        "guard_candidates":[{"step":"Check","property":"kind","equals":"sensitive-core"}],
+        "related_counterexample_count":1,"related_guard_candidates":[{"step":"Check","skipIfUnrelated":{
+            "property":"kind","values":["sensitive-non-core"],"relatedType":"Dependency",
+            "idPrefix":"sensitive-prefix-","maxIdLength":80}}]});
+    let (status, denied) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", url, payload.clone(), &headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert!(requests.lock().await.is_empty());
+    {
+        let mut calls = foundry.calls.lock().await;
+        let scopes = calls
+            .iter()
+            .filter(|(tool, _)| tool == "ontology_check_model_clearance")
+            .filter_map(|(_, args)| args["targetType"].as_str())
+            .collect::<Vec<_>>();
+        assert!(scopes.ends_with(&["Lead", "Dependency"]), "{scopes:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|(tool, _)| tool == "ontology_trial_workflow_graph")
+        );
+        calls.clear();
+    }
+    *foundry.trial_mode.lock().await = "related".into();
+    let (status, run) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", "/api/evolve/runs", spec, &headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    payload["fleet_run_id"] = run["id"].clone();
+    let (status, reply) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", url, payload, &headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["proposal"]["variant"], "related0");
+    assert_eq!(reply["savedActions"], 2);
+    assert_eq!(reply["relatedEvidence"]["retainedTrain"], 1);
+    assert_eq!(reply["relatedEvidence"]["retainedHoldout"], 1);
+    {
+        let calls = foundry.calls.lock().await;
+        let scopes = calls
+            .iter()
+            .filter(|(tool, _)| tool == "ontology_check_model_clearance")
+            .filter_map(|(_, args)| args["targetType"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scopes
+                .windows(2)
+                .filter(|pair| *pair == ["Lead", "Dependency"])
+                .count(),
+            6
+        );
+    }
+    let inputs = requests.lock().await;
+    assert_eq!(inputs.len(), 6);
+    for (index, input) in inputs.iter().enumerate() {
+        assert_eq!(input["upstream"].as_object().unwrap().len(), index);
+        assert!(!input.to_string().contains("sensitive-"));
+        assert_eq!(input["context"]["options"].as_array().unwrap().len(), 2);
+        assert_eq!(input["context"]["metrics"].is_null(), index < 4);
+    }
+    assert_eq!(inputs[3]["context"]["selected_index"], 1);
+    assert_eq!(
+        inputs[4]["upstream"]["prompt_engineering"]["result"]["contract_safe"],
+        true
+    );
+    assert_eq!(inputs[5]["context"]["related_evidence"]["verified"], true);
+    assert_eq!(inputs[5]["context"]["eligible_for_human_review"], true);
     assert!(
         foundry
             .calls

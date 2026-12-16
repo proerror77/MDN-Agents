@@ -46,6 +46,65 @@ POST `/api/evolve/process/trial`. Replace identifiers and object revisions with 
 - To include a published cognitive proposal with explicit LLM, provide `cognitive_budget` with positive `max_calls` and `max_cost_usd`. Calls run serially. The prefix and the cognitive stage execute in one isolated Scenario. This path verifies the returned input, result and receipt digests with JCS, records model cost separately from Action work, and never generates a publishable Action-only proposal. It can compare a verified steps-only suggestion from a previous model-driven Fleet run on the same published body. It cannot combine a fresh Fleet or a branch with a cognitive trial.
 - The paired selector ranks on training performance, then checks the single winner on holdout. Every candidate case must pass, with no added actions on a previously passing case and strict improvement in both partitions. `replay_only` describes a successful experiment. If the baseline threw an execution error, `avoidedFailures` is diagnostic only and `proposal` remains null. A non-null proposal is an input for separate Foundry review. It contains no approval or publishing authority.
 
+### Relation-aware Fleet trial
+
+A fresh Action Fleet can compare a category condition against a guard that
+checks whether an associated object exists. The published graph must have
+one unconditional step with a single direct target binding such as
+`"input":{"lead":{"object":true}}` and no repeat, branch or cognitive proposal.
+Supply the following additional fields on the trial request. These names
+are synthetic. The related contract must already be authorized by Foundry.
+
+```json
+{
+  "guard_candidates": [{"step":"Check","property":"kind","equals":"core"}],
+  "related_guard_candidates": [{
+    "step":"Check",
+    "skipIfUnrelated":{
+      "property":"kind","values":["optional"],
+      "relatedType":"Ticket","idPrefix":"ticket-","maxIdLength":80
+    }
+  }],
+  "related_counterexample_count":1
+}
+```
+
+Keep the normal target assertions and add a matching `relatedAssertion`
+on **every** case, for example
+`{"type":"Ticket","idPrefix":"ticket-","maxIdLength":80,"property":"status","expected":"resolved"}`.
+Use explicit `null` for confirmed absence. Freeze the independent train and
+holdout sets before running the Fleet. Count only training cases in the
+guarded categories that require a related state transition. This aggregate
+is a planning hint. A mismatch with the measured training count blocks a
+recommendation.
+
+Before each specialist request, Foundry must clear the model for both
+the workflow target type and the associated object type. This also applies
+when the selector chooses the target-only control. A denial stops the turn
+before any request reaches the provider.
+
+The analysis specialist identifies a risk. The test specialist specifies a
+veto rubric and minimum retained counterexamples. The selector compares
+two options and chooses one before accessing replay results. The contract
+reviewer can veto it. Foundry runs just the selected option and baseline
+in isolated scenarios. The evaluator can reject verified results. The
+writer must report the exact combined action savings. Each model sees
+prior structured decisions, an abstract description of the options and
+the training hint. Only the last two see aggregate replay evidence.
+This mode excludes the run brief, goal text, tenant-authored prompts,
+object identities, property values and sample contents from model inputs.
+
+Read `run.evidence_summary` on `GET /api/evolve/runs/{id}`. Inspect
+`selectedIndex`, `contractSafe`, `expertAccepted`, `relatedEvidence`,
+`savedActions` and the separate estimated model spend in `usage`.
+The target-only control cannot generate a related recommendation.
+The guarded option must pass both sets and match the baseline target and
+related result digests for each case. Each set must include at least one
+retained related transition and one verified skip.
+Savings count actions, not money. A proposal still requires separate
+Foundry approval and publication. A downstream run and independent
+outcomes are necessary to evaluate business impact.
+
 ## Verify adoption
 
 After the Foundry publication authority approves and promotes an eligible graph, POST `/api/evolve/process/followup` with `mcp_server_id`, `ontology`, `workflow_id` and `receipt_id`. The reader checks published provenance, the adjacent generation, exact steps, reviewer independence, timestamps and fresh executions. It compares the visible window of paired business objects across the two generations, excluding trial objects. Duplicates, incomplete pairs and missing outcomes cannot yield improvement. `improved` requires at least one independent rejection becoming acceptance and zero regressions in that window. The result does not establish population-wide causality. Rollback and automatic publication policies are enforced by Foundry.

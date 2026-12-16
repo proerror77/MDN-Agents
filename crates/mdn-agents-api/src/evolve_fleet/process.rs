@@ -18,6 +18,8 @@ pub(crate) struct Request {
     variants: Option<Vec<Value>>,
     pub(crate) fleet_run_id: Option<Uuid>,
     guard_candidates: Option<Vec<Value>>,
+    related_guard_candidates: Option<Vec<Value>>,
+    related_counterexample_count: Option<usize>,
     branch: Option<Value>,
     cognitive_budget: Option<mixed::Budget>,
     receipt_id: Option<Uuid>,
@@ -72,6 +74,8 @@ pub(crate) async fn dispatch(
     let trial_args = input.cognitive_budget.is_some()
         || input.branch.is_some()
         || input.guard_candidates.is_some()
+        || input.related_guard_candidates.is_some()
+        || input.related_counterexample_count.is_some()
         || input.base_revision.is_some()
         || input.expected_generation.is_some()
         || input.variants.is_some()
@@ -98,6 +102,7 @@ pub(crate) async fn dispatch(
                     .is_some_and(|c| (2..=20).contains(&c.len()))
                 && input.variants.as_ref().map_or(0, Vec::len)
                     + input.guard_candidates.as_ref().map_or(0, Vec::len)
+                    + input.related_guard_candidates.as_ref().map_or(0, Vec::len)
                     <= 5
         }
         "followup" => {
@@ -341,6 +346,8 @@ async fn trial(
             variants.push(json!({"name":format!("guard{index}"),"steps":next}));
         }
     }
+    let related_trial = related::append(input, w, cases, &mut variants, run.is_some_and(|r| r.status == "created"))
+        .map_err(|_| AppError::bad_request("related trials require a fresh Fleet, a single unconditional step, matching control, related assertions and training counterexamples"))?;
     if let Some(run) = run {
         if run.team_id != server.team_id
             || run.target.mcp_server_id != server.id
@@ -385,10 +392,11 @@ async fn trial(
                     .as_str()
                     .is_some_and(|name| !name.is_empty() && names.insert(name))
                 || v["steps"] == w["body"]["steps"]
-                || !recommendations::valid_advice(
-                    "workflow_structure",
-                    &json!({"steps":v["steps"]}),
-                )
+                || !(related_trial && v["name"] == "related0"
+                    || recommendations::valid_advice(
+                        "workflow_structure",
+                        &json!({"steps":v["steps"]}),
+                    ))
         })
     {
         return Err(AppError::bad_request(
@@ -447,6 +455,7 @@ async fn trial(
             args,
             evidence,
             version: run.version,
+            counterexamples: input.related_counterexample_count,
         };
         let detail = Box::pin(execute_fleet(
             state,
@@ -504,6 +513,7 @@ fn score(r: &Value) -> Result<Value, AppError> {
                 && strip_sha256_prefix(text(&v["candidateBodyDigest"])?).is_some(),
         )?;
     }
+    let related = related::verify(r, &by_case)?;
     let mut summary = BTreeMap::new();
     let mut best = None;
     let mut baseline_failed = false;
@@ -564,7 +574,10 @@ fn score(r: &Value) -> Result<Value, AppError> {
     }
     check(by_case.len() == summary.len() * items(&r["cases"])?.len())?;
     let winner = best.filter(|(_, _, safe)| *safe).map(|(_, name, _)| name);
-    let eligible = !baseline_failed
+    let eligible = related
+        .as_ref()
+        .is_none_or(|e| e["verified"] == true && Some("related0") == winner)
+        && !baseline_failed
         && r["branch"].is_null()
         && r["publicationGeneration"]
             .as_str()
@@ -572,10 +585,12 @@ fn score(r: &Value) -> Result<Value, AppError> {
     let proposal=winner.filter(|_| eligible).map(|name|
         json!({"workflowId":r["workflowId"],"baseRevision":r["baseRevision"],"expectedGeneration":r["publicationGeneration"],
             "receiptId":r["receiptId"],"variant":name}));
-    Ok(
-        json!({"status":if winner.is_some() {"replay_only"}else{"no_improvement"},"receiptId":r["receiptId"],
-        "receiptDigest":r["receiptDigest"],"winner":winner,"baselineExecutionFailed":baseline_failed,"proposal":proposal,"metrics":summary}),
-    )
+    let mut report = json!({"status":if winner.is_some() {"replay_only"}else{"no_improvement"},"receiptId":r["receiptId"],
+        "receiptDigest":r["receiptDigest"],"winner":winner,"baselineExecutionFailed":baseline_failed,"proposal":proposal,"metrics":summary});
+    if let Some(proof) = related {
+        report["relatedEvidence"] = proof;
+    }
+    Ok(report)
 }
 
 /// Pair independently judged, distinct executions of each non-fixture object
@@ -694,6 +709,7 @@ fn followup(w: &Value, r: &Value) -> Result<Value, AppError> {
 
 mod fleet;
 mod mixed;
+mod related;
 #[cfg(test)]
 mod tests;
 pub(super) use fleet::{Experiment, Manager};

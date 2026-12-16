@@ -14,6 +14,7 @@ pub(in crate::evolve_fleet) struct Experiment<'a> {
     pub(super) args: Value,
     pub(super) evidence: &'a Value,
     pub(in crate::evolve_fleet) version: i64,
+    pub(super) counterexamples: Option<usize>,
 }
 
 impl Experiment<'_> {
@@ -31,7 +32,18 @@ impl Experiment<'_> {
             json!({"index":index,"step_count":steps.len(),"guards":steps.iter().filter(|s|s.get("when").is_some()).count(),
                 "expanded_actions":steps.iter().map(|s|s["repeat"].as_u64().unwrap_or(1)).sum::<u64>()})
         }).collect::<Vec<_>>();
-        let mut collaboration = specialists::Collaboration::default();
+        let mut selected = None;
+        let mut minimum = 0;
+        let mut contract_safe = false;
+        // Pin the validated assertion type before model selection can remove
+        // the related option. Even a control replay sees relation evidence.
+        let mut collaboration = if self.counterexamples.is_some() {
+            specialists::Collaboration::with_related_type(text(
+                &self.args["cases"][0]["relatedAssertion"]["type"],
+            )?)
+        } else {
+            specialists::Collaboration::default()
+        };
         let mut report = Value::Null;
         for &role in EVOLVE_FLEET_SPECIALIST_ROLES {
             if role == "evaluation" {
@@ -51,13 +63,33 @@ impl Experiment<'_> {
                 if !saved_work {
                     report["proposal"] = Value::Null;
                 }
+                if let Some(hint) = self.counterexamples {
+                    let proof = &report["relatedEvidence"];
+                    let retained = proof["retainedTrain"].as_u64();
+                    let eligible = contract_safe
+                        && proof["verified"] == true
+                        && retained == Some(hint as u64)
+                        && minimum == hint as u64
+                        && report["proposal"].is_object();
+                    report["contractSafe"] = json!(contract_safe);
+                    report["minCounterexamples"] = json!(minimum);
+                    report["selectedIndex"] = json!(selected);
+                    report["goalMet"] = json!(eligible);
+                    if !eligible {
+                        report["proposal"] = Value::Null;
+                    }
+                }
                 run.foundry_receipt_id = Some(text(&report["receiptId"])?.to_owned());
                 run.foundry_receipt_digest = Some(text(&report["receiptDigest"])?.to_owned());
             }
-            let context = json!({"mode":"workflow_graph","issues":diagnosis["workflows"][0]["issues"],
+            let context = if let Some(count) = self.counterexamples {
+                related::context(count, selected, &report)
+            } else {
+                json!({"mode":"workflow_graph","issues":diagnosis["workflows"][0]["issues"],
                 "baseline_steps":items(&w["body"]["steps"])?.len(),"options":options,
                 "metrics":report["metrics"],"winner":report["winner"],
-                "baseline_execution_failed":report["baselineExecutionFailed"]});
+                "baseline_execution_failed":report["baselineExecutionFailed"]})
+            };
             let specialist = Box::pin(dispatch_specialist_node(
                 state,
                 run,
@@ -82,6 +114,14 @@ impl Experiment<'_> {
             ))
             .await?;
             match role {
+                "test_creation" if self.counterexamples.is_some() => {
+                    minimum = decision["min_counterexamples"]
+                        .as_u64()
+                        .ok_or_else(invalid)?;
+                }
+                "prompt_engineering" if self.counterexamples.is_some() => {
+                    contract_safe = decision["contract_safe"] == true;
+                }
                 "model_swapping" => {
                     let index = decision["model_index"].as_u64().ok_or_else(invalid)? as usize;
                     let chosen = items(&self.args["variants"])?
@@ -89,6 +129,7 @@ impl Experiment<'_> {
                         .ok_or_else(invalid)?
                         .clone();
                     self.args["variants"] = json!([chosen]);
+                    selected = Some(index);
                 }
                 "evaluation" => {
                     report["expertAccepted"] = decision["accept"].clone();
@@ -96,7 +137,15 @@ impl Experiment<'_> {
                         report["proposal"] = Value::Null;
                     }
                 }
-                "proposal_writing" => report["summary"] = decision["summary"].clone(),
+                "proposal_writing" => {
+                    if self.counterexamples.is_some() {
+                        let name = text(&self.args["variants"][0]["name"])?;
+                        let saved = related::savings(&report["metrics"], name)?;
+                        check(decision["saved_actions"] == saved)?;
+                        report["savedActions"] = json!(saved);
+                    }
+                    report["summary"] = decision["summary"].clone();
+                }
                 _ => {}
             }
             Box::pin(finish_specialist_node(

@@ -121,3 +121,161 @@ fn only_distinct_post_adoption_executions_and_independent_outcomes_count() {
     w["runs"][0]["publicationGeneration"] = json!("5");
     assert!(followup(&w, &r).is_err());
 }
+
+fn related_receipt() -> Value {
+    let mut r = receipt();
+    r["relatedContractDigest"] = json!("a".repeat(64));
+    r["variants"][0]["name"] = json!("related0");
+    r["variants"][0]["steps"][0]["input"] = json!({"lead":{"object":true}});
+    r["variants"][0]["steps"][0]["skipIfUnrelated"] = json!({"property":"kind",
+        "values":["optional"],"relatedType":"Ticket","idPrefix":"ticket-","maxIdLength":80});
+    let mut cases = vec![];
+    let mut cells = vec![];
+    for (name, split, required) in [
+        ("empty", "train", false),
+        ("linked", "train", true),
+        ("held", "holdout", false),
+        ("held-linked", "holdout", true),
+    ] {
+        let mut case = r["cases"][0].clone();
+        case["name"] = json!(name);
+        case["object"]["id"] = json!(name);
+        case["split"] = json!(split);
+        case["relatedAssertion"] = json!({"type":"Ticket","property":"status","idPrefix":"ticket-",
+            "maxIdLength":80,"expected":required.then_some("resolved")});
+        cases.push(case);
+        for variant in ["baseline", "related0"] {
+            let skip = !required && variant == "related0";
+            let mut cell = json!({"variant":variant,"caseName":name,"split":split,"passed":true,
+                "status":"ok","actionCount":u64::from(!skip),"failedAssertions":[],"skippedSteps":[],
+                "relatedBeforeDigest":"b".repeat(64),"relatedAfterDigest":"c".repeat(64),
+                "relatedCounterexample":required,"resultDigest":"d".repeat(64),"latencyMs":2});
+            if skip {
+                cell["skippedSteps"] = json!(["Check"]);
+            }
+            cells.push(cell);
+        }
+    }
+    r["cases"] = json!(cases);
+    r["cells"] = json!(cells);
+    r
+}
+
+#[test]
+fn related_trials_require_matching_proof_of_skips_and_retained_transitions() {
+    let r = related_receipt();
+    let report = score(&r).unwrap();
+    assert_eq!(report["proposal"]["variant"], "related0");
+    assert_eq!(related::savings(&report["metrics"], "related0").unwrap(), 2);
+    for (path, wrong) in [
+        ("/relatedContractDigest", Value::Null),
+        ("/cases/1/relatedAssertion/idPrefix", json!("another-")),
+        ("/cases/2/relatedAssertion", Value::Null),
+        ("/cells/3/relatedBeforeDigest", json!("e".repeat(64))),
+        ("/cells/1/skippedSteps", json!(["other"])),
+        ("/cells/5/relatedAfterDigest", Value::Null),
+        ("/cells/1/failedAssertions", json!([2])),
+        ("/cells/3/relatedCounterexample", json!("yes")),
+    ] {
+        let mut bad = r.clone();
+        *bad.pointer_mut(path).unwrap() = wrong;
+        assert!(score(&bad).is_err(), "{path}");
+    }
+    for (path, wrong) in [
+        ("/cells/3/relatedCounterexample", json!(false)),
+        ("/cells/3/relatedAfterDigest", json!("a".repeat(64))),
+        ("/cases/2/relatedAssertion/expected", json!("active")),
+    ] {
+        let mut bad = r.clone();
+        *bad.pointer_mut(path).unwrap() = wrong;
+        assert!(score(&bad).unwrap()["proposal"].is_null(), "{path}");
+    }
+    let mut control = r;
+    control["variants"][0]["steps"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("skipIfUnrelated");
+    assert!(score(&control).unwrap()["proposal"].is_null());
+}
+
+#[test]
+fn related_replay_rejects_target_drift_even_with_passing_assertions() {
+    let mut r = related_receipt();
+    r["cells"][5]["resultDigest"] = json!("f".repeat(64));
+    let report = score(&r).unwrap();
+    assert_eq!(report["relatedEvidence"]["verified"], false);
+    assert!(report["proposal"].is_null());
+}
+
+#[test]
+fn related_replay_requires_a_witness_in_each_split() {
+    for index in [2, 6] {
+        let mut r = related_receipt();
+        // Match baseline and candidate flags to isolate the missing witness.
+        for i in index..=index + 1 {
+            r["cells"][i]["relatedCounterexample"] = json!(false);
+        }
+        let report = score(&r).unwrap();
+        assert_eq!(report["relatedEvidence"]["verified"], false);
+        assert!(report["proposal"].is_null());
+    }
+}
+
+#[test]
+fn related_changes_are_bounded_to_one_preserved_step_and_independent_cases() {
+    let r = related_receipt();
+    let cases = items(&r["cases"]).unwrap();
+    let guard = &r["variants"][0]["steps"][0]["skipIfUnrelated"];
+    let mut input = json!({"mcp_server_id":Uuid::new_v4(),"ontology":"CRM",
+        "related_guard_candidates":[{"step":"Check","skipIfUnrelated":guard}],"related_counterexample_count":1});
+    let mut w = json!({"body":{"steps":[{"name":"Check","action":"Check","input":{"lead":{"object":true}}}]}});
+    let control = json!({"name":"guard0","steps":[{"name":"Check","action":"Check","input":{"lead":{"object":true}},
+        "when":{"property":"kind","equals":"required"}}]});
+    let attempt = |input: &Value, w: &Value, fresh| {
+        let mut variants = vec![control.clone()];
+        let request = serde_json::from_value(input.clone()).unwrap();
+        related::append(&request, w, cases, &mut variants, fresh).map(|_| variants)
+    };
+    assert_eq!(
+        attempt(&input, &w, true).unwrap()[1]["steps"],
+        r["variants"][0]["steps"]
+    );
+    assert!(attempt(&input, &w, false).is_err());
+    for bindings in [
+        json!({}),
+        json!({"lead":{"property":"leadId"}}),
+        json!({"lead":{"literal":"fixed"}}),
+        json!({"lead":{"object":false}}),
+        json!({"lead":{"object":true},"extra":{"object":true}}),
+        json!({"lead":{"object":true},"extra":{"literal":1}}),
+    ] {
+        let mut altered = w.clone();
+        altered["body"]["steps"][0]["input"] = bindings.clone();
+        assert!(attempt(&input, &altered, true).is_err(), "{bindings}");
+    }
+    for (path, bad) in [
+        ("/related_counterexample_count", json!(0)),
+        ("/related_counterexample_count", json!(2)),
+        ("/related_guard_candidates/0/step", json!("Other")),
+        (
+            "/related_guard_candidates/0/skipIfUnrelated/values",
+            json!(["required"]),
+        ),
+        (
+            "/related_guard_candidates/0/skipIfUnrelated/values",
+            json!(["duplicate", "duplicate"]),
+        ),
+    ] {
+        let mut altered = input.clone();
+        *altered.pointer_mut(path).unwrap() = bad;
+        assert!(attempt(&altered, &w, true).is_err(), "{path}");
+    }
+    w["body"]["steps"][0]["repeat"] = json!(2);
+    assert!(attempt(&input, &w, true).is_err());
+    w["body"]["steps"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("repeat");
+    input["related_guard_candidates"][0]["skipIfUnrelated"]["action"] = json!("Other");
+    assert!(attempt(&input, &w, true).is_err());
+}
