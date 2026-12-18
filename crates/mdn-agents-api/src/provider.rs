@@ -727,11 +727,11 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
 
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
-        let tools = provider_tool_schemas(
+        let (tools, wire_to_canonical) = encode_openai_wire_tools(provider_tool_schemas(
             &context.provider_tool_names,
             context.step_output.as_ref(),
             context.handoff_result_schema.as_ref(),
-        );
+        ));
         let system_prompt = render_harness_system_prompt(&context.system_prompt);
         let effective_max_tokens = context
             .max_output_tokens
@@ -807,7 +807,9 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
                     break;
                 }
             }
-            return accumulator.finish();
+            return accumulator
+                .finish()
+                .map(|r| decode_openai_wire_response(r, &wire_to_canonical));
         }
 
         let mut bytes = Vec::new();
@@ -862,7 +864,9 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
                         break;
                     }
                 }
-                return accumulator.finish();
+                return accumulator
+                    .finish()
+                    .map(|r| decode_openai_wire_response(r, &wire_to_canonical));
             }
             bytes.clear();
             while let Some(chunk) = response.chunk().await? {
@@ -876,6 +880,7 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         }
 
         parse_openai_compatible_http_response(status, &bytes)
+            .map(|r| decode_openai_wire_response(r, &wire_to_canonical))
     }
 }
 
@@ -1102,6 +1107,38 @@ pub(crate) fn parse_openai_compatible_sse_response(
 fn looks_like_sse_stream(body: &[u8]) -> bool {
     let trimmed = body.trim_ascii_start();
     trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:") || trimmed.starts_with(b":")
+}
+
+fn encode_openai_wire_tools(mut tools: Value) -> (Value, BTreeMap<String, String>) {
+    let mut wire_to_canonical = BTreeMap::new();
+    if let Some(items) = tools.as_array_mut() {
+        for tool in items {
+            if let Some(name) = tool
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                && name.contains('.')
+            {
+                let wire = name.replace('.', "__");
+                wire_to_canonical.insert(wire.clone(), name);
+                tool["function"]["name"] = Value::String(wire);
+            }
+        }
+    }
+    (tools, wire_to_canonical)
+}
+
+fn decode_openai_wire_response(
+    mut response: ProviderResponse,
+    wire_to_canonical: &BTreeMap<String, String>,
+) -> ProviderResponse {
+    for call in &mut response.tool_calls {
+        if let Some(canonical) = wire_to_canonical.get(&call.tool_name) {
+            call.tool_name = canonical.clone();
+        }
+    }
+    response
 }
 
 fn parse_openai_compatible_http_response(
@@ -1934,5 +1971,50 @@ mod tests {
         assert!(truncated_err.message.contains("ended prematurely"));
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn encode_and_decode_openai_wire_tools_roundtrips_dotted_names() {
+        let schemas = super::provider_tool_schemas(
+            &[
+                "complete_task".to_string(),
+                "mcp.call".to_string(),
+                "artifact.create".to_string(),
+            ],
+            None,
+            None,
+        );
+        let (encoded, wire_map) = super::encode_openai_wire_tools(schemas);
+        let wire_names: Vec<&str> = encoded
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(wire_names.contains(&"complete_task"));
+        assert!(wire_names.contains(&"mcp__call"));
+        assert!(wire_names.contains(&"artifact__create"));
+        assert!(wire_names.iter().all(|n| !n.contains('.')));
+
+        let decoded = super::decode_openai_wire_response(
+            super::ProviderResponse {
+                plan: vec!["call mcp".to_string()],
+                tool_calls: vec![
+                    super::ProviderToolCall {
+                        tool_name: "mcp__call".to_string(),
+                        args: json!({"server": "monday-v3-foundry-mcp", "tool": "ontology_published_workflows"}),
+                    },
+                    super::ProviderToolCall {
+                        tool_name: "complete_task".to_string(),
+                        args: json!({"status": "completed", "summary": "ok"}),
+                    },
+                ],
+                final_message: None,
+                usage: None,
+            },
+            &wire_map,
+        );
+        assert_eq!(decoded.tool_calls[0].tool_name, "mcp.call");
+        assert_eq!(decoded.tool_calls[1].tool_name, "complete_task");
     }
 }
