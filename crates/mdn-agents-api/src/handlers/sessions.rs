@@ -368,6 +368,7 @@ async fn run_session(
     headers: HeaderMap,
 ) -> Result<Json<Session>, AppError> {
     authorize_session_run(&state, &headers, id).await?;
+    crate::readonly_wake::ensure_ordinary_session(&state, id).await?;
     let event = append_user_message_event(
         &state,
         id,
@@ -384,7 +385,7 @@ async fn add_message(
     headers: HeaderMap,
     Json(input): Json<AddMessage>,
 ) -> Result<Json<SessionEvent>, AppError> {
-    authorize_request(
+    let principal = crate::request_auth::authorized_resource_principal(
         &state,
         &headers,
         Permission::SessionsWrite,
@@ -392,6 +393,8 @@ async fn add_message(
         Some(id),
     )
     .await?;
+    crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
+    crate::readonly_wake::ensure_ordinary_session(&state, id).await?;
     let active_mode = match input.mode.as_deref() {
         Some(raw_mode) => {
             let profile = validate_fde_mode(raw_mode)?;
@@ -584,7 +587,12 @@ async fn send_session_events(
                 }
                 b.ingress(&principal.subject_id, &event.payload)?;
             }
+        } else {
+            crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
         }
+    } else {
+        crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
+        crate::readonly_wake::ensure_ordinary_session(&state, id).await?;
     }
     if input.events.len() > 1 && header_idempotency_key.is_some() && has_foundry_wake {
         return Err(AppError::bad_request(

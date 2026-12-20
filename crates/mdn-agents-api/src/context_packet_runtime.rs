@@ -3696,6 +3696,11 @@ pub(crate) async fn execute_tool_invocation_with_id(
     }
     let task_grant = preview_task_grant_for_tool_invocation(state, name, &input).await?;
     let agent_version = state.agent_version_for_session(input.session_id).await?;
+    if crate::readonly_wake::configured(&agent_version) {
+        return Err(AppError::forbidden(
+            "read-only wake sessions cannot invoke tools",
+        ));
+    }
     let policy = state.policy_for_session(input.session_id).await?;
     if task_grant.is_none() {
         let elapsed_seconds = Utc::now()

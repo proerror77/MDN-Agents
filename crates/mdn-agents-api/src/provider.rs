@@ -745,14 +745,13 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
             .map(|limit| limit.min(self.max_prompt_bytes))
             .unwrap_or(self.max_prompt_bytes)
             .max(1024);
-        if let Some(b) = context.readonly_wake.as_ref() {
+        if context.readonly_wake.is_some() {
             return crate::readonly_wake::complete(
                 &self.client,
                 &self.api_key,
                 &endpoint,
                 &self.model,
                 &context,
-                b,
                 effective_max_tokens,
                 effective_max_prompt_bytes,
             )

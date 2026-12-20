@@ -7012,3 +7012,39 @@ async fn complete_task_blocked_transitions_to_requires_action_with_zero_runaway_
 
     provider_handle.abort();
 }
+
+#[test]
+fn readonly_wake_only_expiring_zero_capability_roots_can_idle_between_executions() {
+    let mut grant = harness_task_grant(Uuid::new_v4(), Uuid::new_v4());
+    grant.issuer_subject = "system:foundry-readonly-v1".into();
+    grant.expires_at = Some(grant.created_at + ChronoDuration::hours(24));
+    grant.max_runtime_seconds = Some(1);
+    grant.tool_scope = default_task_grant_tool_scope();
+    grant.memory_scope = default_task_grant_memory_scope();
+    grant.connector_scope = default_task_grant_connector_scope();
+    grant.external_effects = default_task_grant_external_effects();
+    let later = grant.created_at + ChronoDuration::minutes(1);
+    let denied =
+        |g: &TaskGrant| crate::store_workflows::task_grant_runtime_denial(g, later).is_some();
+    assert!(!denied(&grant));
+    assert!(
+        crate::store_workflows::task_grant_runtime_denial(&grant, grant.expires_at.unwrap())
+            .is_some()
+    );
+    let mut ordinary = grant.clone();
+    ordinary.issuer_subject = "system".into();
+    assert!(denied(&ordinary));
+    let mut unsafe_scope = grant.clone();
+    unsafe_scope.tool_scope = json!({"write":["file.write"]});
+    assert!(denied(&unsafe_scope));
+    let mut child = grant.clone();
+    child.parent_grant_id = Some(Uuid::new_v4());
+    assert!(denied(&child));
+    let mut terminated = grant.clone();
+    terminated.status = "cancelled".into();
+    assert!(denied(&terminated));
+    let mut exhausted = grant;
+    exhausted.max_cost_usd_micros = Some(1);
+    exhausted.cost_usd_micros_used = 1;
+    assert!(denied(&exhausted));
+}

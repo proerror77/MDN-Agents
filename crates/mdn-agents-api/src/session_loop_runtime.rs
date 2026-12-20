@@ -1085,6 +1085,14 @@ pub(crate) async fn build_harness_context(
         })
         .or(session.mode.as_deref());
     let active_fde_mode_profile = effective_mode_id.and_then(crate::find_fde_mode);
+    let readonly_wake = if crate::readonly_wake::configured(&agent_version) {
+        Some(crate::readonly_wake::binding(
+            state.current_tenant_id(),
+            &agent_version,
+        )?)
+    } else {
+        None
+    };
     let effective_system_prompt = match active_fde_mode_profile.as_ref() {
         Some(profile) => {
             crate::build_mode_augmented_system_prompt(&agent_version.system_prompt, profile)
@@ -1127,14 +1135,7 @@ pub(crate) async fn build_harness_context(
         .await?
         .map(|(_, handoff)| handoff.result_schema.unwrap_or_else(|| json!({})));
     let mut context = HarnessContext {
-        readonly_wake: if crate::readonly_wake::configured(&agent_version) {
-            Some(crate::readonly_wake::binding(
-                state.current_tenant_id(),
-                &agent_version,
-            )?)
-        } else {
-            None
-        },
+        readonly_wake,
         handoff_result_schema,
         interaction,
         step_output,
@@ -3306,7 +3307,9 @@ pub(crate) async fn run_session_loop(
 ) -> Result<Session, AppError> {
     let id = job.session_id;
     let session = state.get_session(id).await?;
-    if session.origin == crate::types::session::SessionOriginKind::Workflow && session.target_ontology.is_some() {
+    if session.origin == crate::types::session::SessionOriginKind::Workflow
+        && session.target_ontology.is_some()
+    {
         let v = state.agent_version_for_session(id).await?;
         if crate::readonly_wake::configured(&v) {
             let (_, grant) = crate::readonly_wake::authorized(state, id, &v).await?;
@@ -3507,8 +3510,14 @@ async fn run_session_loop_inner(
         client: provider,
         stored,
     } = provider_client_for_session(state, id).await?;
-    if active_task_grant.as_ref().is_some_and(|(_,g)|crate::readonly_wake::is_timed_per_wake(g)) && !crate::readonly_wake::approved_provider(stored.as_ref()) {
-        return Err(AppError::forbidden("read-only wake requires the approved stored provider"));
+    if active_task_grant
+        .as_ref()
+        .is_some_and(|(_, g)| crate::readonly_wake::is_timed_per_wake(g))
+        && !crate::readonly_wake::approved_provider(stored.as_ref())
+    {
+        return Err(AppError::forbidden(
+            "read-only wake requires the approved stored provider",
+        ));
     }
     let is_mock_provider = provider.name() == MOCK_PROVIDER_CLIENT;
     let configured_pricing = match stored.as_ref() {
@@ -3959,12 +3968,13 @@ pub(crate) async fn authorize_session_run(
     headers: &HeaderMap,
     session_id: Uuid,
 ) -> Result<(), AppError> {
-    authorize_request(
+    let principal = crate::request_auth::authorized_resource_principal(
         state,
         headers,
         Permission::SessionsRun,
         "session",
         Some(session_id),
     )
-    .await
+    .await?;
+    crate::readonly_wake::ensure_not_bridge(&principal.subject_id)
 }
