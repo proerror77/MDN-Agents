@@ -526,14 +526,7 @@ async fn send_session_events(
     headers: HeaderMap,
     Json(raw_body): Json<Value>,
 ) -> Result<Json<Vec<SessionEvent>>, AppError> {
-    let principal = crate::request_auth::authorized_resource_principal(
-        &state,
-        &headers,
-        Permission::SessionsWrite,
-        "session",
-        Some(id),
-    )
-    .await?;
+    let principal = crate::session_event_principal(&state, &headers, id).await?;
     let header_idempotency_key = extract_idempotency_key_header(&headers)?;
     let body_obj = raw_body
         .as_object()
@@ -596,6 +589,9 @@ async fn send_session_events(
     } else {
         crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
         crate::readonly_wake::ensure_ordinary_session(&state, id).await?;
+    }
+    if principal.roles.contains(&crate::Role::ReadonlyWake) && wake.is_none() {
+        return Err(AppError::forbidden("bound ontology change required"));
     }
     if input.events.len() > 1 && header_idempotency_key.is_some() && has_foundry_wake {
         return Err(AppError::bad_request(
