@@ -1671,11 +1671,14 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
     let trial_counter = Arc::new(AtomicUsize::new(0));
     let expected_bearer = format!("Bearer {raw_key}");
     let tc_clone = trial_counter.clone();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let calls = dispatches.clone();
 
     let openai_router = Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(
             move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                calls.fetch_add(1, Ordering::SeqCst);
                 let expected_bearer = expected_bearer.clone();
                 let tc_clone = tc_clone.clone();
                 async move {
@@ -1798,7 +1801,14 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
                 "name": "sandbox-llm",
                 "base_url": format!("http://{addr}"),
                 "default_model": "flaky-sandbox-model",
-                "config": { "api_key_env": key_env }
+                // Model-only, case-insensitive pricing must govern admission and settlement.
+                "config": { "api_key_env": key_env, "pricing": {
+                    "models": { "FLAKY-SANDBOX-MODEL": {
+                        "per_request_cents": 10.0,
+                        "per_1k_prompt_tokens_cents": 0.01,
+                        "per_1k_completion_tokens_cents": 0.02
+                    } }
+                } }
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
@@ -1970,6 +1980,41 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
         traces.case_traces[0].steps
     );
 
+    let ledger = state
+        .get_budget_ledger(
+            state.current_tenant_id(),
+            &crate::types::budget_ledger::BudgetLedgerListQuery {
+                run_id: Some(run.id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run ledger");
+    let calls_before = dispatches.load(Ordering::SeqCst);
+    assert!(calls_before >= 3);
+    assert_eq!(ledger.entries.len(), calls_before);
+    let trials = run.details["cases"][0]["details"]["trials"]
+        .as_array()
+        .unwrap();
+    let receipts = trials
+        .iter()
+        .flat_map(|trial| {
+            trial["details_json"]["provider_receipts"]
+                .as_array()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), calls_before);
+    for entry in ledger.entries {
+        assert_eq!(entry.scope.run_id, Some(run.id.to_string()));
+        assert_eq!(entry.context.step_id, Some(case.id.to_string()));
+        assert!(entry.settled.total_tokens > 0);
+        assert!(receipts.iter().any(|receipt| receipt["reservation_id"]
+            == json!(entry.reservation_id)
+            && receipt["ledger_entry_id"] == json!(entry.ledger_entry_id)
+            && receipt["cost_microusd"] == json!(entry.settled.actual_cost_microusd)));
+    }
+
     // 2. max_live_cases > 200 MUST be rejected with 400!
     let (st_cap, _) = request_value(
         app.clone(),
@@ -2013,6 +2058,30 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
     );
     assert!(validate_eval_run_release_gate(&cost_run, 0.0).is_err());
 
+    assert_eq!(
+        dispatches.load(Ordering::SeqCst),
+        calls_before,
+        "an unaffordable trial must not contact the provider"
+    );
+    // Two turns are individually affordable. The per-request fee makes a second call unsafe.
+    let run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "agent_id": agent.id,
+                "execution_mode": "live_replay",
+                "trials_per_case": 2,
+                "max_cost_usd": 0.15
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(run.status, "failed");
+    assert_eq!(dispatches.load(Ordering::SeqCst), calls_before + 1);
+    assert!(run.aggregate_stats["estimated_cost_usd"].as_f64().unwrap() >= 0.1);
     handle.abort();
 }
 

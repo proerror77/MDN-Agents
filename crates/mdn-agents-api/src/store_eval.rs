@@ -716,8 +716,13 @@ impl AppState {
                         "execution_mode='live_replay' requires agent_version or model_config target",
                     )
                 })?;
-                let prov =
-                    resolve_live_eval_provider(self, av, live_config.timeout_seconds).await?;
+                let prov = resolve_live_eval_provider(
+                    self,
+                    av,
+                    live_config.timeout_seconds,
+                    live_config.max_cost_usd.is_some(),
+                )
+                .await?;
                 (Some(prov), None)
             }
             EvalExecutionMode::FoundryTrial => {
@@ -1085,6 +1090,18 @@ impl AppState {
             let mut prompt_tokens_total: i64 = 0;
             let mut completion_tokens_total: i64 = 0;
             let mut total_tokens_total: i64 = 0;
+            let mut meter =
+                crate::eval_live_replay::ReplayMeter::new(eval_run_id, live_config.max_cost_usd);
+            if live_config.max_cost_usd.is_some()
+                && (live_config.use_judge
+                    || cases
+                        .iter()
+                        .any(|case| case.grading_policy["kind"] == "judge"))
+            {
+                return Err(AppError::bad_request(
+                    "live_replay max_cost_usd cannot bound an external judge",
+                ));
+            }
             let mut cumulative_cost_usd: f64 = 0.0;
             let mut judge_cases: usize = 0;
             let mut judge_passed: usize = 0;
@@ -1094,7 +1111,7 @@ impl AppState {
             for case in cases {
                 let mut outcomes = Vec::with_capacity(trials_per_case as usize);
                 for trial_idx in 1..=trials_per_case {
-                    let outcome = Box::pin(execute_and_grade_live_case(
+                    let mut outcome = Box::pin(execute_and_grade_live_case(
                         self,
                         case,
                         av,
@@ -1102,11 +1119,13 @@ impl AppState {
                         &policy,
                         &provider,
                         &live_config,
+                        &mut meter,
                         total_tokens_total,
                         cumulative_cost_usd,
                         &target_ref,
                     ))
                     .await;
+                    meter.finish_trial(&mut outcome);
                     total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
                     prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);
                     completion_tokens_total =

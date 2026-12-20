@@ -670,6 +670,18 @@ impl InternalBudgetReservation {
     }
 }
 
+/// Use the same model override for admission, accounting and replay display.
+pub(crate) fn model_pricing_override<'a>(pricing: &'a Value, model: &str) -> Option<&'a Value> {
+    let models = pricing.get("models")?.as_object()?;
+    let requested = model.trim();
+    models.get(requested).or_else(|| {
+        models
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(requested))
+            .map(|(_, rates)| rates)
+    })
+}
+
 /// Computes conservative or stored-provider microusd cost for internal LLM calls
 /// (`eval_live_replay`, `eval_judge`, `evolve_synthesizer`). Never returns 0 for
 /// non-mock billed providers with non-zero tokens so `max_cost_microusd`-only policies
@@ -707,23 +719,15 @@ pub(crate) fn estimate_provider_cost_microusd(
         }
         prompt_cents_per_1k = extract_f64(pricing_val, "per_1k_prompt_tokens_cents");
         completion_cents_per_1k = extract_f64(pricing_val, "per_1k_completion_tokens_cents");
-        if let Some(models_map) = pricing_val.get("models").and_then(Value::as_object) {
-            let trimmed_model = model.trim();
-            if let Some(model_pricing) = models_map.get(trimmed_model).or_else(|| {
-                models_map
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_model))
-                    .map(|(_, v)| v)
-            }) {
-                if let Some(v) = extract_f64(model_pricing, "per_request_cents") {
-                    per_request_cents = v;
-                }
-                if let Some(v) = extract_f64(model_pricing, "per_1k_prompt_tokens_cents") {
-                    prompt_cents_per_1k = Some(v);
-                }
-                if let Some(v) = extract_f64(model_pricing, "per_1k_completion_tokens_cents") {
-                    completion_cents_per_1k = Some(v);
-                }
+        if let Some(model_pricing) = model_pricing_override(pricing_val, model) {
+            if let Some(v) = extract_f64(model_pricing, "per_request_cents") {
+                per_request_cents = v;
+            }
+            if let Some(v) = extract_f64(model_pricing, "per_1k_prompt_tokens_cents") {
+                prompt_cents_per_1k = Some(v);
+            }
+            if let Some(v) = extract_f64(model_pricing, "per_1k_completion_tokens_cents") {
+                completion_cents_per_1k = Some(v);
             }
         }
     }
