@@ -3118,6 +3118,50 @@ pub(crate) async fn principal_from_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Principal, AppError> {
+    let principal = authenticated_principal(state, headers).await?;
+    if principal.roles.contains(&Role::ReadonlyWake) {
+        return Err(AppError::forbidden("wake service cannot access this route"));
+    }
+    Ok(principal)
+}
+
+// This is the only route that can obtain a dedicated wake principal. Keep the
+// ordinary writer permission for existing clients and never fall back on denial.
+pub(crate) async fn session_event_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: Uuid,
+) -> Result<Principal, AppError> {
+    let principal = authenticated_principal(state, headers).await?;
+    let permission = if principal.roles.contains(&Role::ReadonlyWake) {
+        // authenticated_principal checked the ingress bearer before loading
+        // native memberships. Header-only or dev authentication is insufficient.
+        if trusted_ingress_token()?.is_none() || principal.roles.as_slice() != [Role::ReadonlyWake]
+        {
+            return Err(AppError::forbidden(
+                "trusted ingress and an exclusive wake membership required",
+            ));
+        }
+        crate::readonly_wake::require_bound_sender(&principal, id)?;
+        Permission::DeliverBoundWake
+    } else {
+        Permission::SessionsWrite
+    };
+    let request = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission,
+        resource_type: "session".to_string(),
+        resource_id: Some(id),
+    };
+    state.authorizer.authorize(&principal, &request).await?;
+    enforce_resource_scope(state, &principal, &request).await?;
+    Ok(principal)
+}
+
+async fn authenticated_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, AppError> {
     if extract_bearer_token(headers)
         .is_some_and(crate::store_runtime_bridge::is_runtime_bridge_token)
     {

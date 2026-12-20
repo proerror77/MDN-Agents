@@ -1857,7 +1857,13 @@ impl AppState {
             self.ensure_project_belongs_to_team(project_id, team_id)
                 .await?;
         }
-        let role = membership_role_name(membership_role_from_str(&input.role)?).to_string();
+        let role = membership_role_from_str(&input.role)?;
+        if role == Role::ReadonlyWake {
+            return Err(AppError::bad_request(
+                "service memberships cannot be invited",
+            ));
+        }
+        let role = membership_role_name(role).to_string();
         let email = input.email.trim().to_ascii_lowercase();
         if email.is_empty() || !email.contains('@') {
             return Err(AppError::bad_request("tenant invitation email is invalid"));
@@ -3364,6 +3370,7 @@ fn membership_role_from_str(role: &str) -> Result<Role, AppError> {
         "worker" => Ok(Role::Worker),
         "approver" => Ok(Role::Approver),
         "viewer" => Ok(Role::Viewer),
+        "readonly_wake" => Ok(Role::ReadonlyWake),
         other => Err(AppError::bad_request(format!(
             "unsupported membership role value: {other}"
         ))),
@@ -3377,5 +3384,6 @@ fn membership_role_name(role: Role) -> &'static str {
         Role::Worker => "worker",
         Role::Approver => "approver",
         Role::Viewer => "viewer",
+        Role::ReadonlyWake => "readonly_wake",
     }
 }

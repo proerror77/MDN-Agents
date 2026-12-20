@@ -858,6 +858,16 @@ async fn accept_tenant_invitation(
     Json(input): Json<AcceptTenantInvitation>,
 ) -> Result<Json<AcceptedTenantInvitation>, AppError> {
     let subject_id = subject_from_headers(&headers)?;
+    // New invitees can have no roles yet, so this route does not use principal_from_request.
+    if state
+        .membership_roles_for_subject(&subject_id)
+        .await?
+        .contains(&crate::Role::ReadonlyWake)
+    {
+        return Err(AppError::forbidden(
+            "wake service cannot accept invitations",
+        ));
+    }
     let invitation = state.tenant_invitation_by_token(input.token.trim()).await?;
     if invitation.status != "pending" {
         return Err(AppError::bad_request("tenant invitation is not pending"));

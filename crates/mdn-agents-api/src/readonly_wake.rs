@@ -104,6 +104,18 @@ pub(crate) fn binding(tenant: Uuid, v: &AgentVersion) -> Result<Binding, AppErro
 
 // Deployment service identities are dedicated to a single read-only binding.
 // Never let them submit ordinary user messages or wake an unrelated session.
+pub(crate) fn require_bound_sender(principal: &Principal, session: Uuid) -> Result<(), AppError> {
+    let raw = std::env::var("MDN_AGENTS_READONLY_WAKE_BINDINGS").map_err(|_| deny())?;
+    if !parse_bindings(&raw)?.iter().any(|b| {
+        b.tenant_id == principal.tenant_id
+            && b.source_subject == principal.subject_id
+            && b.session_id == Some(session)
+    }) {
+        return Err(deny());
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_not_bridge(subject: &str) -> Result<(), AppError> {
     match std::env::var("MDN_AGENTS_READONLY_WAKE_BINDINGS") {
         Ok(raw)

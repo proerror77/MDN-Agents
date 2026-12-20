@@ -7083,6 +7083,28 @@ async fn readonly_wake_unknown_dispatch_cannot_rebill_or_double_charge_turn() {
 #[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_readonly_wake_running_pause_and_retry_preserve_cursor() {
+    run_pg_wake_scenario(WakeScenario::Pause).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_readonly_wake_membership_delivers_only_bound_events() {
+    run_pg_wake_scenario(WakeScenario::Membership).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_membership_delivers_only_bound_events() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Membership,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+async fn run_pg_wake_scenario(scenario: WakeScenario) {
     let (mut state, _) = postgres_harness_test_session().await;
     let StoreBackend::Postgres(pool) = &state.store else {
         unreachable!()
@@ -7096,12 +7118,13 @@ async fn postgres_readonly_wake_running_pause_and_retry_preserve_cursor() {
         .unwrap();
     state.tenant_id = tenant;
     state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant);
-    Box::pin(exercise_readonly_wake(state, WakeScenario::Pause)).await;
+    Box::pin(exercise_readonly_wake(state, scenario)).await;
 }
 
 #[cfg(unix)]
 #[derive(PartialEq)]
 enum WakeScenario {
+    Membership,
     Consecutive,
     Pause,
     Unknown,
@@ -7260,6 +7283,19 @@ async fn exercise_readonly_wake(state: AppState, scenario: WakeScenario) {
     }
     bindings[0]["session_id"] = json!(id);
     let _bound = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+    if scenario == WakeScenario::Membership {
+        Box::pin(check_wake_membership(
+            &state,
+            app,
+            id,
+            grant,
+            bindings,
+            event(100),
+            reply,
+        ))
+        .await;
+        return;
+    }
     let before_sessions = state.list_sessions().await.unwrap().len();
     let before_runs = state.list_workflow_runs().await.unwrap().len();
     assert!(
@@ -7728,4 +7764,236 @@ async fn exercise_readonly_wake(state: AppState, scenario: WakeScenario) {
             assert!(entries[13]["sessionId"].is_null() && entries[13]["grantId"].is_null());
         }
     }
+}
+
+#[cfg(unix)]
+async fn check_wake_membership(
+    state: &AppState,
+    app: Router,
+    id: Uuid,
+    grant: Uuid,
+    bindings: Value,
+    event: Value,
+    reply: fn(&[u8]) -> Value,
+) {
+    let _dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "false");
+    let _admin = EnvVarGuard::remove("MDN_AGENTS_DEV_ADMIN_TOKEN");
+    let _trusted = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "true");
+    let secret = "bound-wake-dedicated-transport-test-token";
+    let _peer = EnvVarGuard::set("MDN_AGENTS_TRUSTED_INGRESS_TOKEN", secret);
+    let bearer = format!("Bearer {secret}");
+    let subject = "test-bridge";
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("x-mdn-agents-subject", subject),
+    ];
+    let path = format!("/api/sessions/{id}/events");
+    let valid = json!({"events":[event]});
+    let post = |body: Value, h: &[(&str, &str)]| {
+        request_value(
+            app.clone(),
+            json_request_with_headers("POST", &path, body, h),
+        )
+    };
+    let deliver = || post(valid.clone(), &headers);
+    assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    let org = state
+        .create_organization(
+            CreateOrganization {
+                name: "Dedicated bridge".into(),
+                slug: format!("bridge-{id}"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let membership = |role: &str| CreateMembership {
+        user_id: subject.into(),
+        team_id: None,
+        project_id: None,
+        role: role.into(),
+    };
+    // An older reader must fail on an unrecognised role, never substitute a writer.
+    let unknown = state
+        .create_membership(org.id, membership("unsupported_future_wake"))
+        .await
+        .unwrap();
+    assert_eq!(deliver().await.0, StatusCode::BAD_REQUEST);
+    state.delete_membership(unknown.id).await.unwrap();
+    let member = state
+        .create_membership(org.id, membership("readonly_wake"))
+        .await
+        .unwrap();
+    let extra = state
+        .create_membership(org.id, membership("operator"))
+        .await
+        .unwrap();
+    assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    state.delete_membership(extra.id).await.unwrap();
+    if let StoreBackend::Memory(inner) = &state.store {
+        // Binding the session does not supersede the agent's team boundary.
+        let agent_id = state.get_session(id).await.unwrap().agent_id;
+        inner
+            .write()
+            .await
+            .agents
+            .get_mut(&agent_id)
+            .unwrap()
+            .team_id = Some(Uuid::new_v4());
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+        inner
+            .write()
+            .await
+            .agents
+            .get_mut(&agent_id)
+            .unwrap()
+            .team_id = None;
+    }
+    assert_eq!(
+        post(valid.clone(), &headers[1..]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(valid.clone(), &headers[..1]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    {
+        let _no_peer = EnvVarGuard::remove("MDN_AGENTS_TRUSTED_INGRESS_TOKEN");
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    }
+    for (field, value) in [
+        ("tenant_id", json!(Uuid::new_v4())),
+        ("agent_version_id", json!(Uuid::new_v4())),
+        ("session_id", Value::Null),
+        ("session_id", json!(Uuid::new_v4())),
+        ("ontology", json!("PersonalLife")),
+        ("source_subject", json!("other")),
+    ] {
+        let mut changed = bindings.clone();
+        changed[0][field] = value;
+        let _changed = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &changed.to_string());
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN, "{field}");
+    }
+    {
+        let _off = EnvVarGuard::remove("MDN_AGENTS_READONLY_WAKE_BINDINGS");
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post(
+                json!({"events":[{"type":"user.message","payload":{"content":"ordinary"}}]}),
+                &headers
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    {
+        let _deny = EnvVarGuard::set("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS", "other");
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    }
+    let ordinary = json!({"type":"user.message","payload":{"content":"ordinary"}});
+    for batch in [json!([ordinary]), json!([event, ordinary])] {
+        assert_eq!(
+            post(json!({"events":batch}), &headers).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (method, route, data) in [
+        ("GET", path.clone(), Value::Null),
+        ("GET", format!("/api/sessions/{id}"), Value::Null),
+        (
+            "POST",
+            "/api/invitations/accept".into(),
+            json!({"token":"test-only"}),
+        ),
+        (
+            "POST",
+            format!("/api/sessions/{id}/messages"),
+            json!({"message":"ordinary"}),
+        ),
+        (
+            "POST",
+            format!("/api/sessions/{}/events", Uuid::new_v4()),
+            valid.clone(),
+        ),
+    ] {
+        let (status, body) = request_value(
+            app.clone(),
+            json_request_with_headers(method, &route, data, &headers),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route} {body}");
+    }
+    let before = state.list_events(id).await.unwrap();
+    assert!(
+        !before
+            .iter()
+            .any(|e| is_foundry_change_wake_event(&e.event_type))
+    );
+    let accepted = deliver().await;
+    assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
+    assert_eq!(accepted, deliver().await);
+    let after = state.list_events(id).await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|e| is_foundry_change_wake_event(&e.event_type))
+            .count(),
+        1
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.event_type == "foundry.wake.consumed")
+    );
+    let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
+    let queued: Vec<_> = jobs
+        .iter()
+        .filter(|job| job.status == SessionLoopJobStatus::Queued)
+        .collect();
+    assert_eq!(queued.len(), 1);
+    let running = state
+        .start_session_loop_job(queued[0].id, "fixture")
+        .await
+        .unwrap();
+    let outcome = crate::readonly_wake::OFFLINE_REPLY
+        .scope(reply, Box::pin(run_session_loop(state, &running)))
+        .await;
+    assert_eq!(outcome.as_ref().unwrap().status, SessionStatus::Idle);
+    let settled = Box::pin(settle_session_loop_attempt(
+        state, &running, "fixture", &outcome, None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        settled.job.processed_event_seq,
+        running.pending_event_seq_end
+    );
+    assert_eq!(accepted, deliver().await);
+    let log = state.list_events(id).await.unwrap();
+    let receipts: Vec<_> = log
+        .iter()
+        .filter(|e| e.event_type == "foundry.wake.consumed")
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].payload["event_id"], accepted.1[0]["id"]);
+    assert_eq!(receipts[0].payload["grant_id"], json!(grant));
+    assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+    let terminal = match &state.store {
+        StoreBackend::Memory(_) => "expired",
+        StoreBackend::Postgres(_) => "revoked",
+    };
+    state
+        .update_task_grant_status(grant, terminal)
+        .await
+        .unwrap();
+    assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    state.delete_membership(member.id).await.unwrap();
+    assert!(
+        state
+            .membership_roles_for_subject(subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
