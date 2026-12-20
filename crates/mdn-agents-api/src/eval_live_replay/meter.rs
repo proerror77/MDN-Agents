@@ -50,7 +50,8 @@ impl ReplayMeter {
                 .as_ref()
                 .and_then(|rec| rec.config.get("pricing"))
                 .ok_or_else(|| deny("capped replay requires explicit pricing"))?;
-            let model = pricing.get("models").and_then(|m| m.get(&provider.model));
+            let model =
+                crate::budget_ledger_runtime::model_pricing_override(pricing, &provider.model);
             for key in [
                 "per_1k_prompt_tokens_cents",
                 "per_1k_completion_tokens_cents",

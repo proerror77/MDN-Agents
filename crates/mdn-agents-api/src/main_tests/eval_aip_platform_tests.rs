@@ -1801,10 +1801,13 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
                 "name": "sandbox-llm",
                 "base_url": format!("http://{addr}"),
                 "default_model": "flaky-sandbox-model",
-                "config": { "api_key_env": key_env, "pricing":{
-                    "per_request_cents":10.0,
-                    "per_1k_prompt_tokens_cents":0.01,
-                    "per_1k_completion_tokens_cents":0.02
+                // Model-only, case-insensitive pricing must govern admission and settlement.
+                "config": { "api_key_env": key_env, "pricing": {
+                    "models": { "FLAKY-SANDBOX-MODEL": {
+                        "per_request_cents": 10.0,
+                        "per_1k_prompt_tokens_cents": 0.01,
+                        "per_1k_completion_tokens_cents": 0.02
+                    } }
                 } }
             }),
             &[("x-mdn-agents-roles", "admin")],

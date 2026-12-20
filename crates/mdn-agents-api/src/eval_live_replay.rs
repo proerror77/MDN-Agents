@@ -157,10 +157,8 @@ pub(crate) fn estimate_tokens_cost_usd(
     if let Some(provider) = provider_record
         && let Some(pricing) = provider.config.get("pricing")
     {
-        let model_pricing = pricing
-            .get("models")
-            .and_then(|models| models.get(model))
-            .unwrap_or(pricing);
+        let model_pricing =
+            crate::budget_ledger_runtime::model_pricing_override(pricing, model).unwrap_or(pricing);
         let per_request_cents = model_pricing
             .get("per_request_cents")
             .or_else(|| pricing.get("per_request_cents"))
