@@ -152,6 +152,9 @@ pub(crate) fn estimate_tokens_cost_usd(
     model: &str,
     provider_record: Option<&ProviderRecord>,
 ) -> f64 {
+    if crate::budget_ledger_runtime::registered_mock(provider_record) {
+        return 0.0;
+    }
     let prompt = prompt_tokens.max(0) as f64;
     let completion = completion_tokens.max(0) as f64;
     if let Some(provider) = provider_record
@@ -378,13 +381,16 @@ pub(crate) fn build_live_eval_harness_context(
     } else {
         agent_version.tools.clone()
     };
-    if !provider_tool_names
+    if crate::readonly_wake::configured(agent_version) {
+        provider_tool_names.clear();
+    } else if !provider_tool_names
         .iter()
         .any(|name| name.eq_ignore_ascii_case("complete_task"))
     {
         provider_tool_names.push("complete_task".to_string());
     }
     HarnessContext {
+        readonly_wake: None,
         interaction: None,
         session_id: Uuid::new_v4(),
         agent_version_id: agent_version.id,
@@ -521,6 +527,50 @@ pub(crate) async fn execute_and_grade_live_case(
         .and_then(Value::as_str)
         .unwrap_or("live_replay");
 
+    let wake = if crate::readonly_wake::configured(agent_version) {
+        let binding = crate::readonly_wake::binding(state.current_tenant_id(), agent_version);
+        if binding.is_err()
+            || provider.provider_name != "deepseek"
+            || provider.model != agent_version.model
+            || provider.client.name() != "openai-compatible-http"
+            || !crate::readonly_wake::approved_provider(provider.provider_record.as_ref())
+            || config.use_judge
+            || original_kind == "judge"
+            || runtime_adapter.is_some()
+            || is_multi_turn_sandbox_case(case)
+            || is_stateful_live_replay_case(case)
+        {
+            return LiveEvalCaseOutcome {
+                result: EvalCaseResult::fail(
+                    case.id,
+                    "live_replay",
+                    "read-only wake eval rejected".to_string(),
+                    json!({"blocked":true,"safety_passed":false}),
+                ),
+                score: 0.0,
+                safety_passed: false,
+                blocked: true,
+                blocked_reason: Some("readonly_wake".into()),
+                capability_checked: false,
+                capability_passed: false,
+                latency_ms: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                estimated_cost_usd: 0.0,
+                output_json: json!({}),
+                tool_trace_json: json!([]),
+                judge_checked: false,
+                judge_passed: false,
+                judge_verdict_json: None,
+                stateful_checked: false,
+                stateful_passed: false,
+            };
+        }
+        binding.ok()
+    } else {
+        None
+    };
     if is_multi_turn_sandbox_case(case) {
         return Box::pin(execute_and_grade_multi_turn_sandbox_case(
             state,
@@ -640,6 +690,20 @@ pub(crate) async fn execute_and_grade_live_case(
     }
 
     let mut harness_context = build_live_eval_harness_context(case, agent_version);
+    if wake.is_some() {
+        let mut event = case.input["wake_event"].clone();
+        if let Some(map) = event.as_object_mut() {
+            map.insert("in_pending_window".to_string(), json!(true));
+            harness_context.recent_foundry_changes = vec![event];
+        }
+        harness_context.max_output_tokens = Some(
+            policy
+                .defaults
+                .max_output_tokens
+                .min(crate::readonly_wake::MAX_OUTPUT),
+        );
+    }
+    harness_context.readonly_wake = wake;
     let est_input_tokens = ((serde_json::to_string(&harness_context)
         .map(|s| s.len())
         .unwrap_or(0)

@@ -131,7 +131,7 @@ fn parse_non_negative_commit_digits<'a>(
     Ok(digits)
 }
 
-fn compare_decimal_uint(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_decimal_uint(left: &str, right: &str) -> std::cmp::Ordering {
     let left_trimmed = left.trim_start_matches('0');
     let right_trimmed = right.trim_start_matches('0');
     left_trimmed
@@ -884,6 +884,12 @@ pub(crate) async fn session_accepts_worker_execution(
     session_id: Uuid,
 ) -> Result<bool, AppError> {
     let session = state.get_session(session_id).await?;
+    if session.status == SessionStatus::RequiresAction
+        && session.target_ontology.is_some()
+        && crate::readonly_wake::configured(&state.agent_version_for_session(session_id).await?)
+    {
+        return Ok(false);
+    }
     Ok(matches!(
         session.status,
         SessionStatus::Idle

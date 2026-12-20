@@ -14,6 +14,7 @@ pub(crate) struct ReplayMeter {
     receipts: Vec<Value>,
     trial_cost: i64,
     failed: bool,
+    require_receipt: bool,
 }
 
 impl ReplayMeter {
@@ -25,6 +26,7 @@ impl ReplayMeter {
             receipts: vec![],
             trial_cost: 0,
             failed: false,
+            require_receipt: cap.is_some(),
         }
     }
 
@@ -43,8 +45,16 @@ impl ReplayMeter {
     ) -> Result<InternalBudgetReservation, BudgetLedgerError> {
         let deny = |msg| BudgetLedgerError::budget_exceeded("run", msg);
         let capped = self.remaining.is_some();
+        // Wake replays still share the campaign ledger when no per-run cap was supplied.
+        self.require_receipt |= context.readonly_wake.is_some();
+        if self.require_receipt && (self.pending.is_some() || self.failed) {
+            return Err(deny("live replay has an unresolved provider reservation"));
+        }
         let mut input = input;
-        if capped && provider.client.name() != "mock-openai-compatible" {
+        let mock_client = provider.client.name() == "mock-openai-compatible";
+        let free_mock = mock_client
+            && crate::budget_ledger_runtime::registered_mock(provider.provider_record.as_ref());
+        if capped && !mock_client {
             let pricing = provider
                 .provider_record
                 .as_ref()
@@ -79,11 +89,7 @@ impl ReplayMeter {
             output,
         );
         if let Some(remaining) = self.remaining
-            && (self.pending.is_some()
-                || self.failed
-                || cost <= 0
-                || cost == i64::MAX
-                || cost > remaining)
+            && (cost < 0 || (cost == 0 && !free_mock) || cost == i64::MAX || cost > remaining)
         {
             return Err(deny(
                 "live replay cannot reserve a bounded call within remaining max_cost_usd",
@@ -132,7 +138,8 @@ impl ReplayMeter {
                 return;
             };
             if let Some(remaining) = &mut self.remaining {
-                self.failed |= cost > ceiling || cost <= 0;
+                // Only a registered mock can reserve a zero ceiling.
+                self.failed |= cost > ceiling || cost < 0 || (cost == 0 && ceiling != 0);
                 *remaining = remaining.saturating_sub(cost);
             }
             self.trial_cost = self.trial_cost.saturating_add(cost);
@@ -142,7 +149,7 @@ impl ReplayMeter {
     }
 
     pub(crate) fn finish_trial(&mut self, outcome: &mut LiveEvalCaseOutcome) {
-        if self.remaining.is_some() {
+        if self.require_receipt {
             self.failed |= self.pending.is_some();
             outcome.estimated_cost_usd = self.trial_cost as f64 / 1e6;
             if self.failed {

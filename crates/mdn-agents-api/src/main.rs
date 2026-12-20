@@ -95,6 +95,7 @@ mod process_control;
 mod provider;
 mod provider_governance_runtime;
 mod provider_mcp_runtime;
+mod readonly_wake;
 mod remote_computer_events;
 mod remote_computer_execution_transport;
 mod remote_computer_production;

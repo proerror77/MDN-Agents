@@ -25,6 +25,8 @@ pub(crate) struct NativeConnectorReadback {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HarnessContext {
+    #[serde(skip)]
+    pub(crate) readonly_wake: Option<crate::readonly_wake::Binding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) interaction: Option<crate::session_interaction_view::InteractionSnapshot>,
     pub(crate) session_id: Uuid,
@@ -102,6 +104,16 @@ pub(crate) trait ProviderClient: Send + Sync {
     // Capped replay needs the final request including the system contract and tool schemas.
     fn prompt_token_ceiling(&self, _context: &HarnessContext) -> Option<i64> {
         None
+    }
+
+    async fn complete_readonly_wake(
+        &self,
+        _state: &crate::AppState,
+        _context: HarnessContext,
+    ) -> Result<ProviderResponse, AppError> {
+        Err(AppError::forbidden(
+            "provider does not support read-only wake dispatch",
+        ))
     }
 
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError>;
@@ -582,12 +594,6 @@ impl OpenAiCompatibleProviderClient {
         &self,
         context: &HarnessContext,
     ) -> Result<(Value, BTreeMap<String, String>), AppError> {
-        let (tools, wire_to_canonical) = encode_openai_wire_tools(provider_tool_schemas(
-            &context.provider_tool_names,
-            context.step_output.as_ref(),
-            context.handoff_result_schema.as_ref(),
-        ));
-        let system_prompt = render_harness_system_prompt(&context.system_prompt);
         let effective_max_tokens = context
             .max_output_tokens
             .map(|limit| limit.min(self.max_output_tokens))
@@ -598,6 +604,21 @@ impl OpenAiCompatibleProviderClient {
             .map(|limit| limit.min(self.max_prompt_bytes))
             .unwrap_or(self.max_prompt_bytes)
             .max(1024);
+        if context.readonly_wake.is_some() {
+            let body = crate::readonly_wake::request_body(
+                &self.model,
+                context,
+                effective_max_tokens,
+                effective_max_prompt_bytes,
+            )?;
+            return Ok((body, BTreeMap::new()));
+        }
+        let (tools, wire_to_canonical) = encode_openai_wire_tools(provider_tool_schemas(
+            &context.provider_tool_names,
+            context.step_output.as_ref(),
+            context.handoff_result_schema.as_ref(),
+        ));
+        let system_prompt = render_harness_system_prompt(&context.system_prompt);
         let serialized_context = serde_json::to_string(context)?;
         let prompt_bytes = serialized_context.len().saturating_add(system_prompt.len());
         if prompt_bytes > effective_max_prompt_bytes {
@@ -797,9 +818,38 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         Some(&self.model)
     }
 
+    async fn complete_readonly_wake(
+        &self,
+        state: &crate::AppState,
+        context: HarnessContext,
+    ) -> Result<ProviderResponse, AppError> {
+        let endpoint = format!("{}/v1/chat/completions", self.base_url);
+        let (body, _) = self.request_body(&context)?;
+        crate::readonly_wake::complete(
+            &self.client,
+            &self.api_key,
+            &endpoint,
+            &context,
+            body,
+            Some(state),
+        )
+        .await
+    }
+
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
         let (mut body, wire_to_canonical) = self.request_body(&context)?;
+        if context.readonly_wake.is_some() {
+            return crate::readonly_wake::complete(
+                &self.client,
+                &self.api_key,
+                &endpoint,
+                &context,
+                body,
+                None,
+            )
+            .await;
+        }
         let mut response = self
             .client
             .post(&endpoint)
@@ -1603,6 +1653,7 @@ mod tests {
 
     fn mock_harness_context() -> HarnessContext {
         HarnessContext {
+            readonly_wake: None,
             interaction: None,
             session_id: Uuid::new_v4(),
             agent_version_id: Uuid::new_v4(),

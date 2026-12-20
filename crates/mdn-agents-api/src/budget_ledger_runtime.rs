@@ -682,6 +682,15 @@ pub(crate) fn model_pricing_override<'a>(pricing: &'a Value, model: &str) -> Opt
     })
 }
 
+pub(crate) fn registered_mock(provider: Option<&crate::ProviderRecord>) -> bool {
+    provider.is_some_and(|record| {
+        matches!(
+            record.provider_type.trim().to_ascii_lowercase().as_str(),
+            "mock" | "mock_openai_compatible"
+        )
+    })
+}
+
 /// Computes conservative or stored-provider microusd cost for internal LLM calls
 /// (`eval_live_replay`, `eval_judge`, `evolve_synthesizer`). Never returns 0 for
 /// non-mock billed providers with non-zero tokens so `max_cost_microusd`-only policies
@@ -697,11 +706,8 @@ pub(crate) fn estimate_provider_cost_microusd(
 
     let prompt = prompt_tokens.max(0);
     let completion = completion_tokens.max(0);
-    if let Some(rec) = provider {
-        let ptype = rec.provider_type.trim().to_ascii_lowercase();
-        if matches!(ptype.as_str(), "mock" | "mock_openai_compatible") {
-            return 0;
-        }
+    if registered_mock(provider) {
+        return 0;
     }
 
     let mut per_request_cents = 0.0_f64;

@@ -91,7 +91,7 @@ async fn native_connector_readbacks(
 pub(crate) const MAX_HARNESS_TOOL_RESULTS: usize = 10;
 pub(crate) const MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_HARNESS_FOUNDRY_CHANGES: usize = 10;
-const MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES: usize = 8 * 1024;
 const MAX_HARNESS_EXECUTION_EVENTS: usize = 10;
 const MAX_HARNESS_EXECUTION_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
 const MAX_HARNESS_EXECUTION_EVENTS_TOTAL_BYTES: usize = 32 * 1024;
@@ -971,13 +971,16 @@ pub(crate) async fn build_harness_context(
         pending_event_seq_start,
         pending_event_seq_end,
     );
-    let recent_foundry_changes = harness_recent_foundry_changes(
+    let mut recent_foundry_changes = harness_recent_foundry_changes(
         events,
         &in_window,
         pending_event_seq_start,
         pending_event_seq_end,
     );
 
+    if crate::readonly_wake::configured(&agent_version) {
+        recent_foundry_changes.retain(|event| event["in_pending_window"] == true);
+    }
     let mut custom_tool_any_truncated = false;
     let raw_custom_tool_results = context_events
         .iter()
@@ -1085,6 +1088,14 @@ pub(crate) async fn build_harness_context(
         })
         .or(session.mode.as_deref());
     let active_fde_mode_profile = effective_mode_id.and_then(crate::find_fde_mode);
+    let readonly_wake = if crate::readonly_wake::configured(&agent_version) {
+        Some(crate::readonly_wake::binding(
+            state.current_tenant_id(),
+            &agent_version,
+        )?)
+    } else {
+        None
+    };
     let effective_system_prompt = match active_fde_mode_profile.as_ref() {
         Some(profile) => {
             crate::build_mode_augmented_system_prompt(&agent_version.system_prompt, profile)
@@ -1127,6 +1138,7 @@ pub(crate) async fn build_harness_context(
         .await?
         .map(|(_, handoff)| handoff.result_schema.unwrap_or_else(|| json!({})));
     let mut context = HarnessContext {
+        readonly_wake,
         handoff_result_schema,
         interaction,
         step_output,
@@ -1353,6 +1365,9 @@ pub(crate) fn provider_tool_names_for_grant_and_agent_version(
     grant: Option<&TaskGrant>,
     agent_version: &AgentVersion,
 ) -> Vec<String> {
+    if crate::readonly_wake::configured(agent_version) {
+        return Vec::new();
+    }
     let names = default_provider_tool_names();
     let agent_allowed = agent_version
         .tools
@@ -1892,11 +1907,23 @@ async fn run_provider_harness_with_pricing(
         return Err(dispatch_error.into_app_error());
     }
 
-    let response = match provider.complete(context).await {
+    let readonly = context.readonly_wake.is_some();
+    let response = match async {
+        if readonly {
+            Box::pin(crate::readonly_wake::validate_context(
+                state, &context, provider,
+            ))
+            .await?;
+            return provider.complete_readonly_wake(state, context).await;
+        }
+        provider.complete(context).await
+    }
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
-            let unbilled =
-                crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
+            let unbilled = (readonly && crate::readonly_wake::is_paused(&error))
+                || crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
             let _ = budget_reservation
                 .settle_error(state, unbilled, Some(error.status.as_u16().to_string()))
                 .await;
@@ -2050,7 +2077,14 @@ pub(crate) async fn provider_client_for_session(
 ) -> Result<SessionProvider, AppError> {
     let agent_version = state.agent_version_for_session(session_id).await?;
     let policy = state.policy_for_session(session_id).await?;
-    if let Some(provider) = state.provider_by_name(&agent_version.provider).await? {
+    let provider = state.provider_by_name(&agent_version.provider).await?;
+    let read_only = crate::readonly_wake::configured(&agent_version);
+    if read_only && !crate::readonly_wake::approved_provider(provider.as_ref()) {
+        return Err(AppError::forbidden(
+            "read-only wake requires the approved stored provider",
+        ));
+    }
+    if let Some(provider) = provider {
         if provider.status != "active" {
             return Err(AppError::forbidden(format!(
                 "provider {} is not active",
@@ -2096,8 +2130,24 @@ pub(crate) async fn provider_client_for_session(
                 .filter(|v| *v > 0)
                 .map(|v| v.min(policy.defaults.max_output_tokens))
                 .unwrap_or(policy.defaults.max_output_tokens);
-            let client = OpenAiCompatibleProviderClient::from_parts(base_url, api_key, model)?
-                .with_budget_limits(max_output_tokens, policy.defaults.max_context_bytes);
+            let client = if read_only {
+                // The shared ordinary provider may follow redirects. A wake has exactly
+                // one authorized destination and one reservation per HTTP attempt.
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .https_only(true)
+                    .http1_only()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .timeout(Duration::from_secs(60))
+                    .build()?;
+                OpenAiCompatibleProviderClient::from_parts_with_client(
+                    base_url, api_key, model, http,
+                )?
+            } else {
+                OpenAiCompatibleProviderClient::from_parts(base_url, api_key, model)?
+            }
+            .with_budget_limits(max_output_tokens, policy.defaults.max_context_bytes);
             return Ok(SessionProvider {
                 label: provider.name.clone(),
                 client: Box::new(client),
@@ -2991,6 +3041,14 @@ pub(crate) async fn project_session_event_to_loop_from(
     let Some(reason) = session_loop_reason_for_event(&event.event_type) else {
         return Ok(None);
     };
+    if is_foundry_change_wake_event(&event.event_type)
+        && crate::readonly_wake::configured(
+            &state.agent_version_for_session(event.session_id).await?,
+        )
+    {
+        Box::pin(state.project_readonly_wake(event)).await?;
+        return Ok(None);
+    }
     if event.event_type == "tool.result"
         && event.payload.get("origin").and_then(Value::as_str) == Some("session_loop")
         && matches!(
@@ -3289,6 +3347,23 @@ pub(crate) async fn run_session_loop(
     job: &SessionLoopJob,
 ) -> Result<Session, AppError> {
     let id = job.session_id;
+    let session = state.get_session(id).await?;
+    if session.origin == crate::types::session::SessionOriginKind::Workflow
+        && session.target_ontology.is_some()
+    {
+        let v = state.agent_version_for_session(id).await?;
+        if crate::readonly_wake::configured(&v) {
+            return Box::pin(crate::readonly_wake::run_windows(state, job, &v)).await;
+        }
+    }
+    Box::pin(run_session_loop_inner(state, job)).await
+}
+
+pub(crate) async fn run_session_loop_inner(
+    state: &AppState,
+    job: &SessionLoopJob,
+) -> Result<Session, AppError> {
+    let id = job.session_id;
     if !session_accepts_worker_execution(state, id).await? {
         return Err(AppError::bad_request(
             "session is terminal and cannot run session loop work",
@@ -3419,6 +3494,16 @@ pub(crate) async fn run_session_loop(
     }
 
     let active_task_grant = match active_task_grant {
+        // Only this restricted, bound flow reserves its turn after ledger admission
+        // immediately before provider dispatch. Ordinary sessions are unchanged.
+        Some((run, grant))
+            if crate::readonly_wake::is_timed_per_wake(&grant)
+                && crate::readonly_wake::configured(
+                    &state.agent_version_for_session(id).await?,
+                ) =>
+        {
+            Some((run, grant))
+        }
         Some((run, grant)) => {
             let reserved = match state.reserve_task_grant_turn(grant.id).await {
                 Ok(grant) => grant,
@@ -3907,12 +3992,13 @@ pub(crate) async fn authorize_session_run(
     headers: &HeaderMap,
     session_id: Uuid,
 ) -> Result<(), AppError> {
-    authorize_request(
+    let principal = crate::request_auth::authorized_resource_principal(
         state,
         headers,
         Permission::SessionsRun,
         "session",
         Some(session_id),
     )
-    .await
+    .await?;
+    crate::readonly_wake::ensure_not_bridge(&principal.subject_id)
 }

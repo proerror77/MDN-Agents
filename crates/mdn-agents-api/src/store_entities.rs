@@ -1465,6 +1465,12 @@ impl AppState {
         origin: SessionOrigin,
     ) -> Result<Session, AppError> {
         let (origin_kind, origin_ref) = origin.into_parts();
+        let target_ontology = crate::readonly_wake::target(
+            self.current_tenant_id(),
+            &agent_version,
+            origin_kind,
+            target_ontology,
+        )?;
         let now = Utc::now();
         let session = Session {
             id: Uuid::new_v4(),

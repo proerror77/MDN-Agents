@@ -117,8 +117,11 @@ pub(crate) fn task_grant_runtime_denial_with_defaults(
         .map_or(defaults.max_runtime_seconds, |seconds| {
             seconds.min(defaults.max_runtime_seconds)
         });
-    if now.signed_duration_since(grant.created_at).num_seconds()
-        >= i64::from(effective_runtime_seconds)
+    // Only the server-issued, expiring, zero-capability root can idle between events.
+    // The session loop independently applies a timeout on every execution.
+    if !crate::readonly_wake::is_timed_per_wake(grant)
+        && now.signed_duration_since(grant.created_at).num_seconds()
+            >= i64::from(effective_runtime_seconds)
     {
         return Some(("task grant runtime budget expired", true));
     }
