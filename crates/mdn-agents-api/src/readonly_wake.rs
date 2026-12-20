@@ -256,13 +256,31 @@ pub(crate) async fn authorized_ingress(
     let (r, g) = active_task_grant_for_session(state, id)
         .await?
         .ok_or_else(deny)?;
+    check_wake_rows(&b, v, &s, &r, &g)?;
+    if !state
+        .agent_version_has_promoted_release(v.agent_id, v.id, "production")
+        .await?
+    {
+        return Err(deny());
+    }
+    Ok((b, g, s.status == SessionStatus::RequiresAction))
+}
+
+fn check_wake_rows(
+    b: &Binding,
+    v: &AgentVersion,
+    s: &Session,
+    r: &WorkflowRun,
+    g: &TaskGrant,
+) -> Result<(), AppError> {
+    let id = s.id;
     if b.session_id != Some(id)
         || r.primary_session_id != id
         || r.root_task_grant_id != Some(g.id)
         || g.workflow_run_id != r.id
         || g.grantee_agent_id != Some(v.agent_id)
         || g.session_id != Some(id)
-        || !is_timed_per_wake(&g)
+        || !is_timed_per_wake(g)
         || s.origin != SessionOriginKind::Workflow
         || s.agent_version_id != Some(v.id)
         || s.agent_id != v.agent_id
@@ -280,13 +298,10 @@ pub(crate) async fn authorized_ingress(
         || s.target_ontology.as_deref() != Some(b.ontology.as_str())
         || s.mode.is_some()
         || s.mcp_server_id.is_some()
-        || !state
-            .agent_version_has_promoted_release(v.agent_id, v.id, "production")
-            .await?
     {
         return Err(deny());
     }
-    Ok((b, g, s.status == SessionStatus::RequiresAction))
+    Ok(())
 }
 
 impl Binding {
@@ -721,37 +736,278 @@ async fn accepted_replay(
     Ok(Some(accepted))
 }
 
-pub(crate) async fn preflight(
-    state: &AppState,
-    b: &Binding,
-    g: &TaskGrant,
-    paused: bool,
-    batch: &[(String, Value)],
-) -> Result<Option<Vec<SessionEvent>>, AppError> {
-    let id = g.session_id.ok_or_else(deny)?;
-    let admission = if paused {
-        Err(busy())
-    } else {
-        let defaults = state.policy_defaults_for_task_grant(g).await?;
-        let keys: Vec<_> = batch.iter().map(|(key, _)| key.clone()).collect();
-        ledger_dir().and_then(|dir| admit(&dir, b, g, defaults.max_turns, &keys))
-    };
-    if let Err(e) = admission {
-        if let Some(accepted) = accepted_replay(state, id, g.id, batch).await? {
-            return Ok(Some(accepted));
-        }
-        state
-            .append_event(
-                "system",
-                Some(g.id),
-                id,
-                "foundry.wake.not_admitted",
-                json!({"consumed":false,"reason":"admission_unavailable","event_count":batch.len()}),
-            )
-            .await?;
-        return Err(e);
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static INGRESS_GATE: (bool, std::sync::Arc<tokio::sync::Barrier>);
+}
+
+#[cfg(test)]
+async fn ingress_gate(locked: bool) {
+    if let Ok((at, gate)) = INGRESS_GATE.try_with(Clone::clone)
+        && at == locked
+    {
+        gate.wait().await;
+        gate.wait().await;
     }
-    Ok(None)
+}
+
+// Admission uses a durable, idempotent file ledger shared with non-Rust consumers.
+// The grant stays locked through reservation and durable event/queue publication.
+// A failed DB commit may conservatively retain a hold, never unmetered work.
+pub(crate) async fn commit_ingress(
+    state: &AppState,
+    binding: &Binding,
+    expected: &TaskGrant,
+    version: &AgentVersion,
+    principal: &Principal,
+    batch: &[(String, Value)],
+) -> Result<Vec<SessionEvent>, AppError> {
+    let id = expected.session_id.ok_or_else(deny)?;
+    let defaults = state.policy_defaults_for_task_grant(expected).await?;
+    let request = Ingress {
+        binding,
+        expected,
+        version,
+        principal,
+        batch,
+        defaults,
+    };
+    #[cfg(test)]
+    ingress_gate(false).await;
+    match Box::pin(request.commit(state, id)).await {
+        Err(e) if is_paused(&e) => {
+            if let Some(accepted) = accepted_replay(state, id, expected.id, batch).await? {
+                return Ok(accepted);
+            }
+            state.append_event(
+                "system",Some(expected.id),id,"foundry.wake.not_admitted",
+                json!({"consumed":false,"reason":"admission_unavailable","event_count":batch.len()}),
+            ).await?;
+            Err(e)
+        }
+        result => result,
+    }
+}
+
+struct Ingress<'a> {
+    binding: &'a Binding,
+    expected: &'a TaskGrant,
+    version: &'a AgentVersion,
+    principal: &'a Principal,
+    batch: &'a [(String, Value)],
+    defaults: crate::policy::PolicyDefaults,
+}
+
+impl Ingress<'_> {
+    fn validate(
+        &self,
+        session: &Session,
+        run: &WorkflowRun,
+        grant: &TaskGrant,
+    ) -> Result<(), AppError> {
+        check_wake_rows(self.binding, self.version, session, run, grant)?;
+        if grant.id != self.expected.id
+            || grant.workflow_run_id != self.expected.workflow_run_id
+            || crate::store_workflows::task_grant_runtime_denial_with_defaults(
+                grant,
+                Utc::now(),
+                &self.defaults,
+            )
+            .is_some()
+        {
+            return Err(deny());
+        }
+        if session.status == SessionStatus::RequiresAction {
+            return Err(busy());
+        }
+        Ok(())
+    }
+
+    fn hold(&self, grant: &TaskGrant) -> Result<(), AppError> {
+        let keys: Vec<_> = self.batch.iter().map(|(key, _)| key.clone()).collect();
+        admit(
+            &ledger_dir()?,
+            self.binding,
+            grant,
+            self.defaults.max_turns,
+            &keys,
+        )
+    }
+
+    async fn commit(&self, state: &AppState, id: Uuid) -> Result<Vec<SessionEvent>, AppError> {
+        use crate::store_backend::StoreBackend;
+        use crate::store_session_loop_jobs::{
+            notify_state_work_available, project_wake_memory, project_wake_tx,
+        };
+        let tenant = state.current_tenant_id();
+        if self.principal.tenant_id != tenant
+            || self.binding.tenant_id != tenant
+            || self.batch.is_empty()
+        {
+            return Err(deny());
+        }
+        let run_id = self.expected.workflow_run_id;
+        let grant_id = self.expected.id;
+        let event_type = "foundry.ontology_changes";
+        let mut accepted = Vec::with_capacity(self.batch.len());
+        let mut inserted: Vec<SessionEvent> = Vec::new();
+        let inputs = self.batch.iter().map(|(key, payload)| {
+            let event_id = derive_foundry_wake_event_id(id, key);
+            let audit = build_foundry_wake_ingested_audit_log(
+                id,
+                event_id,
+                event_type,
+                payload,
+                Some(self.principal),
+            );
+            (event_id, payload, audit)
+        });
+        let job = match &state.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                #[cfg(test)]
+                ingress_gate(true).await;
+                let grant = store.task_grants.get(&grant_id).ok_or_else(deny)?;
+                self.validate(
+                    store.sessions.get(&id).ok_or_else(deny)?,
+                    store.workflow_runs.get(&run_id).ok_or_else(deny)?,
+                    grant,
+                )?;
+                if tenant != state.configured_tenant_id()
+                    || !store.agent_releases.values().any(|release| {
+                        release.agent_id == self.version.agent_id
+                            && release.agent_version_id == self.version.id
+                            && release.status == "promoted"
+                            && release.environment.eq_ignore_ascii_case("production")
+                            && release.automation_policy["source"] != "workflow_pack_release"
+                    })
+                {
+                    return Err(deny());
+                }
+                // Stage the entire batch before changing the ledger, event list or queue.
+                let mut audits = Vec::new();
+                let start = store.events.get(&id).map_or(0, Vec::len);
+                for (event_id, payload, audit) in inputs {
+                    let existing = inserted
+                        .iter()
+                        .chain(store.events.values().flatten())
+                        .find(|e| e.id == event_id);
+                    let event = if let Some(event) = existing {
+                        crate::store_events::validate_idempotent_event_identity(
+                            event, "system", None, id, event_type, payload,
+                        )?;
+                        if !store.audit_logs.contains_key(&audit.id)
+                            && !store.audit_logs.values().any(|log| {
+                                log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION
+                                    && log.resource_type == "session_event"
+                                    && log.resource_id == Some(event_id)
+                            })
+                            && !inserted.iter().any(|e| e.id == event_id)
+                        {
+                            #[cfg(test)]
+                            crate::store_events::maybe_fail_foundry_wake_audit_write(event_id)?;
+                            audits.push(crate::store_events::backfill_foundry_wake_audit_log(
+                                event, &audit,
+                            ));
+                        }
+                        event.clone()
+                    } else {
+                        #[cfg(test)]
+                        crate::store_events::maybe_fail_foundry_wake_audit_write(event_id)?;
+                        let event = SessionEvent {
+                            id: event_id,
+                            session_id: id,
+                            seq: (start + inserted.len() + 1) as i64,
+                            parent_event_id: None,
+                            actor_type: "system".into(),
+                            actor_id: None,
+                            event_type: event_type.into(),
+                            payload: payload.clone(),
+                            created_at: Utc::now(),
+                        };
+                        inserted.push(event.clone());
+                        audits.push(audit);
+                        event
+                    };
+                    accepted.push(event);
+                }
+                self.hold(grant)?;
+                let job = project_wake_memory(
+                    &mut store,
+                    accepted.iter().max_by_key(|e| e.seq).ok_or_else(deny)?,
+                )?;
+                store
+                    .events
+                    .entry(id)
+                    .or_default()
+                    .extend(inserted.iter().cloned());
+                for audit in audits {
+                    store.audit_logs.entry(audit.id).or_insert(audit);
+                }
+                job
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
+                    .bind(tenant).bind(id).execute(&mut *tx).await?;
+                let (run, session, grant) =
+                    crate::store_workflows::lock_wake_rows(&mut tx, tenant, run_id, id, grant_id)
+                        .await?;
+                #[cfg(test)]
+                ingress_gate(true).await;
+                self.validate(&session, &run, &grant)?;
+                sqlx::query("SELECT id FROM agent_releases WHERE tenant_id=$1 AND agent_id=$2 AND agent_version_id=$3
+                    AND lower(environment)='production' AND status='promoted'
+                    AND COALESCE(automation_policy ->> 'source','') <> 'workflow_pack_release' FOR SHARE")
+                    .bind(tenant).bind(self.version.agent_id).bind(self.version.id)
+                    .fetch_optional(&mut *tx).await?.ok_or_else(deny)?;
+                for (event_id, payload, audit) in inputs {
+                    let (event, replay) = crate::store_events::append_wake_tx(
+                        &mut tx,
+                        tenant,
+                        id,
+                        event_id,
+                        event_type,
+                        payload.clone(),
+                        audit,
+                    )
+                    .await?;
+                    if replay {
+                        crate::store_events::validate_idempotent_event_identity(
+                            &event, "system", None, id, event_type, payload,
+                        )?;
+                    } else {
+                        inserted.push(event.clone());
+                    }
+                    accepted.push(event);
+                }
+                let job = project_wake_tx(
+                    &mut tx,
+                    tenant,
+                    accepted.iter().max_by_key(|e| e.seq).ok_or_else(deny)?,
+                )
+                .await?;
+                self.validate(&session, &run, &grant)?;
+                self.hold(&grant)?;
+                tx.commit().await?;
+                job
+            }
+        };
+        state.emit_committed_session_events(&inserted).await;
+        if let Some(job_id) = job {
+            notify_state_work_available(state, "session_loop", job_id).await;
+            state
+                .append_event(
+                    "system",
+                    Some(job_id),
+                    id,
+                    "session.loop.queued",
+                    json!({"session_loop_job_id":job_id,"reason":event_type,"status":"queued"}),
+                )
+                .await?;
+        }
+        Ok(accepted)
+    }
 }
 
 fn reserve(

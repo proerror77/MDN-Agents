@@ -753,29 +753,64 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
                 let mut tx = pool.begin().await?;
-                sqlx::query(
+                let result = append_wake_tx(
+                    &mut tx, tenant_id, session_id, event_id, event_type, payload, audit_log,
+                )
+                .await?;
+                tx.commit().await?;
+                result
+            }
+        };
+        if !replayed {
+            self.emit_committed_session_events(std::slice::from_ref(&event))
+                .await;
+        }
+        Ok((event, replayed))
+    }
+
+    pub(crate) async fn emit_committed_session_events(&self, events: &[SessionEvent]) {
+        for event in events {
+            self.emit_telemetry_event(event).await;
+            if matches!(&self.store, StoreBackend::Memory(_)) {
+                publish_session_event(event);
+            }
+        }
+    }
+}
+
+pub(crate) async fn append_wake_tx(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    session_id: Uuid,
+    event_id: Uuid,
+    event_type: &str,
+    payload: Value,
+    audit_log: AuditLog,
+) -> Result<(SessionEvent, bool), AppError> {
+    validate_foundry_wake_audit_log(&audit_log, session_id, event_id)?;
+    sqlx::query(
                     "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
                 )
                 .bind(tenant_id)
                 .bind(session_id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
-                let session_status = sqlx::query_scalar::<_, String>(
-                    "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
-                )
-                .bind(tenant_id)
-                .bind(session_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("session not found"))?;
-                if let Some(row) = sqlx::query(
+    let session_status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id)
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AppError::not_found("session not found"))?;
+    if let Some(row) = sqlx::query(
                     "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
                      FROM session_events
                      WHERE tenant_id = $1 AND id = $2",
                 )
                 .bind(tenant_id)
                 .bind(event_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?
                 {
                     let event = event_from_row(row)?;
@@ -800,7 +835,7 @@ impl AppState {
                     .bind(audit_log.id)
                     .bind(FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
                     .bind(event_id)
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut *conn)
                     .await?;
                     if existing_audit.is_none() {
                         let backfill = backfill_foundry_wake_audit_log(&event, &audit_log);
@@ -820,18 +855,17 @@ impl AppState {
                         .bind(backfill.resource_id)
                         .bind(&backfill.details)
                         .bind(backfill.created_at)
-                        .execute(&mut *tx)
+                        .execute(&mut *conn)
                         .await?;
                     }
-                    tx.commit().await?;
                     return Ok((event, true));
                 }
-                if matches!(session_status.as_str(), "terminated" | "failed") {
-                    return Err(AppError::conflict(
-                        "session is terminal and cannot accept new Foundry change wake events",
-                    ));
-                }
-                let row = sqlx::query(
+    if matches!(session_status.as_str(), "terminated" | "failed") {
+        return Err(AppError::conflict(
+            "session is terminal and cannot accept new Foundry change wake events",
+        ));
+    }
+    let row = sqlx::query(
                     "WITH next_seq AS (
                         SELECT COALESCE(MAX(seq), 0) + 1 AS seq
                         FROM session_events
@@ -849,14 +883,14 @@ impl AppState {
                 .bind(event_type)
                 .bind(payload)
                 .bind(Utc::now())
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *conn)
                 .await?;
-                let event = event_from_row(row)?;
-                // The general event trigger (0095) also fires for subscription events.
-                // It treats in-flight ends as projected. For read-only wakes no worker
-                // may see that provisional cursor, including between insert and HTTP
-                // projection. We still hold the same advisory lock as job claim.
-                sqlx::query(
+    let event = event_from_row(row)?;
+    // The general event trigger (0095) also fires for subscription events.
+    // It treats in-flight ends as projected. For read-only wakes no worker
+    // may see that provisional cursor, including between insert and HTTP
+    // projection. We still hold the same advisory lock as job claim.
+    sqlx::query(
                     "WITH acknowledged AS (
                          SELECT MAX(processed_event_seq) AS cursor
                          FROM session_loop_jobs WHERE tenant_id=$1 AND session_id=$2 AND status='completed'
@@ -870,8 +904,8 @@ impl AppState {
                        AND job.tenant_id=$1 AND job.session_id=$2
                        AND job.status='queued' AND job.trigger_event_id=$3")
                     .bind(tenant_id).bind(session_id).bind(event_id)
-                    .execute(&mut *tx).await?;
-                sqlx::query(
+                    .execute(&mut *conn).await?;
+    sqlx::query(
                     "INSERT INTO audit_logs
                         (id, tenant_id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -887,32 +921,14 @@ impl AppState {
                 .bind(audit_log.resource_id)
                 .bind(&audit_log.details)
                 .bind(audit_log.created_at)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
-                sqlx::query("SELECT pg_notify($1, $2)")
-                    .bind(POSTGRES_SESSION_EVENT_CHANNEL)
-                    .bind(session_event_notify_payload(tenant_id, &event))
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                (event, false)
-            }
-        };
-        if !replayed {
-            self.emit_committed_session_events(std::slice::from_ref(&event))
-                .await;
-        }
-        Ok((event, replayed))
-    }
-
-    pub(crate) async fn emit_committed_session_events(&self, events: &[SessionEvent]) {
-        for event in events {
-            self.emit_telemetry_event(event).await;
-            if matches!(&self.store, StoreBackend::Memory(_)) {
-                publish_session_event(event);
-            }
-        }
-    }
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(POSTGRES_SESSION_EVENT_CHANNEL)
+        .bind(session_event_notify_payload(tenant_id, &event))
+        .execute(&mut *conn)
+        .await?;
+    Ok((event, false))
 }
 
 fn validate_foundry_wake_audit_log(
@@ -934,7 +950,10 @@ fn validate_foundry_wake_audit_log(
     Ok(())
 }
 
-fn backfill_foundry_wake_audit_log(existing: &SessionEvent, incoming_audit: &AuditLog) -> AuditLog {
+pub(crate) fn backfill_foundry_wake_audit_log(
+    existing: &SessionEvent,
+    incoming_audit: &AuditLog,
+) -> AuditLog {
     let mut backfill = incoming_audit.clone();
     backfill.id = derive_foundry_wake_audit_id(existing.id);
     backfill.session_id = Some(existing.session_id);
@@ -994,7 +1013,7 @@ pub(crate) fn arm_foundry_wake_audit_write_failure_once(event_id: Uuid) {
 }
 
 #[cfg(test)]
-fn maybe_fail_foundry_wake_audit_write(event_id: Uuid) -> Result<(), AppError> {
+pub(crate) fn maybe_fail_foundry_wake_audit_write(event_id: Uuid) -> Result<(), AppError> {
     if let Some(set) = FOUNDRY_WAKE_AUDIT_FAIL_EVENT_IDS.get()
         && set
             .lock()

@@ -574,7 +574,7 @@ async fn send_session_events(
         authorize_foundry_change_wake_ingress(&principal)?;
         let version = state.agent_version_for_session(id).await?;
         if crate::readonly_wake::configured(&version) {
-            let (b, grant, paused) =
+            let (b, grant, _) =
                 crate::readonly_wake::authorized_ingress(&state, id, &version).await?;
             for event in &input.events {
                 if event.event_type != "foundry.ontology_changes" {
@@ -582,7 +582,7 @@ async fn send_session_events(
                 }
                 b.ingress(&principal.subject_id, &event.payload)?;
             }
-            wake = Some((b, grant, paused));
+            wake = Some((b, grant, version));
         } else {
             crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
         }
@@ -620,17 +620,18 @@ async fn send_session_events(
             }
         }
     }
-    if let Some((b, grant, paused)) = &wake
-        && let Some(accepted) = Box::pin(crate::readonly_wake::preflight(
-            &state,
-            b,
-            grant,
-            *paused,
-            &wake_batch,
-        ))
-        .await?
-    {
-        return Ok(Json(accepted));
+    if let Some((binding, grant, version)) = wake {
+        return Ok(Json(
+            Box::pin(crate::readonly_wake::commit_ingress(
+                &state,
+                &binding,
+                &grant,
+                &version,
+                &principal,
+                &wake_batch,
+            ))
+            .await?,
+        ));
     }
     let mut stored_events = Vec::new();
     for (event, body_key) in input.events.into_iter().zip(body_idempotency_keys) {
@@ -671,17 +672,10 @@ async fn send_session_events(
             Some(&principal),
         )
         .await?;
-        if wake.is_none() && (!replayed || session_accepts_worker_execution(&state, id).await?) {
+        if !replayed || session_accepts_worker_execution(&state, id).await? {
             project_session_event_to_loop(&state, &stored).await?;
         }
         stored_events.push(stored);
-    }
-    // Acknowledge the durable batch only after projection. Model consumption is
-    // recorded independently by the worker, never inferred from this HTTP response.
-    if wake.is_some()
-        && let Some(last) = stored_events.iter().max_by_key(|event| event.seq)
-    {
-        Box::pin(state.project_readonly_wake(last)).await?;
     }
     Ok(Json(stored_events))
 }

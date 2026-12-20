@@ -7095,6 +7095,27 @@ async fn postgres_readonly_wake_membership_delivers_only_bound_events() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn readonly_wake_serializes_admission_and_revocation_in_both_orders() {
+    for locked in [false, true] {
+        Box::pin(exercise_readonly_wake(
+            harness_test_session().await.0,
+            WakeScenario::Race(locked),
+        ))
+        .await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_readonly_wake_serializes_admission_and_revocation_in_both_orders() {
+    for locked in [false, true] {
+        run_pg_wake_scenario(WakeScenario::Race(locked)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn readonly_wake_revocation_is_exact_atomic_and_idempotent() {
     Box::pin(exercise_readonly_wake(
         harness_test_session().await.0,
@@ -7141,6 +7162,7 @@ async fn run_pg_wake_scenario(scenario: WakeScenario) {
 #[cfg(unix)]
 #[derive(PartialEq)]
 enum WakeScenario {
+    Race(bool),
     Revoke,
     Membership,
     Consecutive,
@@ -7301,6 +7323,67 @@ async fn exercise_readonly_wake(state: AppState, scenario: WakeScenario) {
     }
     bindings[0]["session_id"] = json!(id);
     let _bound = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+    if let WakeScenario::Race(locked) = scenario {
+        let delivery = send(vec![event(100), event(101)]);
+        let revoke = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/task-grants/{grant}/revoke-readonly-wake"),
+                json!({"workflow_run_id":run.id, "session_id":id}),
+                &[
+                    ("x-mdn-agents-subject", "wake-maintainer"),
+                    ("x-mdn-agents-roles", "operator"),
+                ],
+            ),
+        );
+        let race = Box::pin(race_wake_revocation(locked, delivery, revoke));
+        let (delivered, revoked) = tokio::time::timeout(std::time::Duration::from_secs(20), race)
+            .await
+            .expect("ingress and revoke deadlocked");
+        assert_eq!(revoked.0, StatusCode::OK, "{revoked:?}");
+        assert_eq!(state.get_task_grant(grant).await.unwrap().status, "revoked");
+        assert_eq!(
+            delivered.0,
+            if locked {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{delivered:?}"
+        );
+        assert_eq!(send(vec![event(102)]).await.0, StatusCode::FORBIDDEN);
+        let count = if locked { 2 } else { 0 };
+        let events = state.list_events(id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| is_foundry_change_wake_event(&e.event_type))
+                .count(),
+            count
+        );
+        assert_eq!(
+            state
+                .list_audit_logs(Some(id))
+                .await
+                .unwrap()
+                .iter()
+                .filter(|a| a.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
+                .count(),
+            count
+        );
+        let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
+        assert_eq!(jobs.len(), usize::from(locked));
+        if locked {
+            assert_eq!(
+                jobs[0].pending_event_seq_end,
+                delivered.1[1]["seq"].as_i64()
+            );
+        }
+        let book: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(book["entries"].as_array().unwrap().len(), count);
+        return;
+    }
     if scenario == WakeScenario::Revoke {
         Box::pin(check_wake_revocation(&state, &run, &definition, &bindings)).await;
         assert_eq!(send(vec![event(100)]).await.0, StatusCode::FORBIDDEN);
@@ -8195,4 +8278,34 @@ async fn check_wake_revocation(
             "status":"revoked", "issuer_subject":before.issuer_subject,
         })
     );
+}
+
+#[cfg(unix)]
+async fn race_wake_revocation(
+    locked: bool,
+    delivery: impl std::future::Future<Output = (StatusCode, Value)>,
+    revoke: impl std::future::Future<Output = (StatusCode, Value)>,
+) -> ((StatusCode, Value), (StatusCode, Value)) {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let gated = crate::readonly_wake::INGRESS_GATE.scope((locked, gate.clone()), delivery);
+    let control = async {
+        gate.wait().await;
+        if locked {
+            // Ingress owns the lock. Poll revoke, which must wait until the batch is durable.
+            tokio::pin!(revoke);
+            tokio::select! {
+                biased;
+                result = &mut revoke => panic!("revoke failed to wait for ingress {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+            gate.wait().await;
+            revoke.await
+        } else {
+            // HTTP preflight was valid. Complete revocation before ingress acquires the lock.
+            let result = revoke.await;
+            gate.wait().await;
+            result
+        }
+    };
+    tokio::join!(gated, control)
 }

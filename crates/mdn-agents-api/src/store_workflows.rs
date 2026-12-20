@@ -21,6 +21,44 @@ const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_definition_id, pack_installatio
 
 const WORKFLOW_STEP_RUN_COLUMNS: &str = "id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at";
 
+// Ingress and precise revocation acquire the same rows in the same order.
+pub(crate) async fn lock_wake_rows(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    run_id: Uuid,
+    session_id: Uuid,
+    grant_id: Uuid,
+) -> Result<(WorkflowRun, crate::Session, TaskGrant), AppError> {
+    let denied = || AppError::forbidden("expected dedicated read-only wake root grant");
+    let run = workflow_run_from_row(
+        sqlx::query(&format!(
+            "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
+                     WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+        ))
+        .bind(tenant)
+        .bind(run_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(denied)?,
+    )?;
+    let session = crate::store_rows::session_from_row(sqlx::query(
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at
+                     FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE"
+                ).bind(tenant).bind(session_id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?)?;
+    let grant = task_grant_from_row(
+        sqlx::query(&format!(
+            "SELECT {TASK_GRANT_COLUMNS} FROM task_grants
+                     WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+        ))
+        .bind(tenant)
+        .bind(grant_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(denied)?,
+    )?;
+    Ok((run, session, grant))
+}
+
 fn workflow_step_status_is_work_ready(status: &str) -> bool {
     matches!(status, "queued" | "ready")
 }
@@ -3409,32 +3447,8 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let run = workflow_run_from_row(
-                    sqlx::query(&format!(
-                        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
-                     WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
-                    ))
-                    .bind(tenant)
-                    .bind(run_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or_else(denied)?,
-                )?;
-                let session = crate::store_rows::session_from_row(sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at
-                     FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE"
-                ).bind(tenant).bind(session_id).fetch_optional(&mut *tx).await?.ok_or_else(denied)?)?;
-                let mut grant = task_grant_from_row(
-                    sqlx::query(&format!(
-                        "SELECT {TASK_GRANT_COLUMNS} FROM task_grants
-                     WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
-                    ))
-                    .bind(tenant)
-                    .bind(grant_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or_else(denied)?,
-                )?;
+                let (run, session, mut grant) =
+                    lock_wake_rows(&mut tx, tenant, run_id, session_id, grant_id).await?;
                 validate(&run, &session, &grant)?;
                 if grant.status == "active" {
                     let log = audit(&grant);
