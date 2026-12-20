@@ -1905,7 +1905,12 @@ async fn run_provider_harness_with_pricing(
     }
 
     let response = match async {
-        crate::readonly_wake::validate_context(state, &context, provider).await?;
+        if context.readonly_wake.is_some() {
+            Box::pin(crate::readonly_wake::validate_context(
+                state, &context, provider,
+            ))
+            .await?;
+        }
         provider.complete(context).await
     }
     .await
@@ -3328,6 +3333,9 @@ pub(crate) async fn run_session_loop(
     state: &AppState,
     job: &SessionLoopJob,
 ) -> Result<Session, AppError> {
+    // The provider loop is a large future. Keep it off the inline worker's stack,
+    // especially when the deadline wrapper is nested inside lease renewal.
+    let work = Box::pin(run_session_loop_inner(state, job));
     let id = job.session_id;
     let session = state.get_session(id).await?;
     if session.origin == crate::types::session::SessionOriginKind::Workflow
@@ -3335,7 +3343,7 @@ pub(crate) async fn run_session_loop(
     {
         let v = state.agent_version_for_session(id).await?;
         if crate::readonly_wake::configured(&v) {
-            let (_, grant) = crate::readonly_wake::authorized(state, id, &v).await?;
+            let (_, grant) = Box::pin(crate::readonly_wake::authorized(state, id, &v)).await?;
             let policy = state.policy_for_session(id).await?;
             let seconds = grant
                 .max_runtime_seconds
@@ -3349,16 +3357,14 @@ pub(crate) async fn run_session_loop(
                 .ok()
                 .filter(|s| *s > 0)
                 .ok_or_else(|| AppError::forbidden("read-only wake grant expired"))?;
-            return tokio::time::timeout(
-                Duration::from_secs(timeout),
-                run_session_loop_inner(state, job),
-            )
-            .await
-            .map_err(|_| AppError::forbidden("read-only wake execution timed out"))?;
+            return tokio::time::timeout(Duration::from_secs(timeout), work)
+                .await
+                .map_err(|_| AppError::forbidden("read-only wake execution timed out"))?;
         }
     }
-    run_session_loop_inner(state, job).await
+    work.await
 }
+
 async fn run_session_loop_inner(
     state: &AppState,
     job: &SessionLoopJob,
