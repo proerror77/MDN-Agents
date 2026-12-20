@@ -7322,4 +7322,80 @@ async fn readonly_wake_consumes_consecutive_deliveries_and_coalesced_windows() {
     assert_eq!(paused.job.processed_event_seq, running.processed_event_seq);
     assert_eq!(state.get_task_grant(grant).await.unwrap().status, "active");
     assert!(state.list_events(id).await.unwrap().iter().any(|e|e.event_type=="foundry.wake.paused" && e.payload["window_consumed"]==false));
+
+    // A synthetic eval is independent of the live session grant. Even without a separate
+    // per-run cap, the campaign must hold one charge and block retries on missing usage.
+    let av = state.agent_version_for_session(id).await.unwrap();
+    let policy = state.active_policy().await.unwrap();
+    let case = EvalCase {
+        id: Uuid::new_v4(),
+        dataset_id: Uuid::new_v4(),
+        input: json!({"prompt":"classify","wake_event":{
+            "event_id":Uuid::new_v4(),"payload":{"types":["Order"]}
+        }}),
+        expected: None,
+        grading_policy: json!({}),
+        created_at: Utc::now(),
+    };
+    let provider = crate::eval_live_replay::ResolvedLiveEvalProvider {
+        provider_name: av.provider.clone(),
+        model: av.model.clone(),
+        provider_record: state.provider_by_name("deepseek").await.unwrap(),
+        client: Box::new(
+            crate::provider::OpenAiCompatibleProviderClient::from_parts(
+                "https://api.deepseek.com",
+                "offline-only",
+                &av.model,
+            )
+            .unwrap(),
+        ),
+        secrets_to_redact: vec![],
+    };
+    fn missing_usage(wire: &[u8]) -> Value {
+        let mut raw = reply(wire);
+        raw.as_object_mut().unwrap().remove("usage");
+        raw
+    }
+    for cap in [Some(5.0), None] {
+        let config = crate::eval_live_replay::LiveReplayConfig {
+            timeout_seconds: 5,
+            max_cases: 1,
+            max_total_tokens: 10000,
+            trials_per_case: 2,
+            max_cost_usd: cap,
+            use_judge: false,
+            judge_profile: None,
+        };
+        let mut meter = crate::eval_live_replay::ReplayMeter::new(Uuid::new_v4(), cap);
+        for _ in 0..2 {
+            let mut outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(
+                    missing_usage,
+                    Box::pin(crate::eval_live_replay::execute_and_grade_live_case(
+                        &state,
+                        &case,
+                        &av,
+                        None,
+                        &policy,
+                        &provider,
+                        &config,
+                        &mut meter,
+                        0,
+                        0.0,
+                        &json!({}),
+                    )),
+                )
+                .await;
+            meter.finish_trial(&mut outcome);
+            assert!(outcome.blocked && !outcome.result.passed);
+        }
+        let after: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        let entries = after["entries"].as_array().unwrap();
+        // No explicit pricing is configured, so capped replay must not dispatch at all.
+        assert_eq!(entries.len(), if cap.is_some() { 13 } else { 14 });
+        assert_eq!(&entries[..13], &readback["entries"].as_array().unwrap()[..]);
+        if cap.is_none() {
+            assert!(entries[13]["sessionId"].is_null() && entries[13]["grantId"].is_null());
+        }
+    }
 }

@@ -1671,11 +1671,17 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
     let trial_counter = Arc::new(AtomicUsize::new(0));
     let expected_bearer = format!("Bearer {raw_key}");
     let tc_clone = trial_counter.clone();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let calls = dispatches.clone();
+    let failure = Arc::new(AtomicUsize::new(0));
+    let failure_mode = failure.clone();
 
     let openai_router = Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(
             move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mode = failure_mode.load(Ordering::SeqCst);
                 let expected_bearer = expected_bearer.clone();
                 let tc_clone = tc_clone.clone();
                 async move {
@@ -1689,6 +1695,14 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
                             Json(json!({ "error": { "message": "unauthorized" } })),
                         )
                             .into_response();
+                    }
+                    if mode == 1 {
+                        return (StatusCode::BAD_REQUEST, "stream_options unsupported").into_response();
+                    }
+                    if mode == 2 {
+                        return Json(json!({"choices":[{"finish_reason":"stop","message":{
+                            "role":"assistant", "content":"partial answer without metering"
+                        }}]})).into_response();
                     }
                     let model = body["model"].as_str().unwrap_or_default();
                     let user_content = body["messages"]
@@ -1798,7 +1812,14 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
                 "name": "sandbox-llm",
                 "base_url": format!("http://{addr}"),
                 "default_model": "flaky-sandbox-model",
-                "config": { "api_key_env": key_env }
+                // Model-only, case-insensitive pricing must govern admission and settlement.
+                "config": { "api_key_env": key_env, "pricing": {
+                    "models": { "FLAKY-SANDBOX-MODEL": {
+                        "per_request_cents": 10.0,
+                        "per_1k_prompt_tokens_cents": 0.01,
+                        "per_1k_completion_tokens_cents": 0.02
+                    } }
+                } }
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
@@ -1970,6 +1991,41 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
         traces.case_traces[0].steps
     );
 
+    let ledger = state
+        .get_budget_ledger(
+            state.current_tenant_id(),
+            &crate::types::budget_ledger::BudgetLedgerListQuery {
+                run_id: Some(run.id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run ledger");
+    let calls_before = dispatches.load(Ordering::SeqCst);
+    assert!(calls_before >= 3);
+    assert_eq!(ledger.entries.len(), calls_before);
+    let trials = run.details["cases"][0]["details"]["trials"]
+        .as_array()
+        .unwrap();
+    let receipts = trials
+        .iter()
+        .flat_map(|trial| {
+            trial["details_json"]["provider_receipts"]
+                .as_array()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), calls_before);
+    for entry in ledger.entries {
+        assert_eq!(entry.scope.run_id, Some(run.id.to_string()));
+        assert_eq!(entry.context.step_id, Some(case.id.to_string()));
+        assert!(entry.settled.total_tokens > 0);
+        assert!(receipts.iter().any(|receipt| receipt["reservation_id"]
+            == json!(entry.reservation_id)
+            && receipt["ledger_entry_id"] == json!(entry.ledger_entry_id)
+            && receipt["cost_microusd"] == json!(entry.settled.actual_cost_microusd)));
+    }
+
     // 2. max_live_cases > 200 MUST be rejected with 400!
     let (st_cap, _) = request_value(
         app.clone(),
@@ -2013,7 +2069,118 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
     );
     assert!(validate_eval_run_release_gate(&cost_run, 0.0).is_err());
 
+    assert_eq!(
+        dispatches.load(Ordering::SeqCst),
+        calls_before,
+        "an unaffordable trial must not contact the provider"
+    );
+    // Two turns are individually affordable. The per-request fee makes a second call unsafe.
+    let run: EvalRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({
+                "agent_id": agent.id,
+                "execution_mode": "live_replay",
+                "trials_per_case": 2,
+                "max_cost_usd": 0.15
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(run.status, "failed");
+    assert_eq!(dispatches.load(Ordering::SeqCst), calls_before + 1);
+    assert!(run.aggregate_stats["estimated_cost_usd"].as_f64().unwrap() >= 0.1);
+    for (mode, description) in [(1, "HTTP 400 stream_options"), (2, "missing usage")] {
+        failure.store(mode, Ordering::SeqCst);
+        let before = dispatches.load(Ordering::SeqCst);
+        let failed: EvalRun = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/runs", dataset.id),
+                json!({"agent_id":agent.id,"execution_mode":"live_replay",
+                    "trials_per_case":3,"max_cost_usd":5.0}),
+                &[("x-mdn-agents-roles", "admin")],
+            ),
+        )
+        .await;
+        assert_eq!(failed.status, "failed", "{description}");
+        assert_eq!(
+            dispatches.load(Ordering::SeqCst),
+            before + 1,
+            "{description}"
+        );
+        let first = &failed.details["cases"][0]["details"]["trials"][0]["details_json"];
+        assert!(
+            first["unsettled_reservation_id"].is_string(),
+            "{description}: {first}"
+        );
+        assert_eq!(first["provider_receipts"], json!([]), "{description}");
+    }
     handle.abort();
+}
+
+#[tokio::test]
+async fn capped_replay_registered_mock_has_zero_cost_with_usage_receipts() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state
+        .create_provider(CreateProviderRecord {
+            name: "registered-mock".into(),
+            provider_type: "mock".into(),
+            base_url: None,
+            default_model: Some("mock-1".into()),
+            config: json!({}),
+        })
+        .await
+        .unwrap();
+    let app = build_router(state);
+    let post = |url: &str, data: Value| {
+        json_request_with_headers("POST", url, data, &[("x-mdn-agents-roles", "admin")])
+    };
+    let agent: Agent = request_json(
+        app.clone(),
+        post(
+            "/api/agents",
+            json!({
+                "name":"Registered mock agent", "kind":"worker", "provider":"registered-mock",
+                "model":"mock-1", "tools":[], "system_prompt":"Test only"
+            }),
+        ),
+    )
+    .await;
+    let suite: EvalDataset = request_json(
+        app.clone(),
+        post("/api/eval/datasets", json!({"name":"Mock metering"})),
+    )
+    .await;
+    let _: EvalCase = request_json(app.clone(), post(
+        &format!("/api/eval/datasets/{}/cases",suite.id),
+        json!({"input":{"prompt":"fixture"},"expected":{},"grading_policy":{"kind":"live_replay"}})
+    )).await;
+    let run: EvalRun = request_json(
+        app,
+        post(
+            &format!("/api/eval/datasets/{}/runs", suite.id),
+            json!({"agent_id":agent.id,"execution_mode":"live_replay",
+             "trials_per_case":2,"max_cost_usd":0.000001}),
+        ),
+    )
+    .await;
+    let trials = run.details["cases"][0]["details"]["trials"]
+        .as_array()
+        .unwrap();
+    assert_eq!(trials.len(), 2);
+    for trial in trials {
+        let details = &trial["details_json"];
+        let receipt = &details["provider_receipts"][0];
+        assert!(receipt["ledger_entry_id"].is_string(), "{details}");
+        assert_eq!(receipt["cost_microusd"], 0);
+        assert!(details["unsettled_reservation_id"].is_null());
+    }
 }
 
 #[tokio::test]
