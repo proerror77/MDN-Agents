@@ -7095,6 +7095,23 @@ async fn postgres_readonly_wake_membership_delivers_only_bound_events() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn readonly_wake_revocation_is_exact_atomic_and_idempotent() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Revoke,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_readonly_wake_revocation_is_exact_atomic_and_idempotent() {
+    run_pg_wake_scenario(WakeScenario::Revoke).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn readonly_wake_membership_delivers_only_bound_events() {
     Box::pin(exercise_readonly_wake(
         harness_test_session().await.0,
@@ -7124,6 +7141,7 @@ async fn run_pg_wake_scenario(scenario: WakeScenario) {
 #[cfg(unix)]
 #[derive(PartialEq)]
 enum WakeScenario {
+    Revoke,
     Membership,
     Consecutive,
     Pause,
@@ -7283,6 +7301,19 @@ async fn exercise_readonly_wake(state: AppState, scenario: WakeScenario) {
     }
     bindings[0]["session_id"] = json!(id);
     let _bound = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+    if scenario == WakeScenario::Revoke {
+        Box::pin(check_wake_revocation(&state, &run, &definition, &bindings)).await;
+        assert_eq!(send(vec![event(100)]).await.0, StatusCode::FORBIDDEN);
+        assert!(
+            !state
+                .list_events(id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| is_foundry_change_wake_event(&e.event_type))
+        );
+        return;
+    }
     if scenario == WakeScenario::Membership {
         Box::pin(check_wake_membership(
             &state,
@@ -7995,5 +8026,173 @@ async fn check_wake_membership(
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[cfg(unix)]
+async fn check_wake_revocation(
+    state: &AppState,
+    run: &WorkflowRun,
+    definition: &WorkflowDefinition,
+    bindings: &Value,
+) {
+    let session = run.primary_session_id;
+    let id = run.root_task_grant_id.unwrap();
+    let app = build_router(state.clone());
+    let before = state.get_task_grant(id).await.unwrap();
+    let session_before = state.get_session(session).await.unwrap();
+    let run_before = state.get_workflow_run(run.id).await.unwrap();
+    assert_eq!(run_before.status, "queued");
+    assert!(
+        state
+            .list_workflow_step_runs(run.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Two real grants from the same definition and tenant must never be interchangeable.
+    let sibling = {
+        let mut bootstrap = bindings.clone();
+        bootstrap[0]["session_id"] = Value::Null;
+        let _bootstrap =
+            EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bootstrap.to_string());
+        Box::pin(create_workflow_run_from_definition(
+            state,
+            definition,
+            "other".into(),
+            json!({}),
+            json!({}),
+        ))
+        .await
+        .unwrap()
+    };
+    let other = sibling.root_task_grant_id.unwrap();
+    let other_before = state.get_task_grant(other).await.unwrap();
+    let request = |grant: Uuid, run_id: Uuid, sid: Uuid, headers: &[(&str, &str)]| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/task-grants/{grant}/revoke-readonly-wake"),
+                json!({"workflow_run_id":run_id, "session_id":sid}),
+                headers,
+            ),
+        )
+    };
+    let operator = [
+        ("x-mdn-agents-subject", "wake-maintainer"),
+        ("x-mdn-agents-roles", "operator"),
+    ];
+    let revoke = || request(id, run.id, session, &operator);
+    for (subject, role) in [
+        ("reader", "viewer"),
+        ("job", "worker"),
+        ("test-bridge", "operator"),
+    ] {
+        let headers = [
+            ("x-mdn-agents-subject", subject),
+            ("x-mdn-agents-roles", role),
+        ];
+        assert_eq!(
+            request(id, run.id, session, &headers).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let wrong_tenant = Uuid::new_v4().to_string();
+    assert_eq!(
+        request(
+            id,
+            run.id,
+            session,
+            &[
+                operator[0],
+                operator[1],
+                ("x-mdn-agents-tenant-id", &wrong_tenant)
+            ]
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for (grant, workflow, sid) in [
+        (other, run.id, session),
+        (id, sibling.id, session),
+        (id, run.id, sibling.primary_session_id),
+        (other, sibling.id, sibling.primary_session_id),
+    ] {
+        assert_eq!(
+            request(grant, workflow, sid, &operator).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (field, value) in [
+        ("tenant_id", json!(Uuid::new_v4())),
+        ("ontology", json!("PersonalLife")),
+        ("agent_version_id", json!(Uuid::new_v4())),
+    ] {
+        let mut changed = bindings.clone();
+        changed[0][field] = value;
+        let _changed = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &changed.to_string());
+        assert_eq!(revoke().await.0, StatusCode::FORBIDDEN);
+    }
+    // Fail only our own audit insert and verify the preceding status update rolls back.
+    if let StoreBackend::Postgres(pool) = &state.store {
+        let name = format!("fail_revoke_{}", Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'test audit failure'; END; $$;
+             CREATE TRIGGER {name} BEFORE INSERT ON audit_logs FOR EACH ROW
+             WHEN (NEW.resource_id = '{id}'::uuid AND NEW.action = 'task_grant.readonly_wake_revoked')
+             EXECUTE FUNCTION {name}();"
+        )).execute(pool).await.unwrap();
+        let failed = revoke().await;
+        sqlx::raw_sql(&format!(
+            "DROP TRIGGER {name} ON audit_logs; DROP FUNCTION {name}();"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(failed.0.is_server_error(), "{failed:?}");
+    }
+    assert_eq!(
+        json!(before),
+        json!(state.get_task_grant(id).await.unwrap())
+    );
+    let (first, retry) = tokio::join!(revoke(), revoke());
+    assert_eq!(first.0, StatusCode::OK, "{first:?}");
+    assert_eq!(first, retry);
+    assert_eq!(first, revoke().await);
+    assert_eq!(first.1["status"], "revoked");
+    assert_eq!(first.1, json!(state.get_task_grant(id).await.unwrap()));
+    assert!(state.reserve_task_grant_turn(id).await.is_err());
+    assert_eq!(
+        json!(session_before),
+        json!(state.get_session(session).await.unwrap())
+    );
+    assert_eq!(
+        json!(run_before),
+        json!(state.get_workflow_run(run.id).await.unwrap())
+    );
+    assert_eq!(
+        json!(other_before),
+        json!(state.get_task_grant(other).await.unwrap())
+    );
+    let audit: Vec<_> = state
+        .list_audit_logs(Some(session))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.action == "task_grant.readonly_wake_revoked")
+        .collect();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].resource_type, "task_grant");
+    assert_eq!(audit[0].resource_id, Some(id));
+    assert_eq!(
+        audit[0].details,
+        json!({
+            "task_grant_id":id, "workflow_run_id":run.id, "requested_by":"wake-maintainer",
+            "status":"revoked", "issuer_subject":before.issuer_subject,
+        })
     );
 }
