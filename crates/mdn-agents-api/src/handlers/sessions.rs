@@ -575,6 +575,16 @@ async fn send_session_events(
         .any(|event| is_foundry_change_wake_event(&event.event_type));
     if has_foundry_wake {
         authorize_foundry_change_wake_ingress(&principal)?;
+        let version = state.agent_version_for_session(id).await?;
+        if crate::readonly_wake::configured(&version) {
+            let (b, _) = crate::readonly_wake::authorized(&state, id, &version).await?;
+            for event in &input.events {
+                if event.event_type != "foundry.ontology_changes" {
+                    return Err(AppError::forbidden("only ontology changes are accepted"));
+                }
+                b.ingress(&principal.subject_id, &event.payload)?;
+            }
+        }
     }
     if input.events.len() > 1 && header_idempotency_key.is_some() && has_foundry_wake {
         return Err(AppError::bad_request(

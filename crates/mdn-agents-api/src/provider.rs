@@ -25,6 +25,8 @@ pub(crate) struct NativeConnectorReadback {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HarnessContext {
+    #[serde(skip)]
+    pub(crate) readonly_wake: Option<crate::readonly_wake::Binding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) interaction: Option<crate::session_interaction_view::InteractionSnapshot>,
     pub(crate) session_id: Uuid,
@@ -743,6 +745,19 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
             .map(|limit| limit.min(self.max_prompt_bytes))
             .unwrap_or(self.max_prompt_bytes)
             .max(1024);
+        if let Some(b) = context.readonly_wake.as_ref() {
+            return crate::readonly_wake::complete(
+                &self.client,
+                &self.api_key,
+                &endpoint,
+                &self.model,
+                &context,
+                b,
+                effective_max_tokens,
+                effective_max_prompt_bytes,
+            )
+            .await;
+        }
         let serialized_context = serde_json::to_string(&context)?;
         let prompt_bytes = serialized_context.len().saturating_add(system_prompt.len());
         if prompt_bytes > effective_max_prompt_bytes {
@@ -1574,6 +1589,7 @@ mod tests {
 
     fn mock_harness_context() -> HarnessContext {
         HarnessContext {
+            readonly_wake: None,
             interaction: None,
             session_id: Uuid::new_v4(),
             agent_version_id: Uuid::new_v4(),

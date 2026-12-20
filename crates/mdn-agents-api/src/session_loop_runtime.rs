@@ -1127,6 +1127,14 @@ pub(crate) async fn build_harness_context(
         .await?
         .map(|(_, handoff)| handoff.result_schema.unwrap_or_else(|| json!({})));
     let mut context = HarnessContext {
+        readonly_wake: if crate::readonly_wake::configured(&agent_version) {
+            Some(crate::readonly_wake::binding(
+                state.current_tenant_id(),
+                &agent_version,
+            )?)
+        } else {
+            None
+        },
         handoff_result_schema,
         interaction,
         step_output,
@@ -1353,6 +1361,9 @@ pub(crate) fn provider_tool_names_for_grant_and_agent_version(
     grant: Option<&TaskGrant>,
     agent_version: &AgentVersion,
 ) -> Vec<String> {
+    if crate::readonly_wake::configured(agent_version) {
+        return Vec::new();
+    }
     let names = default_provider_tool_names();
     let agent_allowed = agent_version
         .tools
@@ -1892,7 +1903,12 @@ async fn run_provider_harness_with_pricing(
         return Err(dispatch_error.into_app_error());
     }
 
-    let response = match provider.complete(context).await {
+    let response = match async {
+        crate::readonly_wake::validate_context(state, &context, provider).await?;
+        provider.complete(context).await
+    }
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             let unbilled =
@@ -3289,6 +3305,39 @@ pub(crate) async fn run_session_loop(
     job: &SessionLoopJob,
 ) -> Result<Session, AppError> {
     let id = job.session_id;
+    let session = state.get_session(id).await?;
+    if session.origin == crate::types::session::SessionOriginKind::Workflow && session.target_ontology.is_some() {
+        let v = state.agent_version_for_session(id).await?;
+        if crate::readonly_wake::configured(&v) {
+            let (_, grant) = crate::readonly_wake::authorized(state, id, &v).await?;
+            let policy = state.policy_for_session(id).await?;
+            let seconds = grant
+                .max_runtime_seconds
+                .unwrap_or_default()
+                .min(policy.defaults.max_runtime_seconds);
+            let remaining = grant
+                .expires_at
+                .map(|t| (t - Utc::now()).num_seconds())
+                .unwrap_or_default();
+            let timeout = u64::try_from(remaining.min(i64::from(seconds)))
+                .ok()
+                .filter(|s| *s > 0)
+                .ok_or_else(|| AppError::forbidden("read-only wake grant expired"))?;
+            return tokio::time::timeout(
+                Duration::from_secs(timeout),
+                run_session_loop_inner(state, job),
+            )
+            .await
+            .map_err(|_| AppError::forbidden("read-only wake execution timed out"))?;
+        }
+    }
+    run_session_loop_inner(state, job).await
+}
+async fn run_session_loop_inner(
+    state: &AppState,
+    job: &SessionLoopJob,
+) -> Result<Session, AppError> {
+    let id = job.session_id;
     if !session_accepts_worker_execution(state, id).await? {
         return Err(AppError::bad_request(
             "session is terminal and cannot run session loop work",
@@ -3458,6 +3507,9 @@ pub(crate) async fn run_session_loop(
         client: provider,
         stored,
     } = provider_client_for_session(state, id).await?;
+    if active_task_grant.as_ref().is_some_and(|(_,g)|crate::readonly_wake::is_timed_per_wake(g)) && !crate::readonly_wake::approved_provider(stored.as_ref()) {
+        return Err(AppError::forbidden("read-only wake requires the approved stored provider"));
+    }
     let is_mock_provider = provider.name() == MOCK_PROVIDER_CLIENT;
     let configured_pricing = match stored.as_ref() {
         Some(record) => parse_stored_provider_pricing(record, provider.model())?,
