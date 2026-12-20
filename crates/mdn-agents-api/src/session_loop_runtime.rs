@@ -2067,7 +2067,14 @@ pub(crate) async fn provider_client_for_session(
 ) -> Result<SessionProvider, AppError> {
     let agent_version = state.agent_version_for_session(session_id).await?;
     let policy = state.policy_for_session(session_id).await?;
-    if let Some(provider) = state.provider_by_name(&agent_version.provider).await? {
+    let provider = state.provider_by_name(&agent_version.provider).await?;
+    let read_only = crate::readonly_wake::configured(&agent_version);
+    if read_only && !crate::readonly_wake::approved_provider(provider.as_ref()) {
+        return Err(AppError::forbidden(
+            "read-only wake requires the approved stored provider",
+        ));
+    }
+    if let Some(provider) = provider {
         if provider.status != "active" {
             return Err(AppError::forbidden(format!(
                 "provider {} is not active",
@@ -2113,8 +2120,24 @@ pub(crate) async fn provider_client_for_session(
                 .filter(|v| *v > 0)
                 .map(|v| v.min(policy.defaults.max_output_tokens))
                 .unwrap_or(policy.defaults.max_output_tokens);
-            let client = OpenAiCompatibleProviderClient::from_parts(base_url, api_key, model)?
-                .with_budget_limits(max_output_tokens, policy.defaults.max_context_bytes);
+            let client = if read_only {
+                // The shared ordinary provider may follow redirects. A wake has exactly
+                // one authorized destination and one reservation per HTTP attempt.
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .https_only(true)
+                    .http1_only()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .timeout(Duration::from_secs(60))
+                    .build()?;
+                OpenAiCompatibleProviderClient::from_parts_with_client(
+                    base_url, api_key, model, http,
+                )?
+            } else {
+                OpenAiCompatibleProviderClient::from_parts(base_url, api_key, model)?
+            }
+            .with_budget_limits(max_output_tokens, policy.defaults.max_context_bytes);
             return Ok(SessionProvider {
                 label: provider.name.clone(),
                 client: Box::new(client),
@@ -3510,15 +3533,6 @@ async fn run_session_loop_inner(
         client: provider,
         stored,
     } = provider_client_for_session(state, id).await?;
-    if active_task_grant
-        .as_ref()
-        .is_some_and(|(_, g)| crate::readonly_wake::is_timed_per_wake(g))
-        && !crate::readonly_wake::approved_provider(stored.as_ref())
-    {
-        return Err(AppError::forbidden(
-            "read-only wake requires the approved stored provider",
-        ));
-    }
     let is_mock_provider = provider.name() == MOCK_PROVIDER_CLIENT;
     let configured_pricing = match stored.as_ref() {
         Some(record) => parse_stored_provider_pricing(record, provider.model())?,

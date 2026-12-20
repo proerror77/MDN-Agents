@@ -271,7 +271,13 @@ fn verify_window(
         .filter(|e| (start..=end).contains(&e.seq) && is_foundry_change_wake_event(&e.event_type))
     {
         count += 1;
+        let key = event.payload["idempotency_key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(deny)?;
         if event.session_id != ctx.session_id
+            || event.id != derive_foundry_wake_event_id(ctx.session_id, key)
+            || event.payload["source_subject"] != binding.source_subject
             || event.event_type != "foundry.ontology_changes"
             || !binding.allows(&event.payload)
             || !ctx.recent_foundry_changes.iter().any(|e| {
@@ -600,14 +606,14 @@ mod tests {
         let b = parse_bindings(&raw.to_string()).unwrap().remove(0);
         let mut ctx = crate::eval_live_replay::build_live_eval_harness_context(&case, &v);
         let event = SessionEvent {
-            id: Uuid::new_v4(),
+            id: derive_foundry_wake_event_id(ctx.session_id, "window"),
             session_id: ctx.session_id,
             seq: 1,
             parent_event_id: None,
             actor_type: "service".into(),
             actor_id: None,
             event_type: "foundry.ontology_changes".into(),
-            payload: json!({"subscription":b.subscriptions[0],"summary":"new"}),
+            payload: json!({"subscription":b.subscriptions[0],"summary":"new","source_subject":"company","idempotency_key":"window"}),
             created_at: Utc::now(),
         };
         let events = std::slice::from_ref(&event);
@@ -616,6 +622,9 @@ mod tests {
             json!({"event_id":event.id,"seq":1,"event_type":event.event_type,"in_pending_window":true,"payload":event.payload}),
         ];
         assert!(verify_window(&b, &ctx, events).is_ok());
+        let mut wrong = b.clone();
+        wrong.source_subject = "personal".into();
+        assert!(verify_window(&wrong, &ctx, events).is_err());
         assert!(verify_window(&b, &ctx, &[]).is_err());
         ctx.recent_foundry_changes[0]["payload"]["summary"] = json!("old");
         assert!(verify_window(&b, &ctx, events).is_err());
